@@ -30,6 +30,37 @@ object BleScanner {
 
     private var activeCallback: ScanCallback? = null
 
+    private fun cleanName(raw: String?): String? {
+        val trimmed = raw?.trimEnd('\u0000')?.trim()
+        return if (trimmed.isNullOrEmpty()) null else trimmed
+    }
+
+    private fun isMeshCoreBonded(device: BluetoothDevice): Boolean {
+        val uuids = runCatching { device.uuids }.getOrNull()
+        if (uuids != null && uuids.any { it.uuid == NUS_SERVICE }) return true
+        val name = cleanName(runCatching { device.name }.getOrNull()) ?: return false
+        return name.startsWith("MeshCore", ignoreCase = true) ||
+            name.startsWith("Whisper", ignoreCase = true)
+    }
+
+    @SuppressLint("MissingPermission")
+    fun bondedDevices(context: Context): List<BleDeviceInfo> {
+        val manager = context.getSystemService(BluetoothManager::class.java)
+        val adapter = manager?.adapter ?: return emptyList()
+        if (!adapter.isEnabled) return emptyList()
+        val bonded = runCatching { adapter.bondedDevices }.getOrNull() ?: return emptyList()
+        return bonded.mapNotNull { device ->
+            if (!isMeshCoreBonded(device)) return@mapNotNull null
+            val name = cleanName(runCatching { device.name }.getOrNull()) ?: "MeshCore Radio"
+            BleDeviceInfo(
+                address = device.address,
+                name = name,
+                rssi = null,
+                bonded = true
+            )
+        }
+    }
+
     @SuppressLint("MissingPermission")
     fun startScan(
         context: Context,
@@ -40,23 +71,32 @@ object BleScanner {
         val manager = context.getSystemService(BluetoothManager::class.java)
         val adapter: BluetoothAdapter? = manager?.adapter
         if (adapter == null || !adapter.isEnabled) {
-            onError("Bluetooth is off or unavailable")
+            onError("Bluetooth выключен или недоступен")
             return
         }
         val scanner = adapter.bluetoothLeScanner
         if (scanner == null) {
-            onError("BLE scanner unavailable")
+            onError("BLE-сканер недоступен")
             return
+        }
+        fun handleResult(result: ScanResult) {
+            val device = result.device ?: return
+            val name = cleanName(result.scanRecord?.deviceName)
+                ?: cleanName(runCatching { device.name }.getOrNull())
+                ?: "MeshCore Radio"
+            onResult(BleDeviceInfo(device.address, name, result.rssi, bonded = false))
         }
         val callback = object : ScanCallback() {
             override fun onScanResult(callbackType: Int, result: ScanResult) {
-                val device = result.device ?: return
-                val name = result.scanRecord?.deviceName ?: device.name ?: "MeshCore Radio"
-                onResult(BleDeviceInfo(device.address, name, result.rssi))
+                handleResult(result)
+            }
+
+            override fun onBatchScanResults(results: MutableList<ScanResult>) {
+                for (r in results) handleResult(r)
             }
 
             override fun onScanFailed(errorCode: Int) {
-                onError("BLE scan failed (code $errorCode)")
+                onError("Ошибка BLE-поиска (код $errorCode)")
             }
         }
         activeCallback = callback

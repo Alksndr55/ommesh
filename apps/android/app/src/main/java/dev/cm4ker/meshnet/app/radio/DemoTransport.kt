@@ -12,7 +12,7 @@ import java.util.ArrayDeque
  * protocol frames into the Rust [dev.cm4ker.meshnet.core.Session].
  */
 class DemoTransport : RadioTransport {
-    override val label: String = "Demo Radio (LoRa 869.525 MHz)"
+    override val label: String = "MeshCore-demo"
 
     private val handler = Handler(Looper.getMainLooper())
     private var onFrameCb: ((ByteArray) -> Unit)? = null
@@ -23,7 +23,10 @@ class DemoTransport : RadioTransport {
     private val selfKey = ByteArray(32) { 0x11 }
     private val aliceKey = ByteArray(32) { 0xAA.toByte() }
     private val bobKey = ByteArray(32) { 0xBB.toByte() }
-    private val towerKey = ByteArray(32) { 0xCC.toByte() }
+    private val roomKey = ByteArray(32) { 0xCC.toByte() }
+    private val marksaKey = ByteArray(32) { 0xDD.toByte() }
+    private val rmkKey = ByteArray(32) { 0xEE.toByte() }
+    private val sensorKey = ByteArray(32) { 0x77 }
 
     override fun start(
         onConnected: () -> Unit,
@@ -32,8 +35,12 @@ class DemoTransport : RadioTransport {
     ) {
         onFrameCb = onFrame
         val nowSec = (System.currentTimeMillis() / 1000L).toInt()
-        queue.add(buildChannelMsg(0, 1, 26, nowSec - 180, "Alice: Привет! Как слышно на 869.525?"))
-        queue.add(buildContactMsg(aliceKey.copyOf(6), 0, 32, nowSec - 60, "Нативный Android на Rust-ядре работает!"))
+        queue.add(buildChannelMsg(0, 1, 28, nowSec - 900, "Bob (bike): Got the sensor node reporting again"))
+        queue.add(buildChannelMsg(0, 1, 24, nowSec - 720, "Bob (bike): Raised the antenna on the mast, now it reaches town"))
+        queue.add(buildChannelMsg(0, 0, 34, nowSec - 480, "Alice: Who hears the Tower today?"))
+        queue.add(buildChannelMsg(0, 1, 26, nowSec - 180, "Alice: What LoRa is, for the newcomers: https://en.wikipedia.org/wiki/LoRa"))
+        queue.add(buildContactMsg(aliceKey.copyOf(6), 0, 32, nowSec - 120, "Привет! Как слышно на 869.525?"))
+        queue.add(buildContactMsg(bobKey.copyOf(6), 1, 22, nowSec - 60, "SNR to the tower is great from here"))
         handler.postDelayed({
             if (!closed) onConnected()
         }, 120)
@@ -64,22 +71,25 @@ class DemoTransport : RadioTransport {
     private fun handleCommand(cmd: Int, frame: ByteArray) {
         val nowSec = (System.currentTimeMillis() / 1000L).toInt()
         when (cmd) {
-            0x01 -> emit(buildSelfInfo("Ommesh-Demo", selfKey)) // CMD_APP_START
-            0x16 -> emit(buildDeviceInfo(maxChannels = 4))      // CMD_DEVICE_QUERY
+            0x01 -> emit(buildSelfInfo("Demo radio", selfKey)) // CMD_APP_START
+            0x16 -> emit(buildDeviceInfo(maxChannels = 8))      // CMD_DEVICE_QUERY
             0x06 -> emit(byteArrayOf(0x00))                     // CMD_SET_DEVICE_TIME -> RESP_OK
             0x04 -> {                                           // CMD_GET_CONTACTS
-                emit(u8AndU32(0x02, 3)) // RESP_CONTACTS_START
-                emit(buildContact(0x03, "Alice", aliceKey, 1, nowSec - 45))
-                emit(buildContact(0x03, "Bob", bobKey, 1, nowSec - 320))
-                emit(buildContact(0x03, "Tower-North", towerKey, 2, nowSec - 15))
+                emit(u8AndU32(0x02, 6)) // RESP_CONTACTS_START
+                emit(buildContact(0x03, "Alice", aliceKey, type = 1, flags = 1, outPathLen = 0, lastAdvert = nowSec - 30, latE6 = 55_011_000, lonE6 = 73_382_000))
+                emit(buildContact(0x03, "Bob (bike)", bobKey, type = 1, flags = 0, outPathLen = 1, lastAdvert = nowSec - 180, latE6 = 54_988_000, lonE6 = 73_351_000))
+                emit(buildContact(0x03, "Town Room", roomKey, type = 3, flags = 0, outPathLen = 2, lastAdvert = nowSec - 45, latE6 = 55_024_000, lonE6 = 73_312_000))
+                emit(buildContact(0x03, "Marksa", marksaKey, type = 2, flags = 0, outPathLen = 0, lastAdvert = nowSec - 60, latE6 = 54_935_000, lonE6 = 73_389_000))
+                emit(buildContact(0x03, "PMK-3", rmkKey, type = 2, flags = 0, outPathLen = 0, lastAdvert = nowSec - 15, latE6 = 54_972_000, lonE6 = 73_415_000))
+                emit(buildContact(0x03, "Weather-1", sensorKey, type = 4, flags = 0, outPathLen = 1, lastAdvert = nowSec - 90, latE6 = 55_045_000, lonE6 = 73_295_000))
                 emit(u8AndU32(0x04, nowSec)) // RESP_END_OF_CONTACTS
             }
-            0x14 -> emit(buildBatt(4115, 28, 512))              // CMD_GET_BATT_AND_STORAGE
+            0x14 -> emit(buildBatt(3980, 28, 512))              // CMD_GET_BATT_AND_STORAGE
             0x1F -> {                                           // CMD_GET_CHANNEL
                 val idx = frame.getOrNull(1)?.toInt()?.and(0xFF) ?: 0
                 when (idx) {
                     0 -> emit(buildChannelInfo(0, "Public", ByteArray(16) { 0x8B.toByte() }))
-                    1 -> emit(buildChannelInfo(1, "#ommesh", ByteArray(16) { 0x42 }))
+                    1 -> emit(buildChannelInfo(1, "Friends", ByteArray(16) { 0x42 }))
                     else -> emit(buildChannelInfo(idx, "", ByteArray(16)))
                 }
             }
@@ -93,7 +103,6 @@ class DemoTransport : RadioTransport {
                 handler.postDelayed({
                     if (!closed) emit(buildSendConfirmed(tag, 340))
                 }, 420)
-                // Echo reply from Alice after a short delay
                 if (frame.size > 13) {
                     val prefix = frame.copyOfRange(7, 13)
                     val sentText = String(frame, 13, frame.size - 13, Charsets.UTF_8)
@@ -121,7 +130,7 @@ class DemoTransport : RadioTransport {
         val out = ByteArrayOutputStream()
         out.write(0x05) // RESP_SELF_INFO
         out.write(1)    // ADV_TYPE_CHAT
-        out.write(20)   // tx_power
+        out.write(22)   // tx_power
         out.write(22)   // max_tx_power
         out.write(pubKey)
         out.write(leInt(55_000_000))
@@ -142,7 +151,7 @@ class DemoTransport : RadioTransport {
         val out = ByteArrayOutputStream()
         out.write(0x0D) // RESP_DEVICE_INFO
         out.write(8)
-        out.write(50)
+        out.write(100)
         out.write(maxChannels)
         out.write(leInt(123456))
         out.write(fixedString("2026-11-27", 12))
@@ -151,18 +160,28 @@ class DemoTransport : RadioTransport {
         return out.toByteArray()
     }
 
-    private fun buildContact(code: Int, name: String, key: ByteArray, type: Int, lastAdvert: Int): ByteArray {
+    private fun buildContact(
+        code: Int,
+        name: String,
+        key: ByteArray,
+        type: Int,
+        flags: Int,
+        outPathLen: Int,
+        lastAdvert: Int,
+        latE6: Int,
+        lonE6: Int
+    ): ByteArray {
         val out = ByteArrayOutputStream()
         out.write(code)
         out.write(key)
         out.write(type)
-        out.write(0)
-        out.write(0xFF) // OUT_PATH_UNKNOWN
+        out.write(flags)
+        out.write(outPathLen)
         out.write(ByteArray(64))
         out.write(fixedString(name, 32))
         out.write(leInt(lastAdvert))
-        out.write(leInt(55_012_000))
-        out.write(leInt(73_375_000))
+        out.write(leInt(latE6))
+        out.write(leInt(lonE6))
         out.write(leInt(lastAdvert))
         return out.toByteArray()
     }

@@ -2,59 +2,66 @@ package dev.cm4ker.meshnet.app.ui.screens
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.Chat
-import androidx.compose.material.icons.rounded.Hub
-import androidx.compose.material.icons.rounded.Router
-import androidx.compose.material3.Badge
-import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.NavigationBarItemDefaults
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.cm4ker.meshnet.app.model.SessionSnapshot
 import dev.cm4ker.meshnet.app.model.SessionStatus
+import dev.cm4ker.meshnet.app.session.LogEntry
+import dev.cm4ker.meshnet.app.ui.components.OmmeshBadge
+import dev.cm4ker.meshnet.app.ui.components.OmmeshChatTabIcon
+import dev.cm4ker.meshnet.app.ui.components.OmmeshIcon
+import dev.cm4ker.meshnet.app.ui.components.OmmeshIcons
 import dev.cm4ker.meshnet.app.ui.theme.LocalOmmeshColors
 
 enum class WorkspaceTab(val title: String) {
     CHATS("Чаты"),
-    NODES("Узлы"),
-    RADIO("Радио")
+    MESH("Сеть"),
+    SETTINGS("Настройки")
 }
 
 @Composable
 fun WorkspaceScreen(
     snapshot: SessionSnapshot,
     transportLabel: String?,
-    darkTheme: Boolean,
-    onToggleTheme: () -> Unit,
+    themeId: String,
+    chatBackdropEnabled: Boolean,
+    appSettings: AppSettings,
+    logs: List<LogEntry>,
+    pinnedIds: Set<String>,
+    mutedIds: Set<String>,
+    onTogglePin: (String) -> Unit,
+    onToggleMute: (String) -> Unit,
+    onSelectTheme: (String) -> Unit,
+    onToggleChatBackdrop: (Boolean) -> Unit,
+    onUpdateSettings: (AppSettings) -> Unit,
+    onClearLogs: () -> Unit,
+    onResetAppSettings: () -> Unit,
     onFocusConversation: (String?) -> Unit,
     onSendDirect: (String, String) -> Unit,
     onSendChannel: (Int, String) -> Unit,
@@ -79,6 +86,7 @@ fun WorkspaceScreen(
         ConversationScreen(
             conversationId = openConv,
             snapshot = snapshot,
+            backdropEnabled = chatBackdropEnabled,
             onBack = { activeConversation = null },
             onSend = { text ->
                 when {
@@ -103,62 +111,34 @@ fun WorkspaceScreen(
             .fillMaxSize()
             .background(c.bg)
     ) {
-        // Top Header
-        Surface(color = c.panel, modifier = Modifier.fillMaxWidth()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .statusBarsPadding()
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                val dotColor = when (snapshot.status) {
-                    SessionStatus.READY -> c.success
-                    SessionStatus.SYNCING, SessionStatus.CONNECTING -> c.warning
-                    SessionStatus.DISCONNECTED -> c.danger
-                }
-                Box(
-                    modifier = Modifier
-                        .size(9.dp)
-                        .clip(CircleShape)
-                        .background(dotColor)
-                )
-                Spacer(Modifier.width(10.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = tab.title,
-                        color = c.text,
-                        fontSize = 19.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        text = snapshot.selfInfo?.name ?: (transportLabel ?: "Ommesh"),
-                        color = c.textFaint,
-                        fontSize = 12.sp
-                    )
-                }
-            }
-        }
-        HorizontalDivider(color = c.border, thickness = 0.5.dp)
-
-        // Content
+        // Content — each section draws its own exact Ommesh header/layout
         Box(modifier = Modifier.weight(1f)) {
             when (tab) {
                 WorkspaceTab.CHATS -> ChatsScreen(
                     snapshot = snapshot,
+                    pinnedIds = pinnedIds,
+                    mutedIds = mutedIds,
+                    onTogglePin = onTogglePin,
+                    onToggleMute = onToggleMute,
+                    onOpenConversation = { activeConversation = it },
+                    onOpenSettings = { tab = WorkspaceTab.SETTINGS }
+                )
+                WorkspaceTab.MESH -> NodesScreen(
+                    snapshot = snapshot,
                     onOpenConversation = { activeConversation = it }
                 )
-                WorkspaceTab.NODES -> NodesScreen(
-                    snapshot = snapshot,
-                    onOpenContact = { contact ->
-                        activeConversation = contact.conversationId
-                    }
-                )
-                WorkspaceTab.RADIO -> RadioScreen(
+                WorkspaceTab.SETTINGS -> RadioScreen(
                     snapshot = snapshot,
                     transportLabel = transportLabel,
-                    darkTheme = darkTheme,
-                    onToggleTheme = onToggleTheme,
+                    themeId = themeId,
+                    chatBackdropEnabled = chatBackdropEnabled,
+                    appSettings = appSettings,
+                    logs = logs,
+                    onSelectTheme = onSelectTheme,
+                    onToggleChatBackdrop = onToggleChatBackdrop,
+                    onUpdateSettings = onUpdateSettings,
+                    onClearLogs = onClearLogs,
+                    onResetAppSettings = onResetAppSettings,
                     onSendAdvert = onSendAdvert,
                     onRefreshBattery = onRefreshBattery,
                     onDisconnect = onDisconnect
@@ -166,51 +146,109 @@ fun WorkspaceScreen(
             }
         }
 
-        // Bottom Navigation
-        HorizontalDivider(color = c.border, thickness = 0.5.dp)
-        NavigationBar(
-            containerColor = c.panel,
-            modifier = Modifier.navigationBarsPadding()
+        // Exact Ommesh `.tabbar` (workspace.css: --chrome bg, 1px --border top, 52px height, no M3 pill)
+        HorizontalDivider(color = c.border, thickness = 1.dp)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(c.chrome)
+                .navigationBarsPadding()
+                .height(54.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            val itemColors = NavigationBarItemDefaults.colors(
-                selectedIconColor = c.accent,
-                selectedTextColor = c.accent,
-                unselectedIconColor = c.textMuted,
-                unselectedTextColor = c.textMuted,
-                indicatorColor = c.accent.copy(alpha = 0.14f)
-            )
-            NavigationBarItem(
+            TabBarItem(
+                label = WorkspaceTab.CHATS.title,
                 selected = tab == WorkspaceTab.CHATS,
+                badgeCount = snapshot.totalUnread,
+                showErrorDot = false,
                 onClick = { tab = WorkspaceTab.CHATS },
-                colors = itemColors,
-                label = { Text(WorkspaceTab.CHATS.title) },
-                icon = {
-                    BadgedBox(
-                        badge = {
-                            if (snapshot.totalUnread > 0) {
-                                Badge(containerColor = c.accent, contentColor = c.accentContrast) {
-                                    Text(snapshot.totalUnread.toString())
-                                }
-                            }
-                        }
-                    ) {
-                        Icon(Icons.AutoMirrored.Rounded.Chat, contentDescription = null)
-                    }
+                modifier = Modifier.weight(1f)
+            ) { tint, selected ->
+                OmmeshChatTabIcon(
+                    tint = tint,
+                    apexColor = c.success,
+                    active = selected,
+                    size = 22.dp
+                )
+            }
+            TabBarItem(
+                label = WorkspaceTab.MESH.title,
+                selected = tab == WorkspaceTab.MESH,
+                badgeCount = 0,
+                showErrorDot = false,
+                onClick = { tab = WorkspaceTab.MESH },
+                modifier = Modifier.weight(1f)
+            ) { tint, _ ->
+                OmmeshIcon(OmmeshIcons.Nodes, tint = tint, size = 22.dp)
+            }
+            TabBarItem(
+                label = WorkspaceTab.SETTINGS.title,
+                selected = tab == WorkspaceTab.SETTINGS,
+                badgeCount = 0,
+                showErrorDot = snapshot.status != SessionStatus.READY,
+                onClick = { tab = WorkspaceTab.SETTINGS },
+                modifier = Modifier.weight(1f)
+            ) { tint, _ ->
+                OmmeshIcon(OmmeshIcons.Settings, tint = tint, size = 22.dp)
+            }
+        }
+    }
+}
+
+@Composable
+private fun TabBarItem(
+    label: String,
+    selected: Boolean,
+    badgeCount: Int,
+    showErrorDot: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    icon: @Composable (tint: androidx.compose.ui.graphics.Color, selected: Boolean) -> Unit
+) {
+    val c = LocalOmmeshColors.current
+    val tint = if (selected) c.accent else c.textMuted
+
+    Box(
+        modifier = modifier
+            .fillMaxHeight()
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                icon(tint, selected)
+                if (badgeCount > 0) {
+                    OmmeshBadge(
+                        count = badgeCount,
+                        compact = true,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .offset(x = 12.dp, y = (-4).dp)
+                    )
+                } else if (showErrorDot) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .offset(x = 4.dp, y = (-2).dp)
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(c.danger)
+                    )
                 }
-            )
-            NavigationBarItem(
-                selected = tab == WorkspaceTab.NODES,
-                onClick = { tab = WorkspaceTab.NODES },
-                colors = itemColors,
-                label = { Text(WorkspaceTab.NODES.title) },
-                icon = { Icon(Icons.Rounded.Hub, contentDescription = null) }
-            )
-            NavigationBarItem(
-                selected = tab == WorkspaceTab.RADIO,
-                onClick = { tab = WorkspaceTab.RADIO },
-                colors = itemColors,
-                label = { Text(WorkspaceTab.RADIO.title) },
-                icon = { Icon(Icons.Rounded.Router, contentDescription = null) }
+            }
+            Text(
+                text = label,
+                color = tint,
+                fontSize = 11.sp,
+                lineHeight = 13.sp,
+                maxLines = 1
             )
         }
     }

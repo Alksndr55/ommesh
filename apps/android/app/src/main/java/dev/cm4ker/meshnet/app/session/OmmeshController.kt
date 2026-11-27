@@ -18,6 +18,12 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.io.File
 
+data class LogEntry(
+    val id: Long,
+    val timestampMs: Long,
+    val line: String
+)
+
 /**
  * Bridges the Rust UniFFI [Session] state machine with Android transports and Compose UI state.
  * All calls into [Session] happen on the main looper, keeping execution strictly single-threaded.
@@ -25,6 +31,7 @@ import java.io.File
 class OmmeshController(private val appContext: Context) {
     companion object {
         private const val TAG = "OmmeshNative"
+        private const val MAX_LOGS = 400
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -34,6 +41,7 @@ class OmmeshController(private val appContext: Context) {
     private var transport: RadioTransport? = null
     private val timers = mutableMapOf<ULong, Runnable>()
     private var bleScanStopRunnable: Runnable? = null
+    private var nextLogId = 1L
 
     private val _snapshot = MutableStateFlow(SessionSnapshot.fromJson(session.snapshotJson()))
     val snapshot: StateFlow<SessionSnapshot> = _snapshot.asStateFlow()
@@ -53,19 +61,46 @@ class OmmeshController(private val appContext: Context) {
     private val _bleError = MutableStateFlow<String?>(null)
     val bleError: StateFlow<String?> = _bleError.asStateFlow()
 
+    private val _logs = MutableStateFlow<List<LogEntry>>(emptyList())
+    val logs: StateFlow<List<LogEntry>> = _logs.asStateFlow()
+
+    private fun appendLog(line: String) {
+        val entry = LogEntry(nextLogId++, System.currentTimeMillis(), line)
+        val current = _logs.value
+        val next = if (current.size >= MAX_LOGS) {
+            current.subList(current.size - MAX_LOGS + 1, current.size) + entry
+        } else {
+            current + entry
+        }
+        _logs.value = next
+    }
+
+    fun clearLogs() {
+        _logs.value = emptyList()
+    }
+
     fun startBleScan() {
         bleScanStopRunnable?.let { main.removeCallbacks(it) }
         bleScanStopRunnable = null
         _bleError.value = null
-        _bleDevices.value = emptyList()
         _scanning.value = true
         val seen = LinkedHashMap<String, BleDeviceInfo>()
+        for (dev in BleScanner.bondedDevices(appContext)) {
+            seen[dev.address.uppercase()] = dev
+        }
+        _bleDevices.value = seen.values.sortedWith(
+            compareByDescending<BleDeviceInfo> { it.rssi != null }
+                .thenByDescending { it.rssi ?: Int.MIN_VALUE }
+        )
         BleScanner.startScan(
             context = appContext,
             onResult = { dev ->
                 main.post {
-                    seen[dev.address] = dev
-                    _bleDevices.value = seen.values.sortedByDescending { it.rssi }
+                    seen[dev.address.uppercase()] = dev
+                    _bleDevices.value = seen.values.sortedWith(
+                        compareByDescending<BleDeviceInfo> { it.rssi != null }
+                            .thenByDescending { it.rssi ?: Int.MIN_VALUE }
+                    )
                 }
             },
             onError = { err ->
@@ -107,10 +142,12 @@ class OmmeshController(private val appContext: Context) {
         transport = next
         _transportLabel.value = next.label
         _connecting.value = true
+        appendLog("Подключение: ${next.label}")
         next.start(
             onConnected = {
                 if (transport !== next) return@start
                 _connecting.value = false
+                appendLog("Транспорт подключён: ${next.label}")
                 execute(session.connect(System.currentTimeMillis()))
             },
             onFrame = { frame ->
@@ -123,6 +160,7 @@ class OmmeshController(private val appContext: Context) {
                 _transportLabel.value = null
                 _connecting.value = false
                 clearTimers()
+                appendLog("Соединение закрыто${reason?.let { ": $it" } ?: ""}")
                 execute(session.disconnect(reason, System.currentTimeMillis()))
             }
         )
@@ -151,6 +189,7 @@ class OmmeshController(private val appContext: Context) {
     }
 
     fun sendAdvert(flood: Boolean) {
+        appendLog(if (flood) "Анонс: на всю сеть (flood)" else "Анонс: рядом (zero-hop)")
         execute(session.sendAdvert(flood, System.currentTimeMillis()))
     }
 
@@ -204,6 +243,7 @@ class OmmeshController(private val appContext: Context) {
                 }
                 is SessionAction.Log -> {
                     Log.i(TAG, action.line)
+                    appendLog(action.line)
                 }
             }
         }

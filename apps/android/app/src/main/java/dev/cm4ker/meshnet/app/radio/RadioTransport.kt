@@ -17,5 +17,6 @@ interface RadioTransport {
 data class BleDeviceInfo(
     val address: String,
     val name: String,
-    val rssi: Int
+    val rssi: Int? = null,
+    val bonded: Boolean = false
 )

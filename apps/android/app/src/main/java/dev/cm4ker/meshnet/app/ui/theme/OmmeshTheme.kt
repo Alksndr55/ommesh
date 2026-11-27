@@ -1,19 +1,30 @@
 package dev.cm4ker.meshnet.app.ui.theme
 
+import android.app.Activity
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.platform.LocalView
+import androidx.core.view.WindowCompat
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.pow
+import kotlin.math.sin
 
 /**
- * Exact Ommesh palette tokens from `apps/web/src/theme/themes.ts` (One Dark & One Light).
+ * Exact Ommesh palette tokens from `apps/web/src/theme/themes.ts` (all 12 themes).
  */
 @Immutable
 data class OmmeshColors(
+    val id: String,
+    val displayName: String,
     val isDark: Boolean,
     val bg: Color,
     val panel: Color,
@@ -32,10 +43,25 @@ data class OmmeshColors(
     val warning: Color,
     val success: Color,
     val bubbleOut: Color,
-    val bubbleIn: Color
-)
+    val bubbleIn: Color,
+    val bubbleText: Color = text,
+    val bubbleTextMuted: Color = textMuted,
+    val bubbleTextFaint: Color = textFaint,
+    val bubbleAccent: Color = accent,
+    val bubbleDanger: Color = danger,
+    val bubbleIsDark: Boolean = isDark
+) {
+    val accentSubtle: Color get() = lerp(bg, accent, 0.18f)
+    val dangerSubtle: Color get() = lerp(bg, danger, 0.14f)
+    val successSubtle: Color get() = lerp(bg, success, 0.14f)
+    val warningSubtle: Color get() = lerp(bg, warning, 0.14f)
+    val bubbleBad: Color get() = lerp(bubbleOut, danger, 0.26f)
+    val onFill: Color get() = Color.White
+}
 
 val OneDarkColors = OmmeshColors(
+    id = "one-dark",
+    displayName = "One Dark",
     isDark = true,
     bg = Color(0xFF282C33),
     panel = Color(0xFF2F343E),
@@ -58,6 +84,8 @@ val OneDarkColors = OmmeshColors(
 )
 
 val OneLightColors = OmmeshColors(
+    id = "one-light",
+    displayName = "One Light",
     isDark = false,
     bg = Color(0xFFFAFAFA),
     panel = Color(0xFFEBEBEC),
@@ -79,15 +107,288 @@ val OneLightColors = OmmeshColors(
     bubbleIn = Color(0xFFECECED)
 )
 
+val CatppuccinMochaColors = OmmeshColors(
+    id = "catppuccin-mocha",
+    displayName = "Catppuccin",
+    isDark = true,
+    bg = Color(0xFF1E1E2E),
+    panel = Color(0xFF262637),
+    chrome = Color(0xFF313244),
+    elevated = Color(0xFF262637),
+    hover = Color(0xFF2C2D40),
+    selected = Color(0xFF45475A),
+    border = Color(0xFF2C2D40),
+    borderStrong = Color(0xFF45475A),
+    text = Color(0xFFCDD6F4),
+    textMuted = Color(0xFFA6ADC8),
+    textFaint = Color(0xFF7F849C),
+    accent = Color(0xFFCBA6F7),
+    accentContrast = Color(0xFF11111B),
+    danger = Color(0xFFF38BA8),
+    warning = Color(0xFFF9E2AF),
+    success = Color(0xFFA6E3A1),
+    bubbleOut = Color(0xFF4E4466),
+    bubbleIn = Color(0xFF313244)
+)
+
+val DuskColors = OmmeshColors(
+    id = "dusk",
+    displayName = "Сумерки",
+    isDark = true,
+    bg = Color(0xFF1F1519),
+    panel = Color(0xFF291C21),
+    chrome = Color(0xFF35242B),
+    elevated = Color(0xFF2C1F25),
+    hover = Color(0xFF36252C),
+    selected = Color(0xFF452F38),
+    border = Color(0xFF33232A),
+    borderStrong = Color(0xFF4A343D),
+    text = Color(0xFFFBECEB),
+    textMuted = Color(0xFFD4B2B3),
+    textFaint = Color(0xFF9E8084),
+    accent = Color(0xFFFF8B5E),
+    accentContrast = Color(0xFF2A130C),
+    danger = Color(0xFFFE4F75),
+    warning = Color(0xFFFFC76B),
+    success = Color(0xFF8BD49A),
+    bubbleOut = Color(0xFF7A2944),
+    bubbleIn = Color(0xFF30222A)
+)
+
+val GrapeColors = OmmeshColors(
+    id = "grape",
+    displayName = "Виноград",
+    isDark = true,
+    bg = Color(0xFF1B1429),
+    panel = Color(0xFF231A35),
+    chrome = Color(0xFF2E2344),
+    elevated = Color(0xFF261D3A),
+    hover = Color(0xFF2F2447),
+    selected = Color(0xFF3B2E58),
+    border = Color(0xFF2C2242),
+    borderStrong = Color(0xFF3E3259),
+    text = Color(0xFFEFE9FF),
+    textMuted = Color(0xFFBDB0DC),
+    textFaint = Color(0xFF8A7EAA),
+    accent = Color(0xFFB692FF),
+    accentContrast = Color(0xFF1B1429),
+    danger = Color(0xFFFF7A93),
+    warning = Color(0xFFF5C66B),
+    success = Color(0xFF7FDCA0),
+    bubbleOut = Color(0xFF4A2E85),
+    bubbleIn = Color(0xFF2B2140)
+)
+
+val LagoonColors = OmmeshColors(
+    id = "lagoon",
+    displayName = "Лагуна",
+    isDark = true,
+    bg = Color(0xFF0E1F2B),
+    panel = Color(0xFF132936),
+    chrome = Color(0xFF1A3545),
+    elevated = Color(0xFF16303F),
+    hover = Color(0xFF1B3848),
+    selected = Color(0xFF234656),
+    border = Color(0xFF1D3746),
+    borderStrong = Color(0xFF2A4A5C),
+    text = Color(0xFFE2F2F7),
+    textMuted = Color(0xFFA2C3CF),
+    textFaint = Color(0xFF6F929F),
+    accent = Color(0xFF36C5D9),
+    accentContrast = Color(0xFF06222C),
+    danger = Color(0xFFFF7B7B),
+    warning = Color(0xFFF2C46D),
+    success = Color(0xFF6FD49A),
+    bubbleOut = Color(0xFF125669),
+    bubbleIn = Color(0xFF1B3444)
+)
+
+val OnyxColors = OmmeshColors(
+    id = "onyx",
+    displayName = "Оникс",
+    isDark = true,
+    bg = Color(0xFF000000),
+    panel = Color(0xFF0E0E10),
+    chrome = Color(0xFF161618),
+    elevated = Color(0xFF1C1C1E),
+    hover = Color(0xFF1C1C1F),
+    selected = Color(0xFF2A2A2E),
+    border = Color(0xFF1F1F22),
+    borderStrong = Color(0xFF3A3A3F),
+    text = Color(0xFFF2F2F5),
+    textMuted = Color(0xFFA8A8B0),
+    textFaint = Color(0xFF6E6E76),
+    accent = Color(0xFF5AA2FF),
+    accentContrast = Color(0xFF00142E),
+    danger = Color(0xFFFF6B6B),
+    warning = Color(0xFFFFC857),
+    success = Color(0xFF5FD38A),
+    bubbleOut = Color(0xFFCFE3FF),
+    bubbleIn = Color(0xFFE9E9EC),
+    bubbleText = Color(0xFF111114),
+    bubbleTextMuted = Color(0xFF44444C),
+    bubbleTextFaint = Color(0xFF66666E),
+    bubbleAccent = Color(0xFF1F6FD6),
+    bubbleDanger = Color(0xFFC62828),
+    bubbleIsDark = false
+)
+
+val ApricotColors = OmmeshColors(
+    id = "apricot",
+    displayName = "Абрикос",
+    isDark = false,
+    bg = Color(0xFFFFF7F1),
+    panel = Color(0xFFFFECE0),
+    chrome = Color(0xFFFFE0CC),
+    elevated = Color(0xFFFFFFFF),
+    hover = Color(0xFFFFE6D6),
+    selected = Color(0xFFFFD2B8),
+    border = Color(0xFFF7DFCF),
+    borderStrong = Color(0xFFEEC3A8),
+    text = Color(0xFF33190E),
+    textMuted = Color(0xFF74503F),
+    textFaint = Color(0xFFA07F70),
+    accent = Color(0xFFD9491A),
+    accentContrast = Color(0xFFFFFFFF),
+    danger = Color(0xFF9F1746),
+    warning = Color(0xFFB7791F),
+    success = Color(0xFF3F9142),
+    bubbleOut = Color(0xFFFFD9C2),
+    bubbleIn = Color(0xFFFFFFFF)
+)
+
+val BerryColors = OmmeshColors(
+    id = "berry",
+    displayName = "Ягода",
+    isDark = false,
+    bg = Color(0xFFFFF5F9),
+    panel = Color(0xFFFFE8F1),
+    chrome = Color(0xFFFFDBEA),
+    elevated = Color(0xFFFFFFFF),
+    hover = Color(0xFFFFE2EE),
+    selected = Color(0xFFFFC9DF),
+    border = Color(0xFFF8DBE7),
+    borderStrong = Color(0xFFEFBCD1),
+    text = Color(0xFF3A1027),
+    textMuted = Color(0xFF7A4762),
+    textFaint = Color(0xFFA67A90),
+    accent = Color(0xFFD6246E),
+    accentContrast = Color(0xFFFFFFFF),
+    danger = Color(0xFFA42D15),
+    warning = Color(0xFFB7791F),
+    success = Color(0xFF3F9142),
+    bubbleOut = Color(0xFFFFD1E4),
+    bubbleIn = Color(0xFFFFFFFF)
+)
+
+val MintColors = OmmeshColors(
+    id = "mint",
+    displayName = "Мята",
+    isDark = false,
+    bg = Color(0xFFF2FAF5),
+    panel = Color(0xFFE4F4EA),
+    chrome = Color(0xFFD5EEDF),
+    elevated = Color(0xFFFFFFFF),
+    hover = Color(0xFFDCF0E3),
+    selected = Color(0xFFC3E6D0),
+    border = Color(0xFFD3EADC),
+    borderStrong = Color(0xFFAAD3BA),
+    text = Color(0xFF13291C),
+    textMuted = Color(0xFF46614F),
+    textFaint = Color(0xFF6F8A79),
+    accent = Color(0xFF0A875C),
+    accentContrast = Color(0xFFFFFFFF),
+    danger = Color(0xFFD64545),
+    warning = Color(0xFFB7791F),
+    success = Color(0xFF3A9D23),
+    bubbleOut = Color(0xFFC6F0D6),
+    bubbleIn = Color(0xFFFFFFFF)
+)
+
+val OliveColors = OmmeshColors(
+    id = "olive",
+    displayName = "Олива",
+    isDark = false,
+    bg = Color(0xFFC5CF9A),
+    panel = Color(0xFFBBC68D),
+    chrome = Color(0xFFAEBA80),
+    elevated = Color(0xFFCDD6A5),
+    hover = Color(0xFFB7C288),
+    selected = Color(0xFFA3B074),
+    border = Color(0xFFA4B077),
+    borderStrong = Color(0xFF56613A),
+    text = Color(0xFF1D2610),
+    textMuted = Color(0xFF3C4826),
+    textFaint = Color(0xFF5F6B45),
+    accent = Color(0xFF27330F),
+    accentContrast = Color(0xFFC5CF9A),
+    danger = Color(0xFF6B1D10),
+    warning = Color(0xFF5A4A0A),
+    success = Color(0xFF27330F),
+    bubbleOut = Color(0xFFAEBB80),
+    bubbleIn = Color(0xFFD0D8AA)
+)
+
+val PebbleColors = OmmeshColors(
+    id = "pebble",
+    displayName = "Галька",
+    isDark = false,
+    bg = Color(0xFFD4D0C8),
+    panel = Color(0xFFD4D0C8),
+    chrome = Color(0xFFD4D0C8),
+    elevated = Color(0xFFFFFFFF),
+    hover = Color(0xFFE0DDD6),
+    selected = Color(0xFFB9C4DE),
+    border = Color(0xFF808080),
+    borderStrong = Color(0xFF404040),
+    text = Color(0xFF000000),
+    textMuted = Color(0xFF333333),
+    textFaint = Color(0xFF6B6B6B),
+    accent = Color(0xFF0A246A),
+    accentContrast = Color(0xFFFFFFFF),
+    danger = Color(0xFFC00000),
+    warning = Color(0xFF806000),
+    success = Color(0xFF008000),
+    bubbleOut = Color(0xFFFFFFE1),
+    bubbleIn = Color(0xFFFFFFFF)
+)
+
+val AllOmmeshThemes: List<OmmeshColors> = listOf(
+    OneDarkColors,
+    CatppuccinMochaColors,
+    DuskColors,
+    GrapeColors,
+    LagoonColors,
+    OnyxColors,
+    OneLightColors,
+    ApricotColors,
+    BerryColors,
+    MintColors,
+    OliveColors,
+    PebbleColors
+)
+
+fun findOmmeshTheme(id: String?): OmmeshColors =
+    AllOmmeshThemes.find { it.id == id } ?: OneDarkColors
+
 val LocalOmmeshColors = staticCompositionLocalOf { OneDarkColors }
 
 @Composable
 fun OmmeshTheme(
-    darkTheme: Boolean = true,
+    palette: OmmeshColors = OneDarkColors,
     content: @Composable () -> Unit
 ) {
-    val palette = if (darkTheme) OneDarkColors else OneLightColors
-    val m3 = if (darkTheme) {
+    val view = LocalView.current
+    if (!view.isInEditMode) {
+        SideEffect {
+            val window = (view.context as? Activity)?.window ?: return@SideEffect
+            val insets = WindowCompat.getInsetsController(window, view)
+            insets.isAppearanceLightStatusBars = !palette.isDark
+            insets.isAppearanceLightNavigationBars = !palette.isDark
+        }
+    }
+
+    val m3 = if (palette.isDark) {
         darkColorScheme(
             primary = palette.accent,
             onPrimary = palette.accentContrast,
@@ -122,3 +423,58 @@ fun OmmeshTheme(
         )
     }
 }
+
+/**
+ * Exact `hue(seed)` hash from `apps/web/src/lib/format.ts`.
+ */
+fun avatarHue(seed: String): Float {
+    var h = 0u
+    for (i in seed.indices) {
+        h = h * 31u + seed[i].code.toUInt()
+    }
+    return (h % 360u).toFloat()
+}
+
+/**
+ * Exact OKLCH -> sRGB conversion matching CSS `oklch(L C H)` used for avatars and sender names.
+ */
+fun oklchToColor(l: Double, c: Double, hDeg: Double): Color {
+    val hRad = hDeg * PI / 180.0
+    val a = c * cos(hRad)
+    val b = c * sin(hRad)
+
+    val l_ = l + 0.3963377774 * a + 0.2158037573 * b
+    val m_ = l - 0.1055613458 * a - 0.0638541728 * b
+    val s_ = l - 0.0894841775 * a - 1.2914855480 * b
+
+    val l3 = l_ * l_ * l_
+    val m3 = m_ * m_ * m_
+    val s3 = s_ * s_ * s_
+
+    val rLin = +4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3
+    val gLin = -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3
+    val bLin = -0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3
+
+    fun linearToSrgb(x: Double): Float {
+        val clamped = x.coerceIn(0.0, 1.0)
+        val out = if (clamped <= 0.0031308) {
+            12.92 * clamped
+        } else {
+            1.055 * clamped.pow(1.0 / 2.4) - 0.055
+        }
+        return out.toFloat().coerceIn(0f, 1f)
+    }
+
+    return Color(linearToSrgb(rLin), linearToSrgb(gLin), linearToSrgb(bLin), 1f)
+}
+
+fun avatarBgColor(seed: String): Color = oklchToColor(0.62, 0.11, avatarHue(seed).toDouble())
+
+fun avatarFgColor(seed: String): Color = oklchToColor(0.20, 0.03, avatarHue(seed).toDouble())
+
+fun senderNameColor(seed: String, darkBubble: Boolean): Color =
+    if (darkBubble) {
+        oklchToColor(0.78, 0.10, avatarHue(seed).toDouble())
+    } else {
+        oklchToColor(0.50, 0.14, avatarHue(seed).toDouble())
+    }

@@ -1,6 +1,7 @@
 package dev.cm4ker.meshnet.app
 
 import android.Manifest
+import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -9,17 +10,24 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import dev.cm4ker.meshnet.app.model.SessionStatus
+import dev.cm4ker.meshnet.app.radio.BleDeviceInfo
 import dev.cm4ker.meshnet.app.session.OmmeshController
+import dev.cm4ker.meshnet.app.ui.screens.AppSettings
 import dev.cm4ker.meshnet.app.ui.screens.ConnectScreen
+import dev.cm4ker.meshnet.app.ui.screens.LastRadioInfo
 import dev.cm4ker.meshnet.app.ui.screens.WorkspaceScreen
+import dev.cm4ker.meshnet.app.ui.screens.displayBleName
 import dev.cm4ker.meshnet.app.ui.theme.OmmeshTheme
+import dev.cm4ker.meshnet.app.ui.theme.findOmmeshTheme
 
 class MainActivity : ComponentActivity() {
     private lateinit var controller: OmmeshController
@@ -38,19 +46,96 @@ class MainActivity : ComponentActivity() {
         preferFastestRefresh()
 
         controller = (application as OmmeshApp).controller
+        val prefs = getSharedPreferences("ommesh_prefs", Context.MODE_PRIVATE)
 
         setContent {
-            var darkTheme by rememberSaveable { mutableStateOf(true) }
+            var themeId by remember {
+                mutableStateOf(prefs.getString("theme_id", "one-dark") ?: "one-dark")
+            }
+            var chatBackdropEnabled by remember {
+                mutableStateOf(prefs.getBoolean("chat_backdrop", true))
+            }
+            var autoConnect by remember {
+                mutableStateOf(prefs.getBoolean("auto_connect", false))
+            }
+            var lastRadio by remember {
+                mutableStateOf(loadLastRadio(prefs))
+            }
+            var pinnedIds by remember {
+                mutableStateOf(
+                    if (prefs.getBoolean("pins_init", false)) {
+                        prefs.getStringSet("pinned_chats", emptySet())?.toSet().orEmpty()
+                    } else {
+                        setOf("ch:0")
+                    }
+                )
+            }
+            var mutedIds by remember {
+                mutableStateOf(prefs.getStringSet("muted_chats", emptySet())?.toSet().orEmpty())
+            }
+            var appSettings by remember {
+                mutableStateOf(
+                    AppSettings(
+                        notificationsEnabled = prefs.getBoolean("set_notif", true),
+                        notifySound = prefs.getBoolean("set_sound", true),
+                        notifyVibrate = prefs.getBoolean("set_vibrate", true),
+                        homoglyphsEnabled = prefs.getBoolean("set_homoglyphs", true),
+                        linkPreviewsEnabled = prefs.getBoolean("set_previews", false)
+                    )
+                )
+            }
+            var autoConnectAttempted by rememberSaveable { mutableStateOf(false) }
+
+            fun saveLast(info: LastRadioInfo) {
+                lastRadio = info
+                prefs.edit()
+                    .putString("last_kind", info.kind)
+                    .putString("last_name", info.name)
+                    .putString("last_detail", info.detail)
+                    .putString("last_addr", info.address)
+                    .putString("last_host", info.tcpHost)
+                    .putInt("last_port", info.tcpPort)
+                    .apply()
+            }
+
+            fun connectToLast(last: LastRadioInfo?) {
+                when (last?.kind) {
+                    "ble" -> if (!last.address.isNullOrBlank()) {
+                        controller.connectBle(
+                            BleDeviceInfo(
+                                address = last.address,
+                                name = last.name,
+                                rssi = null
+                            )
+                        )
+                    }
+                    "tcp" -> if (!last.tcpHost.isNullOrBlank()) {
+                        controller.connectTcp(last.tcpHost, last.tcpPort)
+                    }
+                    "demo" -> controller.connectDemo()
+                }
+            }
+
             val snapshot by controller.snapshot.collectAsState()
             val transportLabel by controller.transportLabel.collectAsState()
             val connecting by controller.connecting.collectAsState()
             val bleDevices by controller.bleDevices.collectAsState()
             val scanning by controller.scanning.collectAsState()
             val bleError by controller.bleError.collectAsState()
+            val logs by controller.logs.collectAsState()
 
-            OmmeshTheme(darkTheme = darkTheme) {
+            val palette = remember(themeId) { findOmmeshTheme(themeId) }
+
+            OmmeshTheme(palette = palette) {
                 val connected = snapshot.status == SessionStatus.READY ||
                     (snapshot.status == SessionStatus.SYNCING && snapshot.selfInfo != null)
+
+                LaunchedEffect(Unit) {
+                    if (!autoConnectAttempted && autoConnect && lastRadio != null && !connected && !connecting) {
+                        autoConnectAttempted = true
+                        connectToLast(lastRadio)
+                    }
+                }
 
                 if (!connected) {
                     val effectiveStatus = if (connecting && snapshot.status == SessionStatus.DISCONNECTED) {
@@ -64,26 +149,121 @@ class MainActivity : ComponentActivity() {
                         bleDevices = bleDevices,
                         scanning = scanning,
                         bleError = bleError,
-                        darkTheme = darkTheme,
-                        onToggleTheme = { darkTheme = !darkTheme },
+                        lastRadio = lastRadio,
+                        autoConnect = autoConnect,
+                        onAutoConnectChange = {
+                            autoConnect = it
+                            prefs.edit().putBoolean("auto_connect", it).apply()
+                        },
                         onStartBleScan = { requestBleAndScan() },
                         onStopBleScan = { controller.stopBleScan() },
-                        onConnectBle = { controller.connectBle(it) },
-                        onConnectTcp = { host, port -> controller.connectTcp(host, port) },
-                        onConnectDemo = { controller.connectDemo() }
+                        onConnectBle = { dev ->
+                            val cleanName = displayBleName(dev.name)
+                            saveLast(
+                                LastRadioInfo(
+                                    kind = "ble",
+                                    name = cleanName,
+                                    detail = "Bluetooth · ${dev.address}",
+                                    address = dev.address
+                                )
+                            )
+                            controller.connectBle(dev)
+                        },
+                        onConnectTcp = { host, port ->
+                            saveLast(
+                                LastRadioInfo(
+                                    kind = "tcp",
+                                    name = host,
+                                    detail = "Wi-Fi · $host:$port",
+                                    tcpHost = host,
+                                    tcpPort = port
+                                )
+                            )
+                            controller.connectTcp(host, port)
+                        },
+                        onConnectDemo = {
+                            saveLast(
+                                LastRadioInfo(
+                                    kind = "demo",
+                                    name = "Demo radio",
+                                    detail = "Демо · без оборудования"
+                                )
+                            )
+                            controller.connectDemo()
+                        },
+                        onConnectLast = { connectToLast(lastRadio) },
+                        onCancelConnect = { controller.disconnect(null) }
                     )
                 } else {
                     WorkspaceScreen(
                         snapshot = snapshot,
                         transportLabel = transportLabel,
-                        darkTheme = darkTheme,
-                        onToggleTheme = { darkTheme = !darkTheme },
+                        themeId = themeId,
+                        chatBackdropEnabled = chatBackdropEnabled,
+                        appSettings = appSettings,
+                        logs = logs,
+                        pinnedIds = pinnedIds,
+                        mutedIds = mutedIds,
+                        onTogglePin = { id ->
+                            val next = if (id in pinnedIds) pinnedIds - id else pinnedIds + id
+                            pinnedIds = next
+                            prefs.edit()
+                                .putBoolean("pins_init", true)
+                                .putStringSet("pinned_chats", next)
+                                .apply()
+                        },
+                        onToggleMute = { id ->
+                            val next = if (id in mutedIds) mutedIds - id else mutedIds + id
+                            mutedIds = next
+                            prefs.edit().putStringSet("muted_chats", next).apply()
+                        },
+                        onSelectTheme = { id ->
+                            themeId = id
+                            prefs.edit().putString("theme_id", id).apply()
+                        },
+                        onToggleChatBackdrop = { enabled ->
+                            chatBackdropEnabled = enabled
+                            prefs.edit().putBoolean("chat_backdrop", enabled).apply()
+                        },
+                        onUpdateSettings = { next ->
+                            appSettings = next
+                            prefs.edit()
+                                .putBoolean("set_notif", next.notificationsEnabled)
+                                .putBoolean("set_sound", next.notifySound)
+                                .putBoolean("set_vibrate", next.notifyVibrate)
+                                .putBoolean("set_homoglyphs", next.homoglyphsEnabled)
+                                .putBoolean("set_previews", next.linkPreviewsEnabled)
+                                .apply()
+                        },
+                        onClearLogs = { controller.clearLogs() },
+                        onResetAppSettings = {
+                            themeId = "one-dark"
+                            chatBackdropEnabled = true
+                            pinnedIds = setOf("ch:0")
+                            mutedIds = emptySet()
+                            appSettings = AppSettings()
+                            prefs.edit()
+                                .putString("theme_id", "one-dark")
+                                .putBoolean("chat_backdrop", true)
+                                .putBoolean("pins_init", false)
+                                .remove("pinned_chats")
+                                .remove("muted_chats")
+                                .putBoolean("set_notif", true)
+                                .putBoolean("set_sound", true)
+                                .putBoolean("set_vibrate", true)
+                                .putBoolean("set_homoglyphs", true)
+                                .putBoolean("set_previews", false)
+                                .apply()
+                        },
                         onFocusConversation = { controller.focus(it) },
                         onSendDirect = { key, text -> controller.sendDirect(key, text) },
                         onSendChannel = { idx, text -> controller.sendChannel(idx, text) },
                         onSendAdvert = { flood -> controller.sendAdvert(flood) },
                         onRefreshBattery = { controller.refreshBattery() },
-                        onDisconnect = { controller.disconnect(null) }
+                        onDisconnect = {
+                            autoConnectAttempted = true
+                            controller.disconnect(null)
+                        }
                     )
                 }
             }
@@ -95,6 +275,20 @@ class MainActivity : ComponentActivity() {
             controller.stopBleScan()
         }
         super.onDestroy()
+    }
+
+    private fun loadLastRadio(prefs: android.content.SharedPreferences): LastRadioInfo? {
+        val kind = prefs.getString("last_kind", null) ?: return null
+        val name = prefs.getString("last_name", null) ?: return null
+        val detail = prefs.getString("last_detail", "") ?: ""
+        return LastRadioInfo(
+            kind = kind,
+            name = name,
+            detail = detail,
+            address = prefs.getString("last_addr", null),
+            tcpHost = prefs.getString("last_host", null),
+            tcpPort = prefs.getInt("last_port", 5000)
+        )
     }
 
     private fun requestBleAndScan() {
