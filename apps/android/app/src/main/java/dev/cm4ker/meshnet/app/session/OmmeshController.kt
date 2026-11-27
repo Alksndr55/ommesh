@@ -1,0 +1,199 @@
+package dev.cm4ker.meshnet.app.session
+
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import dev.cm4ker.meshnet.app.model.SessionSnapshot
+import dev.cm4ker.meshnet.app.radio.BleDeviceInfo
+import dev.cm4ker.meshnet.app.radio.BleScanner
+import dev.cm4ker.meshnet.app.radio.BleTransport
+import dev.cm4ker.meshnet.app.radio.DemoTransport
+import dev.cm4ker.meshnet.app.radio.RadioTransport
+import dev.cm4ker.meshnet.app.radio.TcpTransport
+import dev.cm4ker.meshnet.core.Session
+import dev.cm4ker.meshnet.core.SessionAction
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.io.File
+
+/**
+ * Bridges the Rust UniFFI [Session] state machine with Android transports and Compose UI state.
+ * All calls into [Session] happen on the main looper, keeping execution strictly single-threaded.
+ */
+class OmmeshController(private val appContext: Context) {
+    companion object {
+        private const val TAG = "OmmeshNative"
+    }
+
+    private val main = Handler(Looper.getMainLooper())
+    private val dbPath = File(appContext.filesDir, "ommesh_session.db").absolutePath
+    private val session = Session(dbPath, "Ommesh Android")
+
+    private var transport: RadioTransport? = null
+    private val timers = mutableMapOf<ULong, Runnable>()
+
+    private val _snapshot = MutableStateFlow(SessionSnapshot.fromJson(session.snapshotJson()))
+    val snapshot: StateFlow<SessionSnapshot> = _snapshot.asStateFlow()
+
+    private val _transportLabel = MutableStateFlow<String?>(null)
+    val transportLabel: StateFlow<String?> = _transportLabel.asStateFlow()
+
+    private val _bleDevices = MutableStateFlow<List<BleDeviceInfo>>(emptyList())
+    val bleDevices: StateFlow<List<BleDeviceInfo>> = _bleDevices.asStateFlow()
+
+    private val _scanning = MutableStateFlow(false)
+    val scanning: StateFlow<Boolean> = _scanning.asStateFlow()
+
+    private val _bleError = MutableStateFlow<String?>(null)
+    val bleError: StateFlow<String?> = _bleError.asStateFlow()
+
+    fun startBleScan() {
+        _bleError.value = null
+        _bleDevices.value = emptyList()
+        _scanning.value = true
+        val seen = LinkedHashMap<String, BleDeviceInfo>()
+        BleScanner.startScan(
+            context = appContext,
+            onResult = { dev ->
+                main.post {
+                    seen[dev.address] = dev
+                    _bleDevices.value = seen.values.sortedByDescending { it.rssi }
+                }
+            },
+            onError = { err ->
+                main.post {
+                    _scanning.value = false
+                    _bleError.value = err
+                }
+            }
+        )
+        main.postDelayed({ stopBleScan() }, 12_000)
+    }
+
+    fun stopBleScan() {
+        BleScanner.stopScan(appContext)
+        _scanning.value = false
+    }
+
+    fun connectDemo() {
+        stopBleScan()
+        connectWith(DemoTransport())
+    }
+
+    fun connectTcp(host: String, port: Int) {
+        stopBleScan()
+        connectWith(TcpTransport(host.trim(), port))
+    }
+
+    fun connectBle(device: BleDeviceInfo) {
+        stopBleScan()
+        connectWith(BleTransport(appContext, device.address, device.name))
+    }
+
+    private fun connectWith(next: RadioTransport) {
+        disconnect(null)
+        transport = next
+        _transportLabel.value = next.label
+        next.start(
+            onConnected = {
+                if (transport !== next) return@start
+                execute(session.connect(System.currentTimeMillis()))
+            },
+            onFrame = { frame ->
+                if (transport !== next) return@start
+                execute(session.fromRadio(frame, System.currentTimeMillis()))
+            },
+            onClosed = { reason ->
+                if (transport !== next) return@start
+                transport = null
+                _transportLabel.value = null
+                clearTimers()
+                execute(session.disconnect(reason, System.currentTimeMillis()))
+            }
+        )
+    }
+
+    fun disconnect(reason: String? = null) {
+        val current = transport
+        transport = null
+        _transportLabel.value = null
+        clearTimers()
+        current?.close()
+        execute(session.disconnect(reason, System.currentTimeMillis()))
+    }
+
+    fun focus(conversationId: String?) {
+        execute(session.focus(conversationId))
+    }
+
+    fun sendDirect(contactPubKeyHex: String, text: String) {
+        execute(session.sendDirect(contactPubKeyHex, text, System.currentTimeMillis()))
+    }
+
+    fun sendChannel(channelIndex: Int, text: String) {
+        execute(session.sendChannel(channelIndex.toUByte(), text, System.currentTimeMillis()))
+    }
+
+    fun sendAdvert(flood: Boolean) {
+        execute(session.sendAdvert(flood, System.currentTimeMillis()))
+    }
+
+    fun refreshBattery() {
+        execute(session.refreshBattery(System.currentTimeMillis()))
+    }
+
+    fun shutdown() {
+        stopBleScan()
+        disconnect(null)
+    }
+
+    private fun clearTimers() {
+        for (r in timers.values) main.removeCallbacks(r)
+        timers.clear()
+    }
+
+    private fun execute(actions: List<SessionAction>) {
+        var stateDirty = false
+        for (action in actions) {
+            when (action) {
+                is SessionAction.SendFrame -> {
+                    val active = transport
+                    val writeId = action.writeId
+                    if (active == null) {
+                        execute(session.writeDone(writeId, false, "No active transport", System.currentTimeMillis()))
+                    } else {
+                        active.writeFrame(action.frame) { ok, err ->
+                            main.post {
+                                execute(session.writeDone(writeId, ok, err, System.currentTimeMillis()))
+                            }
+                        }
+                    }
+                }
+                is SessionAction.SetTimer -> {
+                    val timerId = action.timerId
+                    timers.remove(timerId)?.let { main.removeCallbacks(it) }
+                    val runnable = Runnable {
+                        timers.remove(timerId)
+                        execute(session.timeout(timerId, System.currentTimeMillis()))
+                    }
+                    timers[timerId] = runnable
+                    main.postDelayed(runnable, action.millis.toLong())
+                }
+                is SessionAction.CancelTimer -> {
+                    timers.remove(action.timerId)?.let { main.removeCallbacks(it) }
+                }
+                is SessionAction.StateChanged -> {
+                    stateDirty = true
+                }
+                is SessionAction.Log -> {
+                    Log.i(TAG, action.line)
+                }
+            }
+        }
+        if (stateDirty) {
+            _snapshot.value = SessionSnapshot.fromJson(session.snapshotJson())
+        }
+    }
+}

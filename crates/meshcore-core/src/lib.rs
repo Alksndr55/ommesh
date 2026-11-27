@@ -28,11 +28,13 @@ mod format;
 pub mod frames;
 mod legacy;
 pub mod mux;
+mod session_ffi;
 mod store;
 pub mod survey;
 pub mod watch;
 
 pub use ffi::Radio;
+pub use session_ffi::{Session, SessionAction};
 
 pub use watch::{
     notice_id, AppNoticeLevel, AppWatchMeta, Channel, ChatLevel, Contact, NodeLevel, Notice,

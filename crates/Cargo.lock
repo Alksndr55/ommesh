@@ -508,6 +508,7 @@ name = "meshcore-core"
 version = "0.1.0"
 dependencies = [
  "meshcore-protocol",
+ "meshcore-session",
  "rusqlite",
  "serde",
  "serde_json",

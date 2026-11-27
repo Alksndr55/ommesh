@@ -1,0 +1,3 @@
+-keep class dev.cm4ker.meshnet.core.** { *; }
+-keep class com.sun.jna.** { *; }
+-dontwarn com.sun.jna.**

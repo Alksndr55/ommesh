@@ -95,6 +95,7 @@ tasks.register('buildRustCore', Exec) {
     workingDir rustCore
     inputs.dir(new File(rustCore, 'src'))
     inputs.dir(new File(rustWorkspace, 'meshcore-protocol/src'))
+    inputs.dir(new File(rustWorkspace, 'meshcore-session/src'))
     inputs.files(new File(rustCore, 'Cargo.toml'), new File(rustWorkspace, 'Cargo.toml'), new File(rustWorkspace, 'Cargo.lock'))
     outputs.dir(new File(rustOut, 'jniLibs'))
     commandLine 'cargo', 'ndk', '-t', 'arm64-v8a', '-t', 'armeabi-v7a', '-t', 'x86_64', '--platform', '24',
