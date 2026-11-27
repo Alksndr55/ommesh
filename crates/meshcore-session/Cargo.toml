@@ -1,0 +1,11 @@
+[package]
+name = "meshcore-session"
+version = "0.1.0"
+edition = "2021"
+description = "Sans-IO MeshCore companion client and session state machine (native and WASM)"
+publish = false
+
+[dependencies]
+meshcore-protocol = { path = "../meshcore-protocol" }
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"

@@ -527,10 +527,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "meshcore-session"
+version = "0.1.0"
+dependencies = [
+ "meshcore-protocol",
+ "serde",
+ "sha2",
+]
+
+[[package]]
 name = "meshcore-wasm"
 version = "0.1.0"
 dependencies = [
  "meshcore-protocol",
+ "meshcore-session",
  "serde",
  "serde-wasm-bindgen",
  "wasm-bindgen",

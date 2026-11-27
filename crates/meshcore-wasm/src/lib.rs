@@ -257,3 +257,64 @@ pub fn cmd_device_query(app_version: u8) -> Vec<u8> {
 pub fn cmd_app_start(app_name: &str) -> Vec<u8> {
     commands::app_start(app_name)
 }
+
+#[wasm_bindgen]
+pub struct WasmClient {
+    inner: meshcore_session::MeshCoreClient,
+}
+
+#[wasm_bindgen]
+impl WasmClient {
+    #[wasm_bindgen(constructor)]
+    pub fn new(opened_at_ms: f64, timeout_ms: Option<u32>, saving_timeout_ms: Option<u32>) -> Self {
+        let defaults = meshcore_session::ClientConfig::default();
+        let config = meshcore_session::ClientConfig {
+            timeout_ms: timeout_ms.map(|v| v as u64).unwrap_or(defaults.timeout_ms),
+            saving_timeout_ms: saving_timeout_ms
+                .map(|v| v as u64)
+                .unwrap_or(defaults.saving_timeout_ms),
+        };
+        Self {
+            inner: meshcore_session::MeshCoreClient::new(opened_at_ms as i64, config),
+        }
+    }
+
+    #[wasm_bindgen(getter, js_name = isClosed)]
+    pub fn is_closed(&self) -> bool {
+        self.inner.is_closed()
+    }
+
+    #[wasm_bindgen(getter, js_name = isBusy)]
+    pub fn is_busy(&self) -> bool {
+        self.inner.is_busy()
+    }
+
+    #[wasm_bindgen(js_name = onWriteDone)]
+    pub fn on_write_done(&mut self, id: u64) -> Result<JsValue, JsError> {
+        to_js(&self.inner.on_write_done(meshcore_session::RequestId(id)))
+    }
+
+    #[wasm_bindgen(js_name = onWriteError)]
+    pub fn on_write_error(&mut self, id: u64, message: String) -> Result<JsValue, JsError> {
+        to_js(&self.inner.on_write_error(meshcore_session::RequestId(id), message))
+    }
+
+    #[wasm_bindgen(js_name = onFrame)]
+    pub fn on_frame(&mut self, bytes: &[u8], now_ms: f64) -> Result<JsValue, JsError> {
+        to_js(&self.inner.on_frame(bytes, now_ms as i64))
+    }
+
+    #[wasm_bindgen(js_name = onTimeout)]
+    pub fn on_timeout(&mut self, id: u64, generation: u64, now_ms: f64) -> Result<JsValue, JsError> {
+        to_js(&self.inner.on_timeout(
+            meshcore_session::RequestId(id),
+            generation,
+            now_ms as i64,
+        ))
+    }
+
+    #[wasm_bindgen(js_name = onClose)]
+    pub fn on_close(&mut self, reason: Option<String>) -> Result<JsValue, JsError> {
+        to_js(&self.inner.on_close(reason))
+    }
+}
