@@ -33,12 +33,16 @@ class OmmeshController(private val appContext: Context) {
 
     private var transport: RadioTransport? = null
     private val timers = mutableMapOf<ULong, Runnable>()
+    private var bleScanStopRunnable: Runnable? = null
 
     private val _snapshot = MutableStateFlow(SessionSnapshot.fromJson(session.snapshotJson()))
     val snapshot: StateFlow<SessionSnapshot> = _snapshot.asStateFlow()
 
     private val _transportLabel = MutableStateFlow<String?>(null)
     val transportLabel: StateFlow<String?> = _transportLabel.asStateFlow()
+
+    private val _connecting = MutableStateFlow(false)
+    val connecting: StateFlow<Boolean> = _connecting.asStateFlow()
 
     private val _bleDevices = MutableStateFlow<List<BleDeviceInfo>>(emptyList())
     val bleDevices: StateFlow<List<BleDeviceInfo>> = _bleDevices.asStateFlow()
@@ -50,6 +54,8 @@ class OmmeshController(private val appContext: Context) {
     val bleError: StateFlow<String?> = _bleError.asStateFlow()
 
     fun startBleScan() {
+        bleScanStopRunnable?.let { main.removeCallbacks(it) }
+        bleScanStopRunnable = null
         _bleError.value = null
         _bleDevices.value = emptyList()
         _scanning.value = true
@@ -64,15 +70,19 @@ class OmmeshController(private val appContext: Context) {
             },
             onError = { err ->
                 main.post {
-                    _scanning.value = false
+                    stopBleScan()
                     _bleError.value = err
                 }
             }
         )
-        main.postDelayed({ stopBleScan() }, 12_000)
+        val stop = Runnable { stopBleScan() }
+        bleScanStopRunnable = stop
+        main.postDelayed(stop, 12_000)
     }
 
     fun stopBleScan() {
+        bleScanStopRunnable?.let { main.removeCallbacks(it) }
+        bleScanStopRunnable = null
         BleScanner.stopScan(appContext)
         _scanning.value = false
     }
@@ -96,9 +106,11 @@ class OmmeshController(private val appContext: Context) {
         disconnect(null)
         transport = next
         _transportLabel.value = next.label
+        _connecting.value = true
         next.start(
             onConnected = {
                 if (transport !== next) return@start
+                _connecting.value = false
                 execute(session.connect(System.currentTimeMillis()))
             },
             onFrame = { frame ->
@@ -109,6 +121,7 @@ class OmmeshController(private val appContext: Context) {
                 if (transport !== next) return@start
                 transport = null
                 _transportLabel.value = null
+                _connecting.value = false
                 clearTimers()
                 execute(session.disconnect(reason, System.currentTimeMillis()))
             }
@@ -119,6 +132,7 @@ class OmmeshController(private val appContext: Context) {
         val current = transport
         transport = null
         _transportLabel.value = null
+        _connecting.value = false
         clearTimers()
         current?.close()
         execute(session.disconnect(reason, System.currentTimeMillis()))
@@ -166,6 +180,7 @@ class OmmeshController(private val appContext: Context) {
                     } else {
                         active.writeFrame(action.frame) { ok, err ->
                             main.post {
+                                if (transport !== active) return@post
                                 execute(session.writeDone(writeId, ok, err, System.currentTimeMillis()))
                             }
                         }

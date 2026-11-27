@@ -137,5 +137,6 @@ dependencies {
     // JNA runtime required by UniFFI Kotlin bindings
     implementation("net.java.dev.jna:jna:5.17.0@aar")
 
+    testImplementation("junit:junit:4.13.2")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

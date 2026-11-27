@@ -55,7 +55,9 @@ fun ChatsScreen(
 
     val items = remember(snapshot) {
         val list = mutableListOf<ChatListItem>()
+        val included = mutableSetOf<String>()
         for (ch in snapshot.channels) {
+            included.add(ch.conversationId)
             val msgs = snapshot.messages[ch.conversationId].orEmpty()
             val last = msgs.lastOrNull()
             val preview = when {
@@ -77,6 +79,7 @@ fun ChatsScreen(
         for (contact in snapshot.contacts) {
             val msgs = snapshot.messages[contact.conversationId].orEmpty()
             if (msgs.isEmpty() && contact.type != 1) continue
+            included.add(contact.conversationId)
             val last = msgs.lastOrNull()
             list.add(
                 ChatListItem(
@@ -86,6 +89,22 @@ fun ChatsScreen(
                     preview = last?.text ?: "Нажмите, чтобы написать",
                     lastTimestamp = last?.timestamp ?: contact.lastAdvert,
                     unread = snapshot.unread[contact.conversationId] ?: 0
+                )
+            )
+        }
+        // Include any unknown-sender prefix conversations (`p:<hex>`) so unread badges are never orphaned.
+        for ((convId, msgs) in snapshot.messages) {
+            if (convId in included || msgs.isEmpty()) continue
+            val last = msgs.last()
+            val label = convId.removePrefix("p:").removePrefix("c:").take(12).uppercase()
+            list.add(
+                ChatListItem(
+                    conversationId = convId,
+                    title = last.senderName?.ifBlank { label } ?: label,
+                    isChannel = false,
+                    preview = last.text,
+                    lastTimestamp = last.timestamp,
+                    unread = snapshot.unread[convId] ?: 0
                 )
             )
         }

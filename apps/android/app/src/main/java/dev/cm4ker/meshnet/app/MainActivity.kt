@@ -37,12 +37,13 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         preferFastestRefresh()
 
-        controller = OmmeshController(applicationContext)
+        controller = (application as OmmeshApp).controller
 
         setContent {
             var darkTheme by rememberSaveable { mutableStateOf(true) }
             val snapshot by controller.snapshot.collectAsState()
             val transportLabel by controller.transportLabel.collectAsState()
+            val connecting by controller.connecting.collectAsState()
             val bleDevices by controller.bleDevices.collectAsState()
             val scanning by controller.scanning.collectAsState()
             val bleError by controller.bleError.collectAsState()
@@ -52,8 +53,13 @@ class MainActivity : ComponentActivity() {
                     (snapshot.status == SessionStatus.SYNCING && snapshot.selfInfo != null)
 
                 if (!connected) {
+                    val effectiveStatus = if (connecting && snapshot.status == SessionStatus.DISCONNECTED) {
+                        SessionStatus.CONNECTING
+                    } else {
+                        snapshot.status
+                    }
                     ConnectScreen(
-                        status = snapshot.status,
+                        status = effectiveStatus,
                         error = snapshot.error,
                         bleDevices = bleDevices,
                         scanning = scanning,
@@ -85,7 +91,9 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        controller.shutdown()
+        if (isFinishing) {
+            controller.stopBleScan()
+        }
         super.onDestroy()
     }
 

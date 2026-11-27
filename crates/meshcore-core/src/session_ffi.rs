@@ -71,7 +71,15 @@ impl SessionInner {
         if persist {
             if let Some(conn) = self.db.as_ref() {
                 if let Ok(json) = serde_json::to_string(&self.session.snapshot()) {
-                    if let Err(err) = save_snapshot(conn, &json, now_ms) {
+                    let ts = if now_ms > 0 {
+                        now_ms
+                    } else {
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis() as i64)
+                            .unwrap_or(0)
+                    };
+                    if let Err(err) = save_snapshot(conn, &json, ts) {
                         actions.push(SessionAction::Log {
                             line: format!("session db save failed: {err}"),
                         });

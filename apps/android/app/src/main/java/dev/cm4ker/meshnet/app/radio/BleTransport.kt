@@ -102,6 +102,18 @@ class BleTransport(
     private var onClosedCb: ((String?) -> Unit)? = null
     private var closed = false
     private var ready = false
+    private var mtuAsked = false
+    private var discoveryStarted = false
+    private var writeRetries = 0
+
+    private val mtuTimeout = Runnable {
+        if (!closed && mtuAsked && !discoveryStarted) {
+            mtuAsked = false
+            discoveryStarted = true
+            gatt?.discoverServices()
+        }
+    }
+    private val retryWrite = Runnable { pumpWrites() }
 
     private data class PendingWrite(val data: ByteArray, val cb: (Boolean, String?) -> Unit)
     private val writeQueue = ArrayDeque<PendingWrite>()
@@ -146,6 +158,10 @@ class BleTransport(
             if (closed) return@post
             closed = true
             ready = false
+            mtuAsked = false
+            discoveryStarted = false
+            main.removeCallbacks(mtuTimeout)
+            main.removeCallbacks(retryWrite)
             failPendingWrites("BLE disconnected")
             runCatching { gatt?.disconnect() }
             runCatching { gatt?.close() }
@@ -165,10 +181,11 @@ class BleTransport(
             return
         }
         writing = next
-        val writeType = if ((rx.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0) {
-            BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-        } else {
+        // Prefer WRITE_TYPE_DEFAULT (with response): MeshCore Nordic UART RX requires BLE encryption/bonding.
+        val writeType = if ((rx.properties and BluetoothGattCharacteristic.PROPERTY_WRITE) != 0) {
             BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+        } else {
+            BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
         }
         val started = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             g.writeCharacteristic(rx, next.data, writeType) == BluetoothStatusCodes.SUCCESS
@@ -177,7 +194,14 @@ class BleTransport(
             rx.value = next.data
             g.writeCharacteristic(rx)
         }
-        if (!started) {
+        if (started) {
+            writeRetries = 0
+        } else if (++writeRetries < 25) {
+            writing = null
+            writeQueue.addFirst(next)
+            main.postDelayed(retryWrite, 20)
+        } else {
+            writeRetries = 0
             writing = null
             next.cb(false, "BLE writeCharacteristic refused")
             pumpWrites()
@@ -197,12 +221,22 @@ class BleTransport(
             main.post {
                 if (closed) return@post
                 if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
-                    if (!g.requestMtu(512)) {
+                    mtuAsked = true
+                    discoveryStarted = false
+                    if (g.requestMtu(512)) {
+                        main.postDelayed(mtuTimeout, 2000)
+                    } else {
+                        mtuAsked = false
+                        discoveryStarted = true
                         g.discoverServices()
                     }
                 } else {
                     closed = true
                     ready = false
+                    mtuAsked = false
+                    discoveryStarted = false
+                    main.removeCallbacks(mtuTimeout)
+                    main.removeCallbacks(retryWrite)
                     failPendingWrites("BLE disconnected ($status)")
                     runCatching { g.close() }
                     onClosedCb?.invoke("BLE disconnected ($status)")
@@ -212,14 +246,18 @@ class BleTransport(
 
         override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
             main.post {
-                if (!closed) g.discoverServices()
+                if (closed || !mtuAsked || discoveryStarted) return@post
+                mtuAsked = false
+                discoveryStarted = true
+                main.removeCallbacks(mtuTimeout)
+                g.discoverServices()
             }
         }
 
         @Suppress("DEPRECATION")
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
             main.post {
-                if (closed) return@post
+                if (closed || ready) return@post
                 if (status != BluetoothGatt.GATT_SUCCESS) {
                     closeWithError("Service discovery failed ($status)")
                     return@post
@@ -250,7 +288,7 @@ class BleTransport(
 
         override fun onDescriptorWrite(g: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
             main.post {
-                if (closed) return@post
+                if (closed || ready) return@post
                 if (status == BluetoothGatt.GATT_SUCCESS) {
                     ready = true
                     onConnectedCb?.invoke()
@@ -311,6 +349,10 @@ class BleTransport(
     private fun closeWithError(msg: String) {
         closed = true
         ready = false
+        mtuAsked = false
+        discoveryStarted = false
+        main.removeCallbacks(mtuTimeout)
+        main.removeCallbacks(retryWrite)
         failPendingWrites(msg)
         runCatching { gatt?.close() }
         gatt = null

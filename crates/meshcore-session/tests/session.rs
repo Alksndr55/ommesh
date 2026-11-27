@@ -274,3 +274,80 @@ fn send_while_disconnected_marks_failed_and_new_advert_updates_contacts() {
     let snap = session.snapshot();
     assert!(snap.contacts.iter().any(|c| c.name == "Tower-1" && c.kind == ADV_TYPE_REPEATER));
 }
+
+#[test]
+fn restore_clears_stale_focus_and_fails_interrupted_sending_messages() {
+    let mut session = MeshSession::new("Ommesh");
+    let now = 1_730_000_500_000;
+    complete_handshake(&mut session, now);
+
+    let alice_hex = "aa".repeat(32);
+    let conv = contact_conversation(&alice_hex);
+    session.focus(Some(conv.clone()));
+    let eff = session.send_direct(&alice_hex, "Mid-flight", now + 100);
+    ack_writes(&mut session, &eff, now + 100);
+    assert_eq!(session.snapshot().messages[&conv][0].status, MessageStatus::Sending);
+    assert_eq!(session.snapshot().focused.as_deref(), Some(conv.as_str()));
+
+    let saved = session.snapshot();
+    let mut restored = MeshSession::new("Ommesh");
+    restored.restore(saved);
+    let snap = restored.snapshot();
+    assert_eq!(snap.focused, None);
+    assert_eq!(snap.messages[&conv][0].status, MessageStatus::Failed);
+    assert!(snap.messages[&conv][0].error.is_some());
+}
+
+#[test]
+fn new_advert_reconciles_prefix_conversation_into_full_contact() {
+    let mut session = MeshSession::new("Ommesh");
+    let now = 1_730_000_500_000;
+    complete_handshake(&mut session, now);
+
+    let charlie_key = [0xCCu8; 32];
+    let eff = session.on_frame(&[PUSH_MSG_WAITING], now + 100);
+    ack_writes(&mut session, &eff, now + 100);
+
+    let mut dm = ByteWriter::new();
+    dm.u8(RESP_CONTACT_MSG_RECV_V3)
+        .i8(20)
+        .u8(0)
+        .u8(0)
+        .bytes(&charlie_key[..6])
+        .u8(0)
+        .u8(TXT_TYPE_PLAIN)
+        .u32(1_730_000_700)
+        .string("From unknown sender");
+    let eff = session.on_frame(&dm.into_bytes(), now + 150);
+    ack_writes(&mut session, &eff, now + 150);
+    session.on_frame(&[RESP_NO_MORE_MESSAGES], now + 200);
+
+    let prefix_conv = meshcore_session::prefix_conversation(&"cc".repeat(6));
+    assert_eq!(session.snapshot().messages[&prefix_conv].len(), 1);
+    assert_eq!(session.snapshot().unread.get(&prefix_conv), Some(&1));
+
+    // Charlie's advert arrives later -> messages & unread migrate to c:<full_key>
+    session.on_frame(
+        &build_contact_frame(PUSH_NEW_ADVERT, "Charlie", &charlie_key, ADV_TYPE_CHAT),
+        now + 300,
+    );
+    let full_conv = contact_conversation(&"cc".repeat(32));
+    let snap = session.snapshot();
+    assert!(!snap.messages.contains_key(&prefix_conv));
+    assert!(!snap.unread.contains_key(&prefix_conv));
+    assert_eq!(snap.messages[&full_conv].len(), 1);
+    assert_eq!(snap.messages[&full_conv][0].sender_name.as_deref(), Some("Charlie"));
+    assert_eq!(snap.messages[&full_conv][0].conversation, full_conv);
+    assert_eq!(snap.unread.get(&full_conv), Some(&1));
+}
+
+#[test]
+fn msg_waiting_during_connecting_does_not_race_ahead_of_contacts() {
+    let mut session = MeshSession::new("Ommesh");
+    let now = 1_730_000_500_000;
+    let eff = session.connect(now);
+    ack_writes(&mut session, &eff, now);
+    // Push arrives while still in Connecting (before RESP_SELF_INFO)
+    let push_eff = session.on_frame(&[PUSH_MSG_WAITING], now + 5);
+    assert!(sent_frames(&push_eff).is_empty());
+}

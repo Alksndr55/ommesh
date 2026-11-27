@@ -280,8 +280,19 @@ impl MeshSession {
             self.channels.insert(ch.index, ch);
         }
         self.messages = snapshot.messages;
+        for list in self.messages.values_mut() {
+            for msg in list.iter_mut() {
+                if msg.status == MessageStatus::Sending {
+                    msg.status = MessageStatus::Failed;
+                    if msg.error.is_none() {
+                        msg.error = Some("Interrupted before send completed".into());
+                    }
+                }
+            }
+        }
         self.unread = snapshot.unread;
-        self.focused = snapshot.focused;
+        // On restart no conversation is open yet until the UI explicitly focuses one.
+        self.focused = None;
         self.next_msg_seq = self
             .messages
             .values()
@@ -727,7 +738,7 @@ impl MeshSession {
                 for frame in frames {
                     if let Frame::Contact { contact } = frame {
                         let rec = ContactRecord::from(&contact);
-                        self.contacts.insert(rec.public_key.clone(), rec);
+                        self.upsert_contact(rec);
                         changed = true;
                     }
                 }
@@ -920,7 +931,9 @@ impl MeshSession {
     ) -> (bool, bool) {
         match frame {
             Frame::MsgWaiting => {
-                if !self.draining_messages {
+                // During Connecting, handshake hasn't queued GetContacts yet;
+                // enqueue_channels_and_sync will drain all waiting messages once contacts are synced.
+                if self.status != SessionStatus::Connecting && !self.draining_messages {
                     self.draining_messages = true;
                     self.enqueue_sync_next(now_ms, out);
                 }
@@ -945,7 +958,7 @@ impl MeshSession {
             }
             Frame::NewAdvert { contact } => {
                 let rec = ContactRecord::from(&contact);
-                self.contacts.insert(rec.public_key.clone(), rec);
+                self.upsert_contact(rec);
                 (true, true)
             }
             Frame::Advert { public_key } | Frame::PathUpdated { public_key } => {
@@ -1108,6 +1121,39 @@ impl MeshSession {
             });
         if self.focused.as_deref() != Some(conversation.as_str()) {
             *self.unread.entry(conversation).or_insert(0) += 1;
+        }
+    }
+
+    fn upsert_contact(&mut self, rec: ContactRecord) {
+        let key = rec.public_key.to_ascii_lowercase();
+        let name = rec.name.clone();
+        self.contacts.insert(key.clone(), rec);
+        self.reconcile_prefix_conversation(&key, &name);
+    }
+
+    fn reconcile_prefix_conversation(&mut self, full_key_hex: &str, name: &str) {
+        let prefix_len = PUB_KEY_PREFIX_SIZE * 2;
+        if full_key_hex.len() < prefix_len {
+            return;
+        }
+        let prefix_conv = prefix_conversation(&full_key_hex[..prefix_len]);
+        let full_conv = contact_conversation(full_key_hex);
+        if let Some(mut orphaned) = self.messages.remove(&prefix_conv) {
+            for msg in &mut orphaned {
+                msg.conversation = full_conv.clone();
+                if msg.direction == MessageDirection::In && !name.is_empty() {
+                    msg.sender_name = Some(name.to_string());
+                }
+            }
+            let target = self.messages.entry(full_conv.clone()).or_default();
+            target.extend(orphaned);
+            target.sort_by_key(|m| (m.received_at, m.timestamp));
+        }
+        if let Some(count) = self.unread.remove(&prefix_conv) {
+            *self.unread.entry(full_conv.clone()).or_insert(0) += count;
+        }
+        if self.focused.as_deref() == Some(prefix_conv.as_str()) {
+            self.focused = Some(full_conv);
         }
     }
 
