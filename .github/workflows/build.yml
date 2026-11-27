@@ -42,7 +42,7 @@ jobs:
       - run: pnpm typecheck
       - run: pnpm test
       - name: Radio core checks
-        run: cargo test --manifest-path crates/meshcore-core/Cargo.toml
+        run: cargo test --manifest-path crates/Cargo.toml --workspace
       - run: pnpm --filter @meshnet/web build
       - uses: actions/upload-artifact@v4
         with:
@@ -305,7 +305,7 @@ jobs:
           cargo install cargo-ndk --version 4.1.2 --locked
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: crates/meshcore-core
+          workspaces: crates
       - run: pnpm install --frozen-lockfile
       - run: node scripts/release.mjs prepare
       # A fixed debug key lets each APK install over the previous one. PRs from forks

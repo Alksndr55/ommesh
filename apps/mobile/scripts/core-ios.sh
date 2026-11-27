@@ -10,7 +10,9 @@
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")/.." && pwd)
-core=$(cd "$here/../../crates/meshcore-core" && pwd)
+crates=$(cd "$here/../../crates" && pwd)
+core=$crates/meshcore-core
+target=$crates/target
 out=$here/ios/MeshcoreCore/build
 
 # rustup's cargo, which an ssh session's PATH may lack.
@@ -28,7 +30,7 @@ cargo build --release --locked --target x86_64-apple-ios
 rm -rf "$out"
 mkdir -p "$out/Sources/MeshcoreCore" "$out/headers" "$out/simulator"
 cargo run -q --locked --features bindgen --bin uniffi-bindgen -- generate \
-  --library target/aarch64-apple-ios/release/libmeshcore_core.a \
+  --library "$target/aarch64-apple-ios/release/libmeshcore_core.a" \
   --language swift --out-dir "$out/gen"
 
 mv "$out/gen/MeshcoreCore.swift" "$out/Sources/MeshcoreCore/"
@@ -39,12 +41,12 @@ rm -rf "$out/gen"
 
 # One library for both simulators, as an XCFramework holds one per platform.
 lipo -create \
-  target/aarch64-apple-ios-sim/release/libmeshcore_core.a \
-  target/x86_64-apple-ios/release/libmeshcore_core.a \
+  "$target/aarch64-apple-ios-sim/release/libmeshcore_core.a" \
+  "$target/x86_64-apple-ios/release/libmeshcore_core.a" \
   -output "$out/simulator/libmeshcore_core.a"
 
 xcodebuild -create-xcframework \
-  -library target/aarch64-apple-ios/release/libmeshcore_core.a -headers "$out/headers" \
+  -library "$target/aarch64-apple-ios/release/libmeshcore_core.a" -headers "$out/headers" \
   -library "$out/simulator/libmeshcore_core.a" -headers "$out/headers" \
   -output "$out/MeshcoreCoreFFI.xcframework" >/dev/null
 rm -rf "$out/headers" "$out/simulator"
