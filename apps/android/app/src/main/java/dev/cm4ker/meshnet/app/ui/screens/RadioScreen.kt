@@ -738,9 +738,23 @@ private fun SettingsSubPageView(
                 }
 
                 SettingsSubPage.APPEARANCE -> {
-                    var pressureUnit by rememberSaveable { mutableStateOf("мм рт. ст.") }
-                    var tempUnit by rememberSaveable { mutableStateOf("°C") }
-                    var followSystem by rememberSaveable { mutableStateOf(false) }
+                    val prefs = remember { context.getSharedPreferences("ommesh_prefs", Context.MODE_PRIVATE) }
+                    var pressureUnit by rememberSaveable {
+                        mutableStateOf(prefs.getString("unit_pressure", "мм рт. ст.") ?: "мм рт. ст.")
+                    }
+                    var tempUnit by rememberSaveable {
+                        mutableStateOf(prefs.getString("unit_temp", "°C") ?: "°C")
+                    }
+                    var followSystem by rememberSaveable {
+                        mutableStateOf(prefs.getBoolean("theme_follow_system", false))
+                    }
+                    val textSteps = remember { listOf(0.85f, 1.0f, 1.15f, 1.30f) }
+                    var textStepIdx by rememberSaveable {
+                        mutableStateOf(prefs.getInt("text_scale_idx", 1).coerceIn(0, 3))
+                    }
+                    var largeEmoji by rememberSaveable {
+                        mutableStateOf(prefs.getBoolean("large_emoji", true))
+                    }
 
                     // Group 1: Language & Units (matches AppearancePage in RadioPages.tsx)
                     OmmeshGroup {
@@ -756,7 +770,9 @@ private fun SettingsSubPageView(
                             value = pressureUnit,
                             showChevron = false,
                             onClick = {
-                                pressureUnit = if (pressureUnit == "мм рт. ст.") "гПа" else "мм рт. ст."
+                                val next = if (pressureUnit == "мм рт. ст.") "гПа" else "мм рт. ст."
+                                pressureUnit = next
+                                prefs.edit().putString("unit_pressure", next).apply()
                             }
                         )
                         OmmeshRowDivider()
@@ -765,18 +781,23 @@ private fun SettingsSubPageView(
                             value = tempUnit,
                             showChevron = false,
                             onClick = {
-                                tempUnit = if (tempUnit == "°C") "°F" else "°C"
+                                val next = if (tempUnit == "°C") "°F" else "°C"
+                                tempUnit = next
+                                prefs.edit().putString("unit_temp", next).apply()
                             }
                         )
                     }
 
-                    // Group 2: Theme — Follow system + 3x4 vertical pill swatches (exact .theme-tiles)
+                    // Group 2: Theme — Follow system + 3x4 bubble-preview swatches (exact themes.css) + Chat background
                     OmmeshGroup(title = "ТЕМА") {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .heightIn(min = 48.dp)
-                                .clickable { followSystem = !followSystem }
+                                .clickable {
+                                    followSystem = !followSystem
+                                    prefs.edit().putBoolean("theme_follow_system", followSystem).apply()
+                                }
                                 .padding(horizontal = 12.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
@@ -792,7 +813,10 @@ private fun SettingsSubPageView(
                             }
                             OmmeshSwitch(
                                 checked = followSystem,
-                                onCheckedChange = { followSystem = it }
+                                onCheckedChange = {
+                                    followSystem = it
+                                    prefs.edit().putBoolean("theme_follow_system", it).apply()
+                                }
                             )
                         }
                         OmmeshRowDivider()
@@ -806,8 +830,8 @@ private fun SettingsSubPageView(
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                                .padding(horizontal = 12.dp, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
                             sortedThemes.chunked(3).forEach { rowThemes ->
                                 Row(
@@ -815,35 +839,66 @@ private fun SettingsSubPageView(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
                                     rowThemes.forEach { t ->
-                                        val selected = t.id == themeId
+                                        val selected = !followSystem && t.id == themeId
                                         Column(
                                             modifier = Modifier
                                                 .weight(1f)
-                                                .clip(RoundedCornerShape(8.dp))
                                                 .clickable {
                                                     followSystem = false
+                                                    prefs.edit().putBoolean("theme_follow_system", false).apply()
                                                     onSelectTheme(t.id)
-                                                }
-                                                .padding(vertical = 2.dp),
+                                                },
                                             horizontalAlignment = Alignment.CenterHorizontally,
-                                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                                            verticalArrangement = Arrangement.spacedBy(6.dp)
                                         ) {
+                                            // Exact `.theme-swatch` from themes.css: 48dp tall, 10dp radius,
+                                            // two 9dp x 62% mini-bubbles (`--swatch-in` left, `--swatch-out` right),
+                                            // 2dp accent outline with 2dp offset when selected.
                                             Box(
                                                 modifier = Modifier
-                                                    .size(width = 22.dp, height = 46.dp)
-                                                    .clip(RoundedCornerShape(11.dp))
-                                                    .background(t.bg)
-                                                    .border(
-                                                        width = if (selected) 2.dp else 1.dp,
-                                                        color = if (selected) c.accent else t.borderStrong,
-                                                        shape = RoundedCornerShape(11.dp)
+                                                    .fillMaxWidth()
+                                                    .then(
+                                                        if (selected) {
+                                                            Modifier
+                                                                .border(2.dp, c.accent, RoundedCornerShape(12.dp))
+                                                                .padding(3.dp)
+                                                        } else {
+                                                            Modifier.padding(3.dp)
+                                                        }
                                                     )
-                                            )
+                                            ) {
+                                                Column(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .height(48.dp)
+                                                        .clip(RoundedCornerShape(10.dp))
+                                                        .background(t.bg)
+                                                        .border(1.dp, t.border, RoundedCornerShape(10.dp))
+                                                        .padding(horizontal = 10.dp),
+                                                    verticalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterVertically)
+                                                ) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .fillMaxWidth(0.62f)
+                                                            .height(9.dp)
+                                                            .clip(RoundedCornerShape(5.dp))
+                                                            .background(t.bubbleIn)
+                                                    )
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .align(Alignment.End)
+                                                            .fillMaxWidth(0.62f)
+                                                            .height(9.dp)
+                                                            .clip(RoundedCornerShape(5.dp))
+                                                            .background(t.bubbleOut)
+                                                    )
+                                                }
+                                            }
                                             Text(
                                                 text = t.displayName,
                                                 color = if (selected) c.text else c.textMuted,
-                                                fontSize = 11.5.sp,
-                                                fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+                                                fontSize = 12.sp,
+                                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis
                                             )
@@ -861,6 +916,153 @@ private fun SettingsSubPageView(
                             value = if (chatBackdropEnabled) "Узор" else "Без фона",
                             onClick = { onToggleChatBackdrop(!chatBackdropEnabled) }
                         )
+                    }
+
+                    // Group 3: Text Size slider + live chat sample + Large Emoji switch (matches RadioPages.tsx:1270-1314)
+                    val scale = textSteps[textStepIdx]
+                    val pctText = "${(scale * 100).toInt()}%"
+                    OmmeshGroup(title = "РАЗМЕР ТЕКСТА") {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text("A", color = c.textMuted, fontSize = 12.sp)
+                            androidx.compose.material3.Slider(
+                                value = textStepIdx.toFloat(),
+                                onValueChange = { v ->
+                                    val idx = v.toInt().coerceIn(0, textSteps.lastIndex)
+                                    textStepIdx = idx
+                                    prefs.edit().putInt("text_scale_idx", idx).apply()
+                                },
+                                valueRange = 0f..textSteps.lastIndex.toFloat(),
+                                steps = textSteps.size - 2,
+                                colors = androidx.compose.material3.SliderDefaults.colors(
+                                    thumbColor = c.accent,
+                                    activeTrackColor = c.accent,
+                                    inactiveTrackColor = c.borderStrong
+                                ),
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text("A", color = c.textMuted, fontSize = 20.sp)
+                            Text(pctText, color = c.textMuted, fontSize = 12.sp)
+                        }
+
+                        // Live chat sample preview (`.text-sample`)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 12.dp, end = 12.dp, bottom = 12.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(c.bg)
+                                .padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            val msgSp = (14f * scale).sp
+                            val metaSp = (11f * scale).sp
+                            // Incoming sample message
+                            Row(
+                                verticalAlignment = Alignment.Bottom,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                OmmeshAvatar(name = "Ridge", size = 28.dp)
+                                Column(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(16.dp))
+                                        .background(c.bubbleIn)
+                                        .padding(horizontal = 11.dp, vertical = 6.dp)
+                                ) {
+                                    Text("Ridge", color = c.accent, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                                    Row(
+                                        verticalAlignment = Alignment.Bottom,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Text("Как слышно с хребта?", color = c.bubbleText, fontSize = msgSp)
+                                        Text("18:04", color = c.bubbleTextFaint, fontSize = metaSp)
+                                    }
+                                }
+                            }
+                            // Outgoing sample message
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.End
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(16.dp))
+                                        .background(c.bubbleOut)
+                                        .padding(horizontal = 11.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.Bottom,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text("Отлично, +8 дБ напрямую", color = c.bubbleText, fontSize = msgSp)
+                                    Text("18:05", color = c.bubbleTextFaint, fontSize = metaSp)
+                                }
+                            }
+                            // Emoji sample (jumbo vs bubble)
+                            Row(
+                                verticalAlignment = Alignment.Bottom,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                OmmeshAvatar(name = "Ridge", size = 28.dp)
+                                if (largeEmoji) {
+                                    Column {
+                                        Text("Ridge", color = c.accent, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                                        Text("👍", fontSize = (38f * scale).sp)
+                                        Text("18:05", color = c.textFaint, fontSize = metaSp)
+                                    }
+                                } else {
+                                    Column(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(16.dp))
+                                            .background(c.bubbleIn)
+                                            .padding(horizontal = 11.dp, vertical = 6.dp)
+                                    ) {
+                                        Text("Ridge", color = c.accent, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                                        Row(
+                                            verticalAlignment = Alignment.Bottom,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Text("👍", fontSize = msgSp)
+                                            Text("18:05", color = c.bubbleTextFaint, fontSize = metaSp)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        OmmeshRowDivider()
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .clickable {
+                                    largeEmoji = !largeEmoji
+                                    prefs.edit().putBoolean("large_emoji", largeEmoji).apply()
+                                }
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                                Text("Крупные эмодзи", color = c.text, fontSize = 14.sp)
+                                Text(
+                                    "Одно–три эмодзи без текста рисуются крупнее, без пузыря",
+                                    color = c.textFaint,
+                                    fontSize = 12.sp,
+                                    lineHeight = 16.sp
+                                )
+                            }
+                            OmmeshSwitch(
+                                checked = largeEmoji,
+                                onCheckedChange = {
+                                    largeEmoji = it
+                                    prefs.edit().putBoolean("large_emoji", it).apply()
+                                }
+                            )
+                        }
                     }
                 }
 
