@@ -143,6 +143,7 @@ import dev.cm4ker.meshnet.app.model.MessageStatus
 import dev.cm4ker.meshnet.app.model.SessionSnapshot
 import dev.cm4ker.meshnet.app.model.SessionStatus
 import dev.cm4ker.meshnet.app.text.ComposerEngine
+import dev.cm4ker.meshnet.app.text.TextFormat
 import dev.cm4ker.meshnet.app.ui.components.AttachComposerBar
 import dev.cm4ker.meshnet.app.ui.components.AttachMenuSheet
 import dev.cm4ker.meshnet.app.ui.components.ChannelAccess
@@ -792,7 +793,7 @@ fun ConversationScreen(
                     day == nextDay
                 val replyHead = parseReplyHead(msg.text)
                 val displayBody = replyHead?.body ?: msg.text
-                val hasLinks = displayBody.contains("http://") || displayBody.contains("https://")
+                val hasLinks = TextFormat.hasFormattingOrTokens(displayBody)
                 val place = if (displayBody.contains(',') && displayBody.any { it.isDigit() }) parsePlaceCoords(displayBody) else null
                 add(
                     PreparedMessageRow(
@@ -3047,10 +3048,13 @@ private fun MessageBubbleSurface(
     val replyHead = if (preDisplayBody != null) preReplyHead else remember(msg.text) { parseReplyHead(msg.text) }
     val displayBody = preDisplayBody ?: (replyHead?.body ?: msg.text)
     val place = if (preDisplayBody != null) prePlace else remember(displayBody) { parsePlaceCoords(displayBody) }
-    val hasLinks = preHasLinks ?: remember(displayBody) { displayBody.contains("http://") || displayBody.contains("https://") }
-    val needsRichText = replyHead != null || hasLinks
-    // Exact inline ReplyHeadText + rich body; plain messages skip AnnotatedString/Regex completely!
-    val fullAnnotatedText = remember(msg.text, replyHead, displayBody, hasLinks, selfName, accentColor, textColor, c.accentSubtle) {
+    val hasRich = preHasLinks ?: remember(displayBody) { TextFormat.hasFormattingOrTokens(displayBody) }
+    val needsRichText = replyHead != null || hasRich
+    var spoilerRevealed by remember(msg.id) { mutableStateOf(false) }
+    val codeBg = c.text.copy(alpha = 0.10f)
+    val spoilerBg = c.textFaint.copy(alpha = 0.85f)
+    // Exact inline ReplyHeadText + rich formatted body (bold/italic/strike/code/spoiler/mentions/links); plain messages skip AnnotatedString completely!
+    val fullAnnotatedText = remember(msg.text, replyHead, displayBody, hasRich, spoilerRevealed, selfName, accentColor, textColor, c.accentSubtle) {
         if (!needsRichText) null
         else buildAnnotatedString {
             if (replyHead != null) {
@@ -3086,25 +3090,18 @@ private fun MessageBubbleSurface(
                     append(if (replyHead.quote != null) "\n" else " ")
                 }
             }
-            val bodyStart = length
-            append(displayBody)
-            if (hasLinks) {
-                for (match in URL_REGEX.findAll(displayBody)) {
-                    addLink(
-                        url = LinkAnnotation.Url(
-                            url = match.value,
-                            styles = TextLinkStyles(
-                                style = SpanStyle(
-                                    color = accentColor,
-                                    textDecoration = TextDecoration.Underline
-                                )
-                            )
-                        ),
-                        start = bodyStart + match.range.first,
-                        end = bodyStart + match.range.last + 1
-                    )
-                }
-            }
+            TextFormat.appendFormatted(
+                builder = this,
+                text = displayBody,
+                selfName = selfName,
+                accentColor = accentColor,
+                accentSubtle = if (picked) Color.Unspecified else c.accentSubtle,
+                textColor = textColor,
+                codeBg = codeBg,
+                spoilerBg = spoilerBg,
+                spoilerRevealed = spoilerRevealed,
+                onRevealSpoiler = { spoilerRevealed = true }
+            )
         }
     }
 
