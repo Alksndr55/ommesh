@@ -509,6 +509,46 @@ object OmmeshIcons {
             )
         )
     }
+
+    val Reply: ImageVector by lazy {
+        strokeIcon(
+            "Reply",
+            strokePaths = listOf(
+                "M9.5 15L4 9.5 9.5 4",
+                "M4 9.5h10a6 6 0 0 1 6 6V20"
+            )
+        )
+    }
+
+    val Share: ImageVector by lazy {
+        strokeIcon(
+            "Share",
+            strokePaths = listOf(
+                "M12 14.5v-11M8 7.5l4-4 4 4",
+                "M7 10.5H5.5v10h13v-10H17"
+            )
+        )
+    }
+
+    val Select: ImageVector by lazy {
+        strokeIcon(
+            "Select",
+            strokePaths = listOf(
+                circlePath(12f, 12f, 8.5f),
+                "M8.5 12.5l2.5 2.5 4.5-5"
+            )
+        )
+    }
+
+    val Block: ImageVector by lazy {
+        strokeIcon(
+            "Block",
+            strokePaths = listOf(
+                circlePath(12f, 12f, 8.5f),
+                "M6 6l12 12"
+            )
+        )
+    }
 }
 
 /**
