@@ -69,7 +69,7 @@
 | `N1` | `MeshPhone` (3-detent GPU pull-sheet, свайпы по списку/шапке, поиск, фильтр, мультивыбор) | `NodesScreen.kt` | ✅ | Готово (`1a324c3`) |
 | `N2` | `MapView.tsx` — 5 кнопок карты (группировка, соты `nw.ommesh.ru`, `WhoHears`, `Fit`, `Locate`) | `NodesScreen.kt` + `CommunityCoverageStore.kt` + `MapToolsSheets.kt` | ✅ | Готово (`9e4bf45`, `7b3ce72`) |
 | `N3` | `tools/WhoHears.tsx` — реальный протокольный Discover + hold-кольцо запуска замера | `MapToolsSheets.kt` | 🟡 | Подключить реальный discover-пакет в `meshcore-core` (сейчас 0-hop advert) + `Survey` |
-| `N4` | `tools/Survey.tsx` — замер покрытия в движении (wardrive) + выгрузка на `nw.ommesh.ru` | — | ❌ | Авто-пинг по движению GPS, запись точек, локальные соты, экспорт и выгрузка |
+| `N4` | `tools/Survey.tsx` — замер покрытия в движении (wardrive) + выгрузка на `nw.ommesh.ru` | `SurveyStore.kt` + `MapToolsSheets.kt` + `NodesScreen.kt` | ✅ | Авто-пинг каждые 150 м / 30 с по GPS, ручная точка, список замеров, экспорт GeoJSON |
 | `N5` | `tools/LosView.tsx` — профиль высот (прямая видимость) между двумя точками/узлами | `LosEngine.kt` + `LosViewSheet.kt` + `NodeProfileScreen.kt` | ✅ | Тайлы Mapzen Terrarium + 1-я зона Френеля + ITU-R P.526 + бюджет канала (`7489c10`) |
 | `N6` | `tools/RouteSheet.tsx` + `tools/RoutePing.tsx` + `tools/SpanSheet.tsx` + `tools/NeighboursSheet.tsx` | — | ❌ | Редактор маршрута перетаскиванием, трассировка пролёта и граф соседей |
 | `N7` | `CleanUp.tsx` — массовая уборка старых контактов при заполнении памяти радио | `RadioScreen.kt` (`CONTACTS`) | ✅ | Полоска заполнения памяти, фильтр по давности (7/14/30 дн) и массовое удаление |

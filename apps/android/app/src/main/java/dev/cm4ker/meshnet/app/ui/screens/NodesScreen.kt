@@ -223,6 +223,30 @@ fun NodesScreen(
     var showPhoneDot by remember { mutableStateOf(false) }
 
     val phoneState by PhoneLocationStore.state.collectAsState()
+    var surveyOpen by remember { mutableStateOf(false) }
+    remember(context) { dev.cm4ker.meshnet.app.location.SurveyStore.ensureLoaded(context) }
+    val surveyState by dev.cm4ker.meshnet.app.location.SurveyStore.state.collectAsState()
+
+    androidx.compose.runtime.DisposableEffect(surveyState.running) {
+        if (surveyState.running) {
+            val stopWatch = PhoneLocationStore.startWatch(context)
+            onDispose { stopWatch() }
+        } else {
+            onDispose {}
+        }
+    }
+    LaunchedEffect(surveyState.running, phoneState.fix) {
+        val fix = phoneState.fix ?: return@LaunchedEffect
+        if (!surveyState.running || snapshot.status != SessionStatus.READY) return@LaunchedEffect
+        if (fix.accuracy <= dev.cm4ker.meshnet.app.location.SurveyStore.FIX_M) {
+            val direct = snapshot.contacts.filter { it.outPathLen == 0 }
+            val recorded = dev.cm4ker.meshnet.app.location.SurveyStore.recordPoint(
+                context, fix.lat, fix.lon, fix.accuracy, direct, force = false
+            )
+            if (recorded) onSendAdvert(false)
+        }
+    }
+
     val listState = rememberLazyListState()
 
     // Smooth GPU-translated 3-detent Pull-Sheet (peek / half / full)
@@ -723,7 +747,7 @@ fun NodesScreen(
                                 .padding(horizontal = 8.dp, vertical = 6.dp)
                         )
                     }
-                } else if (pickedCoverageCellId != null || whoHearsOpen) {
+                } else if (pickedCoverageCellId != null || whoHearsOpen || surveyOpen) {
                     // Tool panels render their own header inside the sheet body
                 } else if (groupNodes != null) {
                     val members = groupNodes!!
@@ -802,7 +826,7 @@ fun NodesScreen(
             }
 
             // Active filter chips strip
-            if (!picking && groupNodes == null && pickedCoverageCellId == null && !whoHearsOpen && filterChanged) {
+            if (!picking && groupNodes == null && pickedCoverageCellId == null && !whoHearsOpen && !surveyOpen && filterChanged) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -850,6 +874,54 @@ fun NodesScreen(
                         onClose = { pickedCoverageCellId = null }
                     )
                 }
+            } else if (surveyOpen) {
+                val directNodes = remember(snapshot.contacts) {
+                    snapshot.contacts.filter { it.outPathLen == 0 }
+                }
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .nestedScroll(sheetNestedScroll)
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    dev.cm4ker.meshnet.app.ui.components.SurveyPanel(
+                        online = snapshot.status == SessionStatus.READY,
+                        surveyState = surveyState,
+                        phoneFix = phoneState.fix,
+                        onStart = {
+                            dev.cm4ker.meshnet.app.location.SurveyStore.start(context)
+                            toastMsg = "Замер покрытия запущен"
+                        },
+                        onStop = {
+                            dev.cm4ker.meshnet.app.location.SurveyStore.stop(context)
+                            toastMsg = "Замер остановлен"
+                        },
+                        onSampleNow = {
+                            val fix = phoneState.fix
+                            if (fix != null) {
+                                onSendAdvert(false)
+                                dev.cm4ker.meshnet.app.location.SurveyStore.recordPoint(
+                                    context, fix.lat, fix.lon, fix.accuracy, directNodes, force = true
+                                )
+                                toastMsg = "Точка записана"
+                            }
+                        },
+                        onExportGeoJson = { rec ->
+                            val geo = dev.cm4ker.meshnet.app.location.SurveyStore.toGeoJson(rec)
+                            val sendIntent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                                type = "application/geo+json"
+                                putExtra(android.content.Intent.EXTRA_TEXT, geo)
+                            }
+                            runCatching { context.startActivity(android.content.Intent.createChooser(sendIntent, "Экспорт замера (GeoJSON)")) }
+                        },
+                        onDelete = { id ->
+                            dev.cm4ker.meshnet.app.location.SurveyStore.delete(context, id)
+                            toastMsg = "Замер удалён"
+                        },
+                        onClose = { surveyOpen = false }
+                    )
+                }
             } else if (whoHearsOpen) {
                 val directNodes = remember(snapshot.contacts) {
                     snapshot.contacts
@@ -870,6 +942,10 @@ fun NodesScreen(
                         lastAskedAtMs = hearsLastAtMs,
                         directNodes = directNodes,
                         onAskNow = { startWhoHearsAsk() },
+                        onOpenSurvey = {
+                            whoHearsOpen = false
+                            surveyOpen = true
+                        },
                         onSelectContact = { key ->
                             whoHearsOpen = false
                             if (onOpenProfile != null) onOpenProfile(key)

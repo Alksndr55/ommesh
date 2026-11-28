@@ -307,6 +307,7 @@ fun WhoHearsPanel(
     lastAskedAtMs: Long?,
     directNodes: List<ContactRecord>,
     onAskNow: () -> Unit,
+    onOpenSurvey: (() -> Unit)? = null,
     onSelectContact: (String) -> Unit,
     onClose: () -> Unit
 ) {
@@ -418,6 +419,18 @@ fun WhoHearsPanel(
             )
         }
 
+        if (onOpenSurvey != null) {
+            OmmeshButton(
+                onClick = onOpenSurvey,
+                size = OmmeshButtonSize.DEFAULT,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                OmmeshIcon(OmmeshIcons.Location, tint = c.textMuted, size = 16.dp)
+                Spacer(Modifier.width(8.dp))
+                Text("Замер в движении (GPS)", color = c.text, fontSize = 13.5.sp)
+            }
+        }
+
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -432,5 +445,163 @@ fun WhoHearsPanel(
                 fontSize = 11.5.sp
             )
         }
+    }
+}
+
+/**
+ * 1-to-1 port of `apps/web/src/components/tools/Survey.tsx`:
+ * Coverage wardrive recorder over GPS with live clock, points counter, manual/auto sampling,
+ * saved surveys list, and GeoJSON export.
+ */
+@Composable
+fun SurveyPanel(
+    online: Boolean,
+    surveyState: dev.cm4ker.meshnet.app.location.SurveyState,
+    phoneFix: dev.cm4ker.meshnet.app.location.PhoneFix?,
+    onStart: () -> Unit,
+    onStop: () -> Unit,
+    onSampleNow: () -> Unit,
+    onExportGeoJson: (dev.cm4ker.meshnet.app.location.SurveyRecord) -> Unit,
+    onDelete: (String) -> Unit,
+    onClose: () -> Unit
+) {
+    val c = LocalOmmeshColors.current
+    val active = surveyState.activeId?.let { id -> surveyState.surveys.find { it.id == id } }
+    var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
+    androidx.compose.runtime.LaunchedEffect(surveyState.running) {
+        while (surveyState.running) {
+            nowMs = System.currentTimeMillis()
+            kotlinx.coroutines.delay(1_000L)
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Замер покрытия", color = c.text, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                Text(
+                    text = if (surveyState.running && active != null) {
+                        val elapsed = dev.cm4ker.meshnet.app.location.SurveyStore.formatClock(nowMs - active.startedAtMs)
+                        "Идёт замер · $elapsed · ${active.points.size} точек"
+                    } else {
+                        "Автоматический опрос каждые 150 м и 30 с"
+                    },
+                    color = if (surveyState.running) c.accent else c.textMuted,
+                    fontSize = 12.sp
+                )
+            }
+            OmmeshIconButton(onClick = onClose) {
+                OmmeshIcon(OmmeshIcons.Close, tint = c.textMuted, size = 18.dp)
+            }
+        }
+
+        if (surveyState.running && active != null) {
+            val distKm = dev.cm4ker.meshnet.app.location.SurveyStore.totalDistanceKm(active)
+            val answered = active.points.count { it.heardCount > 0 }
+            val gpsStatus = if (phoneFix != null) {
+                String.format(Locale.US, "GPS %.5f, %.5f (±%d м)", phoneFix.lat, phoneFix.lon, phoneFix.accuracy.toInt())
+            } else {
+                "Жду координаты GPS…"
+            }
+            Text(gpsStatus, color = c.textMuted, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+            if (active.points.isNotEmpty()) {
+                Text(
+                    text = "${formatDistanceRu(distKm)} · ответили в $answered из ${active.points.size} точек",
+                    color = c.text,
+                    fontSize = 12.5.sp
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OmmeshButton(
+                    onClick = onSampleNow,
+                    enabled = online && phoneFix != null,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Точка сейчас", color = c.text, fontSize = 13.sp)
+                }
+                OmmeshButton(
+                    onClick = onStop,
+                    variant = OmmeshButtonVariant.DANGER,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Остановить", color = c.danger, fontSize = 13.sp)
+                }
+            }
+        } else {
+            OmmeshButton(
+                onClick = onStart,
+                variant = OmmeshButtonVariant.PRIMARY,
+                size = OmmeshButtonSize.LG,
+                enabled = online,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                OmmeshIcon(OmmeshIcons.Location, tint = c.accentContrast, size = 18.dp)
+                Spacer(Modifier.width(8.dp))
+                Text("Начать замер", color = c.accentContrast, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+            }
+        }
+
+        val saved = surveyState.surveys.filter { it.endedAtMs != null }
+        if (saved.isNotEmpty()) {
+            Text(
+                text = "СОХРАНЁННЫЕ ЗАМЕРЫ (${saved.size})",
+                color = c.textFaint,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(top = 4.dp)
+            )
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(c.panel)
+            ) {
+                saved.take(8).forEachIndexed { idx, rec ->
+                    if (idx > 0) OmmeshRowDivider()
+                    val dist = dev.cm4ker.meshnet.app.location.SurveyStore.totalDistanceKm(rec)
+                    val answered = rec.points.count { it.heardCount > 0 }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "${rec.points.size} точек · ${formatDistanceRu(dist)}",
+                                color = c.text,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                text = "Слышно в $answered из ${rec.points.size} · ${formatAgo(rec.startedAtMs / 1000L)}",
+                                color = c.textMuted,
+                                fontSize = 11.5.sp
+                            )
+                        }
+                        OmmeshIconButton(onClick = { onExportGeoJson(rec) }, size = 32.dp) {
+                            OmmeshIcon(OmmeshIcons.Share, tint = c.accent, size = 16.dp)
+                        }
+                        OmmeshIconButton(onClick = { onDelete(rec.id) }, size = 32.dp) {
+                            OmmeshIcon(OmmeshIcons.Trash, tint = c.danger, size = 16.dp)
+                        }
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(10.dp))
     }
 }
