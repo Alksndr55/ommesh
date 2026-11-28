@@ -37,6 +37,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
@@ -176,14 +177,14 @@ fun OmmeshButton(
 ) {
     val c = LocalOmmeshColors.current
     val height = when (size) {
-        OmmeshButtonSize.SM -> 28.dp
-        OmmeshButtonSize.DEFAULT -> 36.dp
-        OmmeshButtonSize.LG -> 44.dp
+        OmmeshButtonSize.SM -> 26.dp
+        OmmeshButtonSize.DEFAULT -> 34.dp
+        OmmeshButtonSize.LG -> 40.dp
     }
     val hPad = when (size) {
         OmmeshButtonSize.SM -> 8.dp
         OmmeshButtonSize.DEFAULT -> 12.dp
-        OmmeshButtonSize.LG -> 10.dp
+        OmmeshButtonSize.LG -> 16.dp
     }
     val bg = when (variant) {
         OmmeshButtonVariant.PRIMARY -> c.accent
@@ -197,13 +198,13 @@ fun OmmeshButton(
         OmmeshButtonVariant.DANGER -> BorderStroke(1.dp, c.danger.copy(alpha = 0.5f))
         OmmeshButtonVariant.GHOST -> null
     }
-    val alpha = if (enabled) 1f else 0.5f
     Surface(
-        color = bg.copy(alpha = bg.alpha * alpha),
+        color = bg,
         shape = RoundedCornerShape(4.dp),
         border = border,
         modifier = modifier
             .height(height)
+            .alpha(if (enabled) 1f else 0.5f)
             .clip(RoundedCornerShape(4.dp))
             .clickable(enabled = enabled, onClick = onClick)
     ) {
@@ -327,11 +328,11 @@ fun OmmeshTextInput(
     val c = LocalOmmeshColors.current
     Box(
         modifier = modifier
-            .height(38.dp)
+            .height(34.dp)
             .clip(RoundedCornerShape(4.dp))
             .background(c.bg)
             .border(1.dp, c.borderStrong, RoundedCornerShape(4.dp))
-            .padding(horizontal = 10.dp),
+            .padding(horizontal = 8.dp),
         contentAlignment = Alignment.CenterStart
     ) {
         if (value.isEmpty()) {
@@ -376,7 +377,7 @@ fun OmmeshSegmentedControl(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .height(36.dp)
+            .height(34.dp)
             .clip(RoundedCornerShape(4.dp))
             .border(1.dp, c.borderStrong, RoundedCornerShape(4.dp))
     ) {
@@ -418,19 +419,20 @@ fun OmmeshSegmentedControl(
 
 /**
  * Exact `.signal-bars` from `apps/web/src/styles/connect-ways.css`.
- * RSSI -> 1..4 bars (or 4 bars for demo).
+ * RSSI -> 1..4 bars, or `quiet = true` for empty outlined bars when radio is not heard.
  */
 @Composable
 fun SignalBars(
     bars: Int,
     large: Boolean = false,
+    quiet: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val c = LocalOmmeshColors.current
     val totalHeight = if (large) 18.dp else 14.dp
     val barWidth = if (large) 4.dp else 3.dp
     val gap = if (large) 3.dp else 2.dp
-    val fractions = floatArrayOf(0.28f, 0.52f, 0.76f, 1.0f)
+    val fractions = floatArrayOf(0.25f, 0.50f, 0.75f, 1.0f)
 
     Row(
         modifier = modifier.height(totalHeight),
@@ -438,22 +440,27 @@ fun SignalBars(
         verticalAlignment = Alignment.Bottom
     ) {
         fractions.forEachIndexed { index, frac ->
-            val on = index < bars
-            Box(
-                modifier = Modifier
-                    .width(barWidth)
-                    .fillMaxHeight(frac)
-                    .clip(RoundedCornerShape(1.dp))
-                    .background(if (on) c.success else c.borderStrong)
-            )
+            val on = !quiet && index < bars
+            val barMod = Modifier
+                .width(barWidth)
+                .fillMaxHeight(frac)
+                .clip(RoundedCornerShape(1.dp))
+                .let { m ->
+                    if (quiet) {
+                        m.border(1.dp, c.borderStrong, RoundedCornerShape(1.dp))
+                    } else {
+                        m.background(if (on) c.success else c.borderStrong)
+                    }
+                }
+            Box(modifier = barMod)
         }
     }
 }
 
 fun rssiToBars(rssi: Int): Int = when {
     rssi >= -60 -> 4
-    rssi >= -72 -> 3
-    rssi >= -85 -> 2
+    rssi >= -75 -> 3
+    rssi >= -90 -> 2
     else -> 1
 }
 

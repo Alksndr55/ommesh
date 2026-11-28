@@ -135,6 +135,10 @@ fun WorkspaceScreen(
                     mutedIds = mutedIds,
                     onTogglePin = onTogglePin,
                     onToggleMute = onToggleMute,
+                    onMarkRead = { convId ->
+                        onFocusConversation(convId)
+                        onFocusConversation(null)
+                    },
                     onOpenConversation = { activeConversation = it },
                     onOpenSettings = { tab = WorkspaceTab.SETTINGS }
                 )

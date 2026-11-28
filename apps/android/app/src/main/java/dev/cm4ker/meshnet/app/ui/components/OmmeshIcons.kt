@@ -496,6 +496,19 @@ object OmmeshIcons {
             )
         )
     }
+
+    val Trash: ImageVector by lazy {
+        strokeIcon(
+            "Trash",
+            strokePaths = listOf(
+                "M3 6h18",
+                "M8 6V4h8v2",
+                "M6 6l1 14a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-14",
+                "M10 11v6",
+                "M14 11v6"
+            )
+        )
+    }
 }
 
 /**

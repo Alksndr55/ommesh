@@ -87,6 +87,11 @@ class MainActivity : ComponentActivity() {
             var lastRadio by remember {
                 mutableStateOf(loadLastRadio(prefs))
             }
+            var rememberedTcp by remember {
+                mutableStateOf(
+                    prefs.getStringSet("remembered_tcp", emptySet())?.toList()?.sorted().orEmpty()
+                )
+            }
             var pinnedIds by remember {
                 mutableStateOf(
                     if (prefs.getBoolean("pins_init", false)) {
@@ -219,6 +224,7 @@ class MainActivity : ComponentActivity() {
                         scanning = scanning,
                         bleError = bleError,
                         lastRadio = lastRadio,
+                        rememberedTcp = rememberedTcp,
                         autoConnect = autoConnect,
                         onAutoConnectChange = {
                             autoConnect = it
@@ -239,16 +245,27 @@ class MainActivity : ComponentActivity() {
                             controller.connectBle(dev)
                         },
                         onConnectTcp = { host, port ->
+                            val entry = "$host:$port"
+                            if (entry !in rememberedTcp) {
+                                val next = (rememberedTcp + entry).sorted()
+                                rememberedTcp = next
+                                prefs.edit().putStringSet("remembered_tcp", next.toSet()).apply()
+                            }
                             saveLast(
                                 LastRadioInfo(
                                     kind = "tcp",
                                     name = host,
-                                    detail = "Wi-Fi · $host:$port",
+                                    detail = "Wi-Fi · $entry",
                                     tcpHost = host,
                                     tcpPort = port
                                 )
                             )
                             controller.connectTcp(host, port)
+                        },
+                        onForgetTcp = { entry ->
+                            val next = rememberedTcp.filterNot { it == entry }
+                            rememberedTcp = next
+                            prefs.edit().putStringSet("remembered_tcp", next.toSet()).apply()
                         },
                         onConnectDemo = {
                             saveLast(
