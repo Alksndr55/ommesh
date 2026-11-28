@@ -90,6 +90,8 @@ fun WorkspaceScreen(
     val c = LocalOmmeshColors.current
     var tab by rememberSaveable { mutableStateOf(WorkspaceTab.CHATS) }
     var activeConversation by rememberSaveable { mutableStateOf<String?>(null) }
+    var openChannelInfoIdx by rememberSaveable { mutableStateOf<Int?>(null) }
+    var drafts by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
 
     androidx.compose.runtime.LaunchedEffect(parityRoute?.seq) {
         if (parityRoute != null) {
@@ -113,6 +115,30 @@ fun WorkspaceScreen(
         }
     }
 
+    val chInfoIdx = openChannelInfoIdx
+    if (chInfoIdx != null) {
+        val ch = snapshot.channels.find { it.index == chInfoIdx }
+        if (ch != null) {
+            BackHandler { openChannelInfoIdx = null }
+            ChannelInfoScreen(
+                channel = ch,
+                messages = snapshot.messages[ch.conversationId].orEmpty(),
+                muted = ch.conversationId in mutedIds,
+                onToggleMute = { onToggleMute(ch.conversationId) },
+                onRenameChannel = { idx, newName, secret -> onSetChannel(idx, newName, secret) },
+                onRemoveChannel = { idx ->
+                    onSetChannel(idx, "", "00000000000000000000000000000000")
+                    openChannelInfoIdx = null
+                    activeConversation = null
+                },
+                onBack = { openChannelInfoIdx = null }
+            )
+            return
+        } else {
+            openChannelInfoIdx = null
+        }
+    }
+
     val openConv = activeConversation
     if (openConv != null) {
         BackHandler { activeConversation = null }
@@ -121,6 +147,11 @@ fun WorkspaceScreen(
             snapshot = snapshot,
             backdropEnabled = chatBackdropEnabled,
             largeEmoji = appSettings.largeEmoji,
+            initialDraft = drafts[openConv].orEmpty(),
+            onDraftChange = { next ->
+                drafts = if (next.isBlank()) drafts - openConv else drafts + (openConv to next)
+            },
+            onOpenChannelInfo = { idx -> openChannelInfoIdx = idx },
             onBack = { activeConversation = null },
             onSend = { text ->
                 when {
@@ -152,6 +183,7 @@ fun WorkspaceScreen(
                     snapshot = snapshot,
                     pinnedIds = pinnedIds,
                     mutedIds = mutedIds,
+                    drafts = drafts,
                     onTogglePin = onTogglePin,
                     onToggleMute = onToggleMute,
                     onMarkRead = { convId ->

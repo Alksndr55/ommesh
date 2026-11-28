@@ -28,6 +28,8 @@ object MessageNotifier {
     ) {
         val prefs = context.getSharedPreferences("ommesh_prefs", Context.MODE_PRIVATE)
         if (!prefs.getBoolean("set_notif", true)) return
+        val quietUntil = prefs.getLong("quiet_until", 0L)
+        if (quietUntil > System.currentTimeMillis()) return
         val muted = prefs.getStringSet("muted_chats", emptySet()).orEmpty()
         if (conversationId in muted) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {

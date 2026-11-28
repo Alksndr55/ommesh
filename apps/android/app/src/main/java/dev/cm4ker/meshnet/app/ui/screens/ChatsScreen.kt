@@ -118,6 +118,7 @@ fun ChatsScreen(
     snapshot: SessionSnapshot,
     pinnedIds: Set<String>,
     mutedIds: Set<String>,
+    drafts: Map<String, String> = emptyMap(),
     onTogglePin: (String) -> Unit,
     onToggleMute: (String) -> Unit,
     onMarkRead: (String) -> Unit = {},
@@ -345,6 +346,7 @@ fun ChatsScreen(
                                 item = item,
                                 pinned = item.conversationId in pinnedIds,
                                 muted = item.conversationId in mutedIds,
+                                draft = drafts[item.conversationId],
                                 onClick = { onOpenConversation(item.conversationId) },
                                 onLongClick = { menuTarget = item },
                                 onSwipeDelete = { deleteTarget = item }
@@ -521,6 +523,7 @@ fun ChatsScreen(
                                 item = item,
                                 pinned = true,
                                 muted = item.conversationId in mutedIds,
+                                draft = drafts[item.conversationId],
                                 onClick = { onOpenConversation(item.conversationId) },
                                 onLongClick = { menuTarget = item },
                                 onSwipeDelete = { deleteTarget = item }
@@ -539,6 +542,7 @@ fun ChatsScreen(
                             item = item,
                             pinned = false,
                             muted = item.conversationId in mutedIds,
+                            draft = drafts[item.conversationId],
                             onClick = { onOpenConversation(item.conversationId) },
                             onLongClick = { menuTarget = item },
                             onSwipeDelete = { deleteTarget = item }
@@ -710,144 +714,17 @@ fun ChatsScreen(
         )
     }
 
-    // New Chat bottom sheet (all contacts & channels)
+    // Multi-step New Chat bottom sheet (exact NewChat.tsx parity)
     if (newChatOpen) {
-        ModalBottomSheet(
-            onDismissRequest = { newChatOpen = false },
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-            containerColor = c.elevated,
-            dragHandle = null
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .padding(top = 14.dp, bottom = 16.dp)
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        text = "Новый чат",
-                        color = c.text,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    OmmeshIconButton(onClick = { newChatOpen = false }) {
-                        OmmeshIcon(OmmeshIcons.Close, tint = c.textMuted, size = 18.dp)
-                    }
-                }
-                HorizontalDivider(color = c.border, modifier = Modifier.padding(top = 8.dp))
-                // Create or join a #hashtag public channel right from New Chat (matches NewChat.tsx)
-                var newChName by remember { mutableStateOf("") }
-                val usedSlots = remember(snapshot.channels) { snapshot.channels.map { it.index }.toSet() }
-                val maxCh = snapshot.deviceInfo?.maxChannels ?: 8
-                val freeSlot = remember(usedSlots, maxCh) { (1 until maxCh).firstOrNull { it !in usedSlots } }
-                if (freeSlot != null) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        OmmeshTextInput(
-                            value = newChName,
-                            onValueChange = { if (it.toByteArray(Charsets.UTF_8).size <= 30) newChName = it },
-                            placeholder = "#новый-канал",
-                            modifier = Modifier.weight(1f)
-                        )
-                        OmmeshButton(
-                            onClick = {
-                                val raw = newChName.trim()
-                                if (raw.isNotEmpty()) {
-                                    val full = if (raw.startsWith("#")) raw else "#$raw"
-                                    onCreateChannel(freeSlot, full, null)
-                                    newChName = ""
-                                    newChatOpen = false
-                                    onOpenConversation("ch:$freeSlot")
-                                }
-                            },
-                            variant = OmmeshButtonVariant.PRIMARY,
-                            enabled = newChName.trim().isNotEmpty()
-                        ) {
-                            Text("Войти", color = c.accentContrast, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                        }
-                    }
-                    HorizontalDivider(color = c.border)
-                }
-                LazyColumn(modifier = Modifier.heightIn(max = 400.dp)) {
-                    if (snapshot.channels.isNotEmpty()) {
-                        item { ListGroupLabel("КАНАЛЫ") }
-                        items(snapshot.channels, key = { "nc:${it.conversationId}" }) { ch ->
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        newChatOpen = false
-                                        onOpenConversation(ch.conversationId)
-                                    }
-                                    .padding(horizontal = 16.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)
-                            ) {
-                                OmmeshAvatar(
-                                    name = ch.name.ifBlank { "Канал ${ch.index}" },
-                                    size = 36.dp,
-                                    channel = if (ch.index == 0 || ch.name.startsWith("#")) ChannelAccess.PUBLIC else ChannelAccess.PRIVATE
-                                )
-                                Text(
-                                    text = ch.name.ifBlank { "Канал ${ch.index}" },
-                                    color = c.text,
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.Medium
-                                )
-                            }
-                        }
-                    }
-                    if (snapshot.contacts.isNotEmpty()) {
-                        item { ListGroupLabel("КОНТАКТЫ") }
-                        items(snapshot.contacts, key = { "np:${it.publicKey}" }) { contact ->
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        newChatOpen = false
-                                        deletedDmIds = deletedDmIds - contact.conversationId
-                                        onOpenConversation(contact.conversationId)
-                                    }
-                                    .padding(horizontal = 16.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)
-                            ) {
-                                OmmeshAvatar(
-                                    name = contact.name.ifBlank { contact.publicKey.take(8) },
-                                    size = 36.dp,
-                                    nodeType = contact.type
-                                )
-                                Column {
-                                    Text(
-                                        text = contact.name.ifBlank { contact.publicKey.take(8) },
-                                        color = c.text,
-                                        fontSize = 14.sp,
-                                        fontWeight = FontWeight.Medium
-                                    )
-                                    Text(
-                                        text = nodeKindRu(contact.type),
-                                        color = c.textMuted,
-                                        fontSize = 12.sp
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        NewChatSheet(
+            snapshot = snapshot,
+            onDismiss = { newChatOpen = false },
+            onOpenConversation = { convId ->
+                deletedDmIds = deletedDmIds - convId
+                onOpenConversation(convId)
+            },
+            onCreateChannel = onCreateChannel
+        )
     }
 }
 
@@ -887,6 +764,7 @@ private fun SwipeableChatRow(
     item: ChatListItem,
     pinned: Boolean,
     muted: Boolean,
+    draft: String? = null,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
     onSwipeDelete: () -> Unit
@@ -957,6 +835,7 @@ private fun SwipeableChatRow(
                 item = item,
                 pinned = pinned,
                 muted = muted,
+                draft = draft,
                 onClick = {
                     if (offsetX.value < -4f) {
                         scope.launch { offsetX.animateTo(0f, tween(160)) }
@@ -976,6 +855,7 @@ private fun ChatRow(
     item: ChatListItem,
     pinned: Boolean,
     muted: Boolean,
+    draft: String? = null,
     onClick: () -> Unit,
     onLongClick: () -> Unit
 ) {
@@ -1039,14 +919,31 @@ private fun ChatRow(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text(
-                    text = item.preview,
-                    color = c.textMuted,
-                    fontSize = 12.5.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
+                val draftTrimmed = draft?.trim().orEmpty()
+                if (draftTrimmed.isNotEmpty()) {
+                    Text(
+                        text = buildAnnotatedString {
+                            withStyle(SpanStyle(color = c.danger, fontWeight = FontWeight.Medium)) {
+                                append("Черновик: ")
+                            }
+                            append(draftTrimmed)
+                        },
+                        color = c.textMuted,
+                        fontSize = 12.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                } else {
+                    Text(
+                        text = item.preview,
+                        color = c.textMuted,
+                        fontSize = 12.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
                 if (item.unread > 0) {
                     Spacer(Modifier.width(8.dp))
                     OmmeshBadge(count = item.unread)

@@ -95,6 +95,7 @@ enum class SettingsSubPage(val title: String) {
     PRIVACY("Приватность"),
     ADVANCED("Дополнительно"),
     NOTIFICATIONS("Уведомления"),
+    QUIET("Не беспокоить"),
     MESSAGES("Сообщения и маршруты"),
     ATTACHMENTS("Вложения"),
     BACKUP("Копия и перенос"),
@@ -153,7 +154,11 @@ fun RadioScreen(
     val openPage = subPage
     if (openPage != null) {
         val goBack = {
-            subPage = if (openPage == SettingsSubPage.BACKGROUND) SettingsSubPage.APPEARANCE else null
+            subPage = when (openPage) {
+                SettingsSubPage.BACKGROUND -> SettingsSubPage.APPEARANCE
+                SettingsSubPage.QUIET -> SettingsSubPage.NOTIFICATIONS
+                else -> null
+            }
         }
         BackHandler(onBack = goBack)
         SettingsSubPageView(
@@ -1284,12 +1289,27 @@ private fun SettingsSubPageView(
                 }
 
                 SettingsSubPage.NOTIFICATIONS -> {
+                    val prefs = remember { context.getSharedPreferences("ommesh_prefs", Context.MODE_PRIVATE) }
+                    val quietUntil = prefs.getLong("quiet_until", 0L)
+                    val quietActive = quietUntil > System.currentTimeMillis()
+                    val quietLabel = when {
+                        !quietActive -> "Выкл"
+                        quietUntil >= Long.MAX_VALUE / 2 -> "Вкл"
+                        else -> "До " + SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(quietUntil))
+                    }
                     OmmeshGroup(title = "ОПОВЕЩЕНИЯ") {
                         SettingsSwitchRow(
                             title = "Уведомления",
                             hint = "Показывать новые сообщения из сети",
                             checked = appSettings.notificationsEnabled,
                             onCheckedChange = { onUpdateSettings(appSettings.copy(notificationsEnabled = it)) }
+                        )
+                        OmmeshRowDivider()
+                        OmmeshLinkRow(
+                            icon = OmmeshIcons.BellOff,
+                            label = "Не беспокоить",
+                            value = quietLabel,
+                            onClick = { onOpenSubPage(SettingsSubPage.QUIET) }
                         )
                         OmmeshRowDivider()
                         SettingsSwitchRow(
@@ -1302,6 +1322,47 @@ private fun SettingsSubPageView(
                             title = "Вибрация",
                             checked = appSettings.notifyVibrate,
                             onCheckedChange = { onUpdateSettings(appSettings.copy(notifyVibrate = it)) }
+                        )
+                    }
+                }
+
+                SettingsSubPage.QUIET -> {
+                    val prefs = remember { context.getSharedPreferences("ommesh_prefs", Context.MODE_PRIVATE) }
+                    var quietUntil by remember { mutableStateOf(prefs.getLong("quiet_until", 0L)) }
+                    val now = System.currentTimeMillis()
+                    val isForever = quietUntil >= Long.MAX_VALUE / 2
+                    val isActive = quietUntil > now
+                    fun setQuiet(until: Long) {
+                        quietUntil = until
+                        prefs.edit().putLong("quiet_until", until).apply()
+                    }
+                    OmmeshGroup(title = "ВКЛЮЧИТЬ") {
+                        OmmeshLinkRow(
+                            label = "Выкл",
+                            value = if (!isActive) "✓" else null,
+                            showChevron = false,
+                            onClick = { setQuiet(0L) }
+                        )
+                        OmmeshRowDivider()
+                        OmmeshLinkRow(
+                            label = "На 1 час",
+                            value = if (isActive && !isForever && (quietUntil - now) <= 3_700_000L) "✓" else null,
+                            showChevron = false,
+                            onClick = { setQuiet(System.currentTimeMillis() + 3_600_000L) }
+                        )
+                        OmmeshRowDivider()
+                        OmmeshLinkRow(
+                            label = "На 8 часов",
+                            value = if (isActive && !isForever && (quietUntil - now) > 3_700_000L) "✓" else null,
+                            showChevron = false,
+                            onClick = { setQuiet(System.currentTimeMillis() + 8 * 3_600_000L) }
+                        )
+                        OmmeshRowDivider()
+                        OmmeshLinkRow(
+                            label = "Навсегда",
+                            value = if (isForever) "✓" else null,
+                            showChevron = false,
+                            onClick = { setQuiet(Long.MAX_VALUE) }
                         )
                     }
                 }

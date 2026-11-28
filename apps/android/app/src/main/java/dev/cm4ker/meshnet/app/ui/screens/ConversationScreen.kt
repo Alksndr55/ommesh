@@ -144,6 +144,9 @@ fun ConversationScreen(
     snapshot: SessionSnapshot,
     backdropEnabled: Boolean,
     largeEmoji: Boolean = true,
+    initialDraft: String = "",
+    onDraftChange: (String) -> Unit = {},
+    onOpenChannelInfo: ((Int) -> Unit)? = null,
     onBack: () -> Unit,
     onSend: (String) -> Unit
 ) {
@@ -152,7 +155,7 @@ fun ConversationScreen(
     val messages = snapshot.messages[conversationId].orEmpty()
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
-    var draft by remember { mutableStateOf("") }
+    var draft by remember(conversationId) { mutableStateOf(initialDraft) }
     var searching by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     var inspectedMsg by remember { mutableStateOf<MessageRecord?>(null) }
@@ -322,7 +325,16 @@ fun ConversationScreen(
                         modifier = Modifier
                             .weight(1f)
                             .clip(RoundedCornerShape(6.dp))
-                            .clickable { headerInfoSheetOpen = true }
+                            .clickable {
+                                val chIdx = if (conversationId.startsWith("ch:")) {
+                                    conversationId.removePrefix("ch:").toIntOrNull()
+                                } else null
+                                if (chIdx != null && onOpenChannelInfo != null) {
+                                    onOpenChannelInfo(chIdx)
+                                } else {
+                                    headerInfoSheetOpen = true
+                                }
+                            }
                             .padding(horizontal = 4.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -613,7 +625,10 @@ fun ConversationScreen(
                                 }
                                 BasicTextField(
                                     value = draft,
-                                    onValueChange = { draft = it },
+                                    onValueChange = {
+                                        draft = it
+                                        onDraftChange(it)
+                                    },
                                     textStyle = TextStyle(
                                         color = c.text,
                                         fontSize = 15.sp,
@@ -657,6 +672,7 @@ fun ConversationScreen(
                                             if (text.isNotEmpty()) {
                                                 onSend(text)
                                                 draft = ""
+                                                onDraftChange("")
                                             }
                                         },
                                     contentAlignment = Alignment.Center
