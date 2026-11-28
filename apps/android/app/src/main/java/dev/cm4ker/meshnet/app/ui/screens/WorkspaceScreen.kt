@@ -221,6 +221,7 @@ fun WorkspaceScreen(
                 activeConversation = null
                 tab = WorkspaceTab.MESH
             },
+            onSendAdvert = onSendAdvert,
             onBack = { activeConversation = null },
             onSend = { text ->
                 when {

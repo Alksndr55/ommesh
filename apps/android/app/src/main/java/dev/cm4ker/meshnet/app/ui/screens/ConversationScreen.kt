@@ -328,6 +328,7 @@ fun ConversationScreen(
     onOpenContactProfile: ((String) -> Unit)? = null,
     onOpenAttachmentsSettings: () -> Unit = {},
     onShowOnMeshMap: ((Double, Double) -> Unit)? = null,
+    onSendAdvert: ((Boolean) -> Unit)? = null,
     onBack: () -> Unit,
     onSend: (String) -> Unit
 ) {
@@ -1007,6 +1008,38 @@ fun ConversationScreen(
                 }
                 HorizontalDivider(color = c.border, thickness = 1.dp)
             }
+        }
+
+        // M11: Not-in-contacts banner for prefix-only conversations (`p:`)
+        if (conversationId.startsWith("p:")) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(c.panel)
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "Узел не в контактах радио. Отправьте анонс, чтобы обменяться ключами.",
+                    color = c.textMuted,
+                    fontSize = 12.sp,
+                    lineHeight = 16.sp,
+                    modifier = Modifier.weight(1f)
+                )
+                if (onSendAdvert != null) {
+                    dev.cm4ker.meshnet.app.ui.components.OmmeshButton(
+                        onClick = {
+                            onSendAdvert(true)
+                            showToast("Анонс отправлен в сеть")
+                        },
+                        size = dev.cm4ker.meshnet.app.ui.components.OmmeshButtonSize.SM
+                    ) {
+                        Text("Анонс", color = c.text, fontSize = 12.sp)
+                    }
+                }
+            }
+            HorizontalDivider(color = c.border, thickness = 1.dp)
         }
 
         // Chat body with seamless tiled doodles backdrop
@@ -2354,7 +2387,8 @@ fun ConversationScreen(
                 )
                 val metaLine = buildList {
                     if (sentStr != null) add("Отправлено в $sentStr по часам отправителя")
-                    if (sentStr != null) add("получено в $sentStr")
+                    if (detailMsg.hops != null) add("хопов: ${detailMsg.hops}")
+                    if (detailMsg.snr != null) add(String.format(Locale.US, "SNR %+.1f дБ", detailMsg.snr))
                     add("$byteCount байт")
                 }.joinToString(" · ")
                 Text(
@@ -2363,6 +2397,38 @@ fun ConversationScreen(
                     fontSize = 12.5.sp,
                     lineHeight = 18.sp
                 )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (detailMsg.direction == MessageDirection.OUT) {
+                        dev.cm4ker.meshnet.app.ui.components.OmmeshButton(
+                            onClick = {
+                                val retryText = detailMsg.text
+                                inspectedMsg = null
+                                onSend(retryText)
+                                showToast("Отправлено повторно")
+                            },
+                            variant = dev.cm4ker.meshnet.app.ui.components.OmmeshButtonVariant.PRIMARY,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Повторить по сети", color = c.accentContrast, fontSize = 13.sp)
+                        }
+                    }
+                    dev.cm4ker.meshnet.app.ui.components.OmmeshButton(
+                        onClick = {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            cm.setPrimaryClip(ClipData.newPlainText("message", detailMsg.text))
+                            inspectedMsg = null
+                            showToast("Скопировано")
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Копировать", color = c.text, fontSize = 13.sp)
+                    }
+                }
             }
         }
     }
