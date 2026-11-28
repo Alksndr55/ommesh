@@ -120,6 +120,7 @@ fun NodesScreen(
     var sheetExpanded by rememberSaveable { mutableStateOf(false) }
     var selectedNode by remember { mutableStateOf<ContactRecord?>(null) }
     var showLinks by rememberSaveable { mutableStateOf(true) }
+    var showCoverage by rememberSaveable { mutableStateOf(false) }
     var panX by remember { mutableFloatStateOf(0f) }
     var panY by remember { mutableFloatStateOf(0f) }
     var zoom by remember { mutableFloatStateOf(1f) }
@@ -163,12 +164,12 @@ fun NodesScreen(
             .fillMaxSize()
             .background(if (c.isDark) Color(0xFF14181C) else Color(0xFFE7ECEF))
     ) {
-        // Top half: Mesh Map Canvas (matches ref_05_mesh_clean.png)
+        // Top half: Mesh Map Canvas (matches web ~56% height)
         if (!sheetExpanded) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(0.47f)
+                    .weight(0.56f)
             ) {
                 MeshMapCanvas(
                     snapshot = snapshot,
@@ -186,7 +187,7 @@ fun NodesScreen(
                     modifier = Modifier.fillMaxSize()
                 )
 
-                // Top-right floating map controls (exact 4 buttons from ref_05_mesh_clean.png)
+                // Top-right floating map controls (exact 5 buttons from web Mesh.tsx)
                 Column(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
@@ -198,6 +199,11 @@ fun NodesScreen(
                         icon = OmmeshIcons.Group,
                         active = false,
                         onClick = { filterOpen = true }
+                    )
+                    MapControlButton(
+                        icon = OmmeshIcons.Radio,
+                        active = showCoverage,
+                        onClick = { showCoverage = !showCoverage }
                     )
                     MapControlButton(
                         icon = OmmeshIcons.Waves,
@@ -226,11 +232,11 @@ fun NodesScreen(
             }
         }
 
-        // Bottom half: Pull-sheet with node search, filter & list (matches ref_05_mesh_clean.png)
+        // Bottom half: Pull-sheet with node search, filter & list (matches web ~44% height)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(if (sheetExpanded) 1f else 0.53f)
+                .weight(if (sheetExpanded) 1f else 0.44f)
                 .let { if (sheetExpanded) it.statusBarsPadding() else it }
                 .clip(RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp))
                 .background(c.bg)
@@ -709,33 +715,24 @@ private fun MeshMapCanvas(
     modifier: Modifier = Modifier
 ) {
     val c = LocalOmmeshColors.current
+    val context = LocalContext.current
+    val density = androidx.compose.ui.platform.LocalDensity.current.density
     val self = snapshot.selfInfo
     val centerLat = if (self != null && hasValidPosition(self.lat, self.lon)) self.lat else 55.00
     val centerLon = if (self != null && hasValidPosition(self.lat, self.lon)) self.lon else 73.37
 
     val mapBg = if (c.isDark) Color(0xFF161A1E) else Color(0xFFE7ECEF)
-    val landTint = if (c.isDark) Color(0xFF1C241E) else Color(0xFFDCE7DC)
-    val riverColor = if (c.isDark) Color(0xFF192838) else Color(0xFFBDD4E7)
-    val roadColor = if (c.isDark) Color(0xFF2B2E33) else Color(0xFFCFD4D9)
-    val highwayColor = if (c.isDark) Color(0xFF473D35) else Color(0xFFD9C3A3)
     val diamondFill = if (c.isDark) Color(0xFFE6EDF3) else Color(0xFF242529)
     val diamondDot = if (c.isDark) Color(0xFF161A1E) else Color(0xFFFAFAFA)
 
     val placedNodes = remember(nodes) { nodes.filter { hasValidPosition(it.lat, it.lon) } }
-    val maxSpanDeg = remember(placedNodes, centerLat, centerLon) {
-        var maxD = 0.04
-        for (n in placedNodes) {
-            maxD = max(maxD, kotlin.math.abs(n.lat - centerLat))
-            maxD = max(maxD, kotlin.math.abs(n.lon - centerLon) * cos(Math.toRadians(centerLat)))
-        }
-        maxD * 1.45
-    }
+    var tileTick by remember { androidx.compose.runtime.mutableIntStateOf(0) }
+    val tilePaint = remember(c.isDark) { dev.cm4ker.meshnet.app.ui.components.OsmTileCache.tilePaint(c.isDark) }
 
     val currentNodes by rememberUpdatedState(placedNodes)
     val currentPanX by rememberUpdatedState(panX)
     val currentPanY by rememberUpdatedState(panY)
     val currentZoom by rememberUpdatedState(zoom)
-    val currentMaxSpan by rememberUpdatedState(maxSpanDeg)
     val currentOnSelect by rememberUpdatedState(onSelectNode)
 
     val labelPaint = remember(c.text) {
@@ -755,6 +752,8 @@ private fun MeshMapCanvas(
         }
     }
 
+    val tileSizePx = 256f * density
+
     Canvas(
         modifier = modifier
             .pointerInput(Unit) {
@@ -768,14 +767,15 @@ private fun MeshMapCanvas(
                     val h = size.height.toFloat()
                     val cx = w * 0.48f + currentPanX
                     val cy = h * 0.48f + currentPanY
-                    val scale = (minOf(w, h) * 0.44f / currentMaxSpan.toFloat()) * currentZoom
-                    val lonScale = cos(Math.toRadians(centerLat)).toFloat()
+                    val mapZoom = (10.5 + kotlin.math.ln(currentZoom.toDouble()) / kotlin.math.ln(2.0)).coerceIn(3.0, 17.0)
+                    val cTx = dev.cm4ker.meshnet.app.ui.components.OsmTileCache.lonToTileX(centerLon, mapZoom)
+                    val cTy = dev.cm4ker.meshnet.app.ui.components.OsmTileCache.latToTileY(centerLat, mapZoom)
                     val hitRadiusSq = 56f * 56f
                     var bestNode: ContactRecord? = null
                     var bestDistSq = hitRadiusSq
                     for (n in currentNodes) {
-                        val px = cx + ((n.lon - centerLon) * lonScale * scale).toFloat()
-                        val py = cy - ((n.lat - centerLat) * scale).toFloat()
+                        val px = cx + ((dev.cm4ker.meshnet.app.ui.components.OsmTileCache.lonToTileX(n.lon, mapZoom) - cTx) * tileSizePx).toFloat()
+                        val py = cy + ((dev.cm4ker.meshnet.app.ui.components.OsmTileCache.latToTileY(n.lat, mapZoom) - cTy) * tileSizePx).toFloat()
                         val dx = tapOffset.x - px
                         val dy = tapOffset.y - py
                         val distSq = dx * dx + dy * dy
@@ -790,49 +790,59 @@ private fun MeshMapCanvas(
                 }
             }
     ) {
+        // Read tileTick to trigger redraw as async OSM tiles finish loading
+        @Suppress("UNUSED_VARIABLE")
+        val redrawVersion = tileTick
+
         val w = size.width
         val h = size.height
         val cx = w * 0.48f + panX
         val cy = h * 0.48f + panY
-        val scale = (minOf(w, h) * 0.44f / maxSpanDeg.toFloat()) * zoom
-        val lonScale = cos(Math.toRadians(centerLat)).toFloat()
+        val mapZoom = (10.5 + kotlin.math.ln(zoom.toDouble()) / kotlin.math.ln(2.0)).coerceIn(3.0, 17.0)
+        val tileZ = mapZoom.toInt()
+        val scaleFactor = Math.pow(2.0, mapZoom - tileZ).toFloat()
+        val tileDrawSize = tileSizePx * scaleFactor
+
+        val cTxAtZ = dev.cm4ker.meshnet.app.ui.components.OsmTileCache.lonToTileX(centerLon, tileZ.toDouble())
+        val cTyAtZ = dev.cm4ker.meshnet.app.ui.components.OsmTileCache.latToTileY(centerLat, tileZ.toDouble())
+        val cTx = dev.cm4ker.meshnet.app.ui.components.OsmTileCache.lonToTileX(centerLon, mapZoom)
+        val cTy = dev.cm4ker.meshnet.app.ui.components.OsmTileCache.latToTileY(centerLat, mapZoom)
 
         fun project(lat: Double, lon: Double): Offset {
-            val dx = ((lon - centerLon) * lonScale * scale).toFloat()
-            val dy = -((lat - centerLat) * scale).toFloat()
+            val dx = ((dev.cm4ker.meshnet.app.ui.components.OsmTileCache.lonToTileX(lon, mapZoom) - cTx) * tileSizePx).toFloat()
+            val dy = ((dev.cm4ker.meshnet.app.ui.components.OsmTileCache.latToTileY(lat, mapZoom) - cTy) * tileSizePx).toFloat()
             return Offset(cx + dx, cy + dy)
         }
 
-        // Background + stylized dark/light map topology (river, parks, highways, grid)
         drawRect(mapBg)
 
-        // Subtle green patches
-        drawCircle(landTint, radius = w * 0.28f, center = Offset(cx - w * 0.28f, cy - h * 0.18f))
-        drawCircle(landTint, radius = w * 0.24f, center = Offset(cx + w * 0.30f, cy + h * 0.22f))
+        // Draw real OpenStreetMap raster tiles (cached on disk for offline field use)
+        val minTx = dev.cm4ker.meshnet.app.ui.components.OsmTileCache.tileIndex(cTxAtZ - cx / tileDrawSize) - 1
+        val maxTx = dev.cm4ker.meshnet.app.ui.components.OsmTileCache.tileIndex(cTxAtZ + (w - cx) / tileDrawSize) + 1
+        val minTy = dev.cm4ker.meshnet.app.ui.components.OsmTileCache.tileIndex(cTyAtZ - cy / tileDrawSize) - 1
+        val maxTy = dev.cm4ker.meshnet.app.ui.components.OsmTileCache.tileIndex(cTyAtZ + (h - cy) / tileDrawSize) + 1
 
-        // Stylized river curving across
-        val river = Path().apply {
-            moveTo(cx - w * 0.12f, -40f)
-            cubicTo(cx - w * 0.04f, cy - h * 0.15f, cx + w * 0.08f, cy + h * 0.08f, cx - w * 0.18f, h + 40f)
+        val nativeCanvas = drawContext.canvas.nativeCanvas
+        for (ty in minTy..maxTy) {
+            for (tx in minTx..maxTx) {
+                val bmp = dev.cm4ker.meshnet.app.ui.components.OsmTileCache.getOrFetch(context, tileZ, tx, ty) {
+                    tileTick += 1
+                }
+                if (bmp != null) {
+                    val left = cx + ((tx - cTxAtZ) * tileDrawSize).toFloat()
+                    val top = cy + ((ty - cTyAtZ) * tileDrawSize).toFloat()
+                    val dst = android.graphics.RectF(left, top, left + tileDrawSize + 1f, top + tileDrawSize + 1f)
+                    nativeCanvas.drawBitmap(bmp, null, dst, tilePaint)
+                }
+            }
         }
-        drawPath(river, color = riverColor, style = Stroke(width = 18f))
-
-        // Stylized roads & highways
-        drawLine(roadColor, Offset(0f, cy - h * 0.24f), Offset(w, cy + h * 0.14f), strokeWidth = 2.5f)
-        drawLine(roadColor, Offset(cx - w * 0.35f, 0f), Offset(cx + w * 0.22f, h), strokeWidth = 2.5f)
-        drawLine(highwayColor, Offset(0f, cy + h * 0.04f), Offset(w, cy - h * 0.06f), strokeWidth = 4f)
-        drawLine(highwayColor, Offset(cx - w * 0.08f, 0f), Offset(cx + w * 0.38f, h), strokeWidth = 3.5f)
-
-        // Concentric range rings around self
-        drawCircle(c.border.copy(alpha = 0.35f), radius = minOf(w, h) * 0.22f * zoom, center = Offset(cx, cy), style = Stroke(1.5f))
-        drawCircle(c.border.copy(alpha = 0.25f), radius = minOf(w, h) * 0.40f * zoom, center = Offset(cx, cy), style = Stroke(1.5f))
 
         // Radio links from self to nodes
         if (showLinks) {
             for (n in placedNodes) {
                 val p = project(n.lat, n.lon)
                 drawLine(
-                    color = c.accent.copy(alpha = 0.26f),
+                    color = c.accent.copy(alpha = 0.28f),
                     start = Offset(cx, cy),
                     end = p,
                     strokeWidth = 2f
@@ -847,9 +857,9 @@ private fun MeshMapCanvas(
         drawCircle(c.text, radius = 14f, center = Offset(cx, cy), style = Stroke(width = 4f))
 
         val selfName = self?.name?.ifBlank { "Радио" } ?: "Радио"
-        drawContext.canvas.nativeCanvas.drawText(selfName, cx + 22f, cy + 10f, labelPaint)
+        nativeCanvas.drawText(selfName, cx + 22f, cy + 10f, labelPaint)
 
-        // Placed node diamond markers (exact style of ref_05_mesh_clean.png)
+        // Placed node diamond markers
         for (n in placedNodes) {
             val p = project(n.lat, n.lon)
             val r = 18f
@@ -868,16 +878,15 @@ private fun MeshMapCanvas(
             val nameW = labelPaint.measureText(nameStr)
             val agoW = if (agoStr.isNotEmpty()) timePaint.measureText(agoStr) else 0f
             val totalW = nameW + agoW
-            // Keep labels clear of the right-hand floating map controls
             val rightSafeLimit = w - 180f
             val textX = if (p.x + r + 10f + totalW > rightSafeLimit) {
                 (p.x - r - 10f - totalW).coerceAtLeast(16f)
             } else {
                 p.x + r + 10f
             }
-            drawContext.canvas.nativeCanvas.drawText(nameStr, textX, p.y + 10f, labelPaint)
+            nativeCanvas.drawText(nameStr, textX, p.y + 10f, labelPaint)
             if (agoStr.isNotEmpty()) {
-                drawContext.canvas.nativeCanvas.drawText(agoStr, textX + nameW, p.y + 10f, timePaint)
+                nativeCanvas.drawText(agoStr, textX + nameW, p.y + 10f, timePaint)
             }
         }
     }

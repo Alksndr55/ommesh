@@ -2,6 +2,7 @@ package dev.cm4ker.meshnet.app
 
 import android.Manifest
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -24,13 +25,37 @@ import dev.cm4ker.meshnet.app.session.OmmeshController
 import dev.cm4ker.meshnet.app.ui.screens.AppSettings
 import dev.cm4ker.meshnet.app.ui.screens.ConnectScreen
 import dev.cm4ker.meshnet.app.ui.screens.LastRadioInfo
+import dev.cm4ker.meshnet.app.ui.screens.ParityRoute
+import dev.cm4ker.meshnet.app.ui.screens.SettingsSubPage
 import dev.cm4ker.meshnet.app.ui.screens.WorkspaceScreen
+import dev.cm4ker.meshnet.app.ui.screens.WorkspaceTab
 import dev.cm4ker.meshnet.app.ui.screens.displayBleName
 import dev.cm4ker.meshnet.app.ui.theme.OmmeshTheme
 import dev.cm4ker.meshnet.app.ui.theme.findOmmeshTheme
+import kotlinx.coroutines.flow.MutableStateFlow
+
+private data class ParityRequest(val seq: Int, val screen: String?, val theme: String?)
 
 class MainActivity : ComponentActivity() {
     private lateinit var controller: OmmeshController
+    private val parityRequests = MutableStateFlow<ParityRequest?>(null)
+    private var paritySeq = 0
+
+    private fun handleParityIntent(intent: Intent?) {
+        if (!BuildConfig.DEBUG || intent == null) return
+        val screen = intent.getStringExtra("parity_screen")
+        val theme = intent.getStringExtra("parity_theme")
+        if (screen != null || theme != null) {
+            paritySeq += 1
+            parityRequests.value = ParityRequest(paritySeq, screen, theme)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleParityIntent(intent)
+    }
 
     private val blePermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -47,13 +72,14 @@ class MainActivity : ComponentActivity() {
 
         controller = (application as OmmeshApp).controller
         val prefs = getSharedPreferences("ommesh_prefs", Context.MODE_PRIVATE)
+        handleParityIntent(intent)
 
         setContent {
             var themeId by remember {
                 mutableStateOf(prefs.getString("theme_id", "one-dark") ?: "one-dark")
             }
             var chatBackdropEnabled by remember {
-                mutableStateOf(prefs.getBoolean("chat_backdrop", true))
+                mutableStateOf(prefs.getBoolean("chat_backdrop", false))
             }
             var autoConnect by remember {
                 mutableStateOf(prefs.getBoolean("auto_connect", false))
@@ -123,12 +149,55 @@ class MainActivity : ComponentActivity() {
             val scanning by controller.scanning.collectAsState()
             val bleError by controller.bleError.collectAsState()
             val logs by controller.logs.collectAsState()
+            val parityReq by parityRequests.collectAsState()
+            var parityRoute by remember { mutableStateOf<ParityRoute?>(null) }
 
             val palette = remember(themeId) { findOmmeshTheme(themeId) }
 
             OmmeshTheme(palette = palette) {
                 val connected = snapshot.status == SessionStatus.READY ||
                     (snapshot.status == SessionStatus.SYNCING && snapshot.selfInfo != null)
+
+                LaunchedEffect(parityReq?.seq, connected, snapshot.contacts.size) {
+                    val req = parityReq ?: return@LaunchedEffect
+                    if (req.theme != null && req.theme != themeId) {
+                        themeId = req.theme
+                        prefs.edit().putString("theme_id", req.theme).apply()
+                    }
+                    if (chatBackdropEnabled) {
+                        chatBackdropEnabled = false
+                        prefs.edit().putBoolean("chat_backdrop", false).apply()
+                    }
+                    val screen = req.screen ?: return@LaunchedEffect
+                    if (screen == "connect") {
+                        if (connected || connecting) controller.disconnect(null)
+                        parityRoute = null
+                        return@LaunchedEffect
+                    }
+                    if (!connected && !connecting) {
+                        controller.connectDemo()
+                        return@LaunchedEffect
+                    }
+                    if (!connected) return@LaunchedEffect
+                    parityRoute = when (screen) {
+                        "chats" -> ParityRoute(req.seq, WorkspaceTab.CHATS)
+                        "chat_public" -> ParityRoute(req.seq, WorkspaceTab.CHATS, conversation = "ch:0")
+                        "chat_alice" -> {
+                            val alice = snapshot.contacts.firstOrNull { it.name == "Alice" }
+                            ParityRoute(req.seq, WorkspaceTab.CHATS, conversation = alice?.let { "c:${it.publicKey}" } ?: "ch:0")
+                        }
+                        "mesh" -> ParityRoute(req.seq, WorkspaceTab.MESH)
+                        "settings" -> ParityRoute(req.seq, WorkspaceTab.SETTINGS)
+                        "settings_appearance" -> ParityRoute(req.seq, WorkspaceTab.SETTINGS, settingsSubPage = SettingsSubPage.APPEARANCE)
+                        "settings_name" -> ParityRoute(req.seq, WorkspaceTab.SETTINGS, settingsSubPage = SettingsSubPage.NAME)
+                        "settings_frequency" -> ParityRoute(req.seq, WorkspaceTab.SETTINGS, settingsSubPage = SettingsSubPage.FREQUENCY)
+                        "settings_notifications" -> ParityRoute(req.seq, WorkspaceTab.SETTINGS, settingsSubPage = SettingsSubPage.NOTIFICATIONS)
+                        "settings_messages" -> ParityRoute(req.seq, WorkspaceTab.SETTINGS, settingsSubPage = SettingsSubPage.MESSAGES)
+                        "settings_log" -> ParityRoute(req.seq, WorkspaceTab.SETTINGS, settingsSubPage = SettingsSubPage.LOG)
+                        "settings_about" -> ParityRoute(req.seq, WorkspaceTab.SETTINGS, settingsSubPage = SettingsSubPage.ABOUT)
+                        else -> ParityRoute(req.seq, WorkspaceTab.CHATS)
+                    }
+                }
 
                 LaunchedEffect(Unit) {
                     if (!autoConnectAttempted && autoConnect && lastRadio != null && !connected && !connecting) {
@@ -263,7 +332,8 @@ class MainActivity : ComponentActivity() {
                         onDisconnect = {
                             autoConnectAttempted = true
                             controller.disconnect(null)
-                        }
+                        },
+                        parityRoute = parityRoute
                     )
                 }
             }

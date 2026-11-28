@@ -45,6 +45,13 @@ enum class WorkspaceTab(val title: String) {
     SETTINGS("Настройки")
 }
 
+data class ParityRoute(
+    val seq: Int,
+    val tab: WorkspaceTab,
+    val conversation: String? = null,
+    val settingsSubPage: SettingsSubPage? = null
+)
+
 @Composable
 fun WorkspaceScreen(
     snapshot: SessionSnapshot,
@@ -67,11 +74,19 @@ fun WorkspaceScreen(
     onSendChannel: (Int, String) -> Unit,
     onSendAdvert: (Boolean) -> Unit,
     onRefreshBattery: () -> Unit,
-    onDisconnect: () -> Unit
+    onDisconnect: () -> Unit,
+    parityRoute: ParityRoute? = null
 ) {
     val c = LocalOmmeshColors.current
     var tab by rememberSaveable { mutableStateOf(WorkspaceTab.CHATS) }
     var activeConversation by rememberSaveable { mutableStateOf<String?>(null) }
+
+    androidx.compose.runtime.LaunchedEffect(parityRoute?.seq) {
+        if (parityRoute != null) {
+            tab = parityRoute.tab
+            activeConversation = parityRoute.conversation
+        }
+    }
 
     DisposableEffect(activeConversation) {
         onFocusConversation(activeConversation)
@@ -141,7 +156,9 @@ fun WorkspaceScreen(
                     onResetAppSettings = onResetAppSettings,
                     onSendAdvert = onSendAdvert,
                     onRefreshBattery = onRefreshBattery,
-                    onDisconnect = onDisconnect
+                    onDisconnect = onDisconnect,
+                    paritySubPage = parityRoute?.settingsSubPage,
+                    paritySeq = parityRoute?.seq ?: 0
                 )
             }
         }
@@ -153,7 +170,7 @@ fun WorkspaceScreen(
                 .fillMaxWidth()
                 .background(c.chrome)
                 .navigationBarsPadding()
-                .height(54.dp),
+                .height(52.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             TabBarItem(

@@ -257,7 +257,7 @@ fun OmmeshSearchField(
     val c = LocalOmmeshColors.current
     Row(
         modifier = modifier
-            .height(36.dp)
+            .height(34.dp)
             .clip(RoundedCornerShape(8.dp))
             .background(c.hover)
             .padding(horizontal = 10.dp),

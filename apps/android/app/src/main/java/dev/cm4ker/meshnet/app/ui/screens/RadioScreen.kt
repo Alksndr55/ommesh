@@ -81,7 +81,7 @@ data class AppSettings(
     val linkPreviewsEnabled: Boolean = false
 )
 
-private enum class SettingsSubPage(val title: String) {
+enum class SettingsSubPage(val title: String) {
     NAME("Имя"),
     FREQUENCY("Частота и мощность"),
     READINGS("Показания"),
@@ -125,10 +125,15 @@ fun RadioScreen(
     onResetAppSettings: () -> Unit,
     onSendAdvert: (Boolean) -> Unit,
     onRefreshBattery: () -> Unit,
-    onDisconnect: () -> Unit
+    onDisconnect: () -> Unit,
+    paritySubPage: SettingsSubPage? = null,
+    paritySeq: Int = 0
 ) {
     val c = LocalOmmeshColors.current
     var subPage by rememberSaveable { mutableStateOf<SettingsSubPage?>(null) }
+    androidx.compose.runtime.LaunchedEffect(paritySeq) {
+        if (paritySeq > 0) subPage = paritySubPage
+    }
     var searching by rememberSaveable { mutableStateOf(false) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var advertSheetOpen by remember { mutableStateOf(false) }
@@ -166,8 +171,12 @@ fun RadioScreen(
     val freqSummary = remember(self) {
         if (self == null) null
         else {
-            val mhz = String.format(Locale.US, "%.3f", self.frequencyKhz / 1000.0)
-            "$mhz · ${self.txPower} дБм"
+            val preset = when {
+                self.frequencyKhz == 869525L && self.bandwidthHz == 62500L -> "OMS"
+                self.frequencyKhz == 869618L && self.bandwidthHz == 62500L -> "EU Narrow"
+                else -> String.format(Locale.US, "%.3f", self.frequencyKhz / 1000.0)
+            }
+            "$preset · ${self.txPower} дБм"
         }
     }
     val contactsSummary = remember(snapshot.contacts.size, dev) {
@@ -291,6 +300,9 @@ fun RadioScreen(
                 OmmeshIconButton(onClick = { subPage = SettingsSubPage.LOG }) {
                     OmmeshIcon(OmmeshIcons.Terminal, tint = c.textMuted, size = 18.dp)
                 }
+                OmmeshIconButton(onClick = onRefreshBattery) {
+                    OmmeshIcon(OmmeshIcons.Refresh, tint = c.textMuted, size = 17.dp)
+                }
                 OmmeshIconButton(onClick = { searching = true }) {
                     OmmeshIcon(OmmeshIcons.Search, tint = c.textMuted, size = 18.dp)
                 }
@@ -341,7 +353,7 @@ fun RadioScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 12.dp, end = 12.dp, top = 8.dp)
+                        .padding(start = 12.dp, end = 12.dp, top = 4.dp)
                         .clip(RoundedCornerShape(12.dp))
                         .background(c.panel)
                 ) {
@@ -726,68 +738,129 @@ private fun SettingsSubPageView(
                 }
 
                 SettingsSubPage.APPEARANCE -> {
-                    OmmeshGroup(title = "ФОН ЧАТА") {
+                    var pressureUnit by rememberSaveable { mutableStateOf("мм рт. ст.") }
+                    var tempUnit by rememberSaveable { mutableStateOf("°C") }
+                    var followSystem by rememberSaveable { mutableStateOf(false) }
+
+                    // Group 1: Language & Units (matches AppearancePage in RadioPages.tsx)
+                    OmmeshGroup {
+                        OmmeshLinkRow(
+                            label = "Язык",
+                            value = "Русский",
+                            showChevron = false,
+                            onClick = {}
+                        )
+                        OmmeshRowDivider()
+                        OmmeshLinkRow(
+                            label = "Давление",
+                            value = pressureUnit,
+                            showChevron = false,
+                            onClick = {
+                                pressureUnit = if (pressureUnit == "мм рт. ст.") "гПа" else "мм рт. ст."
+                            }
+                        )
+                        OmmeshRowDivider()
+                        OmmeshLinkRow(
+                            label = "Температура",
+                            value = tempUnit,
+                            showChevron = false,
+                            onClick = {
+                                tempUnit = if (tempUnit == "°C") "°F" else "°C"
+                            }
+                        )
+                    }
+
+                    // Group 2: Theme — Follow system + 3x4 vertical pill swatches (exact .theme-tiles)
+                    OmmeshGroup(title = "ТЕМА") {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .heightIn(min = 48.dp)
-                                .clickable { onToggleChatBackdrop(!chatBackdropEnabled) }
+                                .clickable { followSystem = !followSystem }
                                 .padding(horizontal = 12.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Column {
-                                Text("Узор на фоне чата", color = c.text, fontSize = 14.sp)
-                                Text("Doodles (как в Ommesh)", color = c.textFaint, fontSize = 12.sp)
+                            Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                                Text("Как в системе", color = c.text, fontSize = 14.sp)
+                                Text(
+                                    "One Light или One Dark, как в системе",
+                                    color = c.textFaint,
+                                    fontSize = 12.sp,
+                                    lineHeight = 16.sp
+                                )
                             }
                             OmmeshSwitch(
-                                checked = chatBackdropEnabled,
-                                onCheckedChange = onToggleChatBackdrop
+                                checked = followSystem,
+                                onCheckedChange = { followSystem = it }
                             )
                         }
-                    }
-
-                    OmmeshGroup(title = "ТЕМА") {
-                        AllOmmeshThemes.forEachIndexed { idx, t ->
-                            if (idx > 0) OmmeshRowDivider()
-                            val selected = t.id == themeId
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = 48.dp)
-                                    .clickable { onSelectTheme(t.id) }
-                                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)
-                            ) {
-                                // Live color swatch (bg + accent dot)
-                                Box(
-                                    modifier = Modifier
-                                        .size(26.dp)
-                                        .clip(CircleShape)
-                                        .background(t.bg)
-                                        .border(1.5.dp, t.borderStrong, CircleShape),
-                                    contentAlignment = Alignment.Center
+                        OmmeshRowDivider()
+                        val sortedThemes = remember {
+                            AllOmmeshThemes.sortedBy {
+                                val first = it.displayName.firstOrNull()?.code ?: 0
+                                val group = if (first in 0x0400..0x04FF) "0_" else "1_"
+                                group + it.displayName.lowercase(Locale.forLanguageTag("ru"))
+                            }
+                        }
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            sortedThemes.chunked(3).forEach { rowThemes ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(11.dp)
-                                            .clip(CircleShape)
-                                            .background(t.accent)
-                                    )
-                                }
-                                Text(
-                                    text = t.displayName,
-                                    color = if (selected) c.accent else c.text,
-                                    fontSize = 14.sp,
-                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                if (selected) {
-                                    OmmeshIcon(OmmeshIcons.Check, tint = c.accent, size = 16.dp)
+                                    rowThemes.forEach { t ->
+                                        val selected = t.id == themeId
+                                        Column(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .clickable {
+                                                    followSystem = false
+                                                    onSelectTheme(t.id)
+                                                }
+                                                .padding(vertical = 2.dp),
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(width = 22.dp, height = 46.dp)
+                                                    .clip(RoundedCornerShape(11.dp))
+                                                    .background(t.bg)
+                                                    .border(
+                                                        width = if (selected) 2.dp else 1.dp,
+                                                        color = if (selected) c.accent else t.borderStrong,
+                                                        shape = RoundedCornerShape(11.dp)
+                                                    )
+                                            )
+                                            Text(
+                                                text = t.displayName,
+                                                color = if (selected) c.text else c.textMuted,
+                                                fontSize = 11.5.sp,
+                                                fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                    repeat(3 - rowThemes.size) {
+                                        Spacer(Modifier.weight(1f))
+                                    }
                                 }
                             }
                         }
+                        OmmeshRowDivider()
+                        OmmeshLinkRow(
+                            label = "Фон чата",
+                            value = if (chatBackdropEnabled) "Узор" else "Без фона",
+                            onClick = { onToggleChatBackdrop(!chatBackdropEnabled) }
+                        )
                     }
                 }
 
