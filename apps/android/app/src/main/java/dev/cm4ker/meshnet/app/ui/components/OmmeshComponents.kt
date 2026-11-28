@@ -549,8 +549,8 @@ fun OmmeshLinkRow(
             Text(
                 text = label,
                 color = labelColor,
-                fontSize = 14.sp,
-                lineHeight = 19.sp
+                fontSize = 13.5.sp,
+                lineHeight = 18.sp
             )
             if (!hint.isNullOrBlank()) {
                 Text(
@@ -566,11 +566,11 @@ fun OmmeshLinkRow(
             Text(
                 text = value,
                 color = c.textMuted,
-                fontSize = 14.sp,
+                fontSize = 13.5.sp,
                 textAlign = TextAlign.End,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.widthIn(max = 160.dp)
+                modifier = Modifier.widthIn(max = 155.dp)
             )
         }
         if (showChevron) {

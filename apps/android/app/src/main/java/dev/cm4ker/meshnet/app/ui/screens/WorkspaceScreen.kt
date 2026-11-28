@@ -102,6 +102,7 @@ fun WorkspaceScreen(
             conversationId = openConv,
             snapshot = snapshot,
             backdropEnabled = chatBackdropEnabled,
+            largeEmoji = appSettings.largeEmoji,
             onBack = { activeConversation = null },
             onSend = { text ->
                 when {

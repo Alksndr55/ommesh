@@ -376,9 +376,17 @@ val LocalOmmeshColors = staticCompositionLocalOf { OneDarkColors }
 @Composable
 fun OmmeshTheme(
     palette: OmmeshColors = OneDarkColors,
+    textScale: Float = 1f,
     content: @Composable () -> Unit
 ) {
     val view = LocalView.current
+    val baseDensity = androidx.compose.ui.platform.LocalDensity.current
+    val scaledDensity = androidx.compose.runtime.remember(baseDensity, textScale) {
+        androidx.compose.ui.unit.Density(
+            density = baseDensity.density,
+            fontScale = baseDensity.fontScale * textScale.coerceIn(0.8f, 1.4f)
+        )
+    }
     if (!view.isInEditMode) {
         SideEffect {
             val window = (view.context as? Activity)?.window ?: return@SideEffect
@@ -416,7 +424,10 @@ fun OmmeshTheme(
         )
     }
 
-    CompositionLocalProvider(LocalOmmeshColors provides palette) {
+    CompositionLocalProvider(
+        LocalOmmeshColors provides palette,
+        androidx.compose.ui.platform.LocalDensity provides scaledDensity
+    ) {
         MaterialTheme(
             colorScheme = m3,
             content = content

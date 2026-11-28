@@ -143,6 +143,7 @@ fun ConversationScreen(
     conversationId: String,
     snapshot: SessionSnapshot,
     backdropEnabled: Boolean,
+    largeEmoji: Boolean = true,
     onBack: () -> Unit,
     onSend: (String) -> Unit
 ) {
@@ -465,6 +466,7 @@ fun ConversationScreen(
                             isLead = isLead,
                             showSender = showSenderHeader,
                             showAvatar = showChannelAvatar,
+                            largeEmoji = largeEmoji,
                             timeStr = if (msg.timestamp > 0) timeFmt.format(Date(msg.timestamp * 1000L)) else "",
                             reactions = reactionsByMsg[msg.id].orEmpty(),
                             selfLat = snapshot.selfInfo?.lat,
@@ -1137,7 +1139,7 @@ fun ConversationScreen(
 }
 
 @Composable
-private fun TiledChatBackdrop(isDark: Boolean) {
+internal fun TiledChatBackdrop(isDark: Boolean) {
     val context = LocalContext.current
     val density = LocalDensity.current
     val targetPx = with(density) { 400.dp.roundToPx() }.coerceAtLeast(256)
@@ -1171,6 +1173,7 @@ private fun MessageRow(
     isLead: Boolean,
     showSender: Boolean,
     showAvatar: Boolean,
+    largeEmoji: Boolean = true,
     timeStr: String,
     reactions: Map<String, Int>,
     selfLat: Double?,
@@ -1189,7 +1192,7 @@ private fun MessageRow(
         isOut -> c.bubbleOut
         else -> c.bubbleIn
     }
-    val soloEmoji = remember(msg.text) { !isFailed && isSoloEmoji(msg.text) }
+    val soloEmoji = remember(msg.text, largeEmoji) { largeEmoji && !isFailed && isSoloEmoji(msg.text) }
     val place = remember(msg.text) { parsePlaceCoords(msg.text) }
     val dragOffset = remember(msg.id) { Animatable(0f) }
     val scope = rememberCoroutineScope()

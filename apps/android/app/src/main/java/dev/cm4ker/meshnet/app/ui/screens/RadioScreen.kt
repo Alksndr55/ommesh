@@ -78,8 +78,13 @@ data class AppSettings(
     val notifySound: Boolean = true,
     val notifyVibrate: Boolean = true,
     val homoglyphsEnabled: Boolean = true,
-    val linkPreviewsEnabled: Boolean = false
-)
+    val linkPreviewsEnabled: Boolean = false,
+    val followSystemTheme: Boolean = false,
+    val textScaleIdx: Int = 1,
+    val largeEmoji: Boolean = true
+) {
+    fun textScale(): Float = listOf(0.85f, 1.0f, 1.15f, 1.30f)[textScaleIdx.coerceIn(0, 3)]
+}
 
 enum class SettingsSubPage(val title: String) {
     NAME("Имя"),
@@ -93,6 +98,7 @@ enum class SettingsSubPage(val title: String) {
     ATTACHMENTS("Вложения"),
     BACKUP("Копия и перенос"),
     APPEARANCE("Оформление"),
+    BACKGROUND("Фон чата"),
     CONNECTION("Подключение"),
     AIR("В эфире"),
     LOG("Журнал"),
@@ -140,7 +146,10 @@ fun RadioScreen(
 
     val openPage = subPage
     if (openPage != null) {
-        BackHandler { subPage = null }
+        val goBack = {
+            subPage = if (openPage == SettingsSubPage.BACKGROUND) SettingsSubPage.APPEARANCE else null
+        }
+        BackHandler(onBack = goBack)
         SettingsSubPageView(
             page = openPage,
             snapshot = snapshot,
@@ -157,7 +166,8 @@ fun RadioScreen(
             onSendAdvert = onSendAdvert,
             onRefreshBattery = onRefreshBattery,
             onDisconnect = onDisconnect,
-            onBack = { subPage = null }
+            onOpenSubPage = { subPage = it },
+            onBack = goBack
         )
         return
     }
@@ -575,6 +585,7 @@ private fun SettingsSubPageView(
     onSendAdvert: (Boolean) -> Unit,
     onRefreshBattery: () -> Unit,
     onDisconnect: () -> Unit,
+    onOpenSubPage: (SettingsSubPage) -> Unit,
     onBack: () -> Unit
 ) {
     val c = LocalOmmeshColors.current
@@ -745,16 +756,10 @@ private fun SettingsSubPageView(
                     var tempUnit by rememberSaveable {
                         mutableStateOf(prefs.getString("unit_temp", "°C") ?: "°C")
                     }
-                    var followSystem by rememberSaveable {
-                        mutableStateOf(prefs.getBoolean("theme_follow_system", false))
-                    }
+                    val followSystem = appSettings.followSystemTheme
                     val textSteps = remember { listOf(0.85f, 1.0f, 1.15f, 1.30f) }
-                    var textStepIdx by rememberSaveable {
-                        mutableStateOf(prefs.getInt("text_scale_idx", 1).coerceIn(0, 3))
-                    }
-                    var largeEmoji by rememberSaveable {
-                        mutableStateOf(prefs.getBoolean("large_emoji", true))
-                    }
+                    val textStepIdx = appSettings.textScaleIdx.coerceIn(0, 3)
+                    val largeEmoji = appSettings.largeEmoji
 
                     // Group 1: Language & Units (matches AppearancePage in RadioPages.tsx)
                     OmmeshGroup {
@@ -795,8 +800,7 @@ private fun SettingsSubPageView(
                                 .fillMaxWidth()
                                 .heightIn(min = 48.dp)
                                 .clickable {
-                                    followSystem = !followSystem
-                                    prefs.edit().putBoolean("theme_follow_system", followSystem).apply()
+                                    onUpdateSettings(appSettings.copy(followSystemTheme = !followSystem))
                                 }
                                 .padding(horizontal = 12.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -814,8 +818,7 @@ private fun SettingsSubPageView(
                             OmmeshSwitch(
                                 checked = followSystem,
                                 onCheckedChange = {
-                                    followSystem = it
-                                    prefs.edit().putBoolean("theme_follow_system", it).apply()
+                                    onUpdateSettings(appSettings.copy(followSystemTheme = it))
                                 }
                             )
                         }
@@ -844,8 +847,9 @@ private fun SettingsSubPageView(
                                             modifier = Modifier
                                                 .weight(1f)
                                                 .clickable {
-                                                    followSystem = false
-                                                    prefs.edit().putBoolean("theme_follow_system", false).apply()
+                                                    if (followSystem) {
+                                                        onUpdateSettings(appSettings.copy(followSystemTheme = false))
+                                                    }
                                                     onSelectTheme(t.id)
                                                 },
                                             horizontalAlignment = Alignment.CenterHorizontally,
@@ -914,7 +918,7 @@ private fun SettingsSubPageView(
                         OmmeshLinkRow(
                             label = "Фон чата",
                             value = if (chatBackdropEnabled) "Узор" else "Без фона",
-                            onClick = { onToggleChatBackdrop(!chatBackdropEnabled) }
+                            onClick = { onOpenSubPage(SettingsSubPage.BACKGROUND) }
                         )
                     }
 
@@ -934,8 +938,7 @@ private fun SettingsSubPageView(
                                 value = textStepIdx.toFloat(),
                                 onValueChange = { v ->
                                     val idx = v.toInt().coerceIn(0, textSteps.lastIndex)
-                                    textStepIdx = idx
-                                    prefs.edit().putInt("text_scale_idx", idx).apply()
+                                    onUpdateSettings(appSettings.copy(textScaleIdx = idx))
                                 },
                                 valueRange = 0f..textSteps.lastIndex.toFloat(),
                                 steps = textSteps.size - 2,
@@ -950,7 +953,7 @@ private fun SettingsSubPageView(
                             Text(pctText, color = c.textMuted, fontSize = 12.sp)
                         }
 
-                        // Live chat sample preview (`.text-sample`)
+                        // Live chat sample preview (`.text-sample`) — automatically scaled by OmmeshTheme density
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -960,8 +963,8 @@ private fun SettingsSubPageView(
                                 .padding(10.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            val msgSp = (14f * scale).sp
-                            val metaSp = (11f * scale).sp
+                            val msgSp = 14.sp
+                            val metaSp = 11.sp
                             // Incoming sample message
                             Row(
                                 verticalAlignment = Alignment.Bottom,
@@ -1039,8 +1042,7 @@ private fun SettingsSubPageView(
                                 .fillMaxWidth()
                                 .heightIn(min = 48.dp)
                                 .clickable {
-                                    largeEmoji = !largeEmoji
-                                    prefs.edit().putBoolean("large_emoji", largeEmoji).apply()
+                                    onUpdateSettings(appSettings.copy(largeEmoji = !largeEmoji))
                                 }
                                 .padding(horizontal = 12.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -1058,11 +1060,76 @@ private fun SettingsSubPageView(
                             OmmeshSwitch(
                                 checked = largeEmoji,
                                 onCheckedChange = {
-                                    largeEmoji = it
-                                    prefs.edit().putBoolean("large_emoji", it).apply()
+                                    onUpdateSettings(appSettings.copy(largeEmoji = it))
                                 }
                             )
                         }
+                    }
+                }
+
+                SettingsSubPage.BACKGROUND -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp)
+                            .height(170.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(c.bg)
+                            .border(1.dp, c.borderStrong, RoundedCornerShape(12.dp))
+                    ) {
+                        if (chatBackdropEnabled) {
+                            TiledChatBackdrop(isDark = c.isDark)
+                        }
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.Bottom,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                OmmeshAvatar(name = "Alice", size = 28.dp)
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(c.bubbleIn)
+                                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                                ) {
+                                    Text("Как слышно с хребта?", color = c.bubbleText, fontSize = 13.5.sp)
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.End
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(c.bubbleOut)
+                                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                                ) {
+                                    Text("Отлично, +8 дБ напрямую", color = c.bubbleText, fontSize = 13.5.sp)
+                                }
+                            }
+                        }
+                    }
+
+                    OmmeshGroup(title = "ФОН ЧАТА") {
+                        OmmeshLinkRow(
+                            label = "Узор Ommesh",
+                            value = if (chatBackdropEnabled) "✓" else null,
+                            showChevron = false,
+                            onClick = { onToggleChatBackdrop(true) }
+                        )
+                        OmmeshRowDivider()
+                        OmmeshLinkRow(
+                            label = "Без фона",
+                            value = if (!chatBackdropEnabled) "✓" else null,
+                            showChevron = false,
+                            onClick = { onToggleChatBackdrop(false) }
+                        )
                     }
                 }
 

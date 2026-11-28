@@ -111,7 +111,10 @@ class MainActivity : ComponentActivity() {
                         notifySound = prefs.getBoolean("set_sound", true),
                         notifyVibrate = prefs.getBoolean("set_vibrate", true),
                         homoglyphsEnabled = prefs.getBoolean("set_homoglyphs", true),
-                        linkPreviewsEnabled = prefs.getBoolean("set_previews", false)
+                        linkPreviewsEnabled = prefs.getBoolean("set_previews", false),
+                        followSystemTheme = prefs.getBoolean("theme_follow_system", false),
+                        textScaleIdx = prefs.getInt("text_scale_idx", 1).coerceIn(0, 3),
+                        largeEmoji = prefs.getBoolean("large_emoji", true)
                     )
                 )
             }
@@ -157,9 +160,15 @@ class MainActivity : ComponentActivity() {
             val parityReq by parityRequests.collectAsState()
             var parityRoute by remember { mutableStateOf<ParityRoute?>(null) }
 
-            val palette = remember(themeId) { findOmmeshTheme(themeId) }
+            val systemDark = androidx.compose.foundation.isSystemInDarkTheme()
+            val effectiveThemeId = if (appSettings.followSystemTheme) {
+                if (systemDark) "one-dark" else "one-light"
+            } else {
+                themeId
+            }
+            val palette = remember(effectiveThemeId) { findOmmeshTheme(effectiveThemeId) }
 
-            OmmeshTheme(palette = palette) {
+            OmmeshTheme(palette = palette, textScale = appSettings.textScale()) {
                 val connected = snapshot.status == SessionStatus.READY ||
                     (snapshot.status == SessionStatus.SYNCING && snapshot.selfInfo != null)
 
@@ -194,6 +203,7 @@ class MainActivity : ComponentActivity() {
                         "mesh" -> ParityRoute(req.seq, WorkspaceTab.MESH)
                         "settings" -> ParityRoute(req.seq, WorkspaceTab.SETTINGS)
                         "settings_appearance" -> ParityRoute(req.seq, WorkspaceTab.SETTINGS, settingsSubPage = SettingsSubPage.APPEARANCE)
+                        "settings_background" -> ParityRoute(req.seq, WorkspaceTab.SETTINGS, settingsSubPage = SettingsSubPage.BACKGROUND)
                         "settings_name" -> ParityRoute(req.seq, WorkspaceTab.SETTINGS, settingsSubPage = SettingsSubPage.NAME)
                         "settings_frequency" -> ParityRoute(req.seq, WorkspaceTab.SETTINGS, settingsSubPage = SettingsSubPage.FREQUENCY)
                         "settings_notifications" -> ParityRoute(req.seq, WorkspaceTab.SETTINGS, settingsSubPage = SettingsSubPage.NOTIFICATIONS)
@@ -319,6 +329,9 @@ class MainActivity : ComponentActivity() {
                                 .putBoolean("set_vibrate", next.notifyVibrate)
                                 .putBoolean("set_homoglyphs", next.homoglyphsEnabled)
                                 .putBoolean("set_previews", next.linkPreviewsEnabled)
+                                .putBoolean("theme_follow_system", next.followSystemTheme)
+                                .putInt("text_scale_idx", next.textScaleIdx)
+                                .putBoolean("large_emoji", next.largeEmoji)
                                 .apply()
                         },
                         onClearLogs = { controller.clearLogs() },
