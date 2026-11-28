@@ -142,6 +142,10 @@ object OmmeshIcons {
         strokeIcon("ChevronDown", strokePaths = listOf("M7 10l5 5 5-5"))
     }
 
+    val ChevronUp: ImageVector by lazy {
+        strokeIcon("ChevronUp", strokePaths = listOf("M7 14l5-5 5 5"))
+    }
+
     val Sort: ImageVector by lazy {
         strokeIcon("Sort", strokePaths = listOf("M4 7h16", "M7 12h10", "M10 17h4"))
     }

@@ -12,6 +12,7 @@ import android.graphics.Shader
 import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -107,6 +108,7 @@ import dev.cm4ker.meshnet.app.model.SessionSnapshot
 import dev.cm4ker.meshnet.app.ui.components.ChannelAccess
 import dev.cm4ker.meshnet.app.ui.components.OmmeshAvatar
 import dev.cm4ker.meshnet.app.ui.components.OmmeshBadge
+import dev.cm4ker.meshnet.app.ui.components.OmmeshEmojiPicker
 import dev.cm4ker.meshnet.app.ui.components.OmmeshGroup
 import dev.cm4ker.meshnet.app.ui.components.OmmeshIcon
 import dev.cm4ker.meshnet.app.ui.components.OmmeshIconButton
@@ -115,6 +117,7 @@ import dev.cm4ker.meshnet.app.ui.components.OmmeshLinkRow
 import dev.cm4ker.meshnet.app.ui.components.OmmeshRowDivider
 import dev.cm4ker.meshnet.app.ui.components.OmmeshScreenHead
 import dev.cm4ker.meshnet.app.ui.components.OmmeshSearchField
+import dev.cm4ker.meshnet.app.ui.components.ReactionStore
 import dev.cm4ker.meshnet.app.ui.components.formatDayLabel
 import dev.cm4ker.meshnet.app.ui.components.pluralRu
 import dev.cm4ker.meshnet.app.ui.components.routeLabelRu
@@ -1111,7 +1114,7 @@ fun ConversationScreen(
         }
     }
 
-        // Exact floating `HoldMenu` overlay (Menu.tsx:271-440 & orig_msg_longpress.png)
+        // Exact floating `HoldMenu` overlay (Menu.tsx:271-440, EmojiPicker.tsx & orig_msg_longpress.png)
         val lpTarget = longPressTarget
         if (lpTarget != null) {
             val (lpMsg, anchorYPx) = lpTarget
@@ -1122,10 +1125,25 @@ fun ConversationScreen(
             val density = LocalDensity.current
             val screenH = LocalConfiguration.current.screenHeightDp.dp
             val anchorYDp = with(density) { anchorYPx.toDp() }
-            val approxMenuH = if (holdMenuExpanded) 310.dp else if (isChannel && !lpIsOut && lpSender != null) 380.dp else 300.dp
+            var emojiTall by remember(lpMsg.id, holdMenuExpanded) { mutableStateOf(false) }
             val topSafe = 84.dp
+            val openPickerH = 352.dp
+            val tallPickerH = (screenH - topSafe - 140.dp).coerceAtLeast(openPickerH)
+            val approxMenuH = when {
+                holdMenuExpanded && emojiTall -> tallPickerH
+                holdMenuExpanded -> openPickerH
+                isChannel && !lpIsOut && lpSender != null -> 380.dp
+                else -> 300.dp
+            }
             val maxTopForBubble = (screenH - approxMenuH - 110.dp).coerceAtLeast(topSafe)
-            val bubbleTopDp = anchorYDp.coerceIn(topSafe, maxTopForBubble)
+            val targetBubbleTop = if (holdMenuExpanded && emojiTall) topSafe else anchorYDp.coerceIn(topSafe, maxTopForBubble)
+            val animatedBubbleTop by animateDpAsState(targetValue = targetBubbleTop, animationSpec = tween(220), label = "holdBubbleTop")
+            val animatedPickerH by animateDpAsState(
+                targetValue = if (emojiTall) tallPickerH else openPickerH,
+                animationSpec = tween(220),
+                label = "emojiPickerH"
+            )
+            val stripEmojis = remember(lpMsg.id, holdMenuExpanded) { ReactionStore.strip(context) }
 
             Box(
                 modifier = Modifier
@@ -1143,15 +1161,19 @@ fun ConversationScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(
-                            top = bubbleTopDp,
-                            start = if (lpIsOut) 12.dp else if (isChannel) 46.dp else 12.dp,
-                            end = 12.dp
+                            top = animatedBubbleTop,
+                            start = if (holdMenuExpanded) 8.dp else if (lpIsOut) 12.dp else if (isChannel) 46.dp else 12.dp,
+                            end = if (holdMenuExpanded) 8.dp else 12.dp
                         ),
                     horizontalAlignment = if (lpIsOut) Alignment.End else Alignment.Start
                 ) {
                     // Bright lifted message bubble (scale 1.02 + shadow, Menu.tsx)
                     Box(
                         modifier = Modifier
+                            .padding(
+                                start = if (holdMenuExpanded && !lpIsOut && isChannel) 38.dp else 0.dp,
+                                end = if (holdMenuExpanded && lpIsOut) 4.dp else 0.dp
+                            )
                             .scale(1.02f)
                             .shadow(10.dp, RoundedCornerShape(16.dp))
                     ) {
@@ -1175,63 +1197,43 @@ fun ConversationScreen(
 
                     Spacer(Modifier.height(8.dp))
 
-                    // Exact `.hold-menu` floating card (width 250dp, radius 14dp, sheets.css:37-140)
+                    // Exact `.hold-menu` floating card (width 250dp compact, full-width 18dp-radius scrollable/expandable EmojiPicker when expanded)
                     Surface(
                         color = c.elevated,
-                        shape = RoundedCornerShape(14.dp),
+                        shape = RoundedCornerShape(if (holdMenuExpanded) 18.dp else 14.dp),
                         shadowElevation = 14.dp,
                         modifier = Modifier
-                            .width(if (holdMenuExpanded) 296.dp else 250.dp)
+                            .then(
+                                if (holdMenuExpanded) Modifier
+                                    .fillMaxWidth()
+                                    .height(animatedPickerH)
+                                else Modifier.width(250.dp)
+                            )
                             .clickable(
                                 interactionSource = remember { MutableInteractionSource() },
                                 indication = null
                             ) {}
                     ) {
                         if (holdMenuExpanded) {
-                            Column(modifier = Modifier.padding(vertical = 8.dp, horizontal = 8.dp)) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 6.dp, vertical = 4.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Text("Реакции", color = c.textMuted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                                    OmmeshIconButton(onClick = { holdMenuExpanded = false }, size = 28.dp) {
-                                        OmmeshIcon(OmmeshIcons.Close, tint = c.textMuted, size = 15.dp)
-                                    }
+                            val curReacts = reactionsByMsg[lpMsg.id].orEmpty()
+                            val activeMine = curReacts.entries.firstOrNull { it.value > 0 }?.key
+                            OmmeshEmojiPicker(
+                                context = context,
+                                activeEmoji = activeMine,
+                                tall = emojiTall,
+                                onTallChange = { emojiTall = it },
+                                onPick = { emoji ->
+                                    val updated = curReacts.toMutableMap()
+                                    if ((updated[emoji] ?: 0) > 0) updated.remove(emoji) else updated[emoji] = 1
+                                    reactionsByMsg = reactionsByMsg + (lpMsg.id to updated)
+                                    longPressTarget = null
+                                    holdMenuExpanded = false
+                                },
+                                onFold = {
+                                    emojiTall = false
+                                    holdMenuExpanded = false
                                 }
-                                HorizontalDivider(color = c.border, thickness = 1.dp)
-                                Spacer(Modifier.height(6.dp))
-                                val curReacts = reactionsByMsg[lpMsg.id].orEmpty()
-                                MORE_REACTIONS.chunked(6).forEach { rowEmojis ->
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceEvenly
-                                    ) {
-                                        rowEmojis.forEach { emoji ->
-                                            val active = (curReacts[emoji] ?: 0) > 0
-                                            Box(
-                                                modifier = Modifier
-                                                    .weight(1f)
-                                                    .height(42.dp)
-                                                    .clip(RoundedCornerShape(10.dp))
-                                                    .background(if (active) c.accentSubtle else Color.Transparent)
-                                                    .clickable {
-                                                        val updated = curReacts.toMutableMap()
-                                                        if (active) updated.remove(emoji) else updated[emoji] = 1
-                                                        reactionsByMsg = reactionsByMsg + (lpMsg.id to updated)
-                                                        longPressTarget = null
-                                                        holdMenuExpanded = false
-                                                    },
-                                                contentAlignment = Alignment.Center
-                                            ) {
-                                                Text(emoji, fontSize = 23.sp)
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+                            )
                         } else {
                             Column(modifier = Modifier.padding(vertical = 6.dp)) {
                                 // `.react-strip` (sheets.css:102-140)
@@ -1243,7 +1245,7 @@ fun ConversationScreen(
                                     horizontalArrangement = Arrangement.spacedBy(2.dp)
                                 ) {
                                     val curReacts = reactionsByMsg[lpMsg.id].orEmpty()
-                                    QUICK_REACTIONS.forEach { emoji ->
+                                    stripEmojis.forEach { emoji ->
                                         val active = (curReacts[emoji] ?: 0) > 0
                                         Box(
                                             modifier = Modifier
@@ -1253,7 +1255,12 @@ fun ConversationScreen(
                                                 .background(if (active) c.accentSubtle else Color.Transparent)
                                                 .clickable {
                                                     val updated = curReacts.toMutableMap()
-                                                    if (active) updated.remove(emoji) else updated[emoji] = 1
+                                                    if (active) {
+                                                        updated.remove(emoji)
+                                                    } else {
+                                                        ReactionStore.note(context, emoji)
+                                                        updated[emoji] = 1
+                                                    }
                                                     reactionsByMsg = reactionsByMsg + (lpMsg.id to updated)
                                                     longPressTarget = null
                                                 },
