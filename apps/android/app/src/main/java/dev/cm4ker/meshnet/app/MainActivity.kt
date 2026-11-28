@@ -40,10 +40,18 @@ class MainActivity : ComponentActivity() {
     private lateinit var controller: OmmeshController
     private val parityRequests = MutableStateFlow<ParityRequest?>(null)
     private val deepLinkConversation = MutableStateFlow<Pair<Int, String>?>(null)
+    private val incomingShareText = MutableStateFlow<Pair<Int, String>?>(null)
     private var paritySeq = 0
 
     private fun handleParityIntent(intent: Intent?) {
         if (intent == null) return
+        if (intent.action == Intent.ACTION_SEND && intent.type == "text/plain") {
+            val shared = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim().orEmpty()
+            if (shared.isNotEmpty()) {
+                paritySeq += 1
+                incomingShareText.value = paritySeq to shared
+            }
+        }
         val openConv = intent.getStringExtra("open_conversation")
         if (!openConv.isNullOrBlank()) {
             paritySeq += 1
@@ -381,7 +389,9 @@ class MainActivity : ComponentActivity() {
                             controller.disconnect(null)
                         },
                         parityRoute = parityRoute,
-                        openConversationRequest = notifConv
+                        openConversationRequest = notifConv,
+                        incomingShare = incomingShareText.collectAsState().value,
+                        onConsumeIncomingShare = { incomingShareText.value = null }
                     )
                 }
             }

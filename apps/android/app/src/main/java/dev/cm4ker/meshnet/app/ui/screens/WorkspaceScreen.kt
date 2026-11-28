@@ -12,8 +12,10 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.HorizontalDivider
@@ -85,7 +87,9 @@ fun WorkspaceScreen(
     onRebootRadio: () -> Unit = {},
     onDisconnect: () -> Unit,
     parityRoute: ParityRoute? = null,
-    openConversationRequest: Pair<Int, String>? = null
+    openConversationRequest: Pair<Int, String>? = null,
+    incomingShare: Pair<Int, String>? = null,
+    onConsumeIncomingShare: () -> Unit = {}
 ) {
     val c = LocalOmmeshColors.current
     var tab by rememberSaveable { mutableStateOf(WorkspaceTab.CHATS) }
@@ -346,6 +350,109 @@ fun WorkspaceScreen(
                 modifier = Modifier.weight(1f)
             ) { tint, _ ->
                 OmmeshIcon(OmmeshIcons.Settings, tint = tint, size = 22.dp)
+            }
+        }
+    }
+
+    // A2: Incoming Android ACTION_SEND text/coords target chat picker
+    val shareReq = incomingShare
+    if (shareReq != null) {
+        ShareTargetSheet(
+            sharedText = shareReq.second,
+            snapshot = snapshot,
+            onPickConversation = { convId ->
+                val cur = drafts[convId].orEmpty().trim()
+                val next = if (cur.isEmpty()) shareReq.second else "$cur ${shareReq.second}"
+                drafts = drafts + (convId to next)
+                onConsumeIncomingShare()
+                tab = WorkspaceTab.CHATS
+                activeConversation = convId
+            },
+            onDismiss = onConsumeIncomingShare
+        )
+    }
+}
+
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+@Composable
+private fun ShareTargetSheet(
+    sharedText: String,
+    snapshot: SessionSnapshot,
+    onPickConversation: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val c = LocalOmmeshColors.current
+    val targets = remember(snapshot.channels, snapshot.contacts) {
+        buildList {
+            snapshot.channels.forEach { ch ->
+                val access = if (ch.index == 0 || ch.name.equals("Public", ignoreCase = true) || ch.name.startsWith("#")) {
+                    dev.cm4ker.meshnet.app.ui.components.ChannelAccess.PUBLIC
+                } else {
+                    dev.cm4ker.meshnet.app.ui.components.ChannelAccess.PRIVATE
+                }
+                add(Triple(ch.conversationId, ch.name.ifBlank { "Канал ${ch.index}" }, Pair(0, access)))
+            }
+            snapshot.contacts.filter { it.type == 1 || it.type == 3 }.forEach { ct ->
+                add(Triple(ct.conversationId, ct.name.ifBlank { ct.publicKey.take(10) }, Pair(ct.type, null)))
+            }
+        }
+    }
+    androidx.compose.material3.ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = androidx.compose.material3.rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = c.elevated,
+        dragHandle = null
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(vertical = 12.dp)
+        ) {
+            Text(
+                text = "Отправить в чат",
+                color = c.text,
+                fontSize = 15.sp,
+                fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+            )
+            Text(
+                text = sharedText,
+                color = c.textMuted,
+                fontSize = 12.sp,
+                maxLines = 2,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+            )
+            HorizontalDivider(color = c.border, modifier = Modifier.padding(top = 6.dp))
+            androidx.compose.foundation.lazy.LazyColumn(
+                modifier = Modifier.heightIn(max = 360.dp)
+            ) {
+                items(targets.size, key = { targets[it].first }) { idx ->
+                    val (convId, label, meta) = targets[idx]
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onPickConversation(convId) }
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        dev.cm4ker.meshnet.app.ui.components.OmmeshAvatar(
+                            name = label,
+                            size = 36.dp,
+                            nodeType = meta.first,
+                            channel = meta.second
+                        )
+                        Text(
+                            text = label,
+                            color = c.text,
+                            fontSize = 14.sp,
+                            maxLines = 1,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                        )
+                    }
+                }
             }
         }
     }

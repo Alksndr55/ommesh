@@ -596,6 +596,26 @@ object OmmeshIcons {
             )
         )
     }
+
+    val Star: ImageVector by lazy {
+        strokeIcon(
+            "Star",
+            strokePaths = listOf(
+                "M12 3.5l2.6 5.3 5.9.8-4.2 4.1 1 5.8L12 16.7l-5.3 2.8 1-5.8-4.2-4.1 5.9-.8z"
+            )
+        )
+    }
+
+    val More: ImageVector by lazy {
+        strokeIcon(
+            "More",
+            fillPaths = listOf(
+                circlePath(5.5f, 12f, 1.5f),
+                circlePath(12f, 12f, 1.5f),
+                circlePath(18.5f, 12f, 1.5f)
+            )
+        )
+    }
 }
 
 /**
