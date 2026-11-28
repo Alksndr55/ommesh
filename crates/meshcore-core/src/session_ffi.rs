@@ -291,6 +291,34 @@ impl Session {
         inner.apply(effects, 0)
     }
 
+    pub fn send_login(
+        &self,
+        public_key_hex: String,
+        password: String,
+        now_ms: i64,
+    ) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.send_login(&public_key_hex, &password, now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn send_cli(
+        &self,
+        public_key_hex: String,
+        command: String,
+        now_ms: i64,
+    ) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.send_cli(&public_key_hex, &command, now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn clear_console(&self, public_key_hex: String) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.clear_console(&public_key_hex);
+        inner.apply(effects, 0)
+    }
+
     pub fn snapshot_json(&self) -> String {
         let inner = self.lock();
         serde_json::to_string(&inner.session.snapshot()).unwrap_or_else(|_| "{}".to_string())

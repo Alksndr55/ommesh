@@ -74,10 +74,15 @@ import java.util.Locale
 fun NodeProfileScreen(
     contact: ContactRecord,
     selfInfo: SelfInfo?,
+    login: dev.cm4ker.meshnet.app.model.LoginRecord? = null,
+    online: Boolean = true,
     muted: Boolean,
     onToggleMute: () -> Unit,
     onOpenChat: () -> Unit,
     onShowOnMap: (() -> Unit)? = null,
+    onSendLogin: ((String) -> Unit)? = null,
+    onSendCli: ((String) -> Unit)? = null,
+    onOpenConsole: (() -> Unit)? = null,
     onResetPath: () -> Unit,
     onRemoveContact: () -> Unit,
     onBack: () -> Unit
@@ -92,6 +97,9 @@ fun NodeProfileScreen(
     var muteSheetOpen by remember { mutableStateOf(false) }
     var soundSheetOpen by remember { mutableStateOf(false) }
     var losOpen by remember { mutableStateOf(false) }
+    var signInOpen by remember { mutableStateOf(false) }
+    val isNode = contact.type == 2 || contact.type == 3 || contact.type == 4
+    val signedIn = login?.ok == true
     var localFav by remember(contact.publicKey, contact.flags) {
         mutableStateOf(
             if (prefs.contains("fav_${contact.publicKey}")) prefs.getBoolean("fav_${contact.publicKey}", false)
@@ -266,6 +274,15 @@ fun NodeProfileScreen(
                         modifier = Modifier.weight(1f)
                     )
                 }
+                if (isNode && onSendLogin != null) {
+                    HeroActionTile(
+                        icon = if (signedIn) OmmeshIcons.Check else OmmeshIcons.Lock,
+                        label = if (signedIn) aclRoleNameRu(login?.role) else "Войти",
+                        primary = !isConversation && !signedIn,
+                        onClick = { signInOpen = true },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
                 if (placed) {
                     HeroActionTile(
                         icon = OmmeshIcons.Location,
@@ -300,6 +317,55 @@ fun NodeProfileScreen(
                         value = soundLabel,
                         onClick = { soundSheetOpen = true }
                     )
+                }
+            }
+
+            // P5 + P6: Remote node management (Console, Status, Neighbours, Clock, Advert)
+            if (isNode && onOpenConsole != null) {
+                OmmeshGroup(
+                    title = "УПРАВЛЕНИЕ УЗЛОМ",
+                    note = if (signedIn) "Вход выполнен (${aclRoleNameRu(login?.role)})." else "Войдите с паролем администратора, чтобы выполнять команды."
+                ) {
+                    OmmeshLinkRow(
+                        icon = OmmeshIcons.Info,
+                        label = "Консоль CLI",
+                        hint = "Команды, подсказки и история ответов",
+                        onClick = onOpenConsole
+                    )
+                    if (onSendCli != null) {
+                        OmmeshRowDivider()
+                        OmmeshLinkRow(
+                            icon = OmmeshIcons.Radio,
+                            label = "Запросить статус (stats)",
+                            showChevron = false,
+                            onClick = {
+                                onSendCli("stats")
+                                onOpenConsole()
+                            }
+                        )
+                        if (contact.type == 2) {
+                            OmmeshRowDivider()
+                            OmmeshLinkRow(
+                                icon = OmmeshIcons.Users,
+                                label = "Соседи репитера (neighbors)",
+                                showChevron = false,
+                                onClick = {
+                                    onSendCli("neighbors")
+                                    onOpenConsole()
+                                }
+                            )
+                        }
+                        OmmeshRowDivider()
+                        OmmeshLinkRow(
+                            icon = OmmeshIcons.Clock,
+                            label = "Проверить часы (clock)",
+                            showChevron = false,
+                            onClick = {
+                                onSendCli("clock")
+                                onOpenConsole()
+                            }
+                        )
+                    }
                 }
             }
 
@@ -577,6 +643,16 @@ fun NodeProfileScreen(
                 txPowerDbm = if (selfInfo.txPower > 0) selfInfo.txPower.toDouble() else 22.0
             ),
             onDismiss = { losOpen = false }
+        )
+    }
+
+    if (signInOpen && onSendLogin != null) {
+        NodeSignInSheet(
+            contact = contact,
+            login = login,
+            online = online,
+            onSendLogin = onSendLogin,
+            onDismiss = { signInOpen = false }
         )
     }
 

@@ -84,6 +84,9 @@ fun WorkspaceScreen(
     onRemoveContact: (String) -> Unit = {},
     onSetChannel: (Int, String, String?) -> Unit = { _, _, _ -> },
     onDeleteConversation: (String) -> Unit = {},
+    onSendLogin: (String, String) -> Unit = { _, _ -> },
+    onSendCli: (String, String) -> Unit = { _, _ -> },
+    onClearConsole: (String) -> Unit = {},
     onRebootRadio: () -> Unit = {},
     onDisconnect: () -> Unit,
     parityRoute: ParityRoute? = null,
@@ -96,6 +99,7 @@ fun WorkspaceScreen(
     var activeConversation by rememberSaveable { mutableStateOf<String?>(null) }
     var openChannelInfoIdx by rememberSaveable { mutableStateOf<Int?>(null) }
     var openProfileKey by rememberSaveable { mutableStateOf<String?>(null) }
+    var openConsoleKey by rememberSaveable { mutableStateOf<String?>(null) }
     var drafts by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     var internalSubPageReq by remember { mutableStateOf<Pair<Int, SettingsSubPage>?>(null) }
 
@@ -165,6 +169,25 @@ fun WorkspaceScreen(
         }
     }
 
+    val consoleKey = openConsoleKey
+    if (consoleKey != null) {
+        val contact = snapshot.contacts.find { it.publicKey.equals(consoleKey, ignoreCase = true) }
+        if (contact != null) {
+            BackHandler { openConsoleKey = null }
+            NodeConsoleScreen(
+                contact = contact,
+                entries = snapshot.consoles[contact.publicKey.lowercase()].orEmpty(),
+                online = snapshot.status == SessionStatus.READY,
+                onSendCommand = { cmd -> onSendCli(contact.publicKey, cmd) },
+                onClearHistory = { onClearConsole(contact.publicKey) },
+                onBack = { openConsoleKey = null }
+            )
+            return
+        } else {
+            openConsoleKey = null
+        }
+    }
+
     val profileKey = openProfileKey
     if (profileKey != null) {
         val contact = snapshot.contacts.find { it.publicKey.equals(profileKey, ignoreCase = true) }
@@ -173,6 +196,8 @@ fun WorkspaceScreen(
             NodeProfileScreen(
                 contact = contact,
                 selfInfo = snapshot.selfInfo,
+                login = snapshot.logins[contact.publicKey.lowercase()],
+                online = snapshot.status == SessionStatus.READY,
                 muted = contact.conversationId in mutedIds,
                 onToggleMute = { onToggleMute(contact.conversationId) },
                 onOpenChat = {
@@ -185,6 +210,9 @@ fun WorkspaceScreen(
                     activeConversation = null
                     tab = WorkspaceTab.MESH
                 },
+                onSendLogin = { pwd -> onSendLogin(contact.publicKey, pwd) },
+                onSendCli = { cmd -> onSendCli(contact.publicKey, cmd) },
+                onOpenConsole = { openConsoleKey = contact.publicKey },
                 onResetPath = { onResetContactPath(contact.publicKey) },
                 onRemoveContact = {
                     onRemoveContact(contact.publicKey)

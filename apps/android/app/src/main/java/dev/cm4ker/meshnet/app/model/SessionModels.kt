@@ -102,6 +102,20 @@ data class MessageRecord(
     val error: String?
 )
 
+data class LoginRecord(
+    val ok: Boolean,
+    val role: Int?,
+    val atMs: Long
+)
+
+data class ConsoleEntryRecord(
+    val id: String,
+    val command: String,
+    val reply: String?,
+    val status: String,
+    val atMs: Long
+)
+
 data class SessionSnapshot(
     val status: SessionStatus = SessionStatus.DISCONNECTED,
     val selfInfo: SelfInfo? = null,
@@ -112,7 +126,9 @@ data class SessionSnapshot(
     val messages: Map<String, List<MessageRecord>> = emptyMap(),
     val unread: Map<String, Int> = emptyMap(),
     val focused: String? = null,
-    val error: String? = null
+    val error: String? = null,
+    val logins: Map<String, LoginRecord> = emptyMap(),
+    val consoles: Map<String, List<ConsoleEntryRecord>> = emptyMap()
 ) {
     val totalUnread: Int get() = unread.values.sum()
 
@@ -239,6 +255,41 @@ data class SessionSnapshot(
                     unread[conv] = mapObj.optInt(conv)
                 }
             }
+            val logins = mutableMapOf<String, LoginRecord>()
+            root.optJSONObject("logins")?.let { mapObj ->
+                val keys = mapObj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val o = mapObj.optJSONObject(k) ?: continue
+                    logins[k] = LoginRecord(
+                        ok = o.optBoolean("ok", false),
+                        role = if (o.isNull("role")) null else o.optInt("role"),
+                        atMs = o.optLong("atMs", 0L)
+                    )
+                }
+            }
+            val consoles = mutableMapOf<String, List<ConsoleEntryRecord>>()
+            root.optJSONObject("consoles")?.let { mapObj ->
+                val keys = mapObj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val arr = mapObj.optJSONArray(k) ?: continue
+                    consoles[k] = buildList {
+                        for (i in 0 until arr.length()) {
+                            val o = arr.optJSONObject(i) ?: continue
+                            add(
+                                ConsoleEntryRecord(
+                                    id = o.optString("id"),
+                                    command = o.optString("command"),
+                                    reply = o.optNullableString("reply"),
+                                    status = o.optString("status", "done"),
+                                    atMs = o.optLong("atMs", 0L)
+                                )
+                            )
+                        }
+                    }
+                }
+            }
             return SessionSnapshot(
                 status = SessionStatus.parse(root.optString("status")),
                 selfInfo = selfInfo,
@@ -249,7 +300,9 @@ data class SessionSnapshot(
                 messages = messages,
                 unread = unread,
                 focused = root.optNullableString("focused"),
-                error = root.optNullableString("error")
+                error = root.optNullableString("error"),
+                logins = logins,
+                consoles = consoles
             )
         }
     }

@@ -160,6 +160,24 @@ pub struct MessageRecord {
     pub error: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoginRecord {
+    pub ok: bool,
+    pub role: Option<u8>,
+    pub at_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConsoleEntryRecord {
+    pub id: String,
+    pub command: String,
+    pub reply: Option<String>,
+    pub status: String,
+    pub at_ms: i64,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionSnapshot {
@@ -173,6 +191,10 @@ pub struct SessionSnapshot {
     pub unread: BTreeMap<String, u32>,
     pub focused: Option<String>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub logins: BTreeMap<String, LoginRecord>,
+    #[serde(default)]
+    pub consoles: BTreeMap<String, Vec<ConsoleEntryRecord>>,
 }
 
 impl Default for SessionSnapshot {
@@ -188,6 +210,8 @@ impl Default for SessionSnapshot {
             unread: BTreeMap::new(),
             focused: None,
             error: None,
+            logins: BTreeMap::new(),
+            consoles: BTreeMap::new(),
         }
     }
 }
@@ -228,6 +252,8 @@ enum PendingOp {
     RemoveContact(String),
     SetChannel { index: u8, name: String, secret_hex: String },
     Reboot,
+    SendLogin { key: String },
+    SendCli { key: String, entry_id: String },
 }
 
 const DEFAULT_APP_NAME: &str = "Ommesh";
@@ -244,6 +270,8 @@ pub struct MeshSession {
     channels: BTreeMap<u8, ChannelRecord>,
     messages: BTreeMap<String, Vec<MessageRecord>>,
     unread: BTreeMap<String, u32>,
+    logins: BTreeMap<String, LoginRecord>,
+    consoles: BTreeMap<String, Vec<ConsoleEntryRecord>>,
     focused: Option<String>,
     error: Option<String>,
     pending: HashMap<RequestId, PendingOp>,
@@ -268,6 +296,8 @@ impl MeshSession {
             channels: BTreeMap::new(),
             messages: BTreeMap::new(),
             unread: BTreeMap::new(),
+            logins: BTreeMap::new(),
+            consoles: BTreeMap::new(),
             focused: None,
             error: None,
             pending: HashMap::new(),
@@ -304,6 +334,8 @@ impl MeshSession {
             }
         }
         self.unread = snapshot.unread;
+        self.logins = snapshot.logins;
+        self.consoles = snapshot.consoles;
         // On restart no conversation is open yet until the UI explicitly focuses one.
         self.focused = None;
         self.next_msg_seq = self
@@ -329,6 +361,8 @@ impl MeshSession {
             unread: self.unread.clone(),
             focused: self.focused.clone(),
             error: self.error.clone(),
+            logins: self.logins.clone(),
+            consoles: self.consoles.clone(),
         }
     }
 
@@ -807,6 +841,78 @@ impl MeshSession {
         }
     }
 
+    pub fn send_login(
+        &mut self,
+        public_key_hex: &str,
+        password: &str,
+        now_ms: i64,
+    ) -> Vec<SessionEffect> {
+        let mut out = Vec::new();
+        let key_hex = public_key_hex.to_ascii_lowercase();
+        let Ok(key_bytes) = from_hex(&key_hex) else {
+            return out;
+        };
+        let Ok(cmd) = commands::send_login(&key_bytes, password) else {
+            return out;
+        };
+        let Some(client) = self.client.as_mut() else {
+            return out;
+        };
+        let (id, client_effects) = client.enqueue(RequestSpec::one("sendLogin", cmd, FrameKind::Sent));
+        self.pending.insert(id, PendingOp::SendLogin { key: key_hex });
+        self.translate_client_effects(client_effects, now_ms, &mut out);
+        out
+    }
+
+    pub fn send_cli(
+        &mut self,
+        public_key_hex: &str,
+        command: &str,
+        now_ms: i64,
+    ) -> Vec<SessionEffect> {
+        let mut out = Vec::new();
+        let trimmed = command.trim();
+        if trimmed.is_empty() {
+            return out;
+        }
+        let key_hex = public_key_hex.to_ascii_lowercase();
+        let Ok(key_bytes) = from_hex(&key_hex) else {
+            return out;
+        };
+        if key_bytes.len() < PUB_KEY_PREFIX_SIZE {
+            return out;
+        }
+        let timestamp = (now_ms / 1000).max(0) as u32;
+        let Ok(cmd) = commands::send_cli_command(&key_bytes[..PUB_KEY_PREFIX_SIZE], trimmed, timestamp) else {
+            return out;
+        };
+        let entry_id = self.alloc_msg_id(now_ms);
+        self.consoles.entry(key_hex.clone()).or_default().push(ConsoleEntryRecord {
+            id: entry_id.clone(),
+            command: trimmed.to_string(),
+            reply: None,
+            status: "waiting".into(),
+            at_ms: now_ms,
+        });
+        if let Some(client) = self.client.as_mut() {
+            let (id, client_effects) = client.enqueue(RequestSpec::one("sendCli", cmd, FrameKind::Sent));
+            self.pending.insert(id, PendingOp::SendCli { key: key_hex, entry_id });
+            self.translate_client_effects(client_effects, now_ms, &mut out);
+        }
+        out.push(SessionEffect::PersistRequired);
+        out.push(SessionEffect::StateChanged);
+        out
+    }
+
+    pub fn clear_console(&mut self, public_key_hex: &str) -> Vec<SessionEffect> {
+        let key_hex = public_key_hex.to_ascii_lowercase();
+        if self.consoles.remove(&key_hex).is_some() {
+            vec![SessionEffect::PersistRequired, SessionEffect::StateChanged]
+        } else {
+            Vec::new()
+        }
+    }
+
     // ---- internals ----
 
     fn alloc_msg_id(&mut self, now_ms: i64) -> String {
@@ -984,6 +1090,7 @@ impl MeshSession {
                         (false, false)
                     }
                     Frame::ContactMessage {
+                        txt_type,
                         snr,
                         sender_prefix,
                         path_len,
@@ -991,7 +1098,11 @@ impl MeshSession {
                         text,
                         ..
                     } => {
-                        self.ingest_contact_message(sender_prefix, text, timestamp, snr, path_len, now_ms);
+                        if txt_type == meshcore_protocol::codes::TXT_TYPE_CLI_DATA {
+                            self.ingest_cli_reply(sender_prefix, text, now_ms);
+                        } else {
+                            self.ingest_contact_message(sender_prefix, text, timestamp, snr, path_len, now_ms);
+                        }
                         self.enqueue_sync_next(now_ms, out);
                         (true, true)
                     }
@@ -1158,6 +1269,13 @@ impl MeshSession {
                 });
                 (false, false)
             }
+            PendingOp::SendLogin { key } => {
+                out.push(SessionEffect::Log {
+                    line: format!("login sent to {}", &key[..key.len().min(8)]),
+                });
+                (false, false)
+            }
+            PendingOp::SendCli { .. } => (false, false),
         }
     }
 
@@ -1260,6 +1378,48 @@ impl MeshSession {
                 }
                 (false, false)
             }
+            Frame::LoginSuccess {
+                admin_flag,
+                prefix,
+                permissions,
+                ..
+            } => {
+                let p_hex = to_hex(&prefix);
+                let target_key = self
+                    .contacts
+                    .keys()
+                    .find(|k| k.starts_with(&p_hex))
+                    .cloned()
+                    .unwrap_or(p_hex);
+                let role = permissions.or(Some(if admin_flag != 0 { 3 } else { 0 }));
+                self.logins.insert(
+                    target_key,
+                    LoginRecord {
+                        ok: true,
+                        role,
+                        at_ms: now_ms,
+                    },
+                );
+                (true, true)
+            }
+            Frame::LoginFail { prefix } => {
+                let p_hex = to_hex(&prefix);
+                let target_key = self
+                    .contacts
+                    .keys()
+                    .find(|k| k.starts_with(&p_hex))
+                    .cloned()
+                    .unwrap_or(p_hex);
+                self.logins.insert(
+                    target_key,
+                    LoginRecord {
+                        ok: false,
+                        role: None,
+                        at_ms: now_ms,
+                    },
+                );
+                (true, true)
+            }
             _ => (false, false),
         }
     }
@@ -1330,6 +1490,30 @@ impl MeshSession {
         let (id, eff) = client.enqueue_sync_next_message();
         self.pending.insert(id, PendingOp::SyncNextMessage);
         self.translate_client_effects(eff, now_ms, out);
+    }
+
+    fn ingest_cli_reply(&mut self, sender_prefix: Vec<u8>, text: String, now_ms: i64) {
+        let prefix_hex = to_hex(&sender_prefix);
+        let key = self
+            .contacts
+            .keys()
+            .find(|k| k.starts_with(&prefix_hex))
+            .cloned()
+            .unwrap_or(prefix_hex);
+        let next_id = self.alloc_msg_id(now_ms);
+        let list = self.consoles.entry(key).or_default();
+        if let Some(entry) = list.iter_mut().rev().find(|e| e.status == "waiting") {
+            entry.reply = Some(text);
+            entry.status = "done".into();
+        } else {
+            list.push(ConsoleEntryRecord {
+                id: next_id,
+                command: String::new(),
+                reply: Some(text),
+                status: "done".into(),
+                at_ms: now_ms,
+            });
+        }
     }
 
     fn ingest_contact_message(

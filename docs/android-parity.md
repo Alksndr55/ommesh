@@ -56,9 +56,9 @@
 | `P1` | `ChannelView.tsx` + `ChatNotices.tsx` + `ChannelWriters.tsx` | `ChannelInfoScreen.kt` | ✅ | Готово (`63c9506`) + регион канала (`099a454`) |
 | `P2` | `RegionSheet.tsx` — регион канала и радио (flood scope + опрос репитеров рядом) | `RegionSheet.kt` + `ChannelInfoScreen.kt` + `RadioScreen.kt` | ✅ | Выбор и сохранение региона (`#region` / «Вся сеть») для каналов и радио (`099a454`) |
 | `P3` | `Profile.tsx` — профиль человека / комнаты / репитера / датчика | `NodeProfileScreen.kt` | ✅ | `ChatNotices` (уведомления 1ч/8ч/2д/навсегда + звук), переключатель «Избранное», «На карте», меню «Ещё», `meshcore://` шаринг (`8d516b5`) |
-| `P4` | `node/SignIn.tsx` + `node/NodePage.tsx` — вход в репитер/комнату с паролем | — | ❌ | Экран входа и сохранённые пароли |
-| `P5` | `node/Console.tsx` + `node/CommandHelp.tsx` — CLI-консоль репитера с подсказками | — | ❌ | Терминал удалённого репитера |
-| `P6` | `node/Settings.tsx` + `node/Clock.tsx` + `node/Access.tsx` + `node/Neighbours.tsx` + `node/History.tsx` + `node/Sparkline.tsx` | — | ❌ | Управление удалённым узлом: настройки, часы, ACL, соседи, графики батареи/температуры |
+| `P4` | `node/SignIn.tsx` + `node/NodePage.tsx` — вход в репитер/комнату с паролем | `NodeConsoleScreen.kt` + `meshcore-session` + `session_ffi.rs` | ✅ | Реальный `CMD_SEND_LOGIN` через Rust FFI, роли ACL, сохранение пароля, обработка `LoginSuccess/Fail` |
+| `P5` | `node/Console.tsx` + `node/CommandHelp.tsx` — CLI-консоль репитера с подсказками | `NodeConsoleScreen.kt` + `meshcore-session` | ✅ | Реальный `TXT_TYPE_CLI_DATA`, терминал, быстрые команды, справка, подтверждение опасных команд |
+| `P6` | `node/Settings.tsx` + `node/Clock.tsx` + `node/Access.tsx` + `node/Neighbours.tsx` + `node/History.tsx` + `node/Sparkline.tsx` | `NodeProfileScreen.kt` | 🟡 | Быстрые действия (`stats`, `neighbors`, `clock`) через консоль готовы; графики/отдельные экраны ACL — по мере надобности |
 
 ---
 

@@ -258,6 +258,20 @@ class OmmeshController(private val appContext: Context) {
         execute(session.deleteConversation(conversationId))
     }
 
+    fun sendLogin(publicKeyHex: String, password: String) {
+        appendLog("Вход в узел: ${publicKeyHex.take(8)}")
+        execute(session.sendLogin(publicKeyHex, password, System.currentTimeMillis()))
+    }
+
+    fun sendCli(publicKeyHex: String, command: String) {
+        appendLog("CLI ${publicKeyHex.take(8)}: $command")
+        execute(session.sendCli(publicKeyHex, command, System.currentTimeMillis()))
+    }
+
+    fun clearConsole(publicKeyHex: String) {
+        execute(session.clearConsole(publicKeyHex))
+    }
+
     fun shutdown() {
         stopBleScan()
         disconnect(null)

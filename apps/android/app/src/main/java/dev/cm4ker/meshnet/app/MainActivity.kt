@@ -383,6 +383,9 @@ class MainActivity : ComponentActivity() {
                         onRemoveContact = { key -> controller.removeContact(key) },
                         onSetChannel = { idx, name, secret -> controller.setChannel(idx, name, secret) },
                         onDeleteConversation = { convId -> controller.deleteConversation(convId) },
+                        onSendLogin = { key, pwd -> controller.sendLogin(key, pwd) },
+                        onSendCli = { key, cmd -> controller.sendCli(key, cmd) },
+                        onClearConsole = { key -> controller.clearConsole(key) },
                         onRebootRadio = { controller.rebootRadio() },
                         onDisconnect = {
                             autoConnectAttempted = true
