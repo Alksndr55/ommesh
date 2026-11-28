@@ -93,6 +93,7 @@ fun WorkspaceScreen(
     var openChannelInfoIdx by rememberSaveable { mutableStateOf<Int?>(null) }
     var openProfileKey by rememberSaveable { mutableStateOf<String?>(null) }
     var drafts by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    var internalSubPageReq by remember { mutableStateOf<Pair<Int, SettingsSubPage>?>(null) }
 
     androidx.compose.runtime.LaunchedEffect(parityRoute?.seq) {
         if (parityRoute != null) {
@@ -184,6 +185,12 @@ fun WorkspaceScreen(
             },
             onOpenChannelInfo = { idx -> openChannelInfoIdx = idx },
             onOpenContactProfile = { key -> openProfileKey = key },
+            onOpenAttachmentsSettings = {
+                activeConversation = null
+                tab = WorkspaceTab.SETTINGS
+                val nextSeq = (internalSubPageReq?.first ?: 0) + 1
+                internalSubPageReq = nextSeq to SettingsSubPage.ATTACHMENTS
+            },
             onBack = { activeConversation = null },
             onSend = { text ->
                 when {
@@ -254,8 +261,8 @@ fun WorkspaceScreen(
                     onSetPosition = onSetPosition,
                     onRebootRadio = onRebootRadio,
                     onDisconnect = onDisconnect,
-                    paritySubPage = parityRoute?.settingsSubPage,
-                    paritySeq = parityRoute?.seq ?: 0
+                    paritySubPage = internalSubPageReq?.second ?: parityRoute?.settingsSubPage,
+                    paritySeq = (parityRoute?.seq ?: 0) * 1000 + (internalSubPageReq?.first ?: 0)
                 )
             }
         }

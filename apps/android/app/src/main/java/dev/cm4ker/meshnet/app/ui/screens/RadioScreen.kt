@@ -37,11 +37,17 @@ import dev.cm4ker.meshnet.app.ui.components.pluralRu
 import java.text.SimpleDateFormat
 import java.util.Date
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import dev.cm4ker.meshnet.app.attachments.AttachErrorCode
+import dev.cm4ker.meshnet.app.attachments.AttachException
+import dev.cm4ker.meshnet.app.attachments.AttachmentsEngine
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -98,6 +104,7 @@ enum class SettingsSubPage(val title: String) {
     QUIET("Не беспокоить"),
     MESSAGES("Сообщения и маршруты"),
     ATTACHMENTS("Вложения"),
+    ATTACHMENTS_SERVER("Сервер вложений"),
     BACKUP("Копия и перенос"),
     APPEARANCE("Оформление"),
     BACKGROUND("Фон чата"),
@@ -157,6 +164,7 @@ fun RadioScreen(
             subPage = when (openPage) {
                 SettingsSubPage.BACKGROUND -> SettingsSubPage.APPEARANCE
                 SettingsSubPage.QUIET -> SettingsSubPage.NOTIFICATIONS
+                SettingsSubPage.ATTACHMENTS_SERVER -> SettingsSubPage.ATTACHMENTS
                 else -> null
             }
         }
@@ -235,6 +243,14 @@ fun RadioScreen(
         SettingsEntry("advanced", "Дополнительно", null, OmmeshIcons.Sliders, page = SettingsSubPage.ADVANCED)
     )
 
+    val radioContext = LocalContext.current
+    remember(radioContext) { AttachmentsEngine.load(radioContext) }
+    val attachSettings by AttachmentsEngine.settings.collectAsState()
+    val attachmentsSummary = remember(attachSettings) {
+        if (!attachSettings.enabled) "Выкл"
+        else AttachmentsEngine.hostOf(attachSettings).ifBlank { "Вкл" }
+    }
+
     val appEntries = listOf(
         SettingsEntry(
             "notifications",
@@ -253,7 +269,7 @@ fun RadioScreen(
         SettingsEntry(
             "attachments",
             "Вложения",
-            if (appSettings.linkPreviewsEnabled) "preview.ommesh.ru" else "Выкл.",
+            attachmentsSummary,
             OmmeshIcons.Attach,
             page = SettingsSubPage.ATTACHMENTS
         ),
@@ -1376,9 +1392,6 @@ private fun SettingsSubPageView(
                             onCheckedChange = { onUpdateSettings(appSettings.copy(homoglyphsEnabled = it)) }
                         )
                     }
-                }
-
-                SettingsSubPage.ATTACHMENTS -> {
                     OmmeshGroup(title = "ПРЕДПРОСМОТР ССЫЛОК") {
                         SettingsSwitchRow(
                             title = "Превью через preview.ommesh.ru",
@@ -1386,6 +1399,210 @@ private fun SettingsSubPageView(
                             checked = appSettings.linkPreviewsEnabled,
                             onCheckedChange = { onUpdateSettings(appSettings.copy(linkPreviewsEnabled = it)) }
                         )
+                    }
+                }
+
+                SettingsSubPage.ATTACHMENTS -> {
+                    remember(context) { AttachmentsEngine.load(context) }
+                    val attach by AttachmentsEngine.settings.collectAsState()
+                    val ready = AttachmentsEngine.attachmentsReady(attach)
+                    val host = AttachmentsEngine.hostOf(attach)
+                    OmmeshGroup(
+                        note = "Секрет остаётся на этом устройстве: в резервную копию он не входит и на другие устройства не пересылается. Подпись загрузки считается здесь же."
+                    ) {
+                        SettingsSwitchRow(
+                            title = "Фото и файлы",
+                            hint = "Кнопка появляется в поле сообщения. В эфир уходит только ссылка, файлы — в вашу корзину.",
+                            checked = attach.enabled,
+                            onCheckedChange = { on -> AttachmentsEngine.update(context) { it.copy(enabled = on) } }
+                        )
+                        OmmeshRowDivider()
+                        OmmeshLinkRow(
+                            label = "Сервер",
+                            value = host.ifBlank { null },
+                            onClick = { onOpenSubPage(SettingsSubPage.ATTACHMENTS_SERVER) }
+                        )
+                        OmmeshRowDivider()
+                        OmmeshLinkRow(
+                            label = "Файлы",
+                            value = "до 25 МБ",
+                            showChevron = false
+                        )
+                    }
+                    if (attach.enabled && !ready) {
+                        Text(
+                            text = "Корзина заполнена не до конца: пока нет адреса, бакета, региона, ключа и секрета, отправка остаётся выключенной.",
+                            color = c.warning,
+                            fontSize = 12.5.sp,
+                            lineHeight = 18.sp,
+                            modifier = Modifier.padding(horizontal = 16.dp)
+                        )
+                    }
+                }
+
+                SettingsSubPage.ATTACHMENTS_SERVER -> {
+                    remember(context) { AttachmentsEngine.load(context) }
+                    val attach by AttachmentsEngine.settings.collectAsState()
+                    val scope = rememberCoroutineScope()
+                    var endpoint by remember(attach.endpoint) { mutableStateOf(attach.endpoint) }
+                    var bucket by remember(attach.bucket) { mutableStateOf(attach.bucket) }
+                    var region by remember(attach.region) { mutableStateOf(attach.region) }
+                    var accessKey by remember(attach.accessKey) { mutableStateOf(attach.accessKey) }
+                    var secretKey by remember(attach.secretKey) { mutableStateOf(attach.secretKey) }
+                    var publicBase by remember(attach.publicBase) { mutableStateOf(attach.publicBase) }
+                    var testing by remember { mutableStateOf(false) }
+                    var testMsg by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
+
+                    val draftSettings = attach.copy(
+                        endpoint = endpoint.trim(),
+                        bucket = bucket.trim(),
+                        region = region.trim(),
+                        accessKey = accessKey.trim(),
+                        secretKey = secretKey.trim(),
+                        publicBase = publicBase.trim()
+                    )
+                    val fieldsReady = AttachmentsEngine.attachmentsReady(draftSettings.copy(enabled = true))
+
+                    fun saveFields() {
+                        AttachmentsEngine.update(context) {
+                            it.copy(
+                                endpoint = endpoint.trim(),
+                                bucket = bucket.trim(),
+                                region = region.trim(),
+                                accessKey = accessKey.trim(),
+                                secretKey = secretKey.trim(),
+                                publicBase = publicBase.trim()
+                            )
+                        }
+                    }
+
+                    OmmeshGroup(note = "Любое S3-совместимое хранилище: MinIO, Garage, Cloudflare R2, Selectel.") {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text("Адрес", color = c.textMuted, fontSize = 12.sp)
+                            OmmeshTextInput(
+                                value = endpoint,
+                                onValueChange = { endpoint = it; saveFields() },
+                                placeholder = "https://s3.example.ru",
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Text("Бакет", color = c.textMuted, fontSize = 12.sp)
+                            OmmeshTextInput(
+                                value = bucket,
+                                onValueChange = { bucket = it; saveFields() },
+                                placeholder = "my-bucket",
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Text("Регион", color = c.textMuted, fontSize = 12.sp)
+                            OmmeshTextInput(
+                                value = region,
+                                onValueChange = { region = it; saveFields() },
+                                placeholder = "us-east-1 / auto / ru-1",
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Text("Ключ доступа", color = c.textMuted, fontSize = 12.sp)
+                            OmmeshTextInput(
+                                value = accessKey,
+                                onValueChange = { accessKey = it; saveFields() },
+                                placeholder = "Access Key ID",
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Text(
+                                "Как логин: по нему сервер узнаёт, кто загружает. Показывать не страшно — без секрета он ничего не даёт.",
+                                color = c.textFaint,
+                                fontSize = 11.5.sp,
+                                lineHeight = 16.sp
+                            )
+                            Text("Секрет", color = c.textMuted, fontSize = 12.sp)
+                            OmmeshTextInput(
+                                value = secretKey,
+                                onValueChange = { secretKey = it; saveFields() },
+                                placeholder = "Secret Access Key",
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Text(
+                                "Как пароль: им подписывается каждая загрузка. Сервер показывает его один раз, при создании ключа.",
+                                color = c.textFaint,
+                                fontSize = 11.5.sp,
+                                lineHeight = 16.sp
+                            )
+                            Text("Публичный адрес", color = c.textMuted, fontSize = 12.sp)
+                            OmmeshTextInput(
+                                value = publicBase,
+                                onValueChange = { publicBase = it; saveFields() },
+                                placeholder = "https://i.example.ru (необязательно)",
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Text(
+                                "Отсюда строится ссылка. Пусто — берётся адрес и бакет.",
+                                color = c.textFaint,
+                                fontSize = 11.5.sp,
+                                lineHeight = 16.sp
+                            )
+                        }
+                    }
+
+                    OmmeshGroup(note = "Это для корзины вроде MinIO за своим прокси. Обычное облако оставьте как есть.") {
+                        SettingsSwitchRow(
+                            title = "Корзина в пути",
+                            hint = "Адрес выглядит как сервер/корзина/файл, а не корзина.сервер/файл.",
+                            checked = attach.pathStyle ?: AttachmentsEngine.autoPathStyle(draftSettings),
+                            onCheckedChange = { on -> AttachmentsEngine.update(context) { it.copy(pathStyle = on) } }
+                        )
+                    }
+
+                    Column(
+                        modifier = Modifier.padding(horizontal = 16.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OmmeshButton(
+                            onClick = {
+                                saveFields()
+                                testing = true
+                                testMsg = null
+                                scope.launch {
+                                    val result = runCatching { AttachmentsEngine.testBucket(draftSettings) }
+                                    testing = false
+                                    testMsg = result.fold(
+                                        onSuccess = { ms -> "Запись и чтение работают · $ms мс" to false },
+                                        onFailure = { err ->
+                                            val reason = if (err is AttachException) {
+                                                when (err.code) {
+                                                    AttachErrorCode.REFUSED -> if (err.status == 403) "сервер не принял ключ или секрет" else "сервер ответил ${err.status}"
+                                                    AttachErrorCode.NETWORK -> "нет ответа: адрес, сеть или CORS"
+                                                    AttachErrorCode.READ -> "файл записался, но не читается: проверьте публичный адрес"
+                                                    else -> "что-то другое"
+                                                }
+                                            } else "что-то другое"
+                                            "Не вышло: $reason" to true
+                                        }
+                                    )
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            variant = OmmeshButtonVariant.PRIMARY,
+                            enabled = fieldsReady && !testing
+                        ) {
+                            Text(if (testing) "Проверяю…" else "Проверить")
+                        }
+                        testMsg?.let { (msg, isErr) ->
+                            Text(
+                                text = msg,
+                                color = if (isErr) c.danger else c.success,
+                                fontSize = 12.5.sp,
+                                lineHeight = 18.sp
+                            )
+                        }
+                        if (fieldsReady) {
+                            Text(
+                                text = "Ссылка выйдет такой: ${AttachmentsEngine.publicBase(draftSettings)}/p/6f3a91c2.jpg",
+                                color = c.textFaint,
+                                fontSize = 12.sp,
+                                lineHeight = 17.sp
+                            )
+                        }
                     }
                 }
 

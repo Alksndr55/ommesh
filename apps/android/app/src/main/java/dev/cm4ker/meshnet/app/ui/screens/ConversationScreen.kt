@@ -1,5 +1,6 @@
 package dev.cm4ker.meshnet.app.ui.screens
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -10,6 +11,8 @@ import android.graphics.BitmapShader
 import android.graphics.Paint
 import android.graphics.Shader
 import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animate
@@ -57,7 +60,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -75,6 +80,7 @@ import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.RoundRect
@@ -115,11 +121,29 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.cm4ker.meshnet.app.R
+import dev.cm4ker.meshnet.app.attachments.AttachErrorCode
+import dev.cm4ker.meshnet.app.attachments.AttachException
+import dev.cm4ker.meshnet.app.attachments.AttachKind
+import dev.cm4ker.meshnet.app.attachments.AttachmentsEngine
+import dev.cm4ker.meshnet.app.attachments.PickedAttachment
+import dev.cm4ker.meshnet.app.location.LatLon
+import dev.cm4ker.meshnet.app.location.LocateProblem
+import dev.cm4ker.meshnet.app.location.PhoneLocationStore
+import dev.cm4ker.meshnet.app.location.PlaceDraft
+import dev.cm4ker.meshnet.app.location.PlaceDraftStore
+import dev.cm4ker.meshnet.app.location.PlaceFormat
+import dev.cm4ker.meshnet.app.location.PlaceSource
+import dev.cm4ker.meshnet.app.location.hasValidCoords
+import dev.cm4ker.meshnet.app.location.locateErrorMessageRu
 import dev.cm4ker.meshnet.app.model.MessageDirection
 import dev.cm4ker.meshnet.app.model.MessageRecord
 import dev.cm4ker.meshnet.app.model.MessageStatus
 import dev.cm4ker.meshnet.app.model.SessionSnapshot
+import dev.cm4ker.meshnet.app.model.SessionStatus
+import dev.cm4ker.meshnet.app.ui.components.AttachComposerBar
+import dev.cm4ker.meshnet.app.ui.components.AttachMenuSheet
 import dev.cm4ker.meshnet.app.ui.components.ChannelAccess
+import dev.cm4ker.meshnet.app.ui.components.HoldRingButton
 import dev.cm4ker.meshnet.app.ui.components.OmmeshAvatar
 import dev.cm4ker.meshnet.app.ui.components.OmmeshBadge
 import dev.cm4ker.meshnet.app.ui.components.OmmeshEmojiPicker
@@ -131,7 +155,12 @@ import dev.cm4ker.meshnet.app.ui.components.OmmeshLinkRow
 import dev.cm4ker.meshnet.app.ui.components.OmmeshRowDivider
 import dev.cm4ker.meshnet.app.ui.components.OmmeshScreenHead
 import dev.cm4ker.meshnet.app.ui.components.OmmeshSearchField
+import dev.cm4ker.meshnet.app.ui.components.PlaceComposerBar
+import dev.cm4ker.meshnet.app.ui.components.PlaceComposerPanel
+import dev.cm4ker.meshnet.app.ui.components.PlacePickerScreen
 import dev.cm4ker.meshnet.app.ui.components.ReactionStore
+import dev.cm4ker.meshnet.app.ui.components.StagedAttachment
+import dev.cm4ker.meshnet.app.ui.components.StagedPhase
 import dev.cm4ker.meshnet.app.ui.components.formatDayLabel
 import dev.cm4ker.meshnet.app.ui.components.pluralRu
 import dev.cm4ker.meshnet.app.ui.components.routeLabelRu
@@ -232,7 +261,18 @@ private data class ParsedPlace(
     val caption: String
 )
 
+private data class ComposerToast(
+    val title: String,
+    val detail: String? = null,
+    val actionLabel: String? = null,
+    val onAction: (() -> Unit)? = null
+)
+
 private fun parsePlaceCoords(text: String): ParsedPlace? {
+    PlaceFormat.placeMessage(text)?.let { pm ->
+        val cap = listOf(pm.place.label, pm.caption).filter { it.isNotBlank() }.joinToString(" · ")
+        return ParsedPlace(approx = pm.place.rough, lat = pm.place.lat, lon = pm.place.lon, caption = cap)
+    }
     val m = COORD_REGEX.find(text) ?: return null
     val lat = m.groupValues[2].toDoubleOrNull() ?: return null
     val lon = m.groupValues[3].toDoubleOrNull() ?: return null
@@ -280,6 +320,7 @@ fun ConversationScreen(
     onDraftChange: (String) -> Unit = {},
     onOpenChannelInfo: ((Int) -> Unit)? = null,
     onOpenContactProfile: ((String) -> Unit)? = null,
+    onOpenAttachmentsSettings: () -> Unit = {},
     onBack: () -> Unit,
     onSend: (String) -> Unit
 ) {
@@ -308,16 +349,282 @@ fun ConversationScreen(
     var selectedIds by remember(conversationId) { mutableStateOf<Set<String>>(emptySet()) }
     var blockedSenders by remember(conversationId) { mutableStateOf<Set<String>>(emptySet()) }
     var flashMsgId by remember { mutableStateOf<String?>(null) }
-    var toastMsg by remember { mutableStateOf<String?>(null) }
+    var toastState by remember { mutableStateOf<ComposerToast?>(null) }
     val composerFocusRequester = remember { FocusRequester() }
     var inspectedPlace by remember { mutableStateOf<ParsedPlace?>(null) }
     var headerInfoSheetOpen by remember { mutableStateOf(false) }
     var reactionsByMsg by remember(conversationId) { mutableStateOf<Map<String, Map<String, Int>>>(emptyMap()) }
-    var attachSheetOpen by remember { mutableStateOf(false) }
-    var locationSheetOpen by remember { mutableStateOf(false) }
+    var attachMenuOpen by remember { mutableStateOf(false) }
+    var placePickerOpen by remember { mutableStateOf(false) }
+    var staged by remember(conversationId) { mutableStateOf<StagedAttachment?>(null) }
+    var uploadJob by remember(conversationId) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     var matchCursor by remember { mutableIntStateOf(0) }
     val initialUnread = remember(conversationId) { snapshot.unread[conversationId] ?: 0 }
     val timeFmt = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
+
+    remember(context) {
+        AttachmentsEngine.load(context)
+        PlaceDraftStore.ensureLoaded(context)
+    }
+    val attachSettings by AttachmentsEngine.settings.collectAsState()
+    val placeDrafts by PlaceDraftStore.drafts.collectAsState()
+    val phoneState by PhoneLocationStore.state.collectAsState()
+    val radioKey = snapshot.selfInfo?.publicKey.orEmpty()
+    val radioAt = remember(snapshot.selfInfo) {
+        snapshot.selfInfo?.takeIf { hasValidCoords(it.lat, it.lon) }?.let { LatLon(it.lat, it.lon) }
+    }
+    val place = placeDrafts["$radioKey/$conversationId"]
+    val isChannel = conversationId.startsWith("ch:")
+    val targetContact = remember(conversationId, snapshot.contacts) {
+        if (conversationId.startsWith("c:")) {
+            val k = conversationId.removePrefix("c:")
+            snapshot.contacts.find { it.publicKey.equals(k, ignoreCase = true) }
+        } else null
+    }
+    val isMany = isChannel || targetContact?.type == 3
+
+    fun showToast(title: String, detail: String? = null, actionLabel: String? = null, onAction: (() -> Unit)? = null) {
+        toastState = ComposerToast(title, detail, actionLabel, onAction)
+    }
+
+    fun askForBucket() {
+        showToast(
+            title = "Передача вложений не настроена",
+            detail = "Сначала укажите корзину.",
+            actionLabel = "Настроить",
+            onAction = onOpenAttachmentsSettings
+        )
+    }
+
+    fun insertLink(link: String) {
+        val current = draft.text
+        val glue = if (current.trim().isEmpty()) "" else " "
+        val next = current + glue + link
+        draft = TextFieldValue(next, selection = TextRange(next.length))
+        val clean = if (autoQuoteLine.isNotEmpty() && next.startsWith(autoQuoteLine)) next.removePrefix(autoQuoteLine) else next
+        onDraftChange(clean)
+    }
+
+    fun dropStaged() {
+        uploadJob?.cancel()
+        uploadJob = null
+        staged = null
+    }
+
+    fun startUpload(kind: AttachKind, picked: PickedAttachment) {
+        if (kind == AttachKind.FILE && picked.size > AttachmentsEngine.MAX_FILE_BYTES) {
+            showToast("${picked.name} — ${AttachmentsEngine.sizeText(picked.size)}, а файлы до ${AttachmentsEngine.sizeText(AttachmentsEngine.MAX_FILE_BYTES)}.")
+            return
+        }
+        if (kind == AttachKind.PHOTO && picked.size > AttachmentsEngine.MAX_PHOTO_BYTES) {
+            showToast("Снимок ${AttachmentsEngine.sizeText(picked.size)}: до сжатия принимаем до ${AttachmentsEngine.sizeText(AttachmentsEngine.MAX_PHOTO_BYTES)}.")
+            return
+        }
+        uploadJob?.cancel()
+        val id = "${System.currentTimeMillis()}-${picked.hashCode()}"
+        uploadJob = scope.launch {
+            var uploadBytes: ByteArray? = null
+            var uploadName = picked.name
+            var uploadMime = picked.mimeType
+            var uploadSize = picked.size
+            var thumb: Bitmap? = null
+
+            if (kind == AttachKind.PHOTO) {
+                staged = StagedAttachment(id, kind, picked, picked.size, null, StagedPhase.UPLOADING, 0f)
+                val compressed = runCatching { AttachmentsEngine.compressPhoto(context, picked) }.getOrNull()
+                if (compressed == null) {
+                    staged = StagedAttachment(id, kind, picked, picked.size, null, StagedPhase.ERROR, 0f, AttachErrorCode.PHOTO)
+                    return@launch
+                }
+                uploadBytes = compressed.bytes
+                uploadName = compressed.name
+                uploadMime = compressed.mimeType
+                uploadSize = compressed.bytes.size.toLong()
+                thumb = compressed.thumb
+            }
+
+            staged = StagedAttachment(id, kind, picked, uploadSize, thumb, StagedPhase.UPLOADING, 0f)
+            try {
+                val settings = AttachmentsEngine.load(context)
+                val key = AttachmentsEngine.keyFor(kind, uploadName, uploadMime)
+                val putUrl = AttachmentsEngine.presignPut(settings, key)
+                AttachmentsEngine.putBytes(
+                    url = putUrl,
+                    contentLength = uploadSize,
+                    openStream = {
+                        uploadBytes?.inputStream()
+                            ?: context.contentResolver.openInputStream(picked.uri)
+                            ?: throw AttachException(AttachErrorCode.NETWORK)
+                    },
+                    fileName = uploadName,
+                    contentType = uploadMime,
+                    onProgress = { share ->
+                        staged = staged?.takeIf { it.id == id }?.copy(progress = share)
+                    }
+                )
+                staged = null
+                uploadJob = null
+                insertLink(AttachmentsEngine.linkFor(key, settings))
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: AttachException) {
+                staged = staged?.takeIf { it.id == id }?.copy(phase = StagedPhase.ERROR, errorCode = e.code, statusCode = e.status)
+            } catch (_: Throwable) {
+                staged = staged?.takeIf { it.id == id }?.copy(phase = StagedPhase.ERROR, errorCode = AttachErrorCode.NETWORK, statusCode = 0)
+            }
+        }
+    }
+
+    val photoPickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) {
+            val picked = AttachmentsEngine.inspectUri(context, uri)
+            startUpload(AttachKind.PHOTO, picked)
+        }
+    }
+    val filePickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) {
+            val picked = AttachmentsEngine.inspectUri(context, uri)
+            startUpload(AttachKind.FILE, picked)
+        }
+    }
+
+    fun locatePhoneForPlace() {
+        scope.launch {
+            val res = PhoneLocationStore.locateOnce(context)
+            res.onFailure {
+                val prob = PhoneLocationStore.state.value.problem
+                showToast(locateErrorMessageRu(prob))
+                if (radioAt != null) {
+                    PlaceDraftStore.update(context, radioKey, conversationId) {
+                        it.copy(source = PlaceSource.RADIO, lat = radioAt.lat, lon = radioAt.lon, accuracy = null)
+                    }
+                } else {
+                    placePickerOpen = true
+                }
+            }.onSuccess { fix ->
+                PlaceDraftStore.update(context, radioKey, conversationId) {
+                    if (it.source == PlaceSource.PHONE) it.copy(lat = fix.lat, lon = fix.lon, accuracy = fix.accuracy) else it
+                }
+            }
+        }
+    }
+
+    val locationPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { granted ->
+        val ok = granted.values.any { it }
+        if (ok) {
+            locatePhoneForPlace()
+        } else {
+            PhoneLocationStore.noteProblem(LocateProblem.DENIED)
+            showToast(locateErrorMessageRu(LocateProblem.DENIED))
+            if (radioAt != null) {
+                PlaceDraftStore.update(context, radioKey, conversationId) {
+                    it.copy(source = PlaceSource.RADIO, lat = radioAt.lat, lon = radioAt.lon, accuracy = null)
+                }
+            } else {
+                placePickerOpen = true
+            }
+        }
+    }
+
+    fun requestPhoneFixIfNeeded() {
+        val currentFix = PhoneLocationStore.state.value.fix
+        if (currentFix != null && System.currentTimeMillis() - currentFix.atMs < 60_000L) return
+        if (PhoneLocationStore.hasPermission(context)) {
+            locatePhoneForPlace()
+        } else {
+            locationPermLauncher.launch(
+                arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+            )
+        }
+    }
+
+    fun attachPlace() {
+        hideKeyboard()
+        PhoneLocationStore.seedLastKnown(context)
+        val fix = PhoneLocationStore.state.value.fix
+        val source = PlaceFormat.firstSource(fix = fix, canLocate = true, radio = radioAt, radioGps = false)
+        val rough = PlaceDraftStore.startsRough(context, radioKey, conversationId, isMany)
+        if (source == null) {
+            placePickerOpen = true
+            return
+        }
+        val lat = if (source == PlaceSource.PHONE) (fix?.lat ?: 0.0) else (radioAt?.lat ?: 0.0)
+        val lon = if (source == PlaceSource.PHONE) (fix?.lon ?: 0.0) else (radioAt?.lon ?: 0.0)
+        val acc = if (source == PlaceSource.PHONE) fix?.accuracy else null
+        PlaceDraftStore.set(
+            context,
+            radioKey,
+            conversationId,
+            PlaceDraft(source = source, lat = lat, lon = lon, accuracy = acc, rough = rough, open = true)
+        )
+        if (source == PlaceSource.PHONE) {
+            requestPhoneFixIfNeeded()
+        }
+    }
+
+    // Watch phone GPS live while a phone-sourced place is in the composer
+    DisposableEffect(place?.source == PlaceSource.PHONE) {
+        if (place?.source == PlaceSource.PHONE) {
+            val stop = PhoneLocationStore.startWatch(context)
+            onDispose { stop() }
+        } else {
+            onDispose {}
+        }
+    }
+    LaunchedEffect(phoneState.fix, place?.source) {
+        val p = place ?: return@LaunchedEffect
+        val fix = phoneState.fix
+        if (p.source == PlaceSource.PHONE && fix != null &&
+            (fix.lat != p.lat || fix.lon != p.lon || fix.accuracy != p.accuracy)
+        ) {
+            PlaceDraftStore.update(context, radioKey, conversationId) {
+                it.copy(lat = fix.lat, lon = fix.lon, accuracy = fix.accuracy)
+            }
+        }
+    }
+
+    if (placePickerOpen) {
+        val startCenter = remember(place, phoneState.fix, radioAt, snapshot.contacts) {
+            when {
+                place != null && place.isReady() -> LatLon(place.lat, place.lon) to 15.0
+                phoneState.fix != null -> LatLon(phoneState.fix!!.lat, phoneState.fix!!.lon) to 15.0
+                radioAt != null -> radioAt to 15.0
+                else -> {
+                    val placed = snapshot.contacts.filter { hasValidCoords(it.lat, it.lon) }
+                    if (placed.isNotEmpty()) {
+                        LatLon(placed.map { it.lat }.average(), placed.map { it.lon }.average()) to 11.0
+                    } else {
+                        LatLon(55.7558, 37.6173) to 4.0
+                    }
+                }
+            }
+        }
+        val mePos = phoneState.fix?.let { LatLon(it.lat, it.lon) } ?: radioAt
+        PlacePickerScreen(
+            initialCenter = startCenter.first,
+            initialZoom = startCenter.second,
+            me = mePos,
+            contacts = snapshot.contacts,
+            onDone = { pickedPt ->
+                PlaceDraftStore.set(
+                    context,
+                    radioKey,
+                    conversationId,
+                    PlaceDraft(
+                        source = PlaceSource.POINT,
+                        lat = pickedPt.lat,
+                        lon = pickedPt.lon,
+                        accuracy = null,
+                        rough = place?.rough ?: false,
+                        open = true
+                    )
+                )
+                placePickerOpen = false
+            },
+            onBack = { placePickerOpen = false }
+        )
+        return
+    }
 
     fun startReply(msg: MessageRecord) {
         val snippet = buildQuoteSnippet(msg.text)
@@ -368,14 +675,13 @@ fun ConversationScreen(
             flashMsgId = null
         }
     }
-    LaunchedEffect(toastMsg) {
-        if (toastMsg != null) {
-            delay(2_000)
-            toastMsg = null
+    LaunchedEffect(toastState) {
+        val current = toastState
+        if (current != null) {
+            delay(if (current.actionLabel != null) 4_200L else 2_400L)
+            toastState = null
         }
     }
-
-    val isChannel = conversationId.startsWith("ch:")
 
     val headerInfo = remember(conversationId, snapshot) {
         when {
@@ -859,28 +1165,61 @@ fun ConversationScreen(
                     .padding(end = 12.dp, bottom = 14.dp)
             )
 
-            // Floating toast feedback (e.g. "Скопировано")
+            // Floating toast feedback (supports detail + action button like web toast.ts)
             androidx.compose.animation.AnimatedVisibility(
-                visible = toastMsg != null,
+                visible = toastState != null,
                 enter = fadeIn(tween(150)),
                 exit = fadeOut(tween(200)),
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .padding(bottom = 14.dp)
+                    .padding(horizontal = 16.dp, vertical = 14.dp)
             ) {
-                Surface(
-                    color = c.elevated.copy(alpha = 0.96f),
-                    shape = RoundedCornerShape(999.dp),
-                    border = BorderStroke(1.dp, c.borderStrong),
-                    shadowElevation = 4.dp
-                ) {
-                    Text(
-                        text = toastMsg.orEmpty(),
-                        color = c.text,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Medium,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
-                    )
+                val t = toastState
+                if (t != null) {
+                    Surface(
+                        color = c.elevated.copy(alpha = 0.97f),
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, c.borderStrong),
+                        shadowElevation = 6.dp
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f, fill = false)) {
+                                Text(
+                                    text = t.title,
+                                    color = c.text,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                if (!t.detail.isNullOrBlank()) {
+                                    Text(
+                                        text = t.detail,
+                                        color = c.textMuted,
+                                        fontSize = 12.sp
+                                    )
+                                }
+                            }
+                            if (!t.actionLabel.isNullOrBlank() && t.onAction != null) {
+                                Text(
+                                    text = t.actionLabel,
+                                    color = c.accent,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .clickable {
+                                            val act = t.onAction
+                                            toastState = null
+                                            act()
+                                        }
+                                        .padding(horizontal = 6.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -900,14 +1239,21 @@ fun ConversationScreen(
                 draft.text.trim()
             }
         }
-        val hasSendableText = userBodyAfterQuote.isNotEmpty()
-        val wireText = remember(mentionPrefix, draft.text, homoglyphsEnabled) {
-            val raw = mentionPrefix + draft.text
+        val emptyText = userBodyAfterQuote.isEmpty()
+        val nothing = emptyText && place == null
+        val placeLine = remember(place) { place?.wireLine().orEmpty() }
+        val wireText = remember(mentionPrefix, placeLine, draft.text, emptyText, homoglyphsEnabled) {
+            val placePrefix = if (placeLine.isNotEmpty()) {
+                if (emptyText) placeLine else "$placeLine "
+            } else ""
+            val raw = mentionPrefix + placePrefix + if (emptyText) "" else draft.text.trim()
             if (homoglyphsEnabled) packLookalikes(raw) else raw
         }
         val byteLen = remember(wireText) { wireText.toByteArray(Charsets.UTF_8).size }
         val overLimit = byteLen > MAX_LORA_BYTES
         val nearLimit = byteLen > (MAX_LORA_BYTES * 0.8f).toInt()
+        val online = snapshot.status == SessionStatus.READY
+        val uploading = staged?.phase == StagedPhase.UPLOADING
 
         if (selecting) {
             // Exact `.chat-pick-bar` (messages.css:528-564)
@@ -936,7 +1282,7 @@ fun ConversationScreen(
                             .clickable(enabled = selectedIds.isNotEmpty()) {
                                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                                 cm.setPrimaryClip(ClipData.newPlainText("messages", pickedText))
-                                toastMsg = "Скопировано"
+                                showToast("Скопировано")
                                 selecting = false
                                 selectedIds = emptySet()
                             },
@@ -975,7 +1321,7 @@ fun ConversationScreen(
                     .padding(horizontal = 8.dp, vertical = 8.dp)
             ) {
                 Column(modifier = Modifier.fillMaxWidth()) {
-                    if (hasSendableText) {
+                    if (!nothing) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -1017,7 +1363,7 @@ fun ConversationScreen(
                             .clip(RoundedCornerShape(16.dp))
                             .border(
                                 1.dp,
-                                if (draft.text.isNotEmpty() || replyTarget != null) c.textFaint else c.borderStrong,
+                                if (draft.text.isNotEmpty() || replyTarget != null || place != null) c.textFaint else c.borderStrong,
                                 RoundedCornerShape(16.dp)
                             )
                     ) {
@@ -1062,6 +1408,70 @@ fun ConversationScreen(
                                 )
                             }
 
+                            // Exact `PlacePanel` / `PlaceBar` inside `.compose-box` (Composer.tsx:706-719)
+                            if (place != null) {
+                                if (place.open) {
+                                    PlaceComposerPanel(
+                                        place = place,
+                                        phoneProblem = phoneState.problem,
+                                        radioAt = radioAt,
+                                        onSelectSource = { src ->
+                                            when (src) {
+                                                PlaceSource.POINT -> placePickerOpen = true
+                                                PlaceSource.PHONE -> {
+                                                    val fix = phoneState.fix
+                                                    PlaceDraftStore.update(context, radioKey, conversationId) {
+                                                        it.copy(
+                                                            source = PlaceSource.PHONE,
+                                                            lat = fix?.lat ?: it.lat,
+                                                            lon = fix?.lon ?: it.lon,
+                                                            accuracy = fix?.accuracy
+                                                        )
+                                                    }
+                                                    if (fix == null || phoneState.problem == LocateProblem.DENIED || phoneState.problem == LocateProblem.OFF) {
+                                                        requestPhoneFixIfNeeded()
+                                                    }
+                                                }
+                                                PlaceSource.RADIO -> {
+                                                    if (radioAt == null) {
+                                                        showToast("У радио нет координат")
+                                                    } else {
+                                                        PlaceDraftStore.update(context, radioKey, conversationId) {
+                                                            it.copy(source = PlaceSource.RADIO, lat = radioAt.lat, lon = radioAt.lon, accuracy = null)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        onSelectRough = { r ->
+                                            PlaceDraftStore.update(context, radioKey, conversationId) { it.copy(rough = r) }
+                                        },
+                                        onPickPoint = { placePickerOpen = true },
+                                        onRemove = { PlaceDraftStore.set(context, radioKey, conversationId, null) }
+                                    )
+                                } else {
+                                    PlaceComposerBar(
+                                        place = place,
+                                        phoneProblem = phoneState.problem,
+                                        onOpen = {
+                                            hideKeyboard()
+                                            PlaceDraftStore.update(context, radioKey, conversationId) { it.copy(open = true) }
+                                        },
+                                        onRemove = { PlaceDraftStore.set(context, radioKey, conversationId, null) }
+                                    )
+                                }
+                            }
+
+                            // Exact `.attach-bar` inside `.compose-box` (Composer.tsx:753-778)
+                            val curStaged = staged
+                            if (curStaged != null) {
+                                AttachComposerBar(
+                                    staged = curStaged,
+                                    onRetry = { startUpload(curStaged.kind, curStaged.picked) },
+                                    onCancel = { dropStaged() }
+                                )
+                            }
+
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -1096,60 +1506,113 @@ fun ConversationScreen(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .focusRequester(composerFocusRequester)
+                                            .onFocusChanged { st ->
+                                                if (st.isFocused && place?.open == true) {
+                                                    PlaceDraftStore.update(context, radioKey, conversationId) { it.copy(open = false) }
+                                                }
+                                            }
                                     )
                                 }
 
-                                if (!hasSendableText) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(36.dp)
-                                            .clip(CircleShape)
-                                            .clickable { attachSheetOpen = true },
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        OmmeshIcon(OmmeshIcons.Attach, tint = c.textMuted, size = 18.dp)
+                                // Attach button — ALWAYS visible, hold 480ms with ring to open menu, tap shows hint (Composer.tsx:832-846)
+                                val attachReady = AttachmentsEngine.attachmentsReady(attachSettings)
+                                HoldRingButton(
+                                    onTap = {
+                                        if (!attachReady) askForBucket()
+                                        else showToast("Удерживайте, чтобы приложить")
+                                    },
+                                    onHold = {
+                                        if (!attachReady) askForBucket()
+                                        else {
+                                            hideKeyboard()
+                                            attachMenuOpen = true
+                                        }
+                                    },
+                                    showHoldRing = true
+                                ) { holding ->
+                                    OmmeshIcon(
+                                        OmmeshIcons.Attach,
+                                        tint = if (holding) c.accent else c.textMuted,
+                                        size = 18.dp
+                                    )
+                                }
+
+                                // Right button: Uploading -> Clock; Nothing -> Pin (hold 480ms); Place locating -> disabled Send; Over -> red Send; Ready/Queue -> Send/Clock
+                                val sendNow: () -> Unit = {
+                                    val p = place
+                                    if (!nothing && !(p != null && !p.isReady()) && !overLimit && !uploading) {
+                                        val pLine = if (p != null) {
+                                            if (p.source != PlaceSource.POINT) {
+                                                PlaceDraftStore.rememberRough(context, radioKey, conversationId, p.rough)
+                                            }
+                                            PlaceDraftStore.set(context, radioKey, conversationId, null)
+                                            if (emptyText) p.wireLine() else "${p.wireLine()} "
+                                        } else ""
+                                        val bodyPart = if (emptyText) "" else draft.text.trim()
+                                        val full = mentionPrefix + pLine + bodyPart
+                                        val payload = if (homoglyphsEnabled) packLookalikes(full) else full
+                                        onSend(payload)
+                                        draft = TextFieldValue("")
+                                        replyTarget = null
+                                        autoQuoteLine = ""
+                                        onDraftChange("")
                                     }
-                                    Box(
-                                        modifier = Modifier
-                                            .size(36.dp)
-                                            .clip(CircleShape)
-                                            .clickable { locationSheetOpen = true },
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        OmmeshIcon(OmmeshIcons.Location, tint = c.textMuted, size = 18.dp)
+                                }
+
+                                when {
+                                    uploading -> {
+                                        Box(modifier = Modifier.size(36.dp), contentAlignment = Alignment.Center) {
+                                            OmmeshIcon(OmmeshIcons.Clock, tint = c.textFaint, size = 18.dp)
+                                        }
                                     }
-                                } else {
-                                    val canSend = !overLimit
-                                    Box(
-                                        modifier = Modifier
-                                            .size(36.dp)
-                                            .clip(CircleShape)
-                                            .background(if (canSend) c.accent else Color.Transparent)
-                                            .clickable(enabled = canSend) {
-                                                val bodyText = draft.text.trim()
-                                                if (bodyText.isNotEmpty()) {
-                                                    val full = mentionPrefix + bodyText
-                                                    val payload = if (homoglyphsEnabled) packLookalikes(full) else full
-                                                    onSend(payload)
-                                                    draft = TextFieldValue("")
-                                                    replyTarget = null
-                                                    autoQuoteLine = ""
-                                                    onDraftChange("")
-                                                }
-                                            },
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        OmmeshIcon(
-                                            OmmeshIcons.Send,
-                                            tint = if (canSend) c.accentContrast else c.danger,
-                                            size = 16.dp
-                                        )
+                                    nothing -> {
+                                        HoldRingButton(
+                                            onTap = { showToast("Удерживайте, чтобы отправить место") },
+                                            onHold = { attachPlace() },
+                                            showHoldRing = true
+                                        ) {
+                                            OmmeshIcon(OmmeshIcons.Location, tint = c.accent, size = 19.dp)
+                                        }
+                                    }
+                                    place != null && !place.isReady() -> {
+                                        Box(modifier = Modifier.size(36.dp), contentAlignment = Alignment.Center) {
+                                            OmmeshIcon(OmmeshIcons.Send, tint = c.textFaint, size = 18.dp)
+                                        }
+                                    }
+                                    overLimit -> {
+                                        Box(modifier = Modifier.size(36.dp), contentAlignment = Alignment.Center) {
+                                            OmmeshIcon(OmmeshIcons.Send, tint = c.danger, size = 18.dp)
+                                        }
+                                    }
+                                    online -> {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(36.dp)
+                                                .clip(CircleShape)
+                                                .background(c.accent)
+                                                .clickable(onClick = sendNow),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            OmmeshIcon(OmmeshIcons.Send, tint = c.accentContrast, size = 18.dp)
+                                        }
+                                    }
+                                    else -> {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(36.dp)
+                                                .clip(CircleShape)
+                                                .background(c.chrome)
+                                                .clickable(onClick = sendNow),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            OmmeshIcon(OmmeshIcons.Clock, tint = c.text, size = 18.dp)
+                                        }
                                     }
                                 }
                             }
 
                             // Exact `.compose-meter` with 16-byte cipher block ticks (composer.css:186-232)
-                            if (draft.text.isNotEmpty() || replyTarget != null) {
+                            if (draft.text.isNotEmpty() || replyTarget != null || place != null) {
                                 val fraction = (byteLen.toFloat() / MAX_LORA_BYTES).coerceIn(0.02f, 1f)
                                 val barColor = when {
                                     overLimit -> c.danger
@@ -1499,7 +1962,7 @@ fun ConversationScreen(
                                     onClick = {
                                         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                                         cm.setPrimaryClip(ClipData.newPlainText("message", lpMsg.text))
-                                        toastMsg = "Скопировано"
+                                        showToast("Скопировано")
                                         longPressTarget = null
                                     }
                                 )
@@ -1646,150 +2109,13 @@ fun ConversationScreen(
         }
     }
 
-    // Attach Action Sheet
-    if (attachSheetOpen) {
-        ModalBottomSheet(
-            onDismissRequest = { attachSheetOpen = false },
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-            containerColor = c.bg,
-            dragHandle = null
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .padding(top = 14.dp, bottom = 20.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        text = "Вложение",
-                        color = c.text,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    OmmeshIconButton(onClick = { attachSheetOpen = false }) {
-                        OmmeshIcon(OmmeshIcons.Close, tint = c.textMuted, size = 18.dp)
-                    }
-                }
-                OmmeshGroup {
-                    OmmeshLinkRow(
-                        icon = OmmeshIcons.Location,
-                        label = "Местоположение",
-                        hint = "Отправить координаты радио в чат",
-                        showChevron = false,
-                        onClick = {
-                            attachSheetOpen = false
-                            locationSheetOpen = true
-                        }
-                    )
-                    OmmeshRowDivider()
-                    OmmeshLinkRow(
-                        icon = OmmeshIcons.Copy,
-                        label = "Вставить из буфера",
-                        hint = "Подставить текст из буфера обмена",
-                        showChevron = false,
-                        onClick = {
-                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            val clipText = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
-                            if (clipText.isNotBlank()) {
-                                val next = if (draft.text.isBlank()) clipText else "${draft.text} $clipText"
-                                draft = TextFieldValue(next, selection = TextRange(next.length))
-                            }
-                            attachSheetOpen = false
-                        }
-                    )
-                }
-                Text(
-                    text = "По LoRa передаётся до $MAX_LORA_BYTES байт текста в одном пакете. Изображения и файлы отправляются ссылкой.",
-                    color = c.textFaint,
-                    fontSize = 12.sp,
-                    lineHeight = 17.sp,
-                    modifier = Modifier.padding(horizontal = 16.dp)
-                )
-            }
-        }
-    }
-
-    // Location Share Sheet
-    if (locationSheetOpen) {
-        val self = snapshot.selfInfo
-        val hasPos = self != null && (self.lat != 0.0 || self.lon != 0.0)
-        ModalBottomSheet(
-            onDismissRequest = { locationSheetOpen = false },
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-            containerColor = c.bg,
-            dragHandle = null
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .padding(top = 14.dp, bottom = 20.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        text = "Отправить местоположение",
-                        color = c.text,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    OmmeshIconButton(onClick = { locationSheetOpen = false }) {
-                        OmmeshIcon(OmmeshIcons.Close, tint = c.textMuted, size = 18.dp)
-                    }
-                }
-                if (hasPos) {
-                    val exactLat = self!!.lat
-                    val exactLon = self.lon
-                    val approxLat = kotlin.math.round(exactLat * 100.0) / 100.0
-                    val approxLon = kotlin.math.round(exactLon * 100.0) / 100.0
-                    OmmeshGroup {
-                        OmmeshLinkRow(
-                            icon = OmmeshIcons.Location,
-                            label = "Точные координаты",
-                            hint = String.format(Locale.US, "%.5f, %.5f", exactLat, exactLon),
-                            showChevron = false,
-                            onClick = {
-                                onSend(String.format(Locale.US, "geo:%.5f,%.5f", exactLat, exactLon))
-                                locationSheetOpen = false
-                            }
-                        )
-                        OmmeshRowDivider()
-                        OmmeshLinkRow(
-                            icon = OmmeshIcons.Locate,
-                            label = "Примерно, до 1 км",
-                            hint = String.format(Locale.US, "%.2f, %.2f", approxLat, approxLon),
-                            showChevron = false,
-                            onClick = {
-                                onSend(String.format(Locale.US, "geo:%.2f,%.2f (~1 км)", approxLat, approxLon))
-                                locationSheetOpen = false
-                            }
-                        )
-                    }
-                } else {
-                    Text(
-                        text = "У радио пока нет координат. Задайте местоположение в настройках радио или дождитесь фиксации GPS.",
-                        color = c.textMuted,
-                        fontSize = 13.sp,
-                        lineHeight = 19.sp,
-                        modifier = Modifier.padding(horizontal = 16.dp)
-                    )
-                }
-            }
-        }
+    // Attach Menu Sheet (Фото / Файл — opened by holding the paperclip 480ms)
+    if (attachMenuOpen) {
+        AttachMenuSheet(
+            onPickPhoto = { photoPickerLauncher.launch("image/*") },
+            onPickFile = { filePickerLauncher.launch("*/*") },
+            onDismiss = { attachMenuOpen = false }
+        )
     }
 
     // Header Info Sheet (Contact Profile or Channel Info)
