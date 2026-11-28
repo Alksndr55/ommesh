@@ -79,7 +79,7 @@ class MainActivity : ComponentActivity() {
                 mutableStateOf(prefs.getString("theme_id", "one-dark") ?: "one-dark")
             }
             var chatBackdropEnabled by remember {
-                mutableStateOf(prefs.getBoolean("chat_backdrop", false))
+                mutableStateOf(prefs.getBoolean("chat_backdrop", true))
             }
             var autoConnect by remember {
                 mutableStateOf(prefs.getBoolean("auto_connect", false))

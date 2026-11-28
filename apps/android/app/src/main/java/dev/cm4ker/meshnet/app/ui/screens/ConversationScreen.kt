@@ -3,19 +3,25 @@ package dev.cm4ker.meshnet.app.ui.screens
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.BitmapShader
 import android.graphics.Paint
 import android.graphics.Shader
+import android.net.Uri
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -25,6 +31,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -46,6 +53,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -58,15 +66,19 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.cm4ker.meshnet.app.R
@@ -76,6 +88,7 @@ import dev.cm4ker.meshnet.app.model.MessageStatus
 import dev.cm4ker.meshnet.app.model.SessionSnapshot
 import dev.cm4ker.meshnet.app.ui.components.ChannelAccess
 import dev.cm4ker.meshnet.app.ui.components.OmmeshAvatar
+import dev.cm4ker.meshnet.app.ui.components.OmmeshBadge
 import dev.cm4ker.meshnet.app.ui.components.OmmeshGroup
 import dev.cm4ker.meshnet.app.ui.components.OmmeshIcon
 import dev.cm4ker.meshnet.app.ui.components.OmmeshIconButton
@@ -85,6 +98,7 @@ import dev.cm4ker.meshnet.app.ui.components.OmmeshRowDivider
 import dev.cm4ker.meshnet.app.ui.components.OmmeshScreenHead
 import dev.cm4ker.meshnet.app.ui.components.OmmeshSearchField
 import dev.cm4ker.meshnet.app.ui.components.formatDayLabel
+import dev.cm4ker.meshnet.app.ui.components.pluralRu
 import dev.cm4ker.meshnet.app.ui.components.routeLabelRu
 import dev.cm4ker.meshnet.app.ui.theme.LocalOmmeshColors
 import dev.cm4ker.meshnet.app.ui.theme.senderNameColor
@@ -93,6 +107,7 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import kotlin.math.roundToInt
 
 private const val MAX_LORA_BYTES = 150
 private val URL_REGEX = Regex("https?://\\S+")
@@ -140,9 +155,13 @@ fun ConversationScreen(
     var searching by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     var inspectedMsg by remember { mutableStateOf<MessageRecord?>(null) }
+    var inspectedPlace by remember { mutableStateOf<ParsedPlace?>(null) }
+    var headerInfoSheetOpen by remember { mutableStateOf(false) }
     var reactionsByMsg by remember(conversationId) { mutableStateOf<Map<String, Map<String, Int>>>(emptyMap()) }
     var attachSheetOpen by remember { mutableStateOf(false) }
     var locationSheetOpen by remember { mutableStateOf(false) }
+    var matchCursor by remember { mutableIntStateOf(0) }
+    val initialUnread = remember(conversationId) { snapshot.unread[conversationId] ?: 0 }
     val timeFmt = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
 
     val isChannel = conversationId.startsWith("ch:")
@@ -177,13 +196,22 @@ fun ConversationScreen(
     val (title, subtitle, avatarMeta) = headerInfo
     val (nodeType, channelAccess) = avatarMeta
 
-    val visibleMessages = remember(messages, searching, searchQuery) {
-        val q = searchQuery.trim().lowercase()
-        if (!searching || q.isEmpty()) messages
-        else messages.filter {
-            it.text.lowercase().contains(q) || (it.senderName?.lowercase()?.contains(q) == true)
+    val qLower = searchQuery.trim().lowercase()
+    val matchIndices = remember(messages, searching, qLower) {
+        if (!searching || qLower.isEmpty()) emptyList()
+        else messages.mapIndexedNotNull { idx, m ->
+            if (m.text.lowercase().contains(qLower) || (m.senderName?.lowercase()?.contains(qLower) == true)) idx else null
         }
     }
+    LaunchedEffect(matchIndices.size, qLower) {
+        if (matchIndices.isNotEmpty()) {
+            matchCursor = matchIndices.lastIndex
+            listState.animateScrollToItem(matchIndices[matchCursor])
+        } else {
+            matchCursor = 0
+        }
+    }
+    val visibleMessages = messages
 
     LaunchedEffect(visibleMessages.size) {
         if (visibleMessages.isNotEmpty() && !searching) {
@@ -195,6 +223,13 @@ fun ConversationScreen(
         derivedStateOf {
             val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
             visibleMessages.isNotEmpty() && lastVisible < visibleMessages.lastIndex - 1
+        }
+    }
+    val unreadBelow by remember(visibleMessages.size, initialUnread) {
+        derivedStateOf {
+            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: visibleMessages.lastIndex
+            val hiddenBelow = (visibleMessages.lastIndex - lastVisible).coerceAtLeast(0)
+            if (initialUnread > 0) minOf(initialUnread, hiddenBelow) else 0
         }
     }
 
@@ -218,15 +253,37 @@ fun ConversationScreen(
                         .heightIn(min = 52.dp)
                         .padding(horizontal = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     OmmeshSearchField(
                         value = searchQuery,
                         onValueChange = { searchQuery = it },
                         placeholder = "Поиск в чате",
-                        trailingNote = if (searchQuery.isNotBlank()) "${visibleMessages.size}" else null,
+                        trailingNote = if (qLower.isNotEmpty()) {
+                            if (matchIndices.isEmpty()) "0" else "${matchCursor + 1}/${matchIndices.size}"
+                        } else null,
                         modifier = Modifier.weight(1f)
                     )
+                    if (matchIndices.size > 1) {
+                        OmmeshIconButton(
+                            onClick = {
+                                matchCursor = if (matchCursor > 0) matchCursor - 1 else matchIndices.lastIndex
+                                scope.launch { listState.animateScrollToItem(matchIndices[matchCursor]) }
+                            },
+                            size = 32.dp
+                        ) {
+                            Text("▲", color = c.textMuted, fontSize = 11.sp)
+                        }
+                        OmmeshIconButton(
+                            onClick = {
+                                matchCursor = if (matchCursor < matchIndices.lastIndex) matchCursor + 1 else 0
+                                scope.launch { listState.animateScrollToItem(matchIndices[matchCursor]) }
+                            },
+                            size = 32.dp
+                        ) {
+                            Text("▼", color = c.textMuted, fontSize = 11.sp)
+                        }
+                    }
                     Text(
                         text = "Отмена",
                         color = c.accent,
@@ -237,30 +294,70 @@ fun ConversationScreen(
                                 searching = false
                                 searchQuery = ""
                             }
-                            .padding(horizontal = 8.dp, vertical = 6.dp)
+                            .padding(horizontal = 6.dp, vertical = 6.dp)
                     )
                 }
                 HorizontalDivider(color = c.border, thickness = 1.dp)
             }
         } else {
-            OmmeshScreenHead(
-                title = title,
-                subtitle = subtitle,
-                onBack = onBack,
-                leading = {
-                    OmmeshAvatar(
-                        name = title,
-                        size = 34.dp,
-                        nodeType = nodeType,
-                        channel = channelAccess
-                    )
-                },
-                actions = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(c.bg)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .statusBarsPadding()
+                        .heightIn(min = 52.dp)
+                        .padding(horizontal = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OmmeshIconButton(onClick = onBack) {
+                        OmmeshIcon(OmmeshIcons.Back, tint = c.textMuted, size = 20.dp)
+                    }
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable { headerInfoSheetOpen = true }
+                            .padding(horizontal = 4.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        OmmeshAvatar(
+                            name = title,
+                            size = 32.dp,
+                            nodeType = nodeType,
+                            channel = channelAccess
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = title,
+                                color = c.text,
+                                fontSize = 14.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (!subtitle.isNullOrBlank()) {
+                                Text(
+                                    text = subtitle,
+                                    color = c.textMuted,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
                     OmmeshIconButton(onClick = { searching = true }) {
                         OmmeshIcon(OmmeshIcons.Search, tint = c.textMuted, size = 18.dp)
                     }
                 }
-            )
+                HorizontalDivider(color = c.border, thickness = 1.dp)
+            }
         }
 
         // Chat body with seamless tiled doodles backdrop
@@ -338,6 +435,30 @@ fun ConversationScreen(
                             }
                         }
 
+                        val firstUnreadIndex = if (initialUnread in 1..visibleMessages.size) {
+                            visibleMessages.size - initialUnread
+                        } else -1
+                        if (index == firstUnreadIndex && !searching) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 6.dp)
+                                    .background(c.accentSubtle)
+                                    .padding(vertical = 4.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = pluralRu(initialUnread, "новое сообщение", "новых сообщения", "новых сообщений"),
+                                    color = c.accent,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+                        }
+
+                        val isSearchMatch = searching && qLower.isNotEmpty() && index in matchIndices
+                        val isActiveMatch = isSearchMatch && matchIndices.getOrNull(matchCursor) == index
+
                         MessageRow(
                             msg = msg,
                             isChannel = isChannel,
@@ -348,39 +469,61 @@ fun ConversationScreen(
                             reactions = reactionsByMsg[msg.id].orEmpty(),
                             selfLat = snapshot.selfInfo?.lat,
                             selfLon = snapshot.selfInfo?.lon,
+                            highlightMatch = isActiveMatch,
                             onToggleReaction = { emoji ->
                                 val cur = reactionsByMsg[msg.id].orEmpty().toMutableMap()
                                 val next = (cur[emoji] ?: 0)
                                 if (next > 0) cur.remove(emoji) else cur[emoji] = 1
                                 reactionsByMsg = reactionsByMsg + (msg.id to cur)
                             },
+                            onReply = {
+                                val who = msg.senderName?.ifBlank { null } ?: if (!isChannel) title else null
+                                if (who != null) {
+                                    val mention = "@[$who] "
+                                    if (!draft.startsWith(mention)) draft = mention + draft
+                                }
+                            },
+                            onOpenPlace = { inspectedPlace = it },
                             onClick = { inspectedMsg = msg }
                         )
                     }
                 }
             }
 
-            // `.chat-jump` floating scroll-to-bottom button
+            // `.chat-jump` floating scroll-to-bottom button with optional unread badge
             if (showJumpButton) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
                         .padding(end = 12.dp, bottom = 14.dp)
-                        .size(40.dp)
-                        .shadow(4.dp, CircleShape)
-                        .clip(CircleShape)
-                        .background(c.elevated)
-                        .border(1.dp, c.borderStrong, CircleShape)
-                        .clickable {
-                            scope.launch {
-                                if (visibleMessages.isNotEmpty()) {
-                                    listState.animateScrollToItem(visibleMessages.lastIndex)
-                                }
-                            }
-                        },
-                    contentAlignment = Alignment.Center
                 ) {
-                    OmmeshIcon(OmmeshIcons.ChevronDown, tint = c.textMuted, size = 18.dp)
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .shadow(4.dp, CircleShape)
+                            .clip(CircleShape)
+                            .background(c.elevated)
+                            .border(1.dp, c.borderStrong, CircleShape)
+                            .clickable {
+                                scope.launch {
+                                    if (visibleMessages.isNotEmpty()) {
+                                        listState.animateScrollToItem(visibleMessages.lastIndex)
+                                    }
+                                }
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        OmmeshIcon(OmmeshIcons.ChevronDown, tint = c.textMuted, size = 18.dp)
+                    }
+                    if (unreadBelow > 0) {
+                        OmmeshBadge(
+                            count = unreadBelow,
+                            compact = true,
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .offset(x = 4.dp, y = (-6).dp)
+                        )
+                    }
                 }
             }
         }
@@ -841,6 +984,156 @@ fun ConversationScreen(
             }
         }
     }
+
+    // Header Info Sheet (Contact Profile or Channel Info)
+    if (headerInfoSheetOpen) {
+        val contact = if (conversationId.startsWith("c:")) {
+            val key = conversationId.removePrefix("c:")
+            snapshot.contacts.find { it.publicKey.equals(key, ignoreCase = true) }
+        } else null
+        val writers = remember(messages) {
+            messages.mapNotNull { it.senderName?.ifBlank { null } }.distinct()
+        }
+        ModalBottomSheet(
+            onDismissRequest = { headerInfoSheetOpen = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = c.bg,
+            dragHandle = null
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(top = 16.dp, bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    OmmeshAvatar(name = title, size = 48.dp, nodeType = nodeType, channel = channelAccess)
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(title, color = c.text, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                        if (!subtitle.isNullOrBlank()) {
+                            Text(subtitle.removeSuffix(" ›"), color = c.textMuted, fontSize = 12.5.sp)
+                        } else if (isChannel) {
+                            Text(
+                                text = if (channelAccess == ChannelAccess.PUBLIC) "Публичный канал" else "Закрытый канал",
+                                color = c.textMuted,
+                                fontSize = 12.5.sp
+                            )
+                        }
+                    }
+                    OmmeshIconButton(onClick = { headerInfoSheetOpen = false }) {
+                        OmmeshIcon(OmmeshIcons.Close, tint = c.textMuted, size = 18.dp)
+                    }
+                }
+                OmmeshGroup {
+                    if (contact != null) {
+                        OmmeshLinkRow(
+                            label = "Маршрут",
+                            value = routeLabelRu(contact.outPathLen),
+                            showChevron = false
+                        )
+                        OmmeshRowDivider()
+                        OmmeshLinkRow(
+                            label = "Публичный ключ",
+                            value = contact.publicKey.take(12).uppercase() + "…",
+                            showChevron = false,
+                            onClick = {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                cm.setPrimaryClip(ClipData.newPlainText("pubkey", contact.publicKey))
+                            }
+                        )
+                        if (dev.cm4ker.meshnet.app.ui.components.hasValidPosition(contact.lat, contact.lon)) {
+                            OmmeshRowDivider()
+                            OmmeshLinkRow(
+                                label = "Координаты",
+                                value = String.format(Locale.US, "%.4f, %.4f", contact.lat, contact.lon),
+                                showChevron = false
+                            )
+                        }
+                    } else {
+                        OmmeshLinkRow(
+                            label = "Сообщений в истории",
+                            value = "${messages.size}",
+                            showChevron = false
+                        )
+                        if (writers.isNotEmpty()) {
+                            OmmeshRowDivider()
+                            OmmeshLinkRow(
+                                label = "Участники",
+                                value = writers.take(4).joinToString(", ") + if (writers.size > 4) " +${writers.size - 4}" else "",
+                                showChevron = false
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Place View Sheet (tap on PlaceCard)
+    val placeDetail = inspectedPlace
+    if (placeDetail != null) {
+        ModalBottomSheet(
+            onDismissRequest = { inspectedPlace = null },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = c.bg,
+            dragHandle = null
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(top = 14.dp, bottom = 22.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("Местоположение", color = c.text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                    OmmeshIconButton(onClick = { inspectedPlace = null }) {
+                        OmmeshIcon(OmmeshIcons.Close, tint = c.textMuted, size = 18.dp)
+                    }
+                }
+                OmmeshGroup {
+                    OmmeshLinkRow(
+                        label = "Координаты",
+                        value = String.format(Locale.US, "%.5f, %.5f", placeDetail.lat, placeDetail.lon),
+                        showChevron = false
+                    )
+                    if (placeDetail.approx) {
+                        OmmeshRowDivider()
+                        OmmeshLinkRow(label = "Точность", value = "примерно, до 1 км", showChevron = false)
+                    }
+                    if (placeDetail.caption.isNotEmpty()) {
+                        OmmeshRowDivider()
+                        OmmeshLinkRow(label = "Подпись", value = placeDetail.caption, showChevron = false)
+                    }
+                    OmmeshRowDivider()
+                    OmmeshLinkRow(
+                        icon = OmmeshIcons.Location,
+                        label = "Открыть в картах",
+                        onClick = {
+                            val uri = Uri.parse(
+                                String.format(Locale.US, "geo:%.5f,%.5f?q=%.5f,%.5f", placeDetail.lat, placeDetail.lon, placeDetail.lat, placeDetail.lon)
+                            )
+                            runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, uri)) }
+                            inspectedPlace = null
+                        }
+                    )
+                }
+            }
+        }
+    }
 }
 
 @Composable
@@ -882,7 +1175,10 @@ private fun MessageRow(
     reactions: Map<String, Int>,
     selfLat: Double?,
     selfLon: Double?,
+    highlightMatch: Boolean = false,
     onToggleReaction: (String) -> Unit,
+    onReply: () -> Unit = {},
+    onOpenPlace: (ParsedPlace) -> Unit = {},
     onClick: () -> Unit
 ) {
     val c = LocalOmmeshColors.current
@@ -895,15 +1191,25 @@ private fun MessageRow(
     }
     val soloEmoji = remember(msg.text) { !isFailed && isSoloEmoji(msg.text) }
     val place = remember(msg.text) { parsePlaceCoords(msg.text) }
+    val dragOffset = remember(msg.id) { Animatable(0f) }
+    val scope = rememberCoroutineScope()
+    val density = LocalDensity.current
+    val maxPullPx = with(density) { 44.dp.toPx() }
+    val triggerPx = with(density) { 26.dp.toPx() }
 
     val annotatedText = remember(msg.text, c.bubbleAccent) {
         buildAnnotatedString {
             append(msg.text)
             for (match in URL_REGEX.findAll(msg.text)) {
-                addStyle(
-                    style = SpanStyle(
-                        color = c.bubbleAccent,
-                        textDecoration = TextDecoration.Underline
+                addLink(
+                    url = LinkAnnotation.Url(
+                        url = match.value,
+                        styles = TextLinkStyles(
+                            style = SpanStyle(
+                                color = c.bubbleAccent,
+                                textDecoration = TextDecoration.Underline
+                            )
+                        )
                     ),
                     start = match.range.first,
                     end = match.range.last + 1
@@ -915,6 +1221,26 @@ private fun MessageRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .offset { IntOffset(dragOffset.value.roundToInt(), 0) }
+            .pointerInput(msg.id) {
+                detectHorizontalDragGestures(
+                    onDragEnd = {
+                        val shouldReply = dragOffset.value >= triggerPx
+                        scope.launch { dragOffset.animateTo(0f, tween(160)) }
+                        if (shouldReply) onReply()
+                    },
+                    onDragCancel = {
+                        scope.launch { dragOffset.animateTo(0f, tween(160)) }
+                    },
+                    onHorizontalDrag = { _, dragAmount ->
+                        if (dragAmount > 0f || dragOffset.value > 0f) {
+                            scope.launch {
+                                dragOffset.snapTo((dragOffset.value + dragAmount).coerceIn(0f, maxPullPx))
+                            }
+                        }
+                    }
+                )
+            }
             .padding(top = if (isLead) 8.dp else 1.dp, bottom = 1.dp),
         horizontalArrangement = if (isOut) Arrangement.End else Arrangement.Start,
         verticalAlignment = Alignment.Bottom
@@ -961,20 +1287,22 @@ private fun MessageRow(
 
         Surface(
             color = bubbleBg,
-            shape = RoundedCornerShape(16.dp),
+            shape = RoundedCornerShape(14.dp),
+            border = if (highlightMatch) BorderStroke(1.5.dp, c.accent) else null,
             modifier = Modifier
-                .widthIn(min = 64.dp, max = 290.dp)
-                .clip(RoundedCornerShape(16.dp))
+                .widthIn(min = 56.dp, max = 286.dp)
+                .clip(RoundedCornerShape(14.dp))
                 .clickable(onClick = onClick)
         ) {
-            Column {
+            Column(modifier = Modifier.width(IntrinsicSize.Max)) {
                 if (place != null) {
                     // PlaceCard preview strip (matches PlaceCard.tsx)
                     Box(
                         modifier = Modifier
-                            .fillMaxWidth()
+                            .width(240.dp)
                             .height(110.dp)
-                            .background(if (c.isDark) Color(0xFF1A2220) else Color(0xFFDCE7DF)),
+                            .background(if (c.isDark) Color(0xFF1A2220) else Color(0xFFDCE7DF))
+                            .clickable { onOpenPlace(place) },
                         contentAlignment = Alignment.Center
                     ) {
                         Box(
@@ -996,7 +1324,7 @@ private fun MessageRow(
                     }
                 }
                 Column(
-                    modifier = Modifier.padding(start = 11.dp, end = 11.dp, top = 7.dp, bottom = 5.dp)
+                    modifier = Modifier.padding(start = 10.dp, end = 10.dp, top = 6.dp, bottom = 5.dp)
                 ) {
                     if (showSender && !msg.senderName.isNullOrBlank()) {
                         Text(
@@ -1036,12 +1364,12 @@ private fun MessageRow(
                                 text = place.caption,
                                 color = c.bubbleText,
                                 fontSize = 14.sp,
-                                lineHeight = 20.sp,
+                                lineHeight = 19.sp,
                                 modifier = Modifier.padding(top = 3.dp)
                             )
                         }
                     }
-                    val inlineMeta = place == null && reactions.isEmpty() && msg.text.length <= 24 && !msg.text.contains('\n') && !isFailed
+                    val inlineMeta = place == null && reactions.isEmpty() && msg.text.length <= 28 && !msg.text.contains('\n') && !isFailed
                     if (place == null && inlineMeta) {
                         Row(
                             verticalAlignment = Alignment.Bottom,
@@ -1051,7 +1379,7 @@ private fun MessageRow(
                                 text = annotatedText,
                                 color = c.bubbleText,
                                 fontSize = 14.sp,
-                                lineHeight = 20.sp
+                                lineHeight = 19.sp
                             )
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
@@ -1082,13 +1410,13 @@ private fun MessageRow(
                                 text = annotatedText,
                                 color = c.bubbleText,
                                 fontSize = 14.sp,
-                                lineHeight = 20.sp
+                                lineHeight = 19.sp
                             )
                         }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(top = 4.dp),
+                                .padding(top = 3.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
