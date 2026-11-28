@@ -533,6 +533,17 @@ object OmmeshIcons {
         )
     }
 
+    val Coverage: ImageVector by lazy {
+        strokeIcon(
+            "Coverage",
+            strokePaths = listOf(
+                "M13.25 7.67 10.75 12h-5l-2.5-4.33 2.5-4.33h5z",
+                "M13.25 16.33 10.75 20.66h-5l-2.5-4.33L5.75 12h5z",
+                "M20.75 12l-2.5 4.33h-5L10.75 12l2.5-4.33h5z"
+            )
+        )
+    }
+
     val Trash: ImageVector by lazy {
         strokeIcon(
             "Trash",
