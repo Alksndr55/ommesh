@@ -125,6 +125,8 @@ fun WorkspaceScreen(
             ChannelInfoScreen(
                 channel = ch,
                 messages = snapshot.messages[ch.conversationId].orEmpty(),
+                contacts = snapshot.contacts,
+                selfName = snapshot.selfInfo?.name,
                 muted = ch.conversationId in mutedIds,
                 onToggleMute = { onToggleMute(ch.conversationId) },
                 onRenameChannel = { idx, newName, secret -> onSetChannel(idx, newName, secret) },
@@ -132,6 +134,24 @@ fun WorkspaceScreen(
                     onSetChannel(idx, "", "00000000000000000000000000000000")
                     openChannelInfoIdx = null
                     activeConversation = null
+                },
+                onOpenContactProfile = { key ->
+                    openChannelInfoIdx = null
+                    openProfileKey = key
+                },
+                onOpenDirectChat = { key ->
+                    openChannelInfoIdx = null
+                    activeConversation = "c:$key"
+                },
+                onMentionInChannel = { name ->
+                    val conv = ch.conversationId
+                    val tag = "@[$name] "
+                    val cur = drafts[conv].orEmpty()
+                    if (!cur.startsWith(tag)) {
+                        drafts = drafts + (conv to (tag + cur))
+                    }
+                    openChannelInfoIdx = null
+                    activeConversation = conv
                 },
                 onBack = { openChannelInfoIdx = null }
             )

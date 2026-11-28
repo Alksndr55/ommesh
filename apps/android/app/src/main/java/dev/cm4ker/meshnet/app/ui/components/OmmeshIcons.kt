@@ -268,6 +268,27 @@ object OmmeshIcons {
         )
     }
 
+    val Speaker: ImageVector by lazy {
+        strokeIcon(
+            "Speaker",
+            strokePaths = listOf(
+                "M4 9.5h3.5L12 6v12l-4.5-3.5H4z",
+                "M15.5 9.5a3.5 3.5 0 0 1 0 5",
+                "M18 7a7 7 0 0 1 0 10"
+            )
+        )
+    }
+
+    val At: ImageVector by lazy {
+        strokeIcon(
+            "At",
+            strokePaths = listOf(
+                circlePath(12f, 12f, 3.5f),
+                "M15.5 12v1.5a2.5 2.5 0 0 0 5 0V12a8.5 8.5 0 1 0-3.2 6.6"
+            )
+        )
+    }
+
     val TextIcon: ImageVector by lazy {
         strokeIcon("TextIcon", strokePaths = listOf("M5 6h14", "M12 6v13", "M8 19h8"))
     }
