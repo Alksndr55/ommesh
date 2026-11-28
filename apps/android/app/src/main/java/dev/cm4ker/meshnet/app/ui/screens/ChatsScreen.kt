@@ -125,6 +125,8 @@ fun ChatsScreen(
     onDeleteConversation: (String) -> Unit = {},
     onCreateChannel: (Int, String, String?) -> Unit = { _, _, _ -> },
     onOpenConversation: (String) -> Unit,
+    onOpenProfile: (String) -> Unit = {},
+    onOpenChannelInfo: (Int) -> Unit = {},
     onOpenSettings: () -> Unit
 ) {
     val c = LocalOmmeshColors.current
@@ -142,6 +144,7 @@ fun ChatsScreen(
     var sortMenuOpen by remember { mutableStateOf(false) }
     var newChatOpen by remember { mutableStateOf(false) }
     var menuTarget by remember { mutableStateOf<ChatListItem?>(null) }
+    var muteTarget by remember { mutableStateOf<ChatListItem?>(null) }
     var deleteTarget by remember { mutableStateOf<ChatListItem?>(null) }
     var clearedIds by remember { mutableStateOf(emptySet<String>()) }
     var deletedDmIds by remember { mutableStateOf(emptySet<String>()) }
@@ -165,8 +168,8 @@ fun ChatsScreen(
             val last = msgs.lastOrNull()
             val preview = when {
                 last == null -> "Пока тихо."
-                !last.senderName.isNullOrBlank() -> "${last.senderName}: ${last.text}"
-                else -> last.text
+                !last.senderName.isNullOrBlank() -> "${last.senderName}: ${formatChatPreviewText(last.text)}"
+                else -> formatChatPreviewText(last.text)
             }
             val access = when {
                 ch.index == 0 || ch.name.equals("Public", ignoreCase = true) || ch.name.startsWith("#") -> ChannelAccess.PUBLIC
@@ -200,7 +203,7 @@ fun ChatsScreen(
                     channelAccess = null,
                     nodeType = contact.type,
                     isFavourite = (contact.flags and 1) != 0,
-                    preview = last?.text ?: "Пока тихо.",
+                    preview = last?.let { formatChatPreviewText(it.text) } ?: "Пока тихо.",
                     lastTimestamp = last?.timestamp ?: contact.lastAdvert,
                     unread = snapshot.unread[contact.conversationId] ?: 0
                 )
@@ -218,7 +221,7 @@ fun ChatsScreen(
                     channelAccess = null,
                     nodeType = 1,
                     isFavourite = false,
-                    preview = last.text,
+                    preview = formatChatPreviewText(last.text),
                     lastTimestamp = last.timestamp,
                     unread = snapshot.unread[convId] ?: 0
                 )
@@ -642,35 +645,29 @@ fun ChatsScreen(
                 val isPinned = target.conversationId in pinnedIds
                 val isMuted = target.conversationId in mutedIds
 
-                ChatMenuSheetRow(
-                    icon = OmmeshIcons.Copy,
-                    label = if (target.isChannel) "Скопировать название" else "Скопировать имя",
-                    onClick = {
-                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                        cm?.setPrimaryClip(ClipData.newPlainText("name", target.title))
-                        toastMsg = "Скопировано: ${target.title}"
-                        menuTarget = null
-                    }
-                )
                 if (target.unread > 0) {
-                    HorizontalDivider(color = c.border)
                     ChatMenuSheetRow(
                         icon = OmmeshIcons.Check,
-                        label = "Прочитано",
+                        label = "Отметить прочитанным",
                         onClick = {
                             onMarkRead(target.conversationId)
                             menuTarget = null
                         }
                     )
+                    HorizontalDivider(color = c.border)
                 }
-                HorizontalDivider(color = c.border)
                 ChatMenuSheetRow(
                     icon = if (isMuted) OmmeshIcons.Bell else OmmeshIcons.BellOff,
-                    label = if (isMuted) "Включить звук" else "Без звука",
+                    label = if (isMuted) "Включить уведомления" else "Без уведомлений…",
                     onClick = {
-                        onToggleMute(target.conversationId)
-                        toastMsg = if (isMuted) "Уведомления включены" else "Уведомления выключены"
                         menuTarget = null
+                        if (isMuted) {
+                            onToggleMute(target.conversationId)
+                            prefs.edit().remove("mute_until_${target.conversationId}").apply()
+                            toastMsg = "Уведомления включены"
+                        } else {
+                            muteTarget = target
+                        }
                     }
                 )
                 HorizontalDivider(color = c.border)
@@ -680,6 +677,42 @@ fun ChatsScreen(
                     onClick = {
                         onTogglePin(target.conversationId)
                         toastMsg = if (isPinned) "Откреплено" else "Закреплено"
+                        menuTarget = null
+                    }
+                )
+                if (target.isChannel) {
+                    val chIdx = target.conversationId.removePrefix("ch:").toIntOrNull()
+                    if (chIdx != null) {
+                        HorizontalDivider(color = c.border)
+                        ChatMenuSheetRow(
+                            icon = OmmeshIcons.Settings,
+                            label = "О канале",
+                            onClick = {
+                                menuTarget = null
+                                onOpenChannelInfo(chIdx)
+                            }
+                        )
+                    }
+                } else if (target.conversationId.startsWith("c:")) {
+                    HorizontalDivider(color = c.border)
+                    ChatMenuSheetRow(
+                        icon = OmmeshIcons.Person,
+                        label = "Профиль",
+                        onClick = {
+                            val key = target.conversationId.removePrefix("c:")
+                            menuTarget = null
+                            onOpenProfile(key)
+                        }
+                    )
+                }
+                HorizontalDivider(color = c.border)
+                ChatMenuSheetRow(
+                    icon = OmmeshIcons.Copy,
+                    label = if (target.isChannel) "Скопировать название" else "Скопировать имя",
+                    onClick = {
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        cm?.setPrimaryClip(ClipData.newPlainText("name", target.title))
+                        toastMsg = "Скопировано: ${target.title}"
                         menuTarget = null
                     }
                 )
@@ -693,6 +726,52 @@ fun ChatsScreen(
                         deleteTarget = target
                     }
                 )
+            }
+        }
+    }
+
+    // Mute duration picker (1h / 8h / 2d / Forever) matching ChatList.tsx
+    val mTarget = muteTarget
+    if (mTarget != null) {
+        ModalBottomSheet(
+            onDismissRequest = { muteTarget = null },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = c.elevated,
+            dragHandle = null
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(vertical = 12.dp)
+            ) {
+                Text(
+                    text = "Без уведомлений · ${mTarget.title}",
+                    color = c.textMuted,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                )
+                val options = listOf(
+                    "На 1 час" to 3_600_000L,
+                    "На 8 часов" to 28_800_000L,
+                    "На 2 дня" to 172_800_000L,
+                    "Навсегда" to Long.MAX_VALUE / 2
+                )
+                options.forEach { (label, durMs) ->
+                    HorizontalDivider(color = c.border)
+                    ChatMenuSheetRow(
+                        icon = OmmeshIcons.BellOff,
+                        label = label,
+                        onClick = {
+                            val until = if (durMs >= Long.MAX_VALUE / 2) durMs else System.currentTimeMillis() + durMs
+                            prefs.edit().putLong("mute_until_${mTarget.conversationId}", until).apply()
+                            if (mTarget.conversationId !in mutedIds) onToggleMute(mTarget.conversationId)
+                            toastMsg = "Без уведомлений: ${label.lowercase()}"
+                            muteTarget = null
+                        }
+                    )
+                }
             }
         }
     }
@@ -1081,4 +1160,14 @@ private fun ListGroupLabel(text: String) {
         letterSpacing = 0.7.sp,
         modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 4.dp)
     )
+}
+
+private fun formatChatPreviewText(raw: String): String {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return "Пока тихо."
+    val place = parsePlaceCoords(trimmed)
+    if (place != null) {
+        return if (place.caption.isNotBlank()) "📍 Место · ${place.caption}" else "📍 Место"
+    }
+    return dev.cm4ker.meshnet.app.text.TextFormat.plainText(trimmed)
 }

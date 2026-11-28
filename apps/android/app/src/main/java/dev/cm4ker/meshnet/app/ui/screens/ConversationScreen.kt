@@ -259,7 +259,7 @@ private fun buildQuoteSnippet(text: String): String {
     return base.trimEnd(' ', '.', ',', ';', ':', '!', '?', '-') + "..."
 }
 
-private data class ParsedPlace(
+internal data class ParsedPlace(
     val approx: Boolean,
     val lat: Double,
     val lon: Double,
@@ -273,7 +273,7 @@ private data class ComposerToast(
     val onAction: (() -> Unit)? = null
 )
 
-private fun parsePlaceCoords(text: String): ParsedPlace? {
+internal fun parsePlaceCoords(text: String): ParsedPlace? {
     PlaceFormat.placeMessage(text)?.let { pm ->
         val cap = listOf(pm.place.label, pm.caption).filter { it.isNotBlank() }.joinToString(" · ")
         return ParsedPlace(approx = pm.place.rough, lat = pm.place.lat, lon = pm.place.lon, caption = cap)
@@ -2378,7 +2378,23 @@ fun ConversationScreen(
 
     // Hold-on-Send menu ("Отправить как набрано")
     if (sendMenuOpen) {
-        val rawFits = typedBodyBytes <= textBudget
+        val rawBody = if (autoQuoteLine.isNotEmpty() && draft.text.startsWith(autoQuoteLine)) {
+            draft.text.removePrefix(autoQuoteLine).trim()
+        } else draft.text.trim()
+        val mPrefix = replyTarget?.let { rt ->
+            val who = rt.senderName?.ifBlank { null }
+                ?: if (rt.direction == MessageDirection.OUT) snapshot.selfInfo?.name else title
+            if (isChannel && !who.isNullOrBlank()) "@[$who] " else ""
+        }.orEmpty()
+        val mBytes = mPrefix.toByteArray(Charsets.UTF_8).size
+        val pBytes = if (place != null) ComposerEngine.utf8Bytes(place.wireLine()) + (if (rawBody.isEmpty()) 0 else 1) else 0
+        val budget = (MAX_LORA_BYTES - mBytes - pBytes).coerceAtLeast(0)
+        val rawBytes = ComposerEngine.utf8Bytes(rawBody)
+        val packedBytes = if (homoglyphsEnabled) {
+            ComposerEngine.utf8Bytes(ComposerEngine.packLookalikes(rawBody, cursive = cursiveOverride))
+        } else rawBytes
+        val saved = (rawBytes - packedBytes).coerceAtLeast(0)
+        val rawFits = rawBytes <= budget
         ModalBottomSheet(
             onDismissRequest = { sendMenuOpen = false },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -2394,7 +2410,7 @@ fun ConversationScreen(
                 OmmeshLinkRow(
                     icon = OmmeshIcons.TextIcon,
                     label = "Отправить как набрано",
-                    hint = if (rawFits) "Без похожих букв, на $savedBytes Б больше" else "Без похожих букв слишком длинно",
+                    hint = if (rawFits) "Без похожих букв, на $saved Б больше" else "Без похожих букв слишком длинно",
                     showChevron = false,
                     onClick = {
                         if (rawFits) {
@@ -2402,9 +2418,9 @@ fun ConversationScreen(
                             val pLine = if (p != null) {
                                 if (p.source != PlaceSource.POINT) PlaceDraftStore.rememberRough(context, radioKey, conversationId, p.rough)
                                 PlaceDraftStore.set(context, radioKey, conversationId, null)
-                                if (emptyText) p.wireLine() else "${p.wireLine()} "
+                                if (rawBody.isEmpty()) p.wireLine() else "${p.wireLine()} "
                             } else ""
-                            onSend(mentionPrefix + pLine + bodyTrim)
+                            onSend(mPrefix + pLine + rawBody)
                             draft = TextFieldValue("")
                             replyTarget = null
                             autoQuoteLine = ""

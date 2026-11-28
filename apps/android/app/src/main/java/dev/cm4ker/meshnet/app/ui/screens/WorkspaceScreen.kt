@@ -257,6 +257,8 @@ fun WorkspaceScreen(
                     onDeleteConversation = onDeleteConversation,
                     onCreateChannel = onSetChannel,
                     onOpenConversation = { activeConversation = it },
+                    onOpenProfile = { openProfileKey = it },
+                    onOpenChannelInfo = { openChannelInfoIdx = it },
                     onOpenSettings = { tab = WorkspaceTab.SETTINGS }
                 )
                 WorkspaceTab.MESH -> NodesScreen(

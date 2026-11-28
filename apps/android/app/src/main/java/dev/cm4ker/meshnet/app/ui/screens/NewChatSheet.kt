@@ -83,6 +83,35 @@ private fun isHex64(s: String): Boolean {
     return t.length == 64 && t.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
 }
 
+private data class ParsedKeyInput(
+    val keyHex: String,
+    val label: String? = null
+)
+
+private val HEX64_RE = Regex("""\b([0-9a-fA-F]{64})\b""")
+private val HEX32_RE = Regex("""\b([0-9a-fA-F]{32})\b""")
+
+private fun parseKeyOrLink(raw: String): ParsedKeyInput {
+    val t = raw.trim()
+    if (isHex64(t) || isHex32(t)) return ParsedKeyInput(t.lowercase())
+    if (t.startsWith("meshcore://", ignoreCase = true) || t.contains("public_key=", ignoreCase = true) || t.contains("secret=", ignoreCase = true)) {
+        val uri = runCatching { android.net.Uri.parse(t) }.getOrNull()
+        val qpKey = uri?.getQueryParameter("public_key")
+            ?: uri?.getQueryParameter("pubkey")
+            ?: uri?.getQueryParameter("key")
+            ?: uri?.getQueryParameter("secret")
+        val qpName = uri?.getQueryParameter("name")?.trim()?.ifBlank { null }
+        if (!qpKey.isNullOrBlank() && (isHex64(qpKey) || isHex32(qpKey))) {
+            return ParsedKeyInput(qpKey.trim().lowercase(), qpName)
+        }
+        val m64 = HEX64_RE.find(t)
+        if (m64 != null) return ParsedKeyInput(m64.groupValues[1].lowercase(), qpName)
+        val m32 = HEX32_RE.find(t)
+        if (m32 != null) return ParsedKeyInput(m32.groupValues[1].lowercase(), qpName)
+    }
+    return ParsedKeyInput(t)
+}
+
 /**
  * Exact multi-step `NewChat` sheet matching `apps/web/src/components/NewChat.tsx`:
  * Menu (Person: Heard / By Key; Channel: Public #channel / Private by key / Create) -> sub-steps.
@@ -273,7 +302,8 @@ fun NewChatSheet(
 
                 NewChatStep.KEY -> {
                     var keyText by remember { mutableStateOf("") }
-                    val clean = keyText.trim()
+                    val parsed = remember(keyText) { parseKeyOrLink(keyText) }
+                    val clean = parsed.keyHex
                     val isOwn = snapshot.selfInfo?.publicKey?.equals(clean, ignoreCase = true) == true
                     val isChanKey = isHex32(clean)
                     val isNodeKey = isHex64(clean)
@@ -306,9 +336,16 @@ fun NewChatSheet(
                         OmmeshTextInput(
                             value = keyText,
                             onValueChange = { keyText = it },
-                            placeholder = "64 hex-символа ключа",
+                            placeholder = "64 hex-символа или ссылка meshcore://",
                             modifier = Modifier.fillMaxWidth()
                         )
+                        if (parsed.label != null && isNodeKey && !isOwn) {
+                            Text(
+                                text = "Из ссылки: ${parsed.label} · ${clean.take(12)}…",
+                                color = c.accent,
+                                fontSize = 12.sp
+                            )
+                        }
                         val hintText = when {
                             isOwn -> "Это ключ вашего радио."
                             isChanKey -> "Это ключ закрытого канала, а не человека."
