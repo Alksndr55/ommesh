@@ -162,6 +162,7 @@ import dev.cm4ker.meshnet.app.ui.components.ReactionStore
 import dev.cm4ker.meshnet.app.ui.components.StagedAttachment
 import dev.cm4ker.meshnet.app.ui.components.StagedPhase
 import dev.cm4ker.meshnet.app.ui.components.formatDayLabel
+import dev.cm4ker.meshnet.app.ui.components.nodeKindRu
 import dev.cm4ker.meshnet.app.ui.components.pluralRu
 import dev.cm4ker.meshnet.app.ui.components.routeLabelRu
 import dev.cm4ker.meshnet.app.ui.theme.LocalOmmeshColors
@@ -353,6 +354,8 @@ fun ConversationScreen(
     val composerFocusRequester = remember { FocusRequester() }
     var inspectedPlace by remember { mutableStateOf<ParsedPlace?>(null) }
     var headerInfoSheetOpen by remember { mutableStateOf(false) }
+    var whoPickMatches by remember { mutableStateOf<Pair<String, List<dev.cm4ker.meshnet.app.model.ContactRecord>>?>(null) }
+    var whoUnknownMsg by remember { mutableStateOf<MessageRecord?>(null) }
     var reactionsByMsg by remember(conversationId) { mutableStateOf<Map<String, Map<String, Int>>>(emptyMap()) }
     var attachMenuOpen by remember { mutableStateOf(false) }
     var placePickerOpen by remember { mutableStateOf(false) }
@@ -1129,6 +1132,18 @@ fun ConversationScreen(
                                 onOpenPlace = {
                                     hideKeyboard()
                                     inspectedPlace = it
+                                },
+                                onSenderClick = {
+                                    hideKeyboard()
+                                    val sender = msg.senderName?.ifBlank { null }
+                                    if (sender != null && !selecting) {
+                                        val found = snapshot.contacts.filter { it.name.equals(sender, ignoreCase = true) }
+                                        when {
+                                            found.size == 1 && onOpenContactProfile != null -> onOpenContactProfile(found[0].publicKey)
+                                            found.size > 1 -> whoPickMatches = sender to found
+                                            else -> whoUnknownMsg = msg
+                                        }
+                                    }
                                 },
                                 onClick = {
                                     hideKeyboard()
@@ -2118,6 +2133,102 @@ fun ConversationScreen(
         )
     }
 
+    // Multiple contacts with the same sender name (`pickProfile` in ChannelWriters.tsx)
+    val sameNameMatches = whoPickMatches
+    if (sameNameMatches != null) {
+        ModalBottomSheet(
+            onDismissRequest = { whoPickMatches = null },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = c.elevated,
+            dragHandle = null
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(top = 14.dp, bottom = 18.dp)
+            ) {
+                Text(
+                    text = "${pluralRu(sameNameMatches.second.size, "узел", "узла", "узлов")} с именем ${sameNameMatches.first}",
+                    color = c.textMuted,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+                )
+                sameNameMatches.second.forEach { contact ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                whoPickMatches = null
+                                onOpenContactProfile?.invoke(contact.publicKey)
+                            }
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        OmmeshAvatar(name = contact.name, size = 30.dp, nodeType = contact.type)
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(contact.name, color = c.text, fontSize = 14.5.sp, fontWeight = FontWeight.Medium)
+                            Text(
+                                text = "${nodeKindRu(contact.type)} · ${routeLabelRu(contact.outPathLen)}",
+                                color = c.textMuted,
+                                fontSize = 12.sp
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Unknown sender (no advert heard yet — `who()` fallback in ChatView.tsx)
+    val unknownSenderMsg = whoUnknownMsg
+    if (unknownSenderMsg != null) {
+        val senderName = unknownSenderMsg.senderName?.ifBlank { "?" } ?: "?"
+        ModalBottomSheet(
+            onDismissRequest = { whoUnknownMsg = null },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = c.elevated,
+            dragHandle = null
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(top = 14.dp, bottom = 18.dp)
+            ) {
+                Text(
+                    text = "$senderName · анонса ещё не слышно",
+                    color = c.textMuted,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+                )
+                OmmeshLinkRow(
+                    icon = OmmeshIcons.Reply,
+                    label = "Ответить",
+                    showChevron = false,
+                    onClick = {
+                        whoUnknownMsg = null
+                        startReply(unknownSenderMsg)
+                    }
+                )
+                OmmeshLinkRow(
+                    icon = OmmeshIcons.Copy,
+                    label = "Копировать имя",
+                    showChevron = false,
+                    onClick = {
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("name", senderName))
+                        showToast("Скопировано")
+                        whoUnknownMsg = null
+                    }
+                )
+            }
+        }
+    }
+
     // Header Info Sheet (Contact Profile or Channel Info)
     if (headerInfoSheetOpen) {
         val contact = if (conversationId.startsWith("c:")) {
@@ -2406,6 +2517,7 @@ private fun MessageRow(
     onReply: () -> Unit = {},
     onJumpToQuote: (String?, String?) -> Unit = { _, _ -> },
     onOpenPlace: (ParsedPlace) -> Unit = {},
+    onSenderClick: () -> Unit = {},
     onClick: () -> Unit,
     onLongClick: (Float) -> Unit = {}
 ) {
@@ -2521,10 +2633,16 @@ private fun MessageRow(
                     contentAlignment = Alignment.BottomStart
                 ) {
                     if (row.showChannelAvatar) {
-                        OmmeshAvatar(
-                            name = msg.senderName ?: "?",
-                            size = 28.dp
-                        )
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .clickable(enabled = !selecting, onClick = onSenderClick)
+                        ) {
+                            OmmeshAvatar(
+                                name = msg.senderName ?: "?",
+                                size = 28.dp
+                            )
+                        }
                     }
                 }
             }
@@ -2551,7 +2669,10 @@ private fun MessageRow(
                             text = msg.senderName,
                             color = senderNameColor(msg.senderName, c.isDark),
                             fontSize = 11.5.sp,
-                            fontWeight = FontWeight.SemiBold
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(4.dp))
+                                .clickable(enabled = !selecting, onClick = onSenderClick)
                         )
                     }
                     Text(text = row.displayBody.trim(), fontSize = 52.sp, lineHeight = 56.sp)
@@ -2586,6 +2707,7 @@ private fun MessageRow(
                 onToggleReaction = onToggleReaction,
                 onJumpToQuote = onJumpToQuote,
                 onOpenPlace = onOpenPlace,
+                onSenderClick = onSenderClick,
                 onClick = onClick,
                 onLongClick = {
                     if (!selecting) {
@@ -2617,6 +2739,7 @@ private fun MessageBubbleSurface(
     onToggleReaction: (String) -> Unit,
     onJumpToQuote: (String?, String?) -> Unit,
     onOpenPlace: (ParsedPlace) -> Unit,
+    onSenderClick: () -> Unit = {},
     onClick: () -> Unit,
     onLongClick: () -> Unit
 ) {
@@ -2745,7 +2868,10 @@ private fun MessageBubbleSurface(
                         color = if (picked) c.accentContrast else senderNameColor(msg.senderName, c.bubbleIsDark),
                         fontSize = 11.5.sp,
                         fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(bottom = 1.dp)
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(4.dp))
+                            .clickable(onClick = onSenderClick)
+                            .padding(bottom = 1.dp)
                     )
                 }
                 if (place != null) {
