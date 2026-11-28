@@ -24,6 +24,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -79,7 +80,9 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
@@ -254,6 +257,12 @@ fun ConversationScreen(
 ) {
     val c = LocalOmmeshColors.current
     val context = LocalContext.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    fun hideKeyboard() {
+        focusManager.clearFocus(force = true)
+        keyboardController?.hide()
+    }
     val messages = snapshot.messages[conversationId].orEmpty()
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
@@ -583,6 +592,9 @@ fun ConversationScreen(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
+                .pointerInput(Unit) {
+                    detectTapGestures(onTap = { hideKeyboard() })
+                }
         ) {
             if (backdropEnabled) {
                 TiledChatBackdrop(isDark = c.isDark)
@@ -734,12 +746,17 @@ fun ConversationScreen(
                                         scope.launch { listState.animateScrollToItem(targetIdx) }
                                     }
                                 },
-                                onOpenPlace = { inspectedPlace = it },
+                                onOpenPlace = {
+                                    hideKeyboard()
+                                    inspectedPlace = it
+                                },
                                 onClick = {
+                                    hideKeyboard()
                                     if (selecting) toggleSelect(msg.id)
                                     else inspectedMsg = msg
                                 },
                                 onLongClick = { yPx ->
+                                    hideKeyboard()
                                     if (!selecting) {
                                         holdMenuExpanded = false
                                         longPressTarget = msg to yPx
@@ -1230,7 +1247,7 @@ fun ConversationScreen(
                     bubbleTravelPx + (sheetOffsetPx - riseRangePx)
                 }
             } else 0f
-            val bottomCornerDp = if (holdMenuExpanded) (18.dp * (1f - expandFraction)) else 14.dp
+            val bottomCornerDp = if (holdMenuExpanded) 18.dp else 14.dp
 
             Box(
                 modifier = Modifier
@@ -1240,6 +1257,7 @@ fun ConversationScreen(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null
                     ) {
+                        hideKeyboard()
                         longPressTarget = null
                         holdMenuExpanded = false
                     }

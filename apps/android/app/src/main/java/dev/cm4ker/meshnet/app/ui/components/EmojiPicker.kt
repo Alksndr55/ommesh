@@ -52,6 +52,8 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -368,6 +370,12 @@ fun OmmeshEmojiPicker(
 ) {
     val c = LocalOmmeshColors.current
     val density = LocalDensity.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    fun hideKeyboard() {
+        focusManager.clearFocus(force = true)
+        keyboardController?.hide()
+    }
     val emojiTextPx = with(density) { 25.sp.toPx() }
     val emojiPaint = remember(emojiTextPx) {
         Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -536,6 +544,7 @@ fun OmmeshEmojiPicker(
                                 .clip(CircleShape)
                                 .background(if (on) c.selected else Color.Transparent)
                                 .clickable {
+                                    hideKeyboard()
                                     if (filteredEmojis != null) {
                                         query = ""
                                         selectedMood = null
@@ -722,6 +731,7 @@ fun OmmeshEmojiPicker(
                                         if (cellW > 0f) {
                                             val col = (offset.x / cellW).toInt().coerceIn(0, 7)
                                             row.emojis.getOrNull(col)?.let { picked ->
+                                                hideKeyboard()
                                                 ReactionStore.note(context, picked)
                                                 onPick(picked)
                                             }
