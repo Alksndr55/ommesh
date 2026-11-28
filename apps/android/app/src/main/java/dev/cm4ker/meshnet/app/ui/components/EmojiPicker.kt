@@ -28,17 +28,19 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -46,6 +48,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.cm4ker.meshnet.app.ui.theme.LocalOmmeshColors
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 
 /**
@@ -318,22 +321,35 @@ private val EMOJI_SEARCH_TAGS: Map<String, String> = mapOf(
 )
 
 private sealed interface PickerListRow {
-    data object SearchBar : PickerListRow
-    data class Header(val sectionId: String, val title: String, val clearRecent: Boolean = false) : PickerListRow
-    data class EmojiRow(val sectionId: String, val emojis: List<String>) : PickerListRow
-    data object Empty : PickerListRow
+    val stableKey: String
+    data object SearchBar : PickerListRow {
+        override val stableKey = "search"
+    }
+    data class Header(val sectionId: String, val title: String, val clearRecent: Boolean = false) : PickerListRow {
+        override val stableKey = "h:$sectionId"
+    }
+    data class EmojiRow(val sectionId: String, val rowIdx: Int, val emojis: List<String>) : PickerListRow {
+        override val stableKey = "r:$sectionId:$rowIdx"
+    }
+    data object Empty : PickerListRow {
+        override val stableKey = "empty"
+    }
 }
 
 /**
  * Full scrollable, searchable, expandable EmojiPicker matching
  * `apps/web/src/components/EmojiPicker.tsx` and `sheets.css:259-486`.
+ * Uses caller-provided [nestedScrollConnection] + GPU `graphicsLayer` offset for 120fps rise/collapse.
  */
 @Composable
 fun OmmeshEmojiPicker(
     context: Context,
     activeEmoji: String?,
-    tall: Boolean,
-    onTallChange: (Boolean) -> Unit,
+    nestedScrollConnection: NestedScrollConnection,
+    onExpandFull: () -> Unit,
+    onToggleExpand: () -> Unit,
+    onDragHandle: (Float) -> Unit,
+    onDragHandleEnd: () -> Unit,
     onPick: (String) -> Unit,
     onFold: () -> Unit,
     modifier: Modifier = Modifier
@@ -400,15 +416,15 @@ fun OmmeshEmojiPicker(
                     if (sec.title != null) {
                         add(PickerListRow.Header(sec.id, sec.title, clearRecent = sec.id == "recent"))
                     }
-                    sec.emojis.chunked(8).forEach { chunk ->
-                        add(PickerListRow.EmojiRow(sec.id, chunk))
+                    sec.emojis.chunked(8).forEachIndexed { idx, chunk ->
+                        add(PickerListRow.EmojiRow(sec.id, idx, chunk))
                     }
                 }
             } else if (filteredEmojis.isNotEmpty()) {
                 val heading = if (q.isNotEmpty()) "НАЙДЕНО: ${filteredEmojis.size}" else selectedMood!!.title.uppercase()
                 add(PickerListRow.Header("found", heading))
-                filteredEmojis.chunked(8).forEach { chunk ->
-                    add(PickerListRow.EmojiRow("found", chunk))
+                filteredEmojis.chunked(8).forEachIndexed { idx, chunk ->
+                    add(PickerListRow.EmojiRow("found", idx, chunk))
                 }
             } else {
                 add(PickerListRow.Empty)
@@ -429,129 +445,128 @@ fun OmmeshEmojiPicker(
         map
     }
 
-    // Auto-expand to tall when user scrolls down into the emoji list (exact Menu.tsx / EmojiPicker.tsx)
-    val scrolledDown by remember {
-        derivedStateOf {
-            listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 36
-        }
-    }
-    LaunchedEffect(scrolledDown) {
-        if (scrolledDown && !tall) onTallChange(true)
-    }
-
-    // Track active category tab as the user scrolls
-    val visibleSectionId by remember(rows) {
-        derivedStateOf {
-            val first = rows.getOrNull(listState.firstVisibleItemIndex)
-            when (first) {
-                is PickerListRow.Header -> first.sectionId
-                is PickerListRow.EmojiRow -> first.sectionId
-                else -> "top"
-            }.let { if (it == "recent") "top" else it }
-        }
-    }
-    LaunchedEffect(visibleSectionId, filteredEmojis) {
-        if (filteredEmojis == null) activeTabId = visibleSectionId
+    // Track active category tab without per-pixel recomposition
+    LaunchedEffect(rows, filteredEmojis) {
+        if (filteredEmojis != null) return@LaunchedEffect
+        snapshotFlow { listState.firstVisibleItemIndex }
+            .distinctUntilChanged()
+            .collect { firstIdx ->
+                val sec = when (val item = rows.getOrNull(firstIdx)) {
+                    is PickerListRow.Header -> item.sectionId
+                    is PickerListRow.EmojiRow -> item.sectionId
+                    else -> "top"
+                }
+                activeTabId = if (sec == "recent") "top" else sec
+            }
     }
 
-    Column(modifier = modifier.fillMaxSize()) {
-        // Grab bar (drag up/down or tap to toggle tall/compact)
-        Box(
+    Column(modifier = modifier.fillMaxSize().nestedScroll(nestedScrollConnection)) {
+        // Grab bar + sticky header (smoothly draggable up/down pixel-by-pixel)
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(16.dp)
-                .pointerInput(tall) {
-                    var totalDy = 0f
+                .pointerInput(Unit) {
                     detectVerticalDragGestures(
-                        onDragStart = { totalDy = 0f },
-                        onDragEnd = {
-                            if (totalDy < -24f) onTallChange(true)
-                            else if (totalDy > 36f) {
-                                if (tall) onTallChange(false) else onFold()
-                            }
-                        },
-                        onVerticalDrag = { _, dy -> totalDy += dy }
+                        onDragEnd = { onDragHandleEnd() },
+                        onDragCancel = { onDragHandleEnd() },
+                        onVerticalDrag = { _, dy -> onDragHandle(dy) }
                     )
                 }
-                .clickable { onTallChange(!tall) },
-            contentAlignment = Alignment.Center
         ) {
             Box(
                 modifier = Modifier
-                    .width(36.dp)
-                    .height(4.dp)
-                    .clip(RoundedCornerShape(2.dp))
-                    .background(c.borderStrong)
-            )
-        }
+                    .fillMaxWidth()
+                    .height(16.dp)
+                    .clickable(onClick = onToggleExpand),
+                contentAlignment = Alignment.Center
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(36.dp)
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(c.borderStrong)
+                )
+            }
 
-        // Sticky `.emoji-band` (category tabs + fold-back ChevronUp button)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 6.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(2.dp)
-        ) {
+            // Sticky `.emoji-band` (category tabs + fold-back ChevronUp button)
             Row(
                 modifier = Modifier
-                    .weight(1f)
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
-                verticalAlignment = Alignment.CenterVertically
+                    .fillMaxWidth()
+                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp)
             ) {
-                tabs.forEach { (id, glyph) ->
-                    val on = filteredEmojis == null && activeTabId == id
-                    Box(
-                        modifier = Modifier
-                            .size(36.dp)
-                            .clip(CircleShape)
-                            .background(if (on) c.selected else Color.Transparent)
-                            .clickable {
-                                if (filteredEmojis != null) {
-                                    query = ""
-                                    selectedMood = null
-                                }
-                                activeTabId = id
-                                onTallChange(true)
-                                val targetIdx = if (id == "top") 0 else (sectionIndexMap[id] ?: 0)
-                                scope.launch { listState.animateScrollToItem(targetIdx) }
-                            },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        when (id) {
-                            "top" -> OmmeshIcon(OmmeshIcons.Clock, tint = if (on) c.text else c.textMuted, size = 18.dp)
-                            "radio" -> OmmeshIcon(OmmeshIcons.Radio, tint = if (on) c.text else c.textMuted, size = 18.dp)
-                            else -> Text(
-                                text = glyph,
-                                color = if (on) c.text else c.textMuted,
-                                fontSize = 17.sp
-                            )
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    tabs.forEach { (id, glyph) ->
+                        val on = filteredEmojis == null && activeTabId == id
+                        Box(
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .background(if (on) c.selected else Color.Transparent)
+                                .clickable {
+                                    if (filteredEmojis != null) {
+                                        query = ""
+                                        selectedMood = null
+                                    }
+                                    activeTabId = id
+                                    onExpandFull()
+                                    val targetIdx = if (id == "top") 0 else (sectionIndexMap[id] ?: 0)
+                                    scope.launch {
+                                        if (kotlin.math.abs(targetIdx - listState.firstVisibleItemIndex) > 16) {
+                                            listState.scrollToItem(targetIdx)
+                                        } else {
+                                            listState.animateScrollToItem(targetIdx)
+                                        }
+                                    }
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            when (id) {
+                                "top" -> OmmeshIcon(OmmeshIcons.Clock, tint = if (on) c.text else c.textMuted, size = 18.dp)
+                                "radio" -> OmmeshIcon(OmmeshIcons.Radio, tint = if (on) c.text else c.textMuted, size = 18.dp)
+                                else -> Text(
+                                    text = glyph,
+                                    color = if (on) c.text else c.textMuted,
+                                    fontSize = 17.sp
+                                )
+                            }
                         }
                     }
                 }
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = onFold),
+                    contentAlignment = Alignment.Center
+                ) {
+                    OmmeshIcon(OmmeshIcons.ChevronUp, tint = c.textMuted, size = 19.dp)
+                }
             }
-            Box(
-                modifier = Modifier
-                    .size(36.dp)
-                    .clip(CircleShape)
-                    .clickable(onClick = onFold),
-                contentAlignment = Alignment.Center
-            ) {
-                OmmeshIcon(OmmeshIcons.ChevronUp, tint = c.textMuted, size = 19.dp)
-            }
+            HorizontalDivider(color = c.border, thickness = 1.dp)
         }
-        HorizontalDivider(color = c.border, thickness = 1.dp)
 
-        // Scrollable `.emoji-scroll` body with search + mood filters + 8-column emoji grid
+        // Scrollable `.emoji-scroll` body with stable keys & contentTypes (nestedScroll on parent Column)
         LazyColumn(
             state = listState,
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f),
-            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+            contentPadding = PaddingValues(start = 8.dp, end = 8.dp, top = 6.dp, bottom = 24.dp)
         ) {
-            items(rows) { row ->
+            items(
+                items = rows,
+                key = { it.stableKey },
+                contentType = { it::class }
+            ) { row ->
                 when (row) {
                     is PickerListRow.SearchBar -> {
                         Row(
@@ -578,7 +593,7 @@ fun OmmeshEmojiPicker(
                                     onValueChange = {
                                         query = it
                                         selectedMood = null
-                                        if (it.isNotEmpty()) onTallChange(true)
+                                        if (it.isNotEmpty()) onExpandFull()
                                     },
                                     singleLine = true,
                                     textStyle = TextStyle(color = c.text, fontSize = 14.sp),
