@@ -1970,6 +1970,113 @@ private fun SettingsSubPageView(
 
                 SettingsSubPage.BACKUP -> {
                     val totalMsgs = snapshot.messages.values.sumOf { it.size }
+                    var backupStatus by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
+
+                    val exportLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+                        contract = androidx.activity.result.contract.ActivityResultContracts.CreateDocument("application/json")
+                    ) { uri ->
+                        if (uri == null) return@rememberLauncherForActivityResult
+                        runCatching {
+                            val root = org.json.JSONObject().apply {
+                                put("app", "ommesh-native")
+                                put("version", BuildConfig.VERSION_NAME)
+                                put("exportedAt", System.currentTimeMillis())
+                                put("themeId", themeId)
+                                put("chatBackdropEnabled", chatBackdropEnabled)
+                                put(
+                                    "settings",
+                                    org.json.JSONObject().apply {
+                                        put("notificationsEnabled", appSettings.notificationsEnabled)
+                                        put("notifySound", appSettings.notifySound)
+                                        put("notifyVibrate", appSettings.notifyVibrate)
+                                        put("homoglyphsEnabled", appSettings.homoglyphsEnabled)
+                                        put("linkPreviewsEnabled", appSettings.linkPreviewsEnabled)
+                                        put("followSystemTheme", appSettings.followSystemTheme)
+                                        put("textScaleIdx", appSettings.textScaleIdx)
+                                        put("largeEmoji", appSettings.largeEmoji)
+                                    }
+                                )
+                                if (self != null) {
+                                    put("nodeName", self.name)
+                                    put("publicKey", self.publicKey)
+                                }
+                                put(
+                                    "channels",
+                                    org.json.JSONArray().apply {
+                                        snapshot.channels.forEach { ch ->
+                                            put(
+                                                org.json.JSONObject().apply {
+                                                    put("index", ch.index)
+                                                    put("name", ch.name)
+                                                    put("secret", ch.secret)
+                                                }
+                                            )
+                                        }
+                                    }
+                                )
+                                put(
+                                    "contacts",
+                                    org.json.JSONArray().apply {
+                                        snapshot.contacts.forEach { ct ->
+                                            put(
+                                                org.json.JSONObject().apply {
+                                                    put("name", ct.name)
+                                                    put("publicKey", ct.publicKey)
+                                                    put("type", ct.type)
+                                                    put("lat", ct.lat)
+                                                    put("lon", ct.lon)
+                                                }
+                                            )
+                                        }
+                                    }
+                                )
+                            }
+                            context.contentResolver.openOutputStream(uri)?.use { out ->
+                                out.write(root.toString(2).toByteArray(Charsets.UTF_8))
+                            } ?: error("Cannot open output stream")
+                        }.onSuccess {
+                            backupStatus = "Резервная копия сохранена" to false
+                        }.onFailure { err ->
+                            backupStatus = "Ошибка сохранения: ${err.message}" to true
+                        }
+                    }
+
+                    val importLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+                        contract = androidx.activity.result.contract.ActivityResultContracts.OpenDocument()
+                    ) { uri ->
+                        if (uri == null) return@rememberLauncherForActivityResult
+                        runCatching {
+                            val raw = context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                                ?: error("Cannot read file")
+                            val root = org.json.JSONObject(raw)
+                            root.optString("themeId", "").ifBlank { null }?.let { onSelectTheme(it) }
+                            if (root.has("chatBackdropEnabled")) {
+                                onToggleChatBackdrop(root.optBoolean("chatBackdropEnabled", true))
+                            }
+                            root.optJSONObject("settings")?.let { s ->
+                                onUpdateSettings(
+                                    appSettings.copy(
+                                        notificationsEnabled = s.optBoolean("notificationsEnabled", appSettings.notificationsEnabled),
+                                        notifySound = s.optBoolean("notifySound", appSettings.notifySound),
+                                        notifyVibrate = s.optBoolean("notifyVibrate", appSettings.notifyVibrate),
+                                        homoglyphsEnabled = s.optBoolean("homoglyphsEnabled", appSettings.homoglyphsEnabled),
+                                        linkPreviewsEnabled = s.optBoolean("linkPreviewsEnabled", appSettings.linkPreviewsEnabled),
+                                        followSystemTheme = s.optBoolean("followSystemTheme", appSettings.followSystemTheme),
+                                        textScaleIdx = s.optInt("textScaleIdx", appSettings.textScaleIdx).coerceIn(0, 3),
+                                        largeEmoji = s.optBoolean("largeEmoji", appSettings.largeEmoji)
+                                    )
+                                )
+                            }
+                            val chCount = root.optJSONArray("channels")?.length() ?: 0
+                            val ctCount = root.optJSONArray("contacts")?.length() ?: 0
+                            "Настройки восстановлены (в файле: $chCount кан., $ctCount конт.)"
+                        }.onSuccess { msg ->
+                            backupStatus = msg to false
+                        }.onFailure { err ->
+                            backupStatus = "Не удалось прочитать файл: ${err.message}" to true
+                        }
+                    }
+
                     OmmeshGroup(title = "ЛОКАЛЬНЫЕ ДАННЫЕ") {
                         OmmeshLinkRow(label = "Контакты", value = "${snapshot.contacts.size}", showChevron = false)
                         OmmeshRowDivider()
@@ -1977,7 +2084,26 @@ private fun SettingsSubPageView(
                         OmmeshRowDivider()
                         OmmeshLinkRow(label = "Сообщения в сессии", value = "$totalMsgs", showChevron = false)
                     }
-                    OmmeshGroup {
+                    OmmeshGroup(title = "РЕЗЕРВНАЯ КОПИЯ") {
+                        OmmeshLinkRow(
+                            icon = OmmeshIcons.Share,
+                            label = "Сохранить копию в JSON",
+                            hint = "Настройки, тема, список каналов и контактов (без S3-секрета)",
+                            showChevron = false,
+                            onClick = {
+                                val stamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date())
+                                exportLauncher.launch("ommesh-backup-$stamp.json")
+                            }
+                        )
+                        OmmeshRowDivider()
+                        OmmeshLinkRow(
+                            icon = OmmeshIcons.Refresh,
+                            label = "Восстановить из JSON",
+                            hint = "Применить сохранённые настройки и оформление из файла",
+                            showChevron = false,
+                            onClick = { importLauncher.launch(arrayOf("application/json", "text/plain")) }
+                        )
+                        OmmeshRowDivider()
                         OmmeshLinkRow(
                             icon = OmmeshIcons.Copy,
                             label = "Скопировать сводку узла",
@@ -1991,7 +2117,16 @@ private fun SettingsSubPageView(
                                 }
                                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                                 cm.setPrimaryClip(ClipData.newPlainText("ommesh-backup", summary))
+                                backupStatus = "Сводка скопирована" to false
                             }
+                        )
+                    }
+                    backupStatus?.let { (msg, isErr) ->
+                        Text(
+                            text = msg,
+                            color = if (isErr) c.danger else c.success,
+                            fontSize = 12.5.sp,
+                            modifier = Modifier.padding(horizontal = 16.dp)
                         )
                     }
                 }
@@ -2089,6 +2224,7 @@ private fun SettingsSubPageView(
                 }
 
                 SettingsSubPage.POWER -> {
+                    var confirmReboot by remember { mutableStateOf(false) }
                     OmmeshGroup(title = "УПРАВЛЕНИЕ") {
                         OmmeshLinkRow(
                             icon = OmmeshIcons.Refresh,
@@ -2096,7 +2232,7 @@ private fun SettingsSubPageView(
                             hint = "Отправить команду перезагрузки в подключённое радио",
                             danger = true,
                             showChevron = false,
-                            onClick = onRebootRadio
+                            onClick = { confirmReboot = true }
                         )
                         OmmeshRowDivider()
                         OmmeshLinkRow(
@@ -2124,6 +2260,32 @@ private fun SettingsSubPageView(
                             onClick = { confirmReset = true }
                         )
                     }
+                    if (confirmReboot) {
+                        AlertDialog(
+                            onDismissRequest = { confirmReboot = false },
+                            containerColor = c.elevated,
+                            titleContentColor = c.text,
+                            textContentColor = c.textMuted,
+                            title = { Text("Перезагрузить радио?", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+                            text = { Text("Связь с радио прервётся на несколько секунд.", fontSize = 13.sp) },
+                            confirmButton = {
+                                OmmeshButton(
+                                    onClick = {
+                                        confirmReboot = false
+                                        onRebootRadio()
+                                    },
+                                    variant = OmmeshButtonVariant.DANGER
+                                ) {
+                                    Text("Перезагрузить", color = c.danger, fontSize = 13.sp)
+                                }
+                            },
+                            dismissButton = {
+                                OmmeshButton(onClick = { confirmReboot = false }, variant = OmmeshButtonVariant.GHOST) {
+                                    Text("Отмена", color = c.textMuted, fontSize = 13.sp)
+                                }
+                            }
+                        )
+                    }
                 }
 
                 SettingsSubPage.ABOUT -> {
@@ -2133,6 +2295,33 @@ private fun SettingsSubPageView(
                         OmmeshLinkRow(label = "Ядро", value = "Rust meshcore-core (UniFFI)", showChevron = false)
                         OmmeshRowDivider()
                         OmmeshLinkRow(label = "Протокол", value = "MeshCore v1.18", showChevron = false)
+                    }
+                    OmmeshGroup(title = "ССЫЛКИ") {
+                        OmmeshLinkRow(
+                            icon = OmmeshIcons.Info,
+                            label = "Сайт Ommesh",
+                            value = "ommesh.ru",
+                            onClick = {
+                                runCatching {
+                                    context.startActivity(
+                                        android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse("https://ommesh.ru"))
+                                    )
+                                }
+                            }
+                        )
+                        OmmeshRowDivider()
+                        OmmeshLinkRow(
+                            icon = OmmeshIcons.Alert,
+                            label = "Сообщить о проблеме",
+                            value = "GitHub",
+                            onClick = {
+                                runCatching {
+                                    context.startActivity(
+                                        android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse("https://github.com/cm4ker/meshnet/issues"))
+                                    )
+                                }
+                            }
+                        )
                     }
                 }
             }
