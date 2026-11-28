@@ -91,6 +91,7 @@ fun WorkspaceScreen(
     var tab by rememberSaveable { mutableStateOf(WorkspaceTab.CHATS) }
     var activeConversation by rememberSaveable { mutableStateOf<String?>(null) }
     var openChannelInfoIdx by rememberSaveable { mutableStateOf<Int?>(null) }
+    var openProfileKey by rememberSaveable { mutableStateOf<String?>(null) }
     var drafts by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
 
     androidx.compose.runtime.LaunchedEffect(parityRoute?.seq) {
@@ -139,6 +140,35 @@ fun WorkspaceScreen(
         }
     }
 
+    val profileKey = openProfileKey
+    if (profileKey != null) {
+        val contact = snapshot.contacts.find { it.publicKey.equals(profileKey, ignoreCase = true) }
+        if (contact != null) {
+            BackHandler { openProfileKey = null }
+            NodeProfileScreen(
+                contact = contact,
+                selfInfo = snapshot.selfInfo,
+                muted = contact.conversationId in mutedIds,
+                onToggleMute = { onToggleMute(contact.conversationId) },
+                onOpenChat = {
+                    val conv = contact.conversationId
+                    openProfileKey = null
+                    activeConversation = conv
+                },
+                onResetPath = { onResetContactPath(contact.publicKey) },
+                onRemoveContact = {
+                    onRemoveContact(contact.publicKey)
+                    openProfileKey = null
+                    if (activeConversation == contact.conversationId) activeConversation = null
+                },
+                onBack = { openProfileKey = null }
+            )
+            return
+        } else {
+            openProfileKey = null
+        }
+    }
+
     val openConv = activeConversation
     if (openConv != null) {
         BackHandler { activeConversation = null }
@@ -147,11 +177,13 @@ fun WorkspaceScreen(
             snapshot = snapshot,
             backdropEnabled = chatBackdropEnabled,
             largeEmoji = appSettings.largeEmoji,
+            homoglyphsEnabled = appSettings.homoglyphsEnabled,
             initialDraft = drafts[openConv].orEmpty(),
             onDraftChange = { next ->
                 drafts = if (next.isBlank()) drafts - openConv else drafts + (openConv to next)
             },
             onOpenChannelInfo = { idx -> openChannelInfoIdx = idx },
+            onOpenContactProfile = { key -> openProfileKey = key },
             onBack = { activeConversation = null },
             onSend = { text ->
                 when {
@@ -198,6 +230,7 @@ fun WorkspaceScreen(
                 WorkspaceTab.MESH -> NodesScreen(
                     snapshot = snapshot,
                     onOpenConversation = { activeConversation = it },
+                    onOpenProfile = { openProfileKey = it },
                     onResetContactPath = onResetContactPath,
                     onRemoveContact = onRemoveContact
                 )

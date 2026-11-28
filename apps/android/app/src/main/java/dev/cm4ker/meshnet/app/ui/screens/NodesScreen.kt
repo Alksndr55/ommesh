@@ -120,6 +120,7 @@ enum class NodeSortOrder(val label: String) {
 fun NodesScreen(
     snapshot: SessionSnapshot,
     onOpenConversation: (String) -> Unit,
+    onOpenProfile: ((String) -> Unit)? = null,
     onResetContactPath: (String) -> Unit = {},
     onRemoveContact: (String) -> Unit = {}
 ) {
@@ -206,7 +207,9 @@ fun NodesScreen(
                     panY += dy
                     zoom = (zoom * zoomFactor).coerceIn(0.45f, 3.5f)
                 },
-                onSelectNode = { selectedNode = it },
+                onSelectNode = { node ->
+                    if (onOpenProfile != null) onOpenProfile(node.publicKey) else selectedNode = node
+                },
                 modifier = Modifier.fillMaxSize()
             )
 
@@ -400,7 +403,9 @@ fun NodesScreen(
                             selfLat = self?.lat ?: 0.0,
                             selfLon = self?.lon ?: 0.0,
                             selfHasPos = selfHasPos,
-                            onClick = { selectedNode = node }
+                            onClick = {
+                                if (onOpenProfile != null) onOpenProfile(node.publicKey) else selectedNode = node
+                            }
                         )
                     }
                 }

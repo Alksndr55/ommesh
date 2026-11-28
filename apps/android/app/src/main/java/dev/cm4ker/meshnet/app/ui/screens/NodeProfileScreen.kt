@@ -1,0 +1,385 @@
+package dev.cm4ker.meshnet.app.ui.screens
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import dev.cm4ker.meshnet.app.model.ContactRecord
+import dev.cm4ker.meshnet.app.model.SelfInfo
+import dev.cm4ker.meshnet.app.ui.components.OmmeshAvatar
+import dev.cm4ker.meshnet.app.ui.components.OmmeshButton
+import dev.cm4ker.meshnet.app.ui.components.OmmeshButtonVariant
+import dev.cm4ker.meshnet.app.ui.components.OmmeshGroup
+import dev.cm4ker.meshnet.app.ui.components.OmmeshIcon
+import dev.cm4ker.meshnet.app.ui.components.OmmeshIcons
+import dev.cm4ker.meshnet.app.ui.components.OmmeshLinkRow
+import dev.cm4ker.meshnet.app.ui.components.OmmeshRowDivider
+import dev.cm4ker.meshnet.app.ui.components.OmmeshScreenHead
+import dev.cm4ker.meshnet.app.ui.components.OmmeshSwitch
+import dev.cm4ker.meshnet.app.ui.components.bearingCompassRu
+import dev.cm4ker.meshnet.app.ui.components.distanceKm
+import dev.cm4ker.meshnet.app.ui.components.formatAgo
+import dev.cm4ker.meshnet.app.ui.components.formatDistanceRu
+import dev.cm4ker.meshnet.app.ui.components.hasValidPosition
+import dev.cm4ker.meshnet.app.ui.components.nodeKindRu
+import dev.cm4ker.meshnet.app.ui.components.routeLabelRu
+import dev.cm4ker.meshnet.app.ui.theme.LocalOmmeshColors
+import java.util.Locale
+
+/**
+ * Full-screen Node/Contact Profile matching `apps/web/src/components/Profile.tsx`:
+ * 68dp Hero Avatar, quick hero action pills, mute switch, route + reset,
+ * coordinates -> maps, copyable full pubkey, share, and confirmed remove.
+ */
+@Composable
+fun NodeProfileScreen(
+    contact: ContactRecord,
+    selfInfo: SelfInfo?,
+    muted: Boolean,
+    onToggleMute: () -> Unit,
+    onOpenChat: () -> Unit,
+    onResetPath: () -> Unit,
+    onRemoveContact: () -> Unit,
+    onBack: () -> Unit
+) {
+    val c = LocalOmmeshColors.current
+    val context = LocalContext.current
+    var keyCopied by remember { mutableStateOf(false) }
+    var nameCopied by remember { mutableStateOf(false) }
+    var confirmRemove by remember { mutableStateOf(false) }
+
+    val displayName = contact.name.ifBlank { contact.publicKey.take(10) }
+    val isFav = (contact.flags and 1) != 0
+    val isConversation = contact.type == 1 || contact.type == 3
+    val placed = hasValidPosition(contact.lat, contact.lon)
+    val selfHasPos = selfInfo != null && hasValidPosition(selfInfo.lat, selfInfo.lon)
+    val whereLine = when {
+        placed && selfHasPos -> {
+            val d = distanceKm(selfInfo!!.lat, selfInfo.lon, contact.lat, contact.lon)
+            val dir = bearingCompassRu(selfInfo.lat, selfInfo.lon, contact.lat, contact.lon)
+            "${formatDistanceRu(d)} $dir от вас"
+        }
+        placed -> String.format(Locale.US, "%.4f, %.4f", contact.lat, contact.lon)
+        else -> "Без координат"
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(c.bg)
+    ) {
+        OmmeshScreenHead(
+            title = "Профиль",
+            onBack = onBack,
+            actions = {
+                if (isFav) {
+                    OmmeshIcon(
+                        OmmeshIcons.StarFilled,
+                        tint = c.warning,
+                        size = 18.dp,
+                        modifier = Modifier.padding(end = 10.dp)
+                    )
+                }
+            }
+        )
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .navigationBarsPadding()
+                .padding(vertical = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            // Centered 68dp Hero (matches Profile.tsx Hero)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                OmmeshAvatar(name = displayName, size = 68.dp, nodeType = contact.type)
+                Text(
+                    text = if (nameCopied) "$displayName · скопировано" else displayName,
+                    color = c.text,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .padding(top = 4.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .clickable {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cm?.setPrimaryClip(ClipData.newPlainText("name", displayName))
+                            nameCopied = true
+                        }
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                )
+                Text(
+                    text = buildString {
+                        append(nodeKindRu(contact.type))
+                        if (contact.lastAdvert > 0) {
+                            append(" · ")
+                            append(formatAgo(contact.lastAdvert))
+                        }
+                    },
+                    color = c.textMuted,
+                    fontSize = 12.5.sp
+                )
+                Text(
+                    text = whereLine,
+                    color = c.textFaint,
+                    fontSize = 12.sp
+                )
+            }
+
+            // .hero-actions row (Write / Share / Maps)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (isConversation) {
+                    HeroActionTile(
+                        icon = OmmeshIcons.Send,
+                        label = "Написать",
+                        primary = true,
+                        onClick = onOpenChat,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                HeroActionTile(
+                    icon = OmmeshIcons.Copy,
+                    label = "Поделиться",
+                    primary = false,
+                    onClick = {
+                        val shareText = "$displayName\nKey: ${contact.publicKey}"
+                        val intent = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_TEXT, shareText)
+                        }
+                        runCatching { context.startActivity(Intent.createChooser(intent, "Поделиться контактом")) }
+                    },
+                    modifier = Modifier.weight(1f)
+                )
+                if (placed) {
+                    HeroActionTile(
+                        icon = OmmeshIcons.Location,
+                        label = "На карте",
+                        primary = false,
+                        onClick = {
+                            val uri = Uri.parse(
+                                String.format(
+                                    Locale.US,
+                                    "geo:%.5f,%.5f?q=%.5f,%.5f(%s)",
+                                    contact.lat,
+                                    contact.lon,
+                                    contact.lat,
+                                    contact.lon,
+                                    Uri.encode(displayName)
+                                )
+                            )
+                            runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, uri)) }
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+
+            // Notifications switch (for chats & rooms)
+            if (isConversation) {
+                OmmeshGroup {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .clickable { onToggleMute() }
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            OmmeshIcon(if (muted) OmmeshIcons.BellOff else OmmeshIcons.Bell, tint = c.textMuted, size = 18.dp)
+                            Text("Уведомления чата", color = c.text, fontSize = 13.5.sp)
+                        }
+                        OmmeshSwitch(checked = !muted, onCheckedChange = { onToggleMute() })
+                    }
+                }
+            }
+
+            // Details group
+            OmmeshGroup(title = "СВЕДЕНИЯ") {
+                val routeStr = routeLabelRu(contact.outPathLen) ?: "маршрут неизвестен"
+                OmmeshLinkRow(label = "Маршрут", value = routeStr, showChevron = false)
+                OmmeshRowDivider()
+                OmmeshLinkRow(
+                    icon = OmmeshIcons.Refresh,
+                    label = "Сбросить маршрут",
+                    hint = "Радио заново найдёт путь при следующей отправке",
+                    showChevron = false,
+                    onClick = onResetPath
+                )
+                if (placed) {
+                    OmmeshRowDivider()
+                    OmmeshLinkRow(
+                        icon = OmmeshIcons.Location,
+                        label = "Координаты",
+                        value = String.format(Locale.US, "%.4f, %.4f", contact.lat, contact.lon),
+                        onClick = {
+                            val uri = Uri.parse(
+                                String.format(
+                                    Locale.US,
+                                    "geo:%.5f,%.5f?q=%.5f,%.5f(%s)",
+                                    contact.lat,
+                                    contact.lon,
+                                    contact.lat,
+                                    contact.lon,
+                                    Uri.encode(displayName)
+                                )
+                            )
+                            runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, uri)) }
+                        }
+                    )
+                }
+            }
+
+            // Full public key
+            OmmeshGroup(title = "ПУБЛИЧНЫЙ КЛЮЧ") {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cm?.setPrimaryClip(ClipData.newPlainText("pubkey", contact.publicKey))
+                            keyCopied = true
+                        }
+                        .padding(horizontal = 12.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = if (keyCopied) "Скопировано · ${contact.publicKey}" else contact.publicKey,
+                        color = if (keyCopied) c.success else c.text,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.5.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                    OmmeshIcon(OmmeshIcons.Copy, tint = c.textFaint, size = 15.dp)
+                }
+            }
+
+            // Danger action
+            OmmeshGroup {
+                OmmeshLinkRow(
+                    icon = OmmeshIcons.Trash,
+                    label = "Удалить контакт",
+                    danger = true,
+                    showChevron = false,
+                    onClick = { confirmRemove = true }
+                )
+            }
+        }
+    }
+
+    if (confirmRemove) {
+        AlertDialog(
+            onDismissRequest = { confirmRemove = false },
+            containerColor = c.elevated,
+            titleContentColor = c.text,
+            textContentColor = c.textMuted,
+            title = { Text("Удалить $displayName?", fontSize = 15.sp, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Text(
+                    text = "Контакт будет удалён из памяти радио вместе с историей чата на этом устройстве.",
+                    fontSize = 13.sp,
+                    lineHeight = 18.sp
+                )
+            },
+            confirmButton = {
+                OmmeshButton(
+                    onClick = {
+                        confirmRemove = false
+                        onRemoveContact()
+                    },
+                    variant = OmmeshButtonVariant.DANGER
+                ) {
+                    Text("Удалить", color = c.danger, fontSize = 13.sp)
+                }
+            },
+            dismissButton = {
+                OmmeshButton(onClick = { confirmRemove = false }) {
+                    Text("Отмена", color = c.text, fontSize = 13.sp)
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun HeroActionTile(
+    icon: ImageVector,
+    label: String,
+    primary: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val c = LocalOmmeshColors.current
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (primary) c.accent else c.panel)
+            .let { m -> if (!primary) m.border(1.dp, c.border, RoundedCornerShape(10.dp)) else m }
+            .clickable(onClick = onClick)
+            .padding(vertical = 10.dp, horizontal = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        OmmeshIcon(icon, tint = if (primary) c.accentContrast else c.textMuted, size = 18.dp)
+        Text(
+            text = label,
+            color = if (primary) c.accentContrast else c.text,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}

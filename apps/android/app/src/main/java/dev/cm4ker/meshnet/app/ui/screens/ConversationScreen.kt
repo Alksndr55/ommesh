@@ -114,6 +114,35 @@ private val URL_REGEX = Regex("https?://\\S+")
 private val COORD_REGEX = Regex("(~?)\\s*(-?\\d{1,2}\\.\\d{2,6})\\s*,\\s*(-?\\d{1,3}\\.\\d{2,6})")
 private val QUICK_REACTIONS = listOf("👍", "❤️", "🔥", "😂", "😮", "😢")
 
+private val EXACT_LOOKALIKES = mapOf(
+    'а' to 'a', 'е' to 'e', 'о' to 'o', 'р' to 'p', 'с' to 'c', 'х' to 'x', 'і' to 'i',
+    'А' to 'A', 'В' to 'B', 'Е' to 'E', 'К' to 'K', 'М' to 'M', 'Н' to 'H',
+    'О' to 'O', 'Р' to 'P', 'С' to 'C', 'Т' to 'T', 'Х' to 'X', 'І' to 'I'
+)
+private val PRESERVE_TOKENS = Regex("(@\\[[^\\]\\n]{1,32}\\]|\\$\\$(?!\\$)[\\s\\S]+?\\$\\$)")
+
+/**
+ * Exact `packLookalikes()` from `apps/web/src/lib/lookalikes.ts`:
+ * replaces Cyrillic visual twins with 1-byte Latin twins outside `@[mentions]` and `$$formulas$$`.
+ */
+fun packLookalikes(text: String): String {
+    val out = StringBuilder(text.length)
+    var last = 0
+    for (m in PRESERVE_TOKENS.findAll(text)) {
+        for (i in last until m.range.first) {
+            val ch = text[i]
+            out.append(EXACT_LOOKALIKES[ch] ?: ch)
+        }
+        out.append(m.value)
+        last = m.range.last + 1
+    }
+    for (i in last until text.length) {
+        val ch = text[i]
+        out.append(EXACT_LOOKALIKES[ch] ?: ch)
+    }
+    return out.toString()
+}
+
 private data class ParsedPlace(
     val approx: Boolean,
     val lat: Double,
@@ -144,9 +173,11 @@ fun ConversationScreen(
     snapshot: SessionSnapshot,
     backdropEnabled: Boolean,
     largeEmoji: Boolean = true,
+    homoglyphsEnabled: Boolean = true,
     initialDraft: String = "",
     onDraftChange: (String) -> Unit = {},
     onOpenChannelInfo: ((Int) -> Unit)? = null,
+    onOpenContactProfile: ((String) -> Unit)? = null,
     onBack: () -> Unit,
     onSend: (String) -> Unit
 ) {
@@ -329,10 +360,13 @@ fun ConversationScreen(
                                 val chIdx = if (conversationId.startsWith("ch:")) {
                                     conversationId.removePrefix("ch:").toIntOrNull()
                                 } else null
-                                if (chIdx != null && onOpenChannelInfo != null) {
-                                    onOpenChannelInfo(chIdx)
-                                } else {
-                                    headerInfoSheetOpen = true
+                                val contactKey = if (conversationId.startsWith("c:")) {
+                                    conversationId.removePrefix("c:")
+                                } else null
+                                when {
+                                    chIdx != null && onOpenChannelInfo != null -> onOpenChannelInfo(chIdx)
+                                    contactKey != null && onOpenContactProfile != null -> onOpenContactProfile(contactKey)
+                                    else -> headerInfoSheetOpen = true
                                 }
                             }
                             .padding(horizontal = 4.dp, vertical = 4.dp),
@@ -543,7 +577,10 @@ fun ConversationScreen(
         }
 
         // Exact Ommesh Composer (`.compose` / `.compose-box` from composer.css)
-        val byteLen = remember(draft) { draft.toByteArray(Charsets.UTF_8).size }
+        val wireText = remember(draft, homoglyphsEnabled) {
+            if (homoglyphsEnabled) packLookalikes(draft) else draft
+        }
+        val byteLen = remember(wireText) { wireText.toByteArray(Charsets.UTF_8).size }
         val overLimit = byteLen > MAX_LORA_BYTES
         val nearLimit = byteLen > MAX_LORA_BYTES - 20
 
@@ -670,7 +707,8 @@ fun ConversationScreen(
                                         .clickable(enabled = canSend) {
                                             val text = draft.trim()
                                             if (text.isNotEmpty()) {
-                                                onSend(text)
+                                                val payload = if (homoglyphsEnabled) packLookalikes(text) else text
+                                                onSend(payload)
                                                 draft = ""
                                                 onDraftChange("")
                                             }

@@ -146,6 +146,8 @@ fun ChatsScreen(
     var clearedIds by remember { mutableStateOf(emptySet<String>()) }
     var deletedDmIds by remember { mutableStateOf(emptySet<String>()) }
     var toastMsg by remember { mutableStateOf<String?>(null) }
+    var quietUntil by remember { mutableStateOf(prefs.getLong("quiet_until", 0L)) }
+    var quietMenuOpen by remember { mutableStateOf(false) }
 
     LaunchedEffect(toastMsg) {
         if (toastMsg != null) {
@@ -287,6 +289,33 @@ fun ChatsScreen(
                     fontWeight = FontWeight.SemiBold,
                     letterSpacing = (-0.2).sp
                 )
+                val nowMs = System.currentTimeMillis()
+                if (quietUntil > nowMs) {
+                    val forever = quietUntil >= Long.MAX_VALUE / 2
+                    val untilLabel = if (forever) null else {
+                        java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()).format(java.util.Date(quietUntil))
+                    }
+                    Surface(
+                        color = c.panel,
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, c.borderStrong),
+                        modifier = Modifier
+                            .height(28.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable { quietMenuOpen = true }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = if (forever) 7.dp else 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            OmmeshIcon(OmmeshIcons.BellOff, tint = c.accent, size = 14.dp)
+                            if (untilLabel != null) {
+                                Text(untilLabel, color = c.textMuted, fontSize = 11.5.sp)
+                            }
+                        }
+                    }
+                }
                 Spacer(Modifier.weight(1f))
                 if (snapshot.selfInfo != null) {
                     OmmeshRadioTag(
@@ -712,6 +741,55 @@ fun ChatsScreen(
                 }
             }
         )
+    }
+
+    // QuietChip quick menu (matches QuietChip in ChatList.tsx)
+    if (quietMenuOpen) {
+        val forever = quietUntil >= Long.MAX_VALUE / 2
+        ModalBottomSheet(
+            onDismissRequest = { quietMenuOpen = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = c.elevated,
+            dragHandle = null
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(vertical = 12.dp)
+            ) {
+                Text(
+                    text = if (forever) "Не беспокоить · включено" else "Не беспокоить",
+                    color = c.textMuted,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                )
+                HorizontalDivider(color = c.border)
+                ChatMenuSheetRow(
+                    icon = OmmeshIcons.Bell,
+                    label = "Выключить",
+                    onClick = {
+                        quietUntil = 0L
+                        prefs.edit().putLong("quiet_until", 0L).apply()
+                        quietMenuOpen = false
+                    }
+                )
+                if (!forever) {
+                    HorizontalDivider(color = c.border)
+                    ChatMenuSheetRow(
+                        icon = OmmeshIcons.Plus,
+                        label = "Ещё на 1 час",
+                        onClick = {
+                            val next = maxOf(quietUntil, System.currentTimeMillis()) + 3_600_000L
+                            quietUntil = next
+                            prefs.edit().putLong("quiet_until", next).apply()
+                            quietMenuOpen = false
+                        }
+                    )
+                }
+            }
+        }
     }
 
     // Multi-step New Chat bottom sheet (exact NewChat.tsx parity)
