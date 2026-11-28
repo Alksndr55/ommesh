@@ -91,6 +91,7 @@ fun NodeProfileScreen(
     var moreMenuOpen by remember { mutableStateOf(false) }
     var muteSheetOpen by remember { mutableStateOf(false) }
     var soundSheetOpen by remember { mutableStateOf(false) }
+    var losOpen by remember { mutableStateOf(false) }
     var localFav by remember(contact.publicKey, contact.flags) {
         mutableStateOf(
             if (prefs.contains("fav_${contact.publicKey}")) prefs.getBoolean("fav_${contact.publicKey}", false)
@@ -320,21 +321,17 @@ fun NodeProfileScreen(
                         icon = OmmeshIcons.Location,
                         label = "Координаты",
                         value = String.format(Locale.US, "%.4f, %.4f", contact.lat, contact.lon),
-                        onClick = {
-                            val uri = Uri.parse(
-                                String.format(
-                                    Locale.US,
-                                    "geo:%.5f,%.5f?q=%.5f,%.5f(%s)",
-                                    contact.lat,
-                                    contact.lon,
-                                    contact.lat,
-                                    contact.lon,
-                                    Uri.encode(displayName)
-                                )
-                            )
-                            runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, uri)) }
-                        }
+                        onClick = { openExternalMaps() }
                     )
+                    if (selfHasPos) {
+                        OmmeshRowDivider()
+                        OmmeshLinkRow(
+                            icon = OmmeshIcons.Radio,
+                            label = "Прямая видимость (рельеф)",
+                            hint = "Профиль высот и зона Френеля",
+                            onClick = { losOpen = true }
+                        )
+                    }
                 }
             }
 
@@ -554,6 +551,33 @@ fun NodeProfileScreen(
                 }
             }
         }
+    }
+
+    if (losOpen && placed && selfInfo != null && selfHasPos) {
+        dev.cm4ker.meshnet.app.ui.components.LosViewSheet(
+            from = dev.cm4ker.meshnet.app.ui.components.LosEnd(
+                name = selfInfo.name.ifBlank { "Вы" },
+                lat = selfInfo.lat,
+                lon = selfInfo.lon,
+                key = "self",
+                defaultHeightM = 2.0
+            ),
+            to = dev.cm4ker.meshnet.app.ui.components.LosEnd(
+                name = displayName,
+                lat = contact.lat,
+                lon = contact.lon,
+                key = contact.publicKey,
+                defaultHeightM = if (contact.type == 2) 15.0 else 2.0
+            ),
+            radio = dev.cm4ker.meshnet.app.location.LinkRadio(
+                frequencyKhz = if (selfInfo.radioFreq > 0) selfInfo.radioFreq.toDouble() else 869_525.0,
+                bandwidthHz = if (selfInfo.radioBw > 0) selfInfo.radioBw.toDouble() else 250_000.0,
+                spreadingFactor = if (selfInfo.radioSf in 5..12) selfInfo.radioSf else 11,
+                codingRate = if (selfInfo.radioCr in 5..8) selfInfo.radioCr else 5,
+                txPowerDbm = if (selfInfo.txPower > 0) selfInfo.txPower.toDouble() else 22.0
+            ),
+            onDismiss = { losOpen = false }
+        )
     }
 
     if (confirmRemove) {
