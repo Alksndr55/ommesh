@@ -260,7 +260,8 @@ fun WorkspaceScreen(
                     onOpenProfile = { openProfileKey = it },
                     onResetContactPath = onResetContactPath,
                     onRemoveContact = onRemoveContact,
-                    onSetPosition = onSetPosition
+                    onSetPosition = onSetPosition,
+                    onSendAdvert = onSendAdvert
                 )
                 WorkspaceTab.SETTINGS -> RadioScreen(
                     snapshot = snapshot,

@@ -47,7 +47,10 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.ModalBottomSheet
@@ -94,13 +97,20 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.cm4ker.meshnet.app.location.CommunityCell
+import dev.cm4ker.meshnet.app.location.CommunityCoverage
+import dev.cm4ker.meshnet.app.location.CommunityCoverageStore
+import dev.cm4ker.meshnet.app.location.CoverageTone
 import dev.cm4ker.meshnet.app.location.LatLon
 import dev.cm4ker.meshnet.app.location.PhoneLocationStore
 import dev.cm4ker.meshnet.app.location.PlaceFormat
 import dev.cm4ker.meshnet.app.location.locateErrorMessageRu
 import dev.cm4ker.meshnet.app.model.ContactRecord
 import dev.cm4ker.meshnet.app.model.SessionSnapshot
+import dev.cm4ker.meshnet.app.model.SessionStatus
+import dev.cm4ker.meshnet.app.ui.components.CoverageCellPanel
 import dev.cm4ker.meshnet.app.ui.components.OmmeshAvatar
+import dev.cm4ker.meshnet.app.ui.components.WhoHearsPanel
 import dev.cm4ker.meshnet.app.ui.components.OmmeshButton
 import dev.cm4ker.meshnet.app.ui.components.OmmeshButtonSize
 import dev.cm4ker.meshnet.app.ui.components.OmmeshButtonVariant
@@ -165,13 +175,15 @@ fun NodesScreen(
     onOpenProfile: ((String) -> Unit)? = null,
     onResetContactPath: (String) -> Unit = {},
     onRemoveContact: (String) -> Unit = {},
-    onSetPosition: (Double, Double) -> Unit = { _, _ -> }
+    onSetPosition: (Double, Double) -> Unit = { _, _ -> },
+    onSendAdvert: (Boolean) -> Unit = {}
 ) {
     val c = LocalOmmeshColors.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
     val haptics = LocalHapticFeedback.current
+    val mapPrefs = remember(context) { context.getSharedPreferences("ommesh_map_prefs", Context.MODE_PRIVATE) }
 
     var query by rememberSaveable { mutableStateOf("") }
     var kindFilter by rememberSaveable { mutableStateOf(NodeKindFilter.ALL) }
@@ -180,16 +192,29 @@ fun NodesScreen(
     var silentDays by rememberSaveable { mutableStateOf<Int?>(null) }
     var filterOpen by remember { mutableStateOf(false) }
     var directOnly by rememberSaveable { mutableStateOf(false) }
-    var grouping by rememberSaveable { mutableStateOf(true) }
+    var grouping by remember { mutableStateOf(mapPrefs.getBoolean("grouping_on", true)) }
     var showLinks by rememberSaveable { mutableStateOf(true) }
-    var showCoverage by rememberSaveable { mutableStateOf(false) }
     var selectedNode by remember { mutableStateOf<ContactRecord?>(null) }
     var groupNodes by remember { mutableStateOf<List<ContactRecord>?>(null) }
+    var pickedCoverageCellId by remember { mutableStateOf<String?>(null) }
+    var whoHearsOpen by remember { mutableStateOf(false) }
+    var hearsListening by remember { mutableStateOf(false) }
+    var hearsProgress by remember { mutableFloatStateOf(0f) }
+    var hearsLastAtMs by remember { mutableStateOf<Long?>(null) }
+    var locating by remember { mutableStateOf(false) }
     var spotMenu by remember { mutableStateOf<LatLon?>(null) }
     var picking by remember { mutableStateOf(false) }
     var pickedKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
     var confirmBatchDelete by remember { mutableStateOf(false) }
     var toastMsg by remember { mutableStateOf<String?>(null) }
+
+    val coverageLayer by CommunityCoverageStore.state.collectAsState()
+    LaunchedEffect(Unit) {
+        CommunityCoverageStore.hydrateIfOn(context)
+    }
+    LaunchedEffect(coverageLayer.on) {
+        if (!coverageLayer.on) pickedCoverageCellId = null
+    }
 
     // Map camera state
     var panX by remember { mutableFloatStateOf(0f) }
@@ -270,28 +295,41 @@ fun NodesScreen(
         scope.launch { sheetFracAnim.animateTo(target, tween(210)) }
     }
 
-    fun locatePhone() {
+    fun locatePhone(viewH: Float) {
+        if (locating) return
+        locating = true
         scope.launch {
             val res = PhoneLocationStore.locateOnce(context)
+            locating = false
             res.onSuccess { fix ->
                 showPhoneDot = true
-                // Center map on phone fix relative to baseLat/baseLon
-                val mapZoom = 13.0
+                val mapZoom = max(14.0, (10.5 + ln(zoom.toDouble()) / ln(2.0)))
                 val tilePx = 256f * density.density
                 val dx = ((OsmTileCache.lonToTileX(fix.lon, mapZoom) - OsmTileCache.lonToTileX(baseLon, mapZoom)) * tilePx).toFloat()
                 val dy = ((OsmTileCache.latToTileY(fix.lat, mapZoom) - OsmTileCache.latToTileY(baseLat, mapZoom)) * tilePx).toFloat()
+                val visibleCenterY = ((1f - sheetFracAnim.value) * viewH) / 2f
+                val defaultCy = viewH * 0.34f
                 zoom = 2.0.pow(mapZoom - 10.5).toFloat().coerceIn(0.45f, 16f)
                 panX = -dx
-                panY = -dy
+                panY = -dy + (visibleCenterY - defaultCy)
             }.onFailure {
                 toastMsg = locateErrorMessageRu(PhoneLocationStore.state.value.problem)
+                // Fallback: center on radio if it has a position (`toRadio()` in MapView.tsx)
+                if (selfHasPos) {
+                    val visibleCenterY = ((1f - sheetFracAnim.value) * viewH) / 2f
+                    val defaultCy = viewH * 0.34f
+                    panX = 0f
+                    panY = visibleCenterY - defaultCy
+                    zoom = max(zoom, 2.0.pow(13.0 - 10.5).toFloat())
+                }
             }
         }
     }
 
+    var pendingLocateViewH by remember { mutableFloatStateOf(0f) }
     val locPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { granted ->
         if (granted.values.any { it }) {
-            locatePhone()
+            locatePhone(pendingLocateViewH.coerceAtLeast(800f))
         } else {
             toastMsg = "Нет доступа к местоположению."
         }
@@ -302,16 +340,19 @@ fun NodesScreen(
             if (selfHasPos) add(LatLon(self!!.lat, self.lon))
             filteredNodes.filter { hasValidPosition(it.lat, it.lon) }.forEach { add(LatLon(it.lat, it.lon)) }
         }
+        val visibleH = max(140f, (1f - sheetFracAnim.value) * viewH)
+        val visibleCenterY = visibleH / 2f
+        val defaultCy = viewH * 0.34f
         if (pts.isEmpty()) {
             panX = 0f
-            panY = 0f
+            panY = visibleCenterY - defaultCy
             zoom = 0.85f
             return
         }
         if (pts.size == 1) {
             panX = 0f
-            panY = 0f
-            zoom = 1.6f
+            panY = visibleCenterY - defaultCy
+            zoom = 2.0.pow(13.0 - 10.5).toFloat()
             return
         }
         val minLat = pts.minOf { it.lat }
@@ -324,25 +365,47 @@ fun NodesScreen(
         val spanLon = max(0.005, maxLon - minLon)
         val tilePx = 256.0 * density.density
         val usableW = max(120.0, viewW * 0.72)
-        val usableH = max(120.0, viewH * 0.42)
+        val usableH = max(120.0, visibleH * 0.72)
         val zLon = ln((usableW * 360.0) / (spanLon * tilePx)) / ln(2.0)
         val zLat = ln((usableH * 180.0) / (spanLat * tilePx)) / ln(2.0)
-        val targetMapZoom = minOf(zLon, zLat).coerceIn(4.0, 15.0)
+        val targetMapZoom = minOf(zLon, zLat).coerceIn(4.0, 14.0)
         val nextZoom = 2.0.pow(targetMapZoom - 10.5).toFloat().coerceIn(0.15f, 16f)
         val dx = ((OsmTileCache.lonToTileX(midLon, targetMapZoom) - OsmTileCache.lonToTileX(baseLon, targetMapZoom)) * tilePx).toFloat()
         val dy = ((OsmTileCache.latToTileY(midLat, targetMapZoom) - OsmTileCache.latToTileY(baseLat, targetMapZoom)) * tilePx).toFloat()
         zoom = nextZoom
         panX = -dx
-        panY = -dy
+        panY = -dy + (visibleCenterY - defaultCy)
     }
 
-    // Back button steps: exit picking -> close group card -> fold full sheet to half
-    BackHandler(enabled = picking || groupNodes != null || sheetFracAnim.value > 0.75f) {
+    fun startWhoHearsAsk() {
+        if (hearsListening || snapshot.status != SessionStatus.READY) return
+        onSendAdvert(false)
+        hearsListening = true
+        hearsProgress = 0f
+        hearsLastAtMs = System.currentTimeMillis()
+        scope.launch {
+            val totalMs = 8_000L
+            val stepMs = 100L
+            var elapsed = 0L
+            while (elapsed < totalMs && hearsListening) {
+                delay(stepMs)
+                elapsed += stepMs
+                hearsProgress = (elapsed.toFloat() / totalMs.toFloat()).coerceIn(0f, 1f)
+            }
+            hearsListening = false
+            hearsProgress = 0f
+        }
+    }
+
+    // Back button steps: exit picking -> close active map tool/group -> fold full sheet to half
+    BackHandler(enabled = picking || groupNodes != null || pickedCoverageCellId != null || whoHearsOpen || sheetFracAnim.value > 0.75f) {
         when {
             picking -> {
                 picking = false
                 pickedKeys = emptySet()
             }
+            pickedCoverageCellId != null -> pickedCoverageCellId = null
+            whoHearsOpen -> whoHearsOpen = false
             groupNodes != null -> groupNodes = null
             else -> scope.launch { sheetFracAnim.animateTo(0.46f, tween(210)) }
         }
@@ -420,8 +483,10 @@ fun NodesScreen(
             MeshMapCanvas(
                 snapshot = snapshot,
                 nodes = filteredNodes,
-                showLinks = showLinks,
-                showCoverage = showCoverage,
+                showLinks = showLinks || whoHearsOpen,
+                highlightDirect = whoHearsOpen,
+                communityCoverage = if (coverageLayer.on) coverageLayer.data else null,
+                pickedCoverageCellId = pickedCoverageCellId,
                 grouping = grouping,
                 phoneFix = if (showPhoneDot) phoneState.fix?.let { LatLon(it.lat, it.lon) } else null,
                 panX = panX,
@@ -434,11 +499,20 @@ fun NodesScreen(
                 },
                 onSelectNode = { node ->
                     groupNodes = null
+                    pickedCoverageCellId = null
                     if (onOpenProfile != null) onOpenProfile(node.publicKey) else selectedNode = node
                 },
                 onSelectGroup = { members ->
+                    pickedCoverageCellId = null
+                    whoHearsOpen = false
                     groupNodes = members
                     scope.launch { sheetFracAnim.animateTo(0.46f, tween(210)) }
+                },
+                onSelectCoverageCell = { cell ->
+                    groupNodes = null
+                    whoHearsOpen = false
+                    pickedCoverageCellId = cell.id
+                    scope.launch { sheetFracAnim.animateTo(0.50f, tween(210)) }
                 },
                 onLongPressMap = { pt ->
                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -495,41 +569,58 @@ fun NodesScreen(
                     .padding(top = 8.dp, end = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                // 1. Group / Ungroup markers
+                // 1. Group / Ungroup markers (GroupIcon)
                 MapControlButton(
                     icon = OmmeshIcons.Group,
                     active = grouping,
-                    onClick = { grouping = !grouping }
-                )
-                // 2. Coverage rings
-                MapControlButton(
-                    icon = OmmeshIcons.Radio,
-                    active = showCoverage,
-                    onClick = { showCoverage = !showCoverage }
-                )
-                // 3. Direct links / Who hears me
-                MapControlButton(
-                    icon = OmmeshIcons.Waves,
-                    active = directOnly,
                     onClick = {
-                        directOnly = !directOnly
-                        toastMsg = if (directOnly) "Только слышимые напрямую" else "Все узлы"
+                        grouping = !grouping
+                        mapPrefs.edit().putBoolean("grouping_on", grouping).apply()
                     }
                 )
-                // 4. Fit all nodes
+                // 2. Community coverage honeycomb layer (CoverageIcon — nw.ommesh.ru/api/coverage)
+                MapControlButton(
+                    icon = OmmeshIcons.Coverage,
+                    active = coverageLayer.on,
+                    loading = coverageLayer.loading,
+                    onClick = {
+                        scope.launch {
+                            val msg = CommunityCoverageStore.toggle(context)
+                            if (msg != null) toastMsg = msg
+                        }
+                    }
+                )
+                // 3. Who hears me (WavesIcon — opens/closes WhoHearsPanel)
+                MapControlButton(
+                    icon = OmmeshIcons.Waves,
+                    active = whoHearsOpen,
+                    onClick = {
+                        if (whoHearsOpen) {
+                            whoHearsOpen = false
+                        } else {
+                            pickedCoverageCellId = null
+                            groupNodes = null
+                            whoHearsOpen = true
+                            scope.launch { sheetFracAnim.animateTo(0.46f, tween(210)) }
+                        }
+                    }
+                )
+                // 4. Fit all nodes in visible area above sheet (FitIcon)
                 MapControlButton(
                     icon = OmmeshIcons.Fit,
                     active = false,
                     onClick = { fitAllNodes(totalWidthPx, totalHeightPx) }
                 )
-                // 5. Where am I (real phone GPS)
+                // 5. Where am I (LocateIcon — phone GPS or fallback to radio)
                 MapControlButton(
                     icon = OmmeshIcons.Locate,
                     active = showPhoneDot,
+                    loading = locating,
                     onClick = {
                         if (PhoneLocationStore.hasPermission(context)) {
-                            locatePhone()
+                            locatePhone(totalHeightPx)
                         } else {
+                            pendingLocateViewH = totalHeightPx
                             locPermLauncher.launch(
                                 arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
                             )
@@ -632,6 +723,8 @@ fun NodesScreen(
                                 .padding(horizontal = 8.dp, vertical = 6.dp)
                         )
                     }
+                } else if (pickedCoverageCellId != null || whoHearsOpen) {
+                    // Tool panels render their own header inside the sheet body
                 } else if (groupNodes != null) {
                     val members = groupNodes!!
                     Row(
@@ -709,7 +802,7 @@ fun NodesScreen(
             }
 
             // Active filter chips strip
-            if (!picking && groupNodes == null && filterChanged) {
+            if (!picking && groupNodes == null && pickedCoverageCellId == null && !whoHearsOpen && filterChanged) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -728,56 +821,113 @@ fun NodesScreen(
                 }
             }
 
-            // Sheet body (GroupList or NodeList with NestedScroll pulling the sheet!)
-            val shownList = groupNodes ?: filteredNodes
-            if (shownList.isEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth(),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = if (snapshot.contacts.isEmpty()) "Узлы ещё не обнаружены" else "Никого не нашлось",
-                        color = c.textMuted,
-                        fontSize = 14.sp
-                    )
-                }
-            } else {
-                LazyColumn(
-                    state = listState,
+            // Sheet body: CoverageCellPanel / WhoHearsPanel / GroupList / NodeList
+            val pickedCell = remember(pickedCoverageCellId, coverageLayer.data) {
+                pickedCoverageCellId?.let { CommunityCoverageStore.findCell(coverageLayer.data, it) }
+            }
+            if (pickedCell != null) {
+                Column(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
                         .nestedScroll(sheetNestedScroll)
+                        .verticalScroll(rememberScrollState())
                 ) {
-                    items(shownList, key = { it.publicKey }) { node ->
-                        NodeListRow(
-                            node = node,
-                            selfLat = self?.lat ?: 0.0,
-                            selfLon = self?.lon ?: 0.0,
-                            selfHasPos = selfHasPos,
-                            picking = picking,
-                            picked = node.publicKey in pickedKeys,
-                            onClick = {
-                                if (picking) {
-                                    pickedKeys = if (node.publicKey in pickedKeys) pickedKeys - node.publicKey else pickedKeys + node.publicKey
-                                    if (pickedKeys.isEmpty()) picking = false
-                                } else {
-                                    groupNodes = null
-                                    if (onOpenProfile != null) onOpenProfile(node.publicKey) else selectedNode = node
-                                }
-                            },
-                            onLongClick = {
-                                if (groupNodes == null) {
-                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    picking = true
-                                    pickedKeys = pickedKeys + node.publicKey
-                                }
+                    CoverageCellPanel(
+                        cell = pickedCell,
+                        layer = coverageLayer,
+                        contacts = snapshot.contacts,
+                        onRefresh = {
+                            scope.launch {
+                                val msg = CommunityCoverageStore.refresh(context)
+                                if (msg != null) toastMsg = msg
                             }
+                        },
+                        onSelectContact = { key ->
+                            pickedCoverageCellId = null
+                            if (onOpenProfile != null) onOpenProfile(key)
+                        },
+                        onClose = { pickedCoverageCellId = null }
+                    )
+                }
+            } else if (whoHearsOpen) {
+                val directNodes = remember(snapshot.contacts) {
+                    snapshot.contacts
+                        .filter { it.outPathLen == 0 }
+                        .sortedByDescending { it.lastAdvert }
+                }
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .nestedScroll(sheetNestedScroll)
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    WhoHearsPanel(
+                        online = snapshot.status == SessionStatus.READY,
+                        listening = hearsListening,
+                        listenProgress = hearsProgress,
+                        lastAskedAtMs = hearsLastAtMs,
+                        directNodes = directNodes,
+                        onAskNow = { startWhoHearsAsk() },
+                        onSelectContact = { key ->
+                            whoHearsOpen = false
+                            if (onOpenProfile != null) onOpenProfile(key)
+                        },
+                        onClose = { whoHearsOpen = false }
+                    )
+                }
+            } else {
+                val shownList = groupNodes ?: filteredNodes
+                if (shownList.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = if (snapshot.contacts.isEmpty()) "Узлы ещё не обнаружены" else "Никого не нашлось",
+                            color = c.textMuted,
+                            fontSize = 14.sp
                         )
                     }
-                    item { Spacer(Modifier.height(24.dp)) }
+                } else {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .nestedScroll(sheetNestedScroll)
+                    ) {
+                        items(shownList, key = { it.publicKey }) { node ->
+                            NodeListRow(
+                                node = node,
+                                selfLat = self?.lat ?: 0.0,
+                                selfLon = self?.lon ?: 0.0,
+                                selfHasPos = selfHasPos,
+                                picking = picking,
+                                picked = node.publicKey in pickedKeys,
+                                onClick = {
+                                    if (picking) {
+                                        pickedKeys = if (node.publicKey in pickedKeys) pickedKeys - node.publicKey else pickedKeys + node.publicKey
+                                        if (pickedKeys.isEmpty()) picking = false
+                                    } else {
+                                        groupNodes = null
+                                        if (onOpenProfile != null) onOpenProfile(node.publicKey) else selectedNode = node
+                                    }
+                                },
+                                onLongClick = {
+                                    if (groupNodes == null) {
+                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        picking = true
+                                        pickedKeys = pickedKeys + node.publicKey
+                                    }
+                                }
+                            )
+                        }
+                        item { Spacer(Modifier.height(24.dp)) }
+                    }
                 }
             }
 
@@ -1107,6 +1257,7 @@ fun NodesScreen(
 private fun MapControlButton(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     active: Boolean,
+    loading: Boolean = false,
     onClick: () -> Unit
 ) {
     val c = LocalOmmeshColors.current
@@ -1119,7 +1270,15 @@ private fun MapControlButton(
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center
     ) {
-        OmmeshIcon(icon, tint = if (active) c.accent else c.text, size = 18.dp)
+        if (loading) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(16.dp),
+                strokeWidth = 2.dp,
+                color = if (active) c.accent else c.textMuted
+            )
+        } else {
+            OmmeshIcon(icon, tint = if (active) c.accent else c.text, size = 18.dp)
+        }
     }
 }
 
@@ -1269,7 +1428,9 @@ private fun MeshMapCanvas(
     snapshot: SessionSnapshot,
     nodes: List<ContactRecord>,
     showLinks: Boolean,
-    showCoverage: Boolean,
+    highlightDirect: Boolean,
+    communityCoverage: CommunityCoverage?,
+    pickedCoverageCellId: String?,
     grouping: Boolean,
     phoneFix: LatLon?,
     panX: Float,
@@ -1278,6 +1439,7 @@ private fun MeshMapCanvas(
     onTransform: (Float, Float, Float) -> Unit,
     onSelectNode: (ContactRecord) -> Unit,
     onSelectGroup: (List<ContactRecord>) -> Unit,
+    onSelectCoverageCell: (CommunityCell) -> Unit,
     onLongPressMap: (LatLon) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -1301,8 +1463,10 @@ private fun MeshMapCanvas(
     val currentPanY by rememberUpdatedState(panY)
     val currentZoom by rememberUpdatedState(zoom)
     val currentGrouping by rememberUpdatedState(grouping)
+    val currentCoverage by rememberUpdatedState(communityCoverage)
     val currentOnSelect by rememberUpdatedState(onSelectNode)
     val currentOnSelectGroup by rememberUpdatedState(onSelectGroup)
+    val currentOnSelectCell by rememberUpdatedState(onSelectCoverageCell)
     val currentOnLongPress by rememberUpdatedState(onLongPressMap)
 
     val labelPaint = remember(c.text) {
@@ -1384,6 +1548,33 @@ private fun MeshMapCanvas(
                         if (best != null) {
                             if (best.members.size == 1) currentOnSelect(best.members[0])
                             else currentOnSelectGroup(best.members)
+                        } else {
+                            // Hit-test community coverage hex cell if coverage layer is active
+                            val cov = currentCoverage
+                            if (cov != null) {
+                                val cx = w * 0.48f + currentPanX
+                                val cy = h * 0.34f + currentPanY
+                                val mapZoom = (10.5 + ln(currentZoom.toDouble()) / ln(2.0)).coerceIn(3.0, 17.0)
+                                val lvl = CommunityCoverageStore.pickLevel(cov, mapZoom, centerLat)
+                                if (lvl != null) {
+                                    val cTx = OsmTileCache.lonToTileX(centerLon, mapZoom)
+                                    val cTy = OsmTileCache.latToTileY(centerLat, mapZoom)
+                                    val metresPerPx = (156_543.033_92 * cos(centerLat * PI / 180.0)) / (2.0.pow(mapZoom) * density)
+                                    val cellRadiusPx = (lvl.cellM / 1.7320508 / metresPerPx).toFloat().coerceAtLeast(14f * density)
+                                    val hitCell = lvl.cells.minByOrNull { cell ->
+                                        val px = cx + ((OsmTileCache.lonToTileX(cell.lon, mapZoom) - cTx) * tileSizePx).toFloat()
+                                        val py = cy + ((OsmTileCache.latToTileY(cell.lat, mapZoom) - cTy) * tileSizePx).toFloat()
+                                        hypot(tapOffset.x - px, tapOffset.y - py)
+                                    }
+                                    if (hitCell != null) {
+                                        val px = cx + ((OsmTileCache.lonToTileX(hitCell.lon, mapZoom) - cTx) * tileSizePx).toFloat()
+                                        val py = cy + ((OsmTileCache.latToTileY(hitCell.lat, mapZoom) - cTy) * tileSizePx).toFloat()
+                                        if (hypot(tapOffset.x - px, tapOffset.y - py) <= cellRadiusPx) {
+                                            currentOnSelectCell(hitCell)
+                                        }
+                                    }
+                                }
+                            }
                         }
                     },
                     onLongPress = { offset ->
@@ -1448,30 +1639,47 @@ private fun MeshMapCanvas(
             }
         }
 
-        if (showCoverage) {
-            val kmPerTile = 40075.016686 * cos(Math.toRadians(centerLat)) / 2.0.pow(mapZoom)
-            val pxPerKm = (tileSizePx / kmPerTile).toFloat()
-            val selfRadiusPx = (3.5f * pxPerKm).coerceIn(40f, 600f)
-            drawCircle(c.accent.copy(alpha = 0.09f), radius = selfRadiusPx, center = Offset(cx, cy))
-            drawCircle(c.accent.copy(alpha = 0.32f), radius = selfRadiusPx, center = Offset(cx, cy), style = Stroke(width = 2f))
-            for (n in placedNodes) {
-                if (n.type == 2 || n.type == 3) {
-                    val p = project(n.lat, n.lon)
-                    val repRadiusPx = (6.0f * pxPerKm).coerceIn(55f, 900f)
-                    drawCircle(c.success.copy(alpha = 0.08f), radius = repRadiusPx, center = p)
-                    drawCircle(c.success.copy(alpha = 0.30f), radius = repRadiusPx, center = p, style = Stroke(width = 2f))
+        // Community coverage honeycomb hexagons (`nw.ommesh.ru/api/coverage`)
+        if (communityCoverage != null) {
+            val lvl = CommunityCoverageStore.pickLevel(communityCoverage, mapZoom, centerLat)
+            if (lvl != null) {
+                val padPx = 80f * density
+                for (cell in lvl.cells) {
+                    val centerPt = project(cell.lat, cell.lon)
+                    if (centerPt.x < -padPx || centerPt.x > w + padPx || centerPt.y < -padPx || centerPt.y > h + padPx) continue
+                    val verts = CommunityCoverageStore.hexVertices(cell.lat, cell.lon, lvl.cellM)
+                    val hexPath = Path()
+                    verts.forEachIndexed { idx, v ->
+                        val vp = project(v.lat, v.lon)
+                        if (idx == 0) hexPath.moveTo(vp.x, vp.y) else hexPath.lineTo(vp.x, vp.y)
+                    }
+                    hexPath.close()
+                    val baseColor = when (cell.tone) {
+                        CoverageTone.GOOD -> c.success
+                        CoverageTone.FAIR -> c.warning
+                        CoverageTone.WEAK -> c.danger
+                        CoverageTone.NONE -> c.textMuted
+                    }
+                    val isPicked = cell.id == pickedCoverageCellId
+                    drawPath(hexPath, color = baseColor.copy(alpha = if (isPicked) 0.42f else 0.24f))
+                    drawPath(
+                        hexPath,
+                        color = if (isPicked) c.text else baseColor.copy(alpha = 0.65f),
+                        style = Stroke(width = if (isPicked) 2.5.dp.toPx() else 1.dp.toPx())
+                    )
                 }
             }
         }
 
         if (showLinks) {
             for (n in placedNodes) {
+                if (highlightDirect && n.outPathLen != 0) continue
                 val p = project(n.lat, n.lon)
                 drawLine(
-                    color = c.accent.copy(alpha = 0.28f),
+                    color = if (highlightDirect) c.success.copy(alpha = 0.65f) else c.accent.copy(alpha = 0.28f),
                     start = Offset(cx, cy),
                     end = p,
-                    strokeWidth = 2f
+                    strokeWidth = if (highlightDirect) 3f else 2f
                 )
             }
         }
