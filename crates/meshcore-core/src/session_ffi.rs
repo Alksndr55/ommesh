@@ -259,6 +259,26 @@ impl Session {
         inner.apply(effects, now_ms)
     }
 
+    pub fn remove_contact(&self, public_key_hex: String, now_ms: i64) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.remove_contact(&public_key_hex, now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn set_channel(
+        &self,
+        index: u8,
+        name: String,
+        secret_hex: Option<String>,
+        now_ms: i64,
+    ) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner
+            .session
+            .set_channel(index, &name, secret_hex.as_deref(), now_ms);
+        inner.apply(effects, now_ms)
+    }
+
     pub fn reboot_radio(&self, now_ms: i64) -> Vec<SessionAction> {
         let mut inner = self.lock();
         let effects = inner.session.reboot_radio(now_ms);

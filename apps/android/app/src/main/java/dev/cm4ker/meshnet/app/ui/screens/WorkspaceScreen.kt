@@ -79,9 +79,13 @@ fun WorkspaceScreen(
     onSetTxPower: (Int) -> Unit = {},
     onSetPosition: (Double, Double) -> Unit = { _, _ -> },
     onResetContactPath: (String) -> Unit = {},
+    onRemoveContact: (String) -> Unit = {},
+    onSetChannel: (Int, String, String?) -> Unit = { _, _, _ -> },
+    onDeleteConversation: (String) -> Unit = {},
     onRebootRadio: () -> Unit = {},
     onDisconnect: () -> Unit,
-    parityRoute: ParityRoute? = null
+    parityRoute: ParityRoute? = null,
+    openConversationRequest: Pair<Int, String>? = null
 ) {
     val c = LocalOmmeshColors.current
     var tab by rememberSaveable { mutableStateOf(WorkspaceTab.CHATS) }
@@ -91,6 +95,14 @@ fun WorkspaceScreen(
         if (parityRoute != null) {
             tab = parityRoute.tab
             activeConversation = parityRoute.conversation
+        }
+    }
+
+    androidx.compose.runtime.LaunchedEffect(openConversationRequest?.first) {
+        val conv = openConversationRequest?.second
+        if (!conv.isNullOrBlank()) {
+            tab = WorkspaceTab.CHATS
+            activeConversation = conv
         }
     }
 
@@ -146,13 +158,16 @@ fun WorkspaceScreen(
                         onFocusConversation(convId)
                         onFocusConversation(null)
                     },
+                    onDeleteConversation = onDeleteConversation,
+                    onCreateChannel = onSetChannel,
                     onOpenConversation = { activeConversation = it },
                     onOpenSettings = { tab = WorkspaceTab.SETTINGS }
                 )
                 WorkspaceTab.MESH -> NodesScreen(
                     snapshot = snapshot,
                     onOpenConversation = { activeConversation = it },
-                    onResetContactPath = onResetContactPath
+                    onResetContactPath = onResetContactPath,
+                    onRemoveContact = onRemoveContact
                 )
                 WorkspaceTab.SETTINGS -> RadioScreen(
                     snapshot = snapshot,

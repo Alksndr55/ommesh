@@ -80,6 +80,7 @@ import dev.cm4ker.meshnet.app.ui.components.OmmeshIconButton
 import dev.cm4ker.meshnet.app.ui.components.OmmeshIcons
 import dev.cm4ker.meshnet.app.ui.components.OmmeshRadioTag
 import dev.cm4ker.meshnet.app.ui.components.OmmeshSearchField
+import dev.cm4ker.meshnet.app.ui.components.OmmeshTextInput
 import dev.cm4ker.meshnet.app.ui.components.formatAgo
 import dev.cm4ker.meshnet.app.ui.components.nodeKindRu
 import dev.cm4ker.meshnet.app.ui.components.pluralRu
@@ -120,6 +121,8 @@ fun ChatsScreen(
     onTogglePin: (String) -> Unit,
     onToggleMute: (String) -> Unit,
     onMarkRead: (String) -> Unit = {},
+    onDeleteConversation: (String) -> Unit = {},
+    onCreateChannel: (Int, String, String?) -> Unit = { _, _, _ -> },
     onOpenConversation: (String) -> Unit,
     onOpenSettings: () -> Unit
 ) {
@@ -681,6 +684,7 @@ fun ChatsScreen(
             confirmButton = {
                 OmmeshButton(
                     onClick = {
+                        onDeleteConversation(toDelete.conversationId)
                         if (isChannel) {
                             clearedIds = clearedIds + toDelete.conversationId
                             onMarkRead(toDelete.conversationId)
@@ -738,6 +742,44 @@ fun ChatsScreen(
                     }
                 }
                 HorizontalDivider(color = c.border, modifier = Modifier.padding(top = 8.dp))
+                // Create or join a #hashtag public channel right from New Chat (matches NewChat.tsx)
+                var newChName by remember { mutableStateOf("") }
+                val usedSlots = remember(snapshot.channels) { snapshot.channels.map { it.index }.toSet() }
+                val maxCh = snapshot.deviceInfo?.maxChannels ?: 8
+                val freeSlot = remember(usedSlots, maxCh) { (1 until maxCh).firstOrNull { it !in usedSlots } }
+                if (freeSlot != null) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OmmeshTextInput(
+                            value = newChName,
+                            onValueChange = { if (it.toByteArray(Charsets.UTF_8).size <= 30) newChName = it },
+                            placeholder = "#новый-канал",
+                            modifier = Modifier.weight(1f)
+                        )
+                        OmmeshButton(
+                            onClick = {
+                                val raw = newChName.trim()
+                                if (raw.isNotEmpty()) {
+                                    val full = if (raw.startsWith("#")) raw else "#$raw"
+                                    onCreateChannel(freeSlot, full, null)
+                                    newChName = ""
+                                    newChatOpen = false
+                                    onOpenConversation("ch:$freeSlot")
+                                }
+                            },
+                            variant = OmmeshButtonVariant.PRIMARY,
+                            enabled = newChName.trim().isNotEmpty()
+                        ) {
+                            Text("Войти", color = c.accentContrast, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                        }
+                    }
+                    HorizontalDivider(color = c.border)
+                }
                 LazyColumn(modifier = Modifier.heightIn(max = 400.dp)) {
                     if (snapshot.channels.isNotEmpty()) {
                         item { ListGroupLabel("КАНАЛЫ") }

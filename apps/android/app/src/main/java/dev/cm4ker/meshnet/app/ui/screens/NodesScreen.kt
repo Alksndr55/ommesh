@@ -120,7 +120,8 @@ enum class NodeSortOrder(val label: String) {
 fun NodesScreen(
     snapshot: SessionSnapshot,
     onOpenConversation: (String) -> Unit,
-    onResetContactPath: (String) -> Unit = {}
+    onResetContactPath: (String) -> Unit = {},
+    onRemoveContact: (String) -> Unit = {}
 ) {
     val c = LocalOmmeshColors.current
     val context = LocalContext.current
@@ -696,6 +697,31 @@ fun NodesScreen(
                         onClick = {
                             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                             cm.setPrimaryClip(ClipData.newPlainText("pubkey", node.publicKey))
+                        }
+                    )
+                    OmmeshRowDivider()
+                    OmmeshLinkRow(
+                        icon = OmmeshIcons.Send,
+                        label = "Поделиться контактом",
+                        showChevron = false,
+                        onClick = {
+                            val shareText = "${node.name.ifBlank { "MeshCore node" }}\nKey: ${node.publicKey}"
+                            val intent = Intent(Intent.ACTION_SEND).apply {
+                                type = "text/plain"
+                                putExtra(Intent.EXTRA_TEXT, shareText)
+                            }
+                            runCatching { context.startActivity(Intent.createChooser(intent, "Поделиться контактом")) }
+                        }
+                    )
+                    OmmeshRowDivider()
+                    OmmeshLinkRow(
+                        icon = OmmeshIcons.Trash,
+                        label = "Удалить контакт",
+                        danger = true,
+                        showChevron = false,
+                        onClick = {
+                            onRemoveContact(node.publicKey)
+                            selectedNode = null
                         }
                     )
                 }

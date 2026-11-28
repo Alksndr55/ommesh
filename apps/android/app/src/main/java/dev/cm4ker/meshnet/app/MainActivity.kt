@@ -39,10 +39,17 @@ private data class ParityRequest(val seq: Int, val screen: String?, val theme: S
 class MainActivity : ComponentActivity() {
     private lateinit var controller: OmmeshController
     private val parityRequests = MutableStateFlow<ParityRequest?>(null)
+    private val deepLinkConversation = MutableStateFlow<Pair<Int, String>?>(null)
     private var paritySeq = 0
 
     private fun handleParityIntent(intent: Intent?) {
-        if (!BuildConfig.DEBUG || intent == null) return
+        if (intent == null) return
+        val openConv = intent.getStringExtra("open_conversation")
+        if (!openConv.isNullOrBlank()) {
+            paritySeq += 1
+            deepLinkConversation.value = paritySeq to openConv
+        }
+        if (!BuildConfig.DEBUG) return
         val screen = intent.getStringExtra("parity_screen")
         val theme = intent.getStringExtra("parity_theme")
         if (screen != null || theme != null) {
@@ -158,6 +165,7 @@ class MainActivity : ComponentActivity() {
             val bleError by controller.bleError.collectAsState()
             val logs by controller.logs.collectAsState()
             val parityReq by parityRequests.collectAsState()
+            val notifConv by deepLinkConversation.collectAsState()
             var parityRoute by remember { mutableStateOf<ParityRoute?>(null) }
 
             val systemDark = androidx.compose.foundation.isSystemInDarkTheme()
@@ -364,12 +372,16 @@ class MainActivity : ComponentActivity() {
                         onSetTxPower = { dbm -> controller.setTxPower(dbm) },
                         onSetPosition = { lat, lon -> controller.setAdvertLatLon(lat, lon) },
                         onResetContactPath = { key -> controller.resetContactPath(key) },
+                        onRemoveContact = { key -> controller.removeContact(key) },
+                        onSetChannel = { idx, name, secret -> controller.setChannel(idx, name, secret) },
+                        onDeleteConversation = { convId -> controller.deleteConversation(convId) },
                         onRebootRadio = { controller.rebootRadio() },
                         onDisconnect = {
                             autoConnectAttempted = true
                             controller.disconnect(null)
                         },
-                        parityRoute = parityRoute
+                        parityRoute = parityRoute,
+                        openConversationRequest = notifConv
                     )
                 }
             }

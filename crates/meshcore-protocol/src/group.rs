@@ -39,6 +39,19 @@ pub fn channel_hash(secret: &[u8]) -> u8 {
     hasher.finalize()[0]
 }
 
+/// 16-byte secret derived from a public `#hashtag` channel name (`SHA-256("#name")[..16]`).
+pub fn hashtag_secret(name: &str) -> [u8; 16] {
+    let normalized = if name.starts_with('#') {
+        name.to_string()
+    } else {
+        format!("#{name}")
+    };
+    let digest = Sha256::digest(normalized.as_bytes());
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest[..16]);
+    out
+}
+
 fn encrypt_blocks(key: &[u8; CIPHER_KEY_SIZE], data: &[u8]) -> Vec<u8> {
     let cipher = Aes128::new_from_slice(key).expect("16-byte AES-128 key");
     let blocks = data.len().div_ceil(16);

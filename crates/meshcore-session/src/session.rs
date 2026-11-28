@@ -225,6 +225,8 @@ enum PendingOp {
     SetTxPower(i8),
     SetAdvertLatLon { lat: f64, lon: f64 },
     ResetPath(String),
+    RemoveContact(String),
+    SetChannel { index: u8, name: String, secret_hex: String },
     Reboot,
 }
 
@@ -723,6 +725,67 @@ impl MeshSession {
         out
     }
 
+    pub fn remove_contact(&mut self, public_key_hex: &str, now_ms: i64) -> Vec<SessionEffect> {
+        let mut out = Vec::new();
+        let Ok(key_bytes) = from_hex(public_key_hex) else {
+            return out;
+        };
+        let Ok(cmd) = commands::remove_contact(&key_bytes) else {
+            return out;
+        };
+        let Some(client) = self.client.as_mut() else {
+            return out;
+        };
+        let (id, client_effects) = client.enqueue(RequestSpec::ok("removeContact", cmd));
+        self.pending
+            .insert(id, PendingOp::RemoveContact(public_key_hex.to_ascii_lowercase()));
+        self.translate_client_effects(client_effects, now_ms, &mut out);
+        out
+    }
+
+    pub fn set_channel(
+        &mut self,
+        index: u8,
+        name: &str,
+        secret_hex: Option<&str>,
+        now_ms: i64,
+    ) -> Vec<SessionEffect> {
+        let mut out = Vec::new();
+        let trimmed = name.trim();
+        let secret: [u8; 16] = if let Some(hex_str) = secret_hex.filter(|s| !s.trim().is_empty()) {
+            let Ok(bytes) = from_hex(hex_str.trim()) else {
+                return out;
+            };
+            if bytes.len() != 16 {
+                return out;
+            }
+            let mut arr = [0u8; 16];
+            arr.copy_from_slice(&bytes);
+            arr
+        } else if trimmed.is_empty() {
+            [0u8; 16]
+        } else {
+            meshcore_protocol::group::hashtag_secret(trimmed)
+        };
+        let Ok(cmd) = commands::set_channel(index, trimmed, &secret) else {
+            return out;
+        };
+        let Some(client) = self.client.as_mut() else {
+            return out;
+        };
+        let (id, client_effects) = client.enqueue(RequestSpec::ok("setChannel", cmd));
+        self.pending.insert(
+            id,
+            PendingOp::SetChannel {
+                index,
+                name: trimmed.to_string(),
+                secret_hex: to_hex(&secret),
+            },
+        );
+        self.translate_client_effects(client_effects, now_ms, &mut out);
+        out
+    }
+
     pub fn reboot_radio(&mut self, now_ms: i64) -> Vec<SessionEffect> {
         let mut out = Vec::new();
         let Some(client) = self.client.as_mut() else {
@@ -1052,6 +1115,41 @@ impl MeshSession {
                 out.push(SessionEffect::Log {
                     line: format!("route reset for {}", &key[..key.len().min(8)]),
                 });
+                (true, true)
+            }
+            PendingOp::RemoveContact(key) => {
+                self.contacts.remove(&key);
+                let conv = contact_conversation(&key);
+                self.messages.remove(&conv);
+                self.unread.remove(&conv);
+                out.push(SessionEffect::Log {
+                    line: format!("contact removed: {}", &key[..key.len().min(8)]),
+                });
+                (true, true)
+            }
+            PendingOp::SetChannel {
+                index,
+                name,
+                secret_hex,
+            } => {
+                if name.is_empty() && secret_hex.chars().all(|c| c == '0') {
+                    self.channels.remove(&index);
+                    out.push(SessionEffect::Log {
+                        line: format!("channel #{index} cleared"),
+                    });
+                } else {
+                    self.channels.insert(
+                        index,
+                        ChannelRecord {
+                            index,
+                            name: name.clone(),
+                            secret: secret_hex,
+                        },
+                    );
+                    out.push(SessionEffect::Log {
+                        line: format!("channel #{index} saved: {name}"),
+                    });
+                }
                 (true, true)
             }
             PendingOp::Reboot => {

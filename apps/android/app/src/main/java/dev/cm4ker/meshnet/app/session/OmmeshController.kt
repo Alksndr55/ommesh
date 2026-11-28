@@ -239,6 +239,16 @@ class OmmeshController(private val appContext: Context) {
         execute(session.resetContactPath(publicKeyHex, System.currentTimeMillis()))
     }
 
+    fun removeContact(publicKeyHex: String) {
+        appendLog("Удаление контакта: ${publicKeyHex.take(8)}")
+        execute(session.removeContact(publicKeyHex, System.currentTimeMillis()))
+    }
+
+    fun setChannel(index: Int, name: String, secretHex: String? = null) {
+        appendLog("Сохранение канала #$index: $name")
+        execute(session.setChannel(index.toUByte(), name, secretHex, System.currentTimeMillis()))
+    }
+
     fun rebootRadio() {
         appendLog("Перезагрузка радио…")
         execute(session.rebootRadio(System.currentTimeMillis()))
