@@ -761,6 +761,29 @@ private fun SettingsSubPageView(
                 }
 
                 SettingsSubPage.READINGS -> {
+                    val prefs = remember { context.getSharedPreferences("ommesh_prefs", Context.MODE_PRIVATE) }
+                    var chemistry by rememberSaveable {
+                        mutableStateOf(prefs.getString("battery_chemistry", "li-ion") ?: "li-ion")
+                    }
+                    val chemistries = remember {
+                        listOf(
+                            "li-ion" to "Li-Ion (3.0–4.2 В)",
+                            "lifepo4" to "LiFePO4 (2.8–3.65 В)",
+                            "na-ion" to "Na-Ion (2.0–3.95 В)",
+                            "lto" to "LTO (1.8–2.7 В)",
+                            "none" to "Без АКБ (только В)"
+                        )
+                    }
+                    val computedPct = remember(batt?.batteryMv, batt?.percent, chemistry) {
+                        val mv = batt?.batteryMv ?: return@remember null
+                        when (chemistry) {
+                            "none" -> null
+                            "lifepo4" -> (((mv - 2800).toFloat() / (3650 - 2800)) * 100f).toInt().coerceIn(0, 100)
+                            "na-ion" -> (((mv - 2000).toFloat() / (3950 - 2000)) * 100f).toInt().coerceIn(0, 100)
+                            "lto" -> (((mv - 1800).toFloat() / (2700 - 1800)) * 100f).toInt().coerceIn(0, 100)
+                            else -> batt.percent
+                        }
+                    }
                     OmmeshGroup(title = "ПИТАНИЕ И ПАМЯТЬ") {
                         if (batt != null) {
                             Column(
@@ -774,22 +797,25 @@ private fun SettingsSubPageView(
                                     horizontalArrangement = Arrangement.SpaceBetween
                                 ) {
                                     Text("Заряд батареи", color = c.text, fontSize = 14.sp)
+                                    val voltStr = String.format(Locale.US, "%.2f В", batt.batteryMv / 1000.0)
                                     Text(
-                                        text = "${batt.percent}% (${String.format(Locale.US, "%.2f В", batt.batteryMv / 1000.0)})",
-                                        color = if (batt.percent <= 20) c.warning else c.success,
+                                        text = if (computedPct != null) "$computedPct% ($voltStr)" else voltStr,
+                                        color = if ((computedPct ?: 100) <= 20) c.warning else c.success,
                                         fontSize = 14.sp,
                                         fontWeight = FontWeight.Medium
                                     )
                                 }
-                                LinearProgressIndicator(
-                                    progress = { batt.percent / 100f },
-                                    color = if (batt.percent <= 20) c.warning else c.success,
-                                    trackColor = c.chrome,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(6.dp)
-                                        .clip(RoundedCornerShape(3.dp))
-                                )
+                                if (computedPct != null) {
+                                    LinearProgressIndicator(
+                                        progress = { computedPct / 100f },
+                                        color = if (computedPct <= 20) c.warning else c.success,
+                                        trackColor = c.chrome,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(6.dp)
+                                            .clip(RoundedCornerShape(3.dp))
+                                    )
+                                }
                             }
                             OmmeshRowDivider()
                             OmmeshLinkRow(
@@ -805,6 +831,20 @@ private fun SettingsSubPageView(
                             showChevron = false,
                             onClick = onRefreshBattery
                         )
+                    }
+                    OmmeshGroup(title = "ТИП АККУМУЛЯТОРА") {
+                        chemistries.forEachIndexed { idx, (id, label) ->
+                            if (idx > 0) OmmeshRowDivider()
+                            OmmeshLinkRow(
+                                label = label,
+                                value = if (chemistry == id) "✓" else null,
+                                showChevron = false,
+                                onClick = {
+                                    chemistry = id
+                                    prefs.edit().putString("battery_chemistry", id).apply()
+                                }
+                            )
+                        }
                     }
                 }
 
@@ -1333,6 +1373,26 @@ private fun SettingsSubPageView(
                             checked = appSettings.notifySound,
                             onCheckedChange = { onUpdateSettings(appSettings.copy(notifySound = it)) }
                         )
+                        if (appSettings.notifySound) {
+                            var soundTone by rememberSaveable {
+                                mutableStateOf(prefs.getString("notify_sound_tone", "chirp") ?: "chirp")
+                            }
+                            val tones = listOf("chirp" to "Чирп", "ack" to "Принято", "hop" to "Хоп", "sonar" to "Сонар")
+                            val curToneLabel = tones.find { it.first == soundTone }?.second ?: "Чирп"
+                            OmmeshRowDivider()
+                            OmmeshLinkRow(
+                                icon = OmmeshIcons.Speaker,
+                                label = "Мелодия",
+                                value = curToneLabel,
+                                showChevron = false,
+                                onClick = {
+                                    val idx = tones.indexOfFirst { it.first == soundTone }.coerceAtLeast(0)
+                                    val next = tones[(idx + 1) % tones.size].first
+                                    soundTone = next
+                                    prefs.edit().putString("notify_sound_tone", next).apply()
+                                }
+                            )
+                        }
                         OmmeshRowDivider()
                         SettingsSwitchRow(
                             title = "Вибрация",
@@ -1384,21 +1444,71 @@ private fun SettingsSubPageView(
                 }
 
                 SettingsSubPage.MESSAGES -> {
-                    OmmeshGroup(title = "ПЕРЕДАЧА ПО LORA") {
+                    val prefs = remember { context.getSharedPreferences("ommesh_prefs", Context.MODE_PRIVATE) }
+                    var homoglyphLevel by rememberSaveable {
+                        mutableStateOf(
+                            prefs.getString("homoglyphs_level", if (appSettings.homoglyphsEnabled) "exact" else "off")
+                                ?: if (appSettings.homoglyphsEnabled) "exact" else "off"
+                        )
+                    }
+                    var readCyrillic by rememberSaveable {
+                        mutableStateOf(prefs.getBoolean("read_cyrillic", false))
+                    }
+                    var previewMode by rememberSaveable {
+                        mutableStateOf(
+                            prefs.getString("preview_mode", if (appSettings.linkPreviewsEnabled) "auto" else "tap")
+                                ?: if (appSettings.linkPreviewsEnabled) "auto" else "tap"
+                        )
+                    }
+                    OmmeshGroup(title = "ПОХОЖИЕ БУКВЫ В LORA") {
+                        listOf(
+                            Triple("off", "Выключено", "Отправлять кириллицу как есть (2 байта на букву)"),
+                            Triple("exact", "Обычные", "Менять а, е, о, р, с, х, і на латинские двойники"),
+                            Triple("cursive", "Как в рукописном", "Ещё т → m, п → n, и → u, у → y")
+                        ).forEachIndexed { idx, (id, lbl, hint) ->
+                            if (idx > 0) OmmeshRowDivider()
+                            OmmeshLinkRow(
+                                label = lbl,
+                                hint = hint,
+                                value = if (homoglyphLevel == id) "✓" else null,
+                                showChevron = false,
+                                onClick = {
+                                    homoglyphLevel = id
+                                    prefs.edit().putString("homoglyphs_level", id).apply()
+                                    onUpdateSettings(appSettings.copy(homoglyphsEnabled = id != "off"))
+                                }
+                            )
+                        }
+                        OmmeshRowDivider()
                         SettingsSwitchRow(
-                            title = "Похожие буквы",
-                            hint = "Заменять кириллические буквы на латинские двойники для экономии байт в LoRa-пакете",
-                            checked = appSettings.homoglyphsEnabled,
-                            onCheckedChange = { onUpdateSettings(appSettings.copy(homoglyphsEnabled = it)) }
+                            title = "Читать русскими буквами",
+                            hint = "Восстанавливать кириллицу во входящих сообщениях",
+                            checked = readCyrillic,
+                            onCheckedChange = {
+                                readCyrillic = it
+                                prefs.edit().putBoolean("read_cyrillic", it).apply()
+                            }
                         )
                     }
                     OmmeshGroup(title = "ПРЕДПРОСМОТР ССЫЛОК") {
-                        SettingsSwitchRow(
-                            title = "Превью через preview.ommesh.ru",
-                            hint = "Показывать карточки ссылок в переписке",
-                            checked = appSettings.linkPreviewsEnabled,
-                            onCheckedChange = { onUpdateSettings(appSettings.copy(linkPreviewsEnabled = it)) }
-                        )
+                        listOf(
+                            Triple("off", "Выключено", "Не обращаться к preview.ommesh.ru"),
+                            Triple("tap", "По нажатию", "Кнопка «Показать превью» под ссылкой"),
+                            Triple("auto", "Сразу", "Загружать карточки ссылок автоматически")
+                        ).forEachIndexed { idx, (id, lbl, hint) ->
+                            if (idx > 0) OmmeshRowDivider()
+                            OmmeshLinkRow(
+                                label = lbl,
+                                hint = hint,
+                                value = if (previewMode == id) "✓" else null,
+                                showChevron = false,
+                                onClick = {
+                                    previewMode = id
+                                    prefs.edit().putString("preview_mode", id).apply()
+                                    onUpdateSettings(appSettings.copy(linkPreviewsEnabled = id == "auto"))
+                                }
+                            )
+                        }
                     }
                 }
 
