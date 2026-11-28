@@ -1138,15 +1138,13 @@ fun ConversationScreen(
                 isChannel && !lpIsOut && lpSender != null -> 380.dp
                 else -> 300.dp
             }
-            val maxTopForBubble = (screenH - approxMenuH - 110.dp).coerceAtLeast(topSafe)
+            val maxTopForBubble = (screenH - approxMenuH - 130.dp).coerceAtLeast(topSafe)
             val compactBubbleTop = anchorYDp.coerceIn(topSafe, maxTopForBubble)
-            // Fixed-height picker + synchronous GPU translationY (0f = fully expanded at topSafe, compactOffsetPx = compact)
-            val maxRisePx = with(density) { (compactBubbleTop - topSafe).coerceAtLeast(0.dp).toPx() }
-            val extraCompactDropPx = with(density) { (tallPickerH - openPickerH).coerceAtLeast(0.dp).toPx() }
-            val compactOffsetPx = maxOf(maxRisePx, extraCompactDropPx)
-            val foldThresholdPx = compactOffsetPx + with(density) { 100.dp.toPx() }
+            // Expand progress: 0f = compact floating rounded card under bubble, 1f = full tall sheet at topSafe
+            val riseRangePx = with(density) { (compactBubbleTop - topSafe).coerceAtLeast(120.dp).toPx() }
+            val foldThresholdPx = riseRangePx + with(density) { 100.dp.toPx() }
             var sheetOffsetPx by remember(lpMsg.id, holdMenuExpanded) {
-                mutableFloatStateOf(if (holdMenuExpanded) compactOffsetPx else 0f)
+                mutableFloatStateOf(if (holdMenuExpanded) riseRangePx else 0f)
             }
             var animJob by remember(lpMsg.id, holdMenuExpanded) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
             val stripEmojis = remember(lpMsg.id, holdMenuExpanded) { ReactionStore.strip(context) }
@@ -1167,20 +1165,19 @@ fun ConversationScreen(
             fun settleSheet(velocityY: Float = 0f) {
                 val cur = sheetOffsetPx
                 when {
-                    cur > foldThresholdPx || (velocityY > 1400f && cur > compactOffsetPx * 0.9f) -> {
+                    cur > foldThresholdPx || (velocityY > 1400f && cur > riseRangePx * 0.9f) -> {
                         holdMenuExpanded = false
                     }
                     velocityY < -500f -> animateSheetTo(0f)
-                    velocityY > 500f -> animateSheetTo(compactOffsetPx)
-                    cur < compactOffsetPx * 0.5f -> animateSheetTo(0f)
-                    else -> animateSheetTo(compactOffsetPx)
+                    velocityY > 500f -> animateSheetTo(riseRangePx)
+                    cur < riseRangePx * 0.5f -> animateSheetTo(0f)
+                    else -> animateSheetTo(riseRangePx)
                 }
             }
 
-            val emojiNestedScroll = remember(lpMsg.id, holdMenuExpanded, compactOffsetPx) {
+            val emojiNestedScroll = remember(lpMsg.id, holdMenuExpanded, riseRangePx) {
                 object : NestedScrollConnection {
                     override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-                        // Dragging finger UP (available.y < 0) synchronously rises the sheet to 0f before scrolling the grid
                         if (available.y < 0f && sheetOffsetPx > 0f) {
                             animJob?.cancel()
                             val prev = sheetOffsetPx
@@ -1192,7 +1189,6 @@ fun ConversationScreen(
                     }
 
                     override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
-                        // When grid reaches top and finger drags DOWN (available.y > 0), synchronously collapse sheet back down
                         if (available.y > 0f) {
                             animJob?.cancel()
                             val prev = sheetOffsetPx
@@ -1216,13 +1212,25 @@ fun ConversationScreen(
                     }
 
                     override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
-                        if (sheetOffsetPx > 0f && sheetOffsetPx != compactOffsetPx) {
+                        if (sheetOffsetPx > 0f && sheetOffsetPx != riseRangePx) {
                             settleSheet(available.y)
                         }
                         return Velocity.Zero
                     }
                 }
             }
+
+            val expandFraction = (1f - (sheetOffsetPx / riseRangePx)).coerceIn(0f, 1f)
+            val currentPickerH = openPickerH + (tallPickerH - openPickerH) * expandFraction
+            val bubbleTravelPx = with(density) { (compactBubbleTop - topSafe).coerceAtLeast(0.dp).toPx() }
+            val currentTranslateY = if (holdMenuExpanded) {
+                if (sheetOffsetPx <= riseRangePx) {
+                    bubbleTravelPx * (1f - expandFraction)
+                } else {
+                    bubbleTravelPx + (sheetOffsetPx - riseRangePx)
+                }
+            } else 0f
+            val bottomCornerDp = if (holdMenuExpanded) (18.dp * (1f - expandFraction)) else 14.dp
 
             Box(
                 modifier = Modifier
@@ -1245,7 +1253,7 @@ fun ConversationScreen(
                             end = if (holdMenuExpanded) 8.dp else 12.dp
                         )
                         .graphicsLayer {
-                            translationY = if (holdMenuExpanded) sheetOffsetPx else 0f
+                            translationY = currentTranslateY
                         },
                     horizontalAlignment = if (lpIsOut) Alignment.End else Alignment.Start
                 ) {
@@ -1279,21 +1287,21 @@ fun ConversationScreen(
 
                     Spacer(Modifier.height(8.dp))
 
-                    // Exact `.hold-menu` floating card (width 250dp compact, fixed tallPickerH + GPU translationY when expanded = 120fps)
+                    // Floating rounded 18dp card in compact mode, expanding smoothly to full height without re-measuring LazyColumn
                     Surface(
                         color = c.elevated,
                         shape = RoundedCornerShape(
                             topStart = if (holdMenuExpanded) 18.dp else 14.dp,
                             topEnd = if (holdMenuExpanded) 18.dp else 14.dp,
-                            bottomStart = if (holdMenuExpanded) 0.dp else 14.dp,
-                            bottomEnd = if (holdMenuExpanded) 0.dp else 14.dp
+                            bottomStart = bottomCornerDp,
+                            bottomEnd = bottomCornerDp
                         ),
                         shadowElevation = 14.dp,
                         modifier = Modifier
                             .then(
                                 if (holdMenuExpanded) Modifier
                                     .fillMaxWidth()
-                                    .height(tallPickerH)
+                                    .height(currentPickerH)
                                 else Modifier.width(250.dp)
                             )
                             .clickable(
@@ -1307,10 +1315,11 @@ fun ConversationScreen(
                             OmmeshEmojiPicker(
                                 context = context,
                                 activeEmoji = activeMine,
+                                fixedListHeight = (tallPickerH - 64.dp).coerceAtLeast(280.dp),
                                 nestedScrollConnection = emojiNestedScroll,
                                 onExpandFull = { animateSheetTo(0f) },
                                 onToggleExpand = {
-                                    animateSheetTo(if (sheetOffsetPx > compactOffsetPx * 0.5f) 0f else compactOffsetPx)
+                                    animateSheetTo(if (sheetOffsetPx > riseRangePx * 0.5f) 0f else riseRangePx)
                                 },
                                 onDragHandle = { dy ->
                                     animJob?.cancel()

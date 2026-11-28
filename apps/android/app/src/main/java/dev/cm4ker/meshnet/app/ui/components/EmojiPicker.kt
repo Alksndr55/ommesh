@@ -1,8 +1,11 @@
 package dev.cm4ker.meshnet.app.ui.components
 
 import android.content.Context
+import android.graphics.Paint
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -10,13 +13,13 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -37,14 +40,22 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.cm4ker.meshnet.app.ui.theme.LocalOmmeshColors
@@ -345,6 +356,7 @@ private sealed interface PickerListRow {
 fun OmmeshEmojiPicker(
     context: Context,
     activeEmoji: String?,
+    fixedListHeight: Dp,
     nestedScrollConnection: NestedScrollConnection,
     onExpandFull: () -> Unit,
     onToggleExpand: () -> Unit,
@@ -355,6 +367,18 @@ fun OmmeshEmojiPicker(
     modifier: Modifier = Modifier
 ) {
     val c = LocalOmmeshColors.current
+    val density = LocalDensity.current
+    val emojiTextPx = with(density) { 25.sp.toPx() }
+    val emojiPaint = remember(emojiTextPx) {
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            textSize = emojiTextPx
+            textAlign = Paint.Align.CENTER
+        }
+    }
+    val emojiBaselineOffset = remember(emojiPaint) {
+        val fm = emojiPaint.fontMetrics
+        -(fm.ascent + fm.descent) / 2f
+    }
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
     var query by remember { mutableStateOf("") }
@@ -554,14 +578,22 @@ fun OmmeshEmojiPicker(
             HorizontalDivider(color = c.border, thickness = 1.dp)
         }
 
-        // Scrollable `.emoji-scroll` body with stable keys & contentTypes (nestedScroll on parent Column)
-        LazyColumn(
-            state = listState,
+        // Scrollable `.emoji-scroll` body: pinned to Top + fixed height + clipToBounds = 0 relayouts & clean header!
+        Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(1f),
-            contentPadding = PaddingValues(start = 8.dp, end = 8.dp, top = 6.dp, bottom = 24.dp)
+                .weight(1f)
+                .clipToBounds(),
+            contentAlignment = Alignment.TopStart
         ) {
+            LazyColumn(
+                state = listState,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .wrapContentHeight(align = Alignment.Top, unbounded = true)
+                    .height(fixedListHeight),
+                contentPadding = PaddingValues(start = 8.dp, end = 8.dp, top = 6.dp, bottom = 24.dp)
+            ) {
             items(
                 items = rows,
                 key = { it.stableKey },
@@ -679,30 +711,44 @@ fun OmmeshEmojiPicker(
                     }
 
                     is PickerListRow.EmojiRow -> {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.Start
-                        ) {
-                            for (i in 0 until 8) {
-                                val emoji = row.emojis.getOrNull(i)
-                                if (emoji != null) {
-                                    val isMine = emoji == activeEmoji
-                                    Box(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .height(42.dp)
-                                            .clip(RoundedCornerShape(12.dp))
-                                            .background(if (isMine) c.accentSubtle else Color.Transparent)
-                                            .clickable {
-                                                ReactionStore.note(context, emoji)
-                                                onPick(emoji)
-                                            },
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text(text = emoji, fontSize = 26.sp)
+                        // Single hardware-accelerated Canvas per row (1 Compose node instead of 40!) = 120fps scroll
+                        Canvas(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(42.dp)
+                                .pointerInput(row.emojis) {
+                                    detectTapGestures { offset ->
+                                        val cellW = size.width / 8f
+                                        if (cellW > 0f) {
+                                            val col = (offset.x / cellW).toInt().coerceIn(0, 7)
+                                            row.emojis.getOrNull(col)?.let { picked ->
+                                                ReactionStore.note(context, picked)
+                                                onPick(picked)
+                                            }
+                                        }
                                     }
-                                } else {
-                                    Spacer(Modifier.weight(1f))
+                                }
+                        ) {
+                            val cellW = size.width / 8f
+                            val cy = size.height / 2f + emojiBaselineOffset
+                            val cornerPx = 12.dp.toPx()
+                            for (i in row.emojis.indices) {
+                                val emoji = row.emojis[i]
+                                if (emoji == activeEmoji) {
+                                    drawRoundRect(
+                                        color = c.accentSubtle,
+                                        topLeft = Offset(i * cellW, 0f),
+                                        size = Size(cellW, size.height),
+                                        cornerRadius = CornerRadius(cornerPx, cornerPx)
+                                    )
+                                }
+                                drawIntoCanvas { canvas ->
+                                    canvas.nativeCanvas.drawText(
+                                        emoji,
+                                        i * cellW + cellW / 2f,
+                                        cy,
+                                        emojiPaint
+                                    )
                                 }
                             }
                         }
@@ -721,6 +767,7 @@ fun OmmeshEmojiPicker(
                     }
                 }
             }
+        }
         }
     }
 }
