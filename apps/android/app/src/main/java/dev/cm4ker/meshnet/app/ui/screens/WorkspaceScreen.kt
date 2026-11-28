@@ -176,6 +176,11 @@ fun WorkspaceScreen(
                     openProfileKey = null
                     activeConversation = conv
                 },
+                onShowOnMap = {
+                    openProfileKey = null
+                    activeConversation = null
+                    tab = WorkspaceTab.MESH
+                },
                 onResetPath = { onResetContactPath(contact.publicKey) },
                 onRemoveContact = {
                     onRemoveContact(contact.publicKey)

@@ -20,12 +20,18 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -63,6 +69,7 @@ import java.util.Locale
  * 68dp Hero Avatar, quick hero action pills, mute switch, route + reset,
  * coordinates -> maps, copyable full pubkey, share, and confirmed remove.
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun NodeProfileScreen(
     contact: ContactRecord,
@@ -70,18 +77,47 @@ fun NodeProfileScreen(
     muted: Boolean,
     onToggleMute: () -> Unit,
     onOpenChat: () -> Unit,
+    onShowOnMap: (() -> Unit)? = null,
     onResetPath: () -> Unit,
     onRemoveContact: () -> Unit,
     onBack: () -> Unit
 ) {
     val c = LocalOmmeshColors.current
     val context = LocalContext.current
+    val prefs = remember(context) { context.getSharedPreferences("ommesh_prefs", Context.MODE_PRIVATE) }
     var keyCopied by remember { mutableStateOf(false) }
     var nameCopied by remember { mutableStateOf(false) }
     var confirmRemove by remember { mutableStateOf(false) }
+    var moreMenuOpen by remember { mutableStateOf(false) }
+    var muteSheetOpen by remember { mutableStateOf(false) }
+    var soundSheetOpen by remember { mutableStateOf(false) }
+    var localFav by remember(contact.publicKey, contact.flags) {
+        mutableStateOf(
+            if (prefs.contains("fav_${contact.publicKey}")) prefs.getBoolean("fav_${contact.publicKey}", false)
+            else (contact.flags and 1) != 0
+        )
+    }
+    var soundChoice by remember(contact.conversationId) {
+        mutableStateOf(prefs.getString("chat_sound_${contact.conversationId}", "default") ?: "default")
+    }
+    var muteUntil by remember(contact.conversationId) {
+        mutableStateOf(prefs.getLong("mute_until_${contact.conversationId}", 0L))
+    }
+
+    LaunchedEffect(keyCopied) {
+        if (keyCopied) {
+            delay(1_800)
+            keyCopied = false
+        }
+    }
+    LaunchedEffect(nameCopied) {
+        if (nameCopied) {
+            delay(1_800)
+            nameCopied = false
+        }
+    }
 
     val displayName = contact.name.ifBlank { contact.publicKey.take(10) }
-    val isFav = (contact.flags and 1) != 0
     val isConversation = contact.type == 1 || contact.type == 3
     val placed = hasValidPosition(contact.lat, contact.lon)
     val selfHasPos = selfInfo != null && hasValidPosition(selfInfo.lat, selfInfo.lon)
@@ -95,6 +131,48 @@ fun NodeProfileScreen(
         else -> "Без координат"
     }
 
+    val soundLabel = when (soundChoice) {
+        "chirp" -> "Чирп"
+        "ack" -> "Принято"
+        "hop" -> "Хоп"
+        "sonar" -> "Сонар"
+        "none" -> "Без звука"
+        else -> "Как в настройках"
+    }
+    val noticeLabel = when {
+        !muted -> "Включены"
+        muteUntil >= Long.MAX_VALUE / 2 || muteUntil == 0L -> "Выключены"
+        muteUntil > System.currentTimeMillis() -> {
+            val hhmm = java.text.SimpleDateFormat("HH:mm", Locale.getDefault()).format(java.util.Date(muteUntil))
+            "Выкл. до $hhmm"
+        }
+        else -> "Выключены"
+    }
+
+    fun openExternalMaps() {
+        val uri = Uri.parse(
+            String.format(
+                Locale.US,
+                "geo:%.5f,%.5f?q=%.5f,%.5f(%s)",
+                contact.lat,
+                contact.lon,
+                contact.lat,
+                contact.lon,
+                Uri.encode(displayName)
+            )
+        )
+        runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, uri)) }
+    }
+
+    fun shareContact() {
+        val shareText = "meshcore://contact?public_key=${contact.publicKey}&name=${Uri.encode(displayName)}"
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TEXT, shareText)
+        }
+        runCatching { context.startActivity(Intent.createChooser(intent, "Поделиться контактом")) }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -104,12 +182,16 @@ fun NodeProfileScreen(
             title = "Профиль",
             onBack = onBack,
             actions = {
-                if (isFav) {
+                dev.cm4ker.meshnet.app.ui.components.OmmeshIconButton(
+                    onClick = {
+                        localFav = !localFav
+                        prefs.edit().putBoolean("fav_${contact.publicKey}", localFav).apply()
+                    }
+                ) {
                     OmmeshIcon(
-                        OmmeshIcons.StarFilled,
-                        tint = c.warning,
-                        size = 18.dp,
-                        modifier = Modifier.padding(end = 10.dp)
+                        if (localFav) OmmeshIcons.StarFilled else OmmeshIcons.Star,
+                        tint = if (localFav) c.warning else c.textMuted,
+                        size = 19.dp
                     )
                 }
             }
@@ -167,7 +249,7 @@ fun NodeProfileScreen(
                 )
             }
 
-            // .hero-actions row (Write / Share / Maps)
+            // .hero-actions row (Write / On Map / More — exact Profile.tsx)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -183,65 +265,40 @@ fun NodeProfileScreen(
                         modifier = Modifier.weight(1f)
                     )
                 }
-                HeroActionTile(
-                    icon = OmmeshIcons.Copy,
-                    label = "Поделиться",
-                    primary = false,
-                    onClick = {
-                        val shareText = "$displayName\nKey: ${contact.publicKey}"
-                        val intent = Intent(Intent.ACTION_SEND).apply {
-                            type = "text/plain"
-                            putExtra(Intent.EXTRA_TEXT, shareText)
-                        }
-                        runCatching { context.startActivity(Intent.createChooser(intent, "Поделиться контактом")) }
-                    },
-                    modifier = Modifier.weight(1f)
-                )
                 if (placed) {
                     HeroActionTile(
                         icon = OmmeshIcons.Location,
                         label = "На карте",
-                        primary = false,
-                        onClick = {
-                            val uri = Uri.parse(
-                                String.format(
-                                    Locale.US,
-                                    "geo:%.5f,%.5f?q=%.5f,%.5f(%s)",
-                                    contact.lat,
-                                    contact.lon,
-                                    contact.lat,
-                                    contact.lon,
-                                    Uri.encode(displayName)
-                                )
-                            )
-                            runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, uri)) }
-                        },
+                        primary = !isConversation,
+                        onClick = { if (onShowOnMap != null) onShowOnMap() else openExternalMaps() },
                         modifier = Modifier.weight(1f)
                     )
                 }
+                HeroActionTile(
+                    icon = OmmeshIcons.More,
+                    label = "Ещё",
+                    primary = false,
+                    onClick = { moreMenuOpen = true },
+                    modifier = Modifier.weight(1f)
+                )
             }
 
-            // Notifications switch (for chats & rooms)
+            // ChatNotices group (Notifications + Sound — exact Profile.tsx:235)
             if (isConversation) {
-                OmmeshGroup {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp)
-                            .clickable { onToggleMute() }
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            OmmeshIcon(if (muted) OmmeshIcons.BellOff else OmmeshIcons.Bell, tint = c.textMuted, size = 18.dp)
-                            Text("Уведомления чата", color = c.text, fontSize = 13.5.sp)
-                        }
-                        OmmeshSwitch(checked = !muted, onCheckedChange = { onToggleMute() })
-                    }
+                OmmeshGroup(title = "УВЕДОМЛЕНИЯ") {
+                    OmmeshLinkRow(
+                        icon = if (muted) OmmeshIcons.BellOff else OmmeshIcons.Bell,
+                        label = "Уведомления",
+                        value = noticeLabel,
+                        onClick = { muteSheetOpen = true }
+                    )
+                    OmmeshRowDivider()
+                    OmmeshLinkRow(
+                        icon = OmmeshIcons.Speaker,
+                        label = "Звук",
+                        value = soundLabel,
+                        onClick = { soundSheetOpen = true }
+                    )
                 }
             }
 
@@ -315,6 +372,186 @@ fun NodeProfileScreen(
                     showChevron = false,
                     onClick = { confirmRemove = true }
                 )
+            }
+        }
+    }
+
+    if (moreMenuOpen) {
+        ModalBottomSheet(
+            onDismissRequest = { moreMenuOpen = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = c.elevated,
+            dragHandle = null
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(vertical = 12.dp)
+            ) {
+                Text(
+                    text = displayName,
+                    color = c.textMuted,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                )
+                HorizontalDivider(color = c.border)
+                OmmeshLinkRow(
+                    icon = OmmeshIcons.Copy,
+                    label = "Скопировать ключ",
+                    showChevron = false,
+                    onClick = {
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        cm?.setPrimaryClip(ClipData.newPlainText("pubkey", contact.publicKey))
+                        keyCopied = true
+                        moreMenuOpen = false
+                    }
+                )
+                HorizontalDivider(color = c.border)
+                OmmeshLinkRow(
+                    icon = OmmeshIcons.Share,
+                    label = "Поделиться контактом",
+                    showChevron = false,
+                    onClick = {
+                        moreMenuOpen = false
+                        shareContact()
+                    }
+                )
+                if (placed) {
+                    HorizontalDivider(color = c.border)
+                    OmmeshLinkRow(
+                        icon = OmmeshIcons.Location,
+                        label = "Открыть во внешних картах",
+                        showChevron = false,
+                        onClick = {
+                            moreMenuOpen = false
+                            openExternalMaps()
+                        }
+                    )
+                }
+                HorizontalDivider(color = c.border)
+                OmmeshLinkRow(
+                    icon = OmmeshIcons.Refresh,
+                    label = "Сбросить маршрут",
+                    showChevron = false,
+                    onClick = {
+                        moreMenuOpen = false
+                        onResetPath()
+                    }
+                )
+                HorizontalDivider(color = c.border)
+                OmmeshLinkRow(
+                    icon = OmmeshIcons.Trash,
+                    label = "Удалить контакт",
+                    danger = true,
+                    showChevron = false,
+                    onClick = {
+                        moreMenuOpen = false
+                        confirmRemove = true
+                    }
+                )
+            }
+        }
+    }
+
+    if (muteSheetOpen) {
+        ModalBottomSheet(
+            onDismissRequest = { muteSheetOpen = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = c.elevated,
+            dragHandle = null
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(vertical = 12.dp)
+            ) {
+                Text(
+                    text = "Уведомления · $displayName",
+                    color = c.textMuted,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                )
+                if (muted) {
+                    HorizontalDivider(color = c.border)
+                    OmmeshLinkRow(
+                        icon = OmmeshIcons.Bell,
+                        label = "Включить уведомления",
+                        showChevron = false,
+                        onClick = {
+                            muteUntil = 0L
+                            prefs.edit().remove("mute_until_${contact.conversationId}").apply()
+                            onToggleMute()
+                            muteSheetOpen = false
+                        }
+                    )
+                }
+                listOf(
+                    "Без звука на 1 час" to 3_600_000L,
+                    "Без звука на 8 часов" to 28_800_000L,
+                    "Без звука на 2 дня" to 172_800_000L,
+                    "Выключить навсегда" to Long.MAX_VALUE / 2
+                ).forEach { (lbl, dur) ->
+                    HorizontalDivider(color = c.border)
+                    OmmeshLinkRow(
+                        icon = OmmeshIcons.BellOff,
+                        label = lbl,
+                        showChevron = false,
+                        onClick = {
+                            val until = if (dur >= Long.MAX_VALUE / 2) dur else System.currentTimeMillis() + dur
+                            muteUntil = until
+                            prefs.edit().putLong("mute_until_${contact.conversationId}", until).apply()
+                            if (!muted) onToggleMute()
+                            muteSheetOpen = false
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    if (soundSheetOpen) {
+        ModalBottomSheet(
+            onDismissRequest = { soundSheetOpen = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = c.elevated,
+            dragHandle = null
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(vertical = 12.dp)
+            ) {
+                Text(
+                    text = "Звук уведомлений",
+                    color = c.textMuted,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                )
+                listOf(
+                    "default" to "Как в настройках",
+                    "chirp" to "Чирп",
+                    "ack" to "Принято",
+                    "hop" to "Хоп",
+                    "sonar" to "Сонар",
+                    "none" to "Без звука"
+                ).forEach { (id, lbl) ->
+                    HorizontalDivider(color = c.border)
+                    OmmeshLinkRow(
+                        label = if (soundChoice == id) "✓ $lbl" else lbl,
+                        showChevron = false,
+                        onClick = {
+                            soundChoice = id
+                            prefs.edit().putString("chat_sound_${contact.conversationId}", id).apply()
+                            soundSheetOpen = false
+                        }
+                    )
+                }
             }
         }
     }
