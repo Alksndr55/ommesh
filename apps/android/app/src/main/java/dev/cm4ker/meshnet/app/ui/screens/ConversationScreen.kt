@@ -321,6 +321,7 @@ fun ConversationScreen(
     backdropEnabled: Boolean,
     largeEmoji: Boolean = true,
     homoglyphsEnabled: Boolean = true,
+    linkPreviewsEnabled: Boolean = false,
     initialDraft: String = "",
     onDraftChange: (String) -> Unit = {},
     onOpenChannelInfo: ((Int) -> Unit)? = null,
@@ -1109,6 +1110,7 @@ fun ConversationScreen(
                                 row = row,
                                 isChannel = isChannel,
                                 largeEmoji = largeEmoji,
+                                linkPreviewsEnabled = linkPreviewsEnabled,
                                 selfName = snapshot.selfInfo?.name,
                                 scope = scope,
                                 reactions = reactionsByMsg[msg.id].orEmpty(),
@@ -2792,6 +2794,7 @@ private fun MessageRow(
     row: PreparedMessageRow,
     isChannel: Boolean,
     largeEmoji: Boolean = true,
+    linkPreviewsEnabled: Boolean = false,
     selfName: String? = null,
     scope: kotlinx.coroutines.CoroutineScope,
     reactions: Map<String, Int>,
@@ -2985,6 +2988,7 @@ private fun MessageRow(
                 reactions = reactions,
                 selfLat = selfLat,
                 selfLon = selfLon,
+                linkPreviewsEnabled = linkPreviewsEnabled,
                 highlightMatch = highlightMatch,
                 picked = picked,
                 preReplyHead = row.replyHead,
@@ -3017,6 +3021,7 @@ private fun MessageBubbleSurface(
     reactions: Map<String, Int>,
     selfLat: Double?,
     selfLon: Double?,
+    linkPreviewsEnabled: Boolean = false,
     highlightMatch: Boolean,
     picked: Boolean,
     preReplyHead: ParsedReply? = null,
@@ -3049,6 +3054,10 @@ private fun MessageBubbleSurface(
     val displayBody = preDisplayBody ?: (replyHead?.body ?: msg.text)
     val place = if (preDisplayBody != null) prePlace else remember(displayBody) { parsePlaceCoords(displayBody) }
     val hasRich = preHasLinks ?: remember(displayBody) { TextFormat.hasFormattingOrTokens(displayBody) }
+    val linkUrls = remember(displayBody, place, hasRich) {
+        if (place != null || !hasRich) emptyList()
+        else dev.cm4ker.meshnet.app.text.LinkPreviewStore.extractUrls(displayBody)
+    }
     val needsRichText = replyHead != null || hasRich
     var spoilerRevealed by remember(msg.id) { mutableStateOf(false) }
     val codeBg = c.text.copy(alpha = 0.10f)
@@ -3184,7 +3193,7 @@ private fun MessageBubbleSurface(
                 }
                 val textLen = fullAnnotatedText?.length ?: displayBody.length
                 val hasNewline = fullAnnotatedText?.contains('\n') ?: displayBody.contains('\n')
-                val inlineMeta = place == null && reactions.isEmpty() && textLen <= 28 && !hasNewline && !isFailed
+                val inlineMeta = place == null && linkUrls.isEmpty() && reactions.isEmpty() && textLen <= 28 && !hasNewline && !isFailed
                 if (place == null && inlineMeta) {
                     Row(
                         verticalAlignment = Alignment.Bottom,
@@ -3241,6 +3250,15 @@ private fun MessageBubbleSurface(
                                 lineHeight = 19.sp
                             )
                         }
+                    }
+                    if (place == null && linkUrls.isNotEmpty()) {
+                        dev.cm4ker.meshnet.app.ui.components.LinkPreviewSection(
+                            urls = linkUrls,
+                            autoLoad = linkPreviewsEnabled,
+                            textColor = textColor,
+                            mutedColor = mutedColor,
+                            accentColor = accentColor
+                        )
                     }
                     Row(
                         modifier = Modifier

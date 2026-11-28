@@ -199,6 +199,7 @@ fun WorkspaceScreen(
             backdropEnabled = chatBackdropEnabled,
             largeEmoji = appSettings.largeEmoji,
             homoglyphsEnabled = appSettings.homoglyphsEnabled,
+            linkPreviewsEnabled = appSettings.linkPreviewsEnabled,
             initialDraft = drafts[openConv].orEmpty(),
             onDraftChange = { next ->
                 drafts = if (next.isBlank()) drafts - openConv else drafts + (openConv to next)
