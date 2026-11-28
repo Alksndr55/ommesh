@@ -119,7 +119,8 @@ enum class NodeSortOrder(val label: String) {
 @Composable
 fun NodesScreen(
     snapshot: SessionSnapshot,
-    onOpenConversation: (String) -> Unit
+    onOpenConversation: (String) -> Unit,
+    onResetContactPath: (String) -> Unit = {}
 ) {
     val c = LocalOmmeshColors.current
     val context = LocalContext.current
@@ -676,6 +677,16 @@ fun NodesScreen(
                             }
                         )
                     }
+                    OmmeshRowDivider()
+                    OmmeshLinkRow(
+                        icon = OmmeshIcons.Refresh,
+                        label = "Сбросить маршрут",
+                        showChevron = false,
+                        onClick = {
+                            onResetContactPath(node.publicKey)
+                            selectedNode = null
+                        }
+                    )
                     OmmeshRowDivider()
                     OmmeshLinkRow(
                         icon = OmmeshIcons.Copy,

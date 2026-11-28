@@ -216,6 +216,61 @@ impl Session {
         inner.apply(effects, now_ms)
     }
 
+    pub fn set_advert_name(&self, name: String, now_ms: i64) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.set_advert_name(&name, now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn set_radio_params(
+        &self,
+        frequency_khz: u32,
+        bandwidth_hz: u32,
+        spreading_factor: u8,
+        coding_rate: u8,
+        now_ms: i64,
+    ) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.set_radio_params(
+            frequency_khz,
+            bandwidth_hz,
+            spreading_factor,
+            coding_rate,
+            now_ms,
+        );
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn set_tx_power(&self, dbm: i8, now_ms: i64) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.set_tx_power(dbm, now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn set_advert_lat_lon(&self, lat: f64, lon: f64, now_ms: i64) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.set_advert_lat_lon(lat, lon, now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn reset_contact_path(&self, public_key_hex: String, now_ms: i64) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.reset_contact_path(&public_key_hex, now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn reboot_radio(&self, now_ms: i64) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.reboot_radio(now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn delete_conversation(&self, conversation: String) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.delete_conversation(&conversation);
+        inner.apply(effects, 0)
+    }
+
     pub fn snapshot_json(&self) -> String {
         let inner = self.lock();
         serde_json::to_string(&inner.session.snapshot()).unwrap_or_else(|_| "{}".to_string())

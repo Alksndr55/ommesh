@@ -67,6 +67,7 @@ import dev.cm4ker.meshnet.app.ui.components.OmmeshRowDivider
 import dev.cm4ker.meshnet.app.ui.components.OmmeshScreenHead
 import dev.cm4ker.meshnet.app.ui.components.OmmeshSearchField
 import dev.cm4ker.meshnet.app.ui.components.OmmeshSwitch
+import dev.cm4ker.meshnet.app.ui.components.OmmeshTextInput
 import dev.cm4ker.meshnet.app.ui.components.hasValidPosition
 import dev.cm4ker.meshnet.app.ui.theme.AllOmmeshThemes
 import dev.cm4ker.meshnet.app.ui.theme.LocalOmmeshColors
@@ -131,6 +132,11 @@ fun RadioScreen(
     onResetAppSettings: () -> Unit,
     onSendAdvert: (Boolean) -> Unit,
     onRefreshBattery: () -> Unit,
+    onSetNodeName: (String) -> Unit = {},
+    onSetRadioParams: (Int, Int, Int, Int) -> Unit = { _, _, _, _ -> },
+    onSetTxPower: (Int) -> Unit = {},
+    onSetPosition: (Double, Double) -> Unit = { _, _ -> },
+    onRebootRadio: () -> Unit = {},
     onDisconnect: () -> Unit,
     paritySubPage: SettingsSubPage? = null,
     paritySeq: Int = 0
@@ -165,6 +171,11 @@ fun RadioScreen(
             onResetAppSettings = onResetAppSettings,
             onSendAdvert = onSendAdvert,
             onRefreshBattery = onRefreshBattery,
+            onSetNodeName = onSetNodeName,
+            onSetRadioParams = onSetRadioParams,
+            onSetTxPower = onSetTxPower,
+            onSetPosition = onSetPosition,
+            onRebootRadio = onRebootRadio,
             onDisconnect = onDisconnect,
             onOpenSubPage = { subPage = it },
             onBack = goBack
@@ -584,6 +595,11 @@ private fun SettingsSubPageView(
     onResetAppSettings: () -> Unit,
     onSendAdvert: (Boolean) -> Unit,
     onRefreshBattery: () -> Unit,
+    onSetNodeName: (String) -> Unit,
+    onSetRadioParams: (Int, Int, Int, Int) -> Unit,
+    onSetTxPower: (Int) -> Unit,
+    onSetPosition: (Double, Double) -> Unit,
+    onRebootRadio: () -> Unit,
     onDisconnect: () -> Unit,
     onOpenSubPage: (SettingsSubPage) -> Unit,
     onBack: () -> Unit
@@ -611,8 +627,30 @@ private fun SettingsSubPageView(
         ) {
             when (page) {
                 SettingsSubPage.NAME -> {
+                    var nameDraft by remember(self?.name) { mutableStateOf(self?.name ?: "") }
+                    val canSave = nameDraft.trim().isNotEmpty() && nameDraft.trim() != (self?.name ?: "")
                     OmmeshGroup(title = "ИМЯ УЗЛА") {
-                        OmmeshLinkRow(label = "Имя", value = self?.name ?: "—", showChevron = false)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            OmmeshTextInput(
+                                value = nameDraft,
+                                onValueChange = { if (it.toByteArray(Charsets.UTF_8).size <= 31) nameDraft = it },
+                                placeholder = "Имя радио",
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            OmmeshButton(
+                                onClick = { onSetNodeName(nameDraft.trim()) },
+                                variant = OmmeshButtonVariant.PRIMARY,
+                                enabled = canSave,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("Сохранить в радио", color = c.accentContrast, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
+                            }
+                        }
                         if (self != null) {
                             OmmeshRowDivider()
                             OmmeshLinkRow(
@@ -630,8 +668,10 @@ private fun SettingsSubPageView(
                 }
 
                 SettingsSubPage.FREQUENCY -> {
-                    OmmeshGroup(title = "ПАРАМЕТРЫ LORA") {
-                        if (self != null) {
+                    if (self != null) {
+                        var powerVal by remember(self.txPower) { mutableStateOf(self.txPower) }
+                        val maxPow = self.maxTxPower.coerceAtLeast(10)
+                        OmmeshGroup(title = "ТЕКУЩИЕ ПАРАМЕТРЫ LORA") {
                             OmmeshLinkRow(
                                 label = "Частота",
                                 value = String.format(Locale.US, "%.3f МГц", self.frequencyKhz / 1000.0),
@@ -647,8 +687,54 @@ private fun SettingsSubPageView(
                             OmmeshLinkRow(label = "Spreading Factor", value = "SF${self.spreadingFactor}", showChevron = false)
                             OmmeshRowDivider()
                             OmmeshLinkRow(label = "Coding Rate", value = "4/${self.codingRate}", showChevron = false)
-                            OmmeshRowDivider()
-                            OmmeshLinkRow(label = "Мощность передатчика", value = "${self.txPower} дБм (макс. ${self.maxTxPower})", showChevron = false)
+                        }
+
+                        OmmeshGroup(title = "ПРЕСЕТЫ РЕГИОНОВ") {
+                            data class LoraPreset(val title: String, val freqKhz: Int, val bwHz: Int, val sf: Int, val cr: Int)
+                            val presets = listOf(
+                                LoraPreset("OMS (869.525 · 62.5 кГц · SF11)", 869_525, 62_500, 11, 5),
+                                LoraPreset("EU/UK Narrow (869.618 · 62.5 кГц · SF8)", 869_618, 62_500, 8, 8),
+                                LoraPreset("EU/UK Long (869.525 · 250 кГц · SF11)", 869_525, 250_000, 11, 5),
+                                LoraPreset("US/CA (910.525 · 62.5 кГц · SF7)", 910_525, 62_500, 7, 5)
+                            )
+                            presets.forEachIndexed { idx, p ->
+                                if (idx > 0) OmmeshRowDivider()
+                                val active = self.frequencyKhz.toInt() == p.freqKhz && self.bandwidthHz.toInt() == p.bwHz && self.spreadingFactor == p.sf
+                                OmmeshLinkRow(
+                                    label = p.title,
+                                    value = if (active) "✓" else null,
+                                    showChevron = false,
+                                    onClick = { onSetRadioParams(p.freqKhz, p.bwHz, p.sf, p.cr) }
+                                )
+                            }
+                        }
+
+                        OmmeshGroup(title = "МОЩНОСТЬ ПЕРЕДАТЧИКА") {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text("Мощность", color = c.text, fontSize = 13.5.sp)
+                                    Text("$powerVal дБм (макс. $maxPow)", color = c.accent, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
+                                }
+                                androidx.compose.material3.Slider(
+                                    value = powerVal.toFloat().coerceIn(1f, maxPow.toFloat()),
+                                    onValueChange = { powerVal = it.toInt() },
+                                    onValueChangeFinished = { onSetTxPower(powerVal) },
+                                    valueRange = 1f..maxPow.toFloat(),
+                                    colors = androidx.compose.material3.SliderDefaults.colors(
+                                        thumbColor = c.accent,
+                                        activeTrackColor = c.accent,
+                                        inactiveTrackColor = c.borderStrong
+                                    )
+                                )
+                            }
                         }
                     }
                 }
@@ -718,20 +804,63 @@ private fun SettingsSubPageView(
                 }
 
                 SettingsSubPage.PRIVACY -> {
+                    val hasPos = self != null && hasValidPosition(self.lat, self.lon)
+                    var latText by remember(self?.lat) { mutableStateOf(if (hasPos) String.format(Locale.US, "%.5f", self!!.lat) else "") }
+                    var lonText by remember(self?.lon) { mutableStateOf(if (hasPos) String.format(Locale.US, "%.5f", self!!.lon) else "") }
                     OmmeshGroup(title = "МЕСТОПОЛОЖЕНИЕ") {
-                        val hasPos = self != null && hasValidPosition(self.lat, self.lon)
                         OmmeshLinkRow(
                             label = "Статус",
                             value = if (hasPos) "Место видно всем" else "Место скрыто",
                             showChevron = false
                         )
-                        if (hasPos) {
-                            OmmeshRowDivider()
-                            OmmeshLinkRow(
-                                label = "Координаты",
-                                value = String.format(Locale.US, "%.4f, %.4f", self!!.lat, self.lon),
-                                showChevron = false
-                            )
+                        OmmeshRowDivider()
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OmmeshTextInput(
+                                    value = latText,
+                                    onValueChange = { latText = it },
+                                    placeholder = "Широта (55.000)",
+                                    modifier = Modifier.weight(1f)
+                                )
+                                OmmeshTextInput(
+                                    value = lonText,
+                                    onValueChange = { lonText = it },
+                                    placeholder = "Долгота (73.368)",
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                val latV = latText.trim().replace(',', '.').toDoubleOrNull()
+                                val lonV = lonText.trim().replace(',', '.').toDoubleOrNull()
+                                val validCoords = latV != null && lonV != null && latV in -90.0..90.0 && lonV in -180.0..180.0
+                                OmmeshButton(
+                                    onClick = { if (validCoords) onSetPosition(latV!!, lonV!!) },
+                                    variant = OmmeshButtonVariant.PRIMARY,
+                                    enabled = validCoords,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("Задать", color = c.accentContrast, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                                }
+                                if (hasPos) {
+                                    OmmeshButton(
+                                        onClick = { onSetPosition(0.0, 0.0) },
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text("Скрыть (0, 0)", color = c.text, fontSize = 13.sp)
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1321,6 +1450,15 @@ private fun SettingsSubPageView(
 
                 SettingsSubPage.POWER -> {
                     OmmeshGroup(title = "УПРАВЛЕНИЕ") {
+                        OmmeshLinkRow(
+                            icon = OmmeshIcons.Refresh,
+                            label = "Перезагрузить радио",
+                            hint = "Отправить команду перезагрузки в подключённое радио",
+                            danger = true,
+                            showChevron = false,
+                            onClick = onRebootRadio
+                        )
+                        OmmeshRowDivider()
                         OmmeshLinkRow(
                             icon = OmmeshIcons.Power,
                             label = "Отключить радио",

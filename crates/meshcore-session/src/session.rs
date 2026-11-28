@@ -215,6 +215,17 @@ enum PendingOp {
     SendDirect { message_id: String, conversation: String },
     SendChannel { message_id: String, conversation: String },
     SendAdvert,
+    SetAdvertName(String),
+    SetRadioParams {
+        frequency_khz: u32,
+        bandwidth_hz: u32,
+        spreading_factor: u8,
+        coding_rate: u8,
+    },
+    SetTxPower(i8),
+    SetAdvertLatLon { lat: f64, lon: f64 },
+    ResetPath(String),
+    Reboot,
 }
 
 const DEFAULT_APP_NAME: &str = "Ommesh";
@@ -612,6 +623,127 @@ impl MeshSession {
         out
     }
 
+    pub fn set_advert_name(&mut self, name: &str, now_ms: i64) -> Vec<SessionEffect> {
+        let mut out = Vec::new();
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return out;
+        }
+        let Some(client) = self.client.as_mut() else {
+            return out;
+        };
+        let (id, client_effects) = client.enqueue(RequestSpec::ok(
+            "setAdvertName",
+            commands::set_advert_name(trimmed),
+        ));
+        self.pending.insert(id, PendingOp::SetAdvertName(trimmed.to_string()));
+        self.translate_client_effects(client_effects, now_ms, &mut out);
+        out
+    }
+
+    pub fn set_radio_params(
+        &mut self,
+        frequency_khz: u32,
+        bandwidth_hz: u32,
+        spreading_factor: u8,
+        coding_rate: u8,
+        now_ms: i64,
+    ) -> Vec<SessionEffect> {
+        let mut out = Vec::new();
+        let Some(client) = self.client.as_mut() else {
+            return out;
+        };
+        let params = commands::RadioParams {
+            frequency_khz: frequency_khz as f64,
+            bandwidth_hz: bandwidth_hz as f64,
+            spreading_factor,
+            coding_rate,
+            repeat: None,
+        };
+        let (id, client_effects) = client.enqueue(RequestSpec::ok(
+            "setRadioParams",
+            commands::set_radio_params(&params),
+        ));
+        self.pending.insert(
+            id,
+            PendingOp::SetRadioParams {
+                frequency_khz,
+                bandwidth_hz,
+                spreading_factor,
+                coding_rate,
+            },
+        );
+        self.translate_client_effects(client_effects, now_ms, &mut out);
+        out
+    }
+
+    pub fn set_tx_power(&mut self, dbm: i8, now_ms: i64) -> Vec<SessionEffect> {
+        let mut out = Vec::new();
+        let Some(client) = self.client.as_mut() else {
+            return out;
+        };
+        let (id, client_effects) = client.enqueue(RequestSpec::ok(
+            "setRadioTxPower",
+            commands::set_radio_tx_power(dbm),
+        ));
+        self.pending.insert(id, PendingOp::SetTxPower(dbm));
+        self.translate_client_effects(client_effects, now_ms, &mut out);
+        out
+    }
+
+    pub fn set_advert_lat_lon(&mut self, lat: f64, lon: f64, now_ms: i64) -> Vec<SessionEffect> {
+        let mut out = Vec::new();
+        let Some(client) = self.client.as_mut() else {
+            return out;
+        };
+        let (id, client_effects) = client.enqueue(RequestSpec::ok(
+            "setAdvertLatLon",
+            commands::set_advert_lat_lon(lat, lon),
+        ));
+        self.pending.insert(id, PendingOp::SetAdvertLatLon { lat, lon });
+        self.translate_client_effects(client_effects, now_ms, &mut out);
+        out
+    }
+
+    pub fn reset_contact_path(&mut self, public_key_hex: &str, now_ms: i64) -> Vec<SessionEffect> {
+        let mut out = Vec::new();
+        let Ok(key_bytes) = from_hex(public_key_hex) else {
+            return out;
+        };
+        let Ok(cmd) = commands::reset_path(&key_bytes) else {
+            return out;
+        };
+        let Some(client) = self.client.as_mut() else {
+            return out;
+        };
+        let (id, client_effects) = client.enqueue(RequestSpec::ok("resetPath", cmd));
+        self.pending
+            .insert(id, PendingOp::ResetPath(public_key_hex.to_ascii_lowercase()));
+        self.translate_client_effects(client_effects, now_ms, &mut out);
+        out
+    }
+
+    pub fn reboot_radio(&mut self, now_ms: i64) -> Vec<SessionEffect> {
+        let mut out = Vec::new();
+        let Some(client) = self.client.as_mut() else {
+            return out;
+        };
+        let (id, client_effects) = client.enqueue(RequestSpec::ok("reboot", commands::reboot()));
+        self.pending.insert(id, PendingOp::Reboot);
+        self.translate_client_effects(client_effects, now_ms, &mut out);
+        out
+    }
+
+    pub fn delete_conversation(&mut self, conversation: &str) -> Vec<SessionEffect> {
+        let removed_msgs = self.messages.remove(conversation).is_some();
+        let removed_unread = self.unread.remove(conversation).is_some();
+        if removed_msgs || removed_unread {
+            vec![SessionEffect::PersistRequired, SessionEffect::StateChanged]
+        } else {
+            Vec::new()
+        }
+    }
+
     // ---- internals ----
 
     fn alloc_msg_id(&mut self, now_ms: i64) -> String {
@@ -864,6 +996,67 @@ impl MeshSession {
             PendingOp::SendAdvert => {
                 out.push(SessionEffect::Log {
                     line: "advert sent".into(),
+                });
+                (false, false)
+            }
+            PendingOp::SetAdvertName(name) => {
+                if let Some(info) = self.self_info.as_mut() {
+                    info.name = name.clone();
+                }
+                out.push(SessionEffect::Log {
+                    line: format!("node name updated: {name}"),
+                });
+                (true, true)
+            }
+            PendingOp::SetRadioParams {
+                frequency_khz,
+                bandwidth_hz,
+                spreading_factor,
+                coding_rate,
+            } => {
+                if let Some(info) = self.self_info.as_mut() {
+                    info.frequency_khz = frequency_khz;
+                    info.bandwidth_hz = bandwidth_hz;
+                    info.spreading_factor = spreading_factor;
+                    info.coding_rate = coding_rate;
+                }
+                out.push(SessionEffect::Log {
+                    line: format!("radio params updated: {frequency_khz} kHz SF{spreading_factor}"),
+                });
+                (true, true)
+            }
+            PendingOp::SetTxPower(dbm) => {
+                if let Some(info) = self.self_info.as_mut() {
+                    info.tx_power = dbm;
+                }
+                out.push(SessionEffect::Log {
+                    line: format!("tx power updated: {dbm} dBm"),
+                });
+                (true, true)
+            }
+            PendingOp::SetAdvertLatLon { lat, lon } => {
+                if let Some(info) = self.self_info.as_mut() {
+                    info.lat = lat;
+                    info.lon = lon;
+                }
+                out.push(SessionEffect::Log {
+                    line: format!("position updated: {lat:.4}, {lon:.4}"),
+                });
+                (true, true)
+            }
+            PendingOp::ResetPath(key) => {
+                if let Some(contact) = self.contacts.get_mut(&key) {
+                    contact.out_path_len = 0xFF;
+                    contact.out_path.clear();
+                }
+                out.push(SessionEffect::Log {
+                    line: format!("route reset for {}", &key[..key.len().min(8)]),
+                });
+                (true, true)
+            }
+            PendingOp::Reboot => {
+                out.push(SessionEffect::Log {
+                    line: "radio reboot sent".into(),
                 });
                 (false, false)
             }

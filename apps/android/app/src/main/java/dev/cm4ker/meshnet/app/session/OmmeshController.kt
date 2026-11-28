@@ -4,13 +4,17 @@ import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import dev.cm4ker.meshnet.app.model.MessageDirection
 import dev.cm4ker.meshnet.app.model.SessionSnapshot
+import dev.cm4ker.meshnet.app.model.SessionStatus
 import dev.cm4ker.meshnet.app.radio.BleDeviceInfo
 import dev.cm4ker.meshnet.app.radio.BleScanner
 import dev.cm4ker.meshnet.app.radio.BleTransport
 import dev.cm4ker.meshnet.app.radio.DemoTransport
 import dev.cm4ker.meshnet.app.radio.RadioTransport
 import dev.cm4ker.meshnet.app.radio.TcpTransport
+import dev.cm4ker.meshnet.app.service.MeshRelayService
+import dev.cm4ker.meshnet.app.service.MessageNotifier
 import dev.cm4ker.meshnet.core.Session
 import dev.cm4ker.meshnet.core.SessionAction
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -148,6 +152,9 @@ class OmmeshController(private val appContext: Context) {
                 if (transport !== next) return@start
                 _connecting.value = false
                 appendLog("Транспорт подключён: ${next.label}")
+                if (next !is DemoTransport) {
+                    MeshRelayService.start(appContext, next.label)
+                }
                 execute(session.connect(System.currentTimeMillis()))
             },
             onFrame = { frame ->
@@ -160,6 +167,7 @@ class OmmeshController(private val appContext: Context) {
                 _transportLabel.value = null
                 _connecting.value = false
                 clearTimers()
+                MeshRelayService.stop(appContext)
                 appendLog("Соединение закрыто${reason?.let { ": $it" } ?: ""}")
                 execute(session.disconnect(reason, System.currentTimeMillis()))
             }
@@ -172,6 +180,7 @@ class OmmeshController(private val appContext: Context) {
         _transportLabel.value = null
         _connecting.value = false
         clearTimers()
+        MeshRelayService.stop(appContext)
         current?.close()
         execute(session.disconnect(reason, System.currentTimeMillis()))
     }
@@ -195,6 +204,48 @@ class OmmeshController(private val appContext: Context) {
 
     fun refreshBattery() {
         execute(session.refreshBattery(System.currentTimeMillis()))
+    }
+
+    fun setAdvertName(name: String) {
+        appendLog("Смена имени узла: $name")
+        execute(session.setAdvertName(name, System.currentTimeMillis()))
+    }
+
+    fun setRadioParams(frequencyKhz: Int, bandwidthHz: Int, sf: Int, cr: Int) {
+        appendLog("Параметры LoRa: ${frequencyKhz / 1000.0} МГц, SF$sf")
+        execute(
+            session.setRadioParams(
+                frequencyKhz.toUInt(),
+                bandwidthHz.toUInt(),
+                sf.toUByte(),
+                cr.toUByte(),
+                System.currentTimeMillis()
+            )
+        )
+    }
+
+    fun setTxPower(dbm: Int) {
+        appendLog("Мощность передатчика: $dbm дБм")
+        execute(session.setTxPower(dbm.toByte(), System.currentTimeMillis()))
+    }
+
+    fun setAdvertLatLon(lat: Double, lon: Double) {
+        appendLog("Координаты радио: $lat, $lon")
+        execute(session.setAdvertLatLon(lat, lon, System.currentTimeMillis()))
+    }
+
+    fun resetContactPath(publicKeyHex: String) {
+        appendLog("Сброс маршрута: ${publicKeyHex.take(8)}")
+        execute(session.resetContactPath(publicKeyHex, System.currentTimeMillis()))
+    }
+
+    fun rebootRadio() {
+        appendLog("Перезагрузка радио…")
+        execute(session.rebootRadio(System.currentTimeMillis()))
+    }
+
+    fun deleteConversation(conversationId: String) {
+        execute(session.deleteConversation(conversationId))
     }
 
     fun shutdown() {
@@ -248,7 +299,39 @@ class OmmeshController(private val appContext: Context) {
             }
         }
         if (stateDirty) {
-            _snapshot.value = SessionSnapshot.fromJson(session.snapshotJson())
+            val prev = _snapshot.value
+            val next = SessionSnapshot.fromJson(session.snapshotJson())
+            _snapshot.value = next
+            if (prev.status == SessionStatus.READY && next.status == SessionStatus.READY) {
+                for ((convId, unreadCount) in next.unread) {
+                    val oldUnread = prev.unread[convId] ?: 0
+                    if (unreadCount > oldUnread && next.focused != convId) {
+                        val lastMsg = next.messages[convId]?.lastOrNull()
+                        if (lastMsg != null && lastMsg.direction == MessageDirection.IN) {
+                            val title = resolveConversationTitle(next, convId)
+                            val body = if (!lastMsg.senderName.isNullOrBlank() && convId.startsWith("ch:")) {
+                                "${lastMsg.senderName}: ${lastMsg.text}"
+                            } else {
+                                lastMsg.text
+                            }
+                            MessageNotifier.notifyMessage(appContext, convId, title, body)
+                        }
+                    }
+                }
+            }
         }
+    }
+
+    private fun resolveConversationTitle(snap: SessionSnapshot, convId: String): String = when {
+        convId.startsWith("ch:") -> {
+            val idx = convId.removePrefix("ch:").toIntOrNull()
+            snap.channels.find { it.index == idx }?.name?.ifBlank { "Канал $idx" } ?: "Канал"
+        }
+        convId.startsWith("c:") -> {
+            val key = convId.removePrefix("c:")
+            snap.contacts.find { it.publicKey.equals(key, ignoreCase = true) }?.name?.ifBlank { key.take(8) }
+                ?: key.take(8)
+        }
+        else -> convId.removePrefix("p:").take(10).uppercase()
     }
 }

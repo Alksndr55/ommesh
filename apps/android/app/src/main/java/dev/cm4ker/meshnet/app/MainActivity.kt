@@ -359,6 +359,12 @@ class MainActivity : ComponentActivity() {
                         onSendChannel = { idx, text -> controller.sendChannel(idx, text) },
                         onSendAdvert = { flood -> controller.sendAdvert(flood) },
                         onRefreshBattery = { controller.refreshBattery() },
+                        onSetNodeName = { name -> controller.setAdvertName(name) },
+                        onSetRadioParams = { freq, bw, sf, cr -> controller.setRadioParams(freq, bw, sf, cr) },
+                        onSetTxPower = { dbm -> controller.setTxPower(dbm) },
+                        onSetPosition = { lat, lon -> controller.setAdvertLatLon(lat, lon) },
+                        onResetContactPath = { key -> controller.resetContactPath(key) },
+                        onRebootRadio = { controller.rebootRadio() },
                         onDisconnect = {
                             autoConnectAttempted = true
                             controller.disconnect(null)

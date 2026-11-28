@@ -74,6 +74,12 @@ fun WorkspaceScreen(
     onSendChannel: (Int, String) -> Unit,
     onSendAdvert: (Boolean) -> Unit,
     onRefreshBattery: () -> Unit,
+    onSetNodeName: (String) -> Unit = {},
+    onSetRadioParams: (Int, Int, Int, Int) -> Unit = { _, _, _, _ -> },
+    onSetTxPower: (Int) -> Unit = {},
+    onSetPosition: (Double, Double) -> Unit = { _, _ -> },
+    onResetContactPath: (String) -> Unit = {},
+    onRebootRadio: () -> Unit = {},
     onDisconnect: () -> Unit,
     parityRoute: ParityRoute? = null
 ) {
@@ -145,7 +151,8 @@ fun WorkspaceScreen(
                 )
                 WorkspaceTab.MESH -> NodesScreen(
                     snapshot = snapshot,
-                    onOpenConversation = { activeConversation = it }
+                    onOpenConversation = { activeConversation = it },
+                    onResetContactPath = onResetContactPath
                 )
                 WorkspaceTab.SETTINGS -> RadioScreen(
                     snapshot = snapshot,
@@ -161,6 +168,11 @@ fun WorkspaceScreen(
                     onResetAppSettings = onResetAppSettings,
                     onSendAdvert = onSendAdvert,
                     onRefreshBattery = onRefreshBattery,
+                    onSetNodeName = onSetNodeName,
+                    onSetRadioParams = onSetRadioParams,
+                    onSetTxPower = onSetTxPower,
+                    onSetPosition = onSetPosition,
+                    onRebootRadio = onRebootRadio,
                     onDisconnect = onDisconnect,
                     paritySubPage = parityRoute?.settingsSubPage,
                     paritySeq = parityRoute?.seq ?: 0
