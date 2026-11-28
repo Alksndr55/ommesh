@@ -74,6 +74,8 @@ import dev.cm4ker.meshnet.app.ui.components.OmmeshScreenHead
 import dev.cm4ker.meshnet.app.ui.components.OmmeshSearchField
 import dev.cm4ker.meshnet.app.ui.components.OmmeshSwitch
 import dev.cm4ker.meshnet.app.ui.components.OmmeshTextInput
+import dev.cm4ker.meshnet.app.location.PhoneLocationStore
+import dev.cm4ker.meshnet.app.ui.components.formatAgo
 import dev.cm4ker.meshnet.app.ui.components.hasValidPosition
 import dev.cm4ker.meshnet.app.ui.theme.AllOmmeshThemes
 import dev.cm4ker.meshnet.app.ui.theme.LocalOmmeshColors
@@ -144,6 +146,7 @@ fun RadioScreen(
     onSetRadioParams: (Int, Int, Int, Int) -> Unit = { _, _, _, _ -> },
     onSetTxPower: (Int) -> Unit = {},
     onSetPosition: (Double, Double) -> Unit = { _, _ -> },
+    onRemoveContact: (String) -> Unit = {},
     onRebootRadio: () -> Unit = {},
     onDisconnect: () -> Unit,
     paritySubPage: SettingsSubPage? = null,
@@ -188,6 +191,7 @@ fun RadioScreen(
             onSetRadioParams = onSetRadioParams,
             onSetTxPower = onSetTxPower,
             onSetPosition = onSetPosition,
+            onRemoveContact = onRemoveContact,
             onRebootRadio = onRebootRadio,
             onDisconnect = onDisconnect,
             onOpenSubPage = { subPage = it },
@@ -620,6 +624,7 @@ private fun SettingsSubPageView(
     onSetRadioParams: (Int, Int, Int, Int) -> Unit,
     onSetTxPower: (Int) -> Unit,
     onSetPosition: (Double, Double) -> Unit,
+    onRemoveContact: (String) -> Unit,
     onRebootRadio: () -> Unit,
     onDisconnect: () -> Unit,
     onOpenSubPage: (SettingsSubPage) -> Unit,
@@ -849,18 +854,162 @@ private fun SettingsSubPageView(
                 }
 
                 SettingsSubPage.CONTACTS -> {
+                    val prefs = remember { context.getSharedPreferences("ommesh_prefs", Context.MODE_PRIVATE) }
+                    var autoAdd by rememberSaveable { mutableStateOf(prefs.getBoolean("auto_add_contacts", true)) }
+                    var staleDays by rememberSaveable { mutableStateOf(14) }
+                    var selectedForCleanup by remember { mutableStateOf<Set<String>>(emptySet()) }
+                    val maxCt = dev?.maxContacts?.takeIf { it > 0 } ?: 100
+                    val fillFrac = (snapshot.contacts.size.toFloat() / maxCt).coerceIn(0f, 1f)
+                    val fillColor = when {
+                        fillFrac >= 0.90f -> c.danger
+                        fillFrac >= 0.75f -> c.warning
+                        else -> c.accent
+                    }
+                    val nowSec = System.currentTimeMillis() / 1000L
+                    val staleCandidates = remember(snapshot.contacts, staleDays) {
+                        val cutoff = if (staleDays > 0) nowSec - staleDays * 86_400L else Long.MAX_VALUE
+                        snapshot.contacts
+                            .filter { (it.flags and 1) == 0 && (staleDays == 0 || it.lastAdvert == 0L || it.lastAdvert < cutoff) }
+                            .sortedBy { it.lastAdvert }
+                    }
+
                     OmmeshGroup(title = "КОНТАКТЫ В РАДИО") {
-                        OmmeshLinkRow(
-                            label = "Занято",
-                            value = if (dev != null) "${snapshot.contacts.size} из ${dev.maxContacts}" else "${snapshot.contacts.size}",
-                            showChevron = false
-                        )
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text("Память контактов", color = c.text, fontSize = 14.sp)
+                                Text(
+                                    text = "${snapshot.contacts.size} из $maxCt",
+                                    color = fillColor,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+                            LinearProgressIndicator(
+                                progress = { fillFrac },
+                                color = fillColor,
+                                trackColor = c.chrome,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(6.dp)
+                                    .clip(RoundedCornerShape(3.dp))
+                            )
+                        }
                         OmmeshRowDivider()
                         OmmeshLinkRow(
                             label = "Каналы",
                             value = if (dev != null) "${snapshot.channels.size} из ${dev.maxChannels}" else "${snapshot.channels.size}",
                             showChevron = false
                         )
+                        OmmeshRowDivider()
+                        SettingsSwitchRow(
+                            title = "Добавлять услышанных",
+                            hint = "Сохранять новые узлы из эфира автоматически",
+                            checked = autoAdd,
+                            onCheckedChange = {
+                                autoAdd = it
+                                prefs.edit().putBoolean("auto_add_contacts", it).apply()
+                            }
+                        )
+                    }
+
+                    OmmeshGroup(title = "УБОРКА ПАМЯТИ") {
+                        val dayOpts = listOf(7 to "Старше 7 дней", 14 to "Старше 14 дней", 30 to "Старше 30 дней", 0 to "Все не избранные")
+                        val curDayLabel = dayOpts.find { it.first == staleDays }?.second ?: "Старше 14 дней"
+                        OmmeshLinkRow(
+                            label = "Отбор узлов",
+                            value = curDayLabel,
+                            showChevron = false,
+                            onClick = {
+                                val idx = dayOpts.indexOfFirst { it.first == staleDays }.coerceAtLeast(0)
+                                staleDays = dayOpts[(idx + 1) % dayOpts.size].first
+                                selectedForCleanup = emptySet()
+                            }
+                        )
+                        if (staleCandidates.isEmpty()) {
+                            OmmeshRowDivider()
+                            Text(
+                                text = "Подходящих старых узлов нет.",
+                                color = c.textMuted,
+                                fontSize = 12.5.sp,
+                                modifier = Modifier.padding(12.dp)
+                            )
+                        } else {
+                            staleCandidates.take(25).forEach { ct ->
+                                val picked = ct.publicKey in selectedForCleanup
+                                OmmeshRowDivider()
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            selectedForCleanup = if (picked) selectedForCleanup - ct.publicKey else selectedForCleanup + ct.publicKey
+                                        }
+                                        .padding(horizontal = 12.dp, vertical = 9.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Text(
+                                        text = if (picked) "☑" else "☐",
+                                        color = if (picked) c.accent else c.textMuted,
+                                        fontSize = 15.sp
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = ct.name.ifBlank { ct.publicKey.take(10) },
+                                            color = c.text,
+                                            fontSize = 13.5.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = if (ct.lastAdvert > 0) formatAgo(ct.lastAdvert) else "давно",
+                                            color = c.textFaint,
+                                            fontSize = 11.5.sp
+                                        )
+                                    }
+                                }
+                            }
+                            OmmeshRowDivider()
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(12.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OmmeshButton(
+                                    onClick = {
+                                        val allKeys = staleCandidates.map { it.publicKey }.toSet()
+                                        selectedForCleanup = if (selectedForCleanup.size == allKeys.size) emptySet() else allKeys
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text(
+                                        text = if (selectedForCleanup.size == staleCandidates.size) "Снять все" else "Выбрать все (${staleCandidates.size})",
+                                        color = c.text,
+                                        fontSize = 12.5.sp
+                                    )
+                                }
+                                OmmeshButton(
+                                    onClick = {
+                                        val toRemove = selectedForCleanup.toList()
+                                        selectedForCleanup = emptySet()
+                                        toRemove.forEach { onRemoveContact(it) }
+                                    },
+                                    variant = OmmeshButtonVariant.DANGER,
+                                    enabled = selectedForCleanup.isNotEmpty(),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("Удалить (${selectedForCleanup.size})", color = c.danger, fontSize = 12.5.sp)
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -868,11 +1017,37 @@ private fun SettingsSubPageView(
                     val hasPos = self != null && hasValidPosition(self.lat, self.lon)
                     var latText by remember(self?.lat) { mutableStateOf(if (hasPos) String.format(Locale.US, "%.5f", self!!.lat) else "") }
                     var lonText by remember(self?.lon) { mutableStateOf(if (hasPos) String.format(Locale.US, "%.5f", self!!.lon) else "") }
+                    val phoneLoc by PhoneLocationStore.state.collectAsState()
+                    val locScope = rememberCoroutineScope()
                     OmmeshGroup(title = "МЕСТОПОЛОЖЕНИЕ") {
                         OmmeshLinkRow(
                             label = "Статус",
                             value = if (hasPos) "Место видно всем" else "Место скрыто",
                             showChevron = false
+                        )
+                        OmmeshRowDivider()
+                        OmmeshLinkRow(
+                            icon = OmmeshIcons.Location,
+                            label = "Взять с телефона (GPS)",
+                            hint = phoneLoc.fix?.let { String.format(Locale.US, "%.5f, %.5f (±%d м)", it.lat, it.lon, it.accuracy.toInt()) }
+                                ?: "Обновить координаты радио по GPS телефона",
+                            showChevron = false,
+                            onClick = {
+                                val fix = phoneLoc.fix ?: PhoneLocationStore.seedLastKnown(context)
+                                if (fix != null) {
+                                    latText = String.format(Locale.US, "%.5f", fix.lat)
+                                    lonText = String.format(Locale.US, "%.5f", fix.lon)
+                                    onSetPosition(fix.lat, fix.lon)
+                                } else {
+                                    locScope.launch {
+                                        PhoneLocationStore.locateOnce(context).onSuccess { fresh ->
+                                            latText = String.format(Locale.US, "%.5f", fresh.lat)
+                                            lonText = String.format(Locale.US, "%.5f", fresh.lon)
+                                            onSetPosition(fresh.lat, fresh.lon)
+                                        }
+                                    }
+                                }
+                            }
                         )
                         OmmeshRowDivider()
                         Column(
@@ -927,6 +1102,7 @@ private fun SettingsSubPageView(
                 }
 
                 SettingsSubPage.ADVANCED -> {
+                    var copiedKey by remember { mutableStateOf(false) }
                     OmmeshGroup(title = "УСТРОЙСТВО") {
                         if (dev != null) {
                             OmmeshLinkRow(label = "Железо", value = dev.manufacturer, showChevron = false)
@@ -934,6 +1110,36 @@ private fun SettingsSubPageView(
                             OmmeshLinkRow(label = "Прошивка", value = dev.firmwareVersion, showChevron = false)
                             OmmeshRowDivider()
                             OmmeshLinkRow(label = "Дата сборки", value = dev.buildDate, showChevron = false)
+                        }
+                    }
+                    if (self != null && self.publicKey.isNotBlank()) {
+                        OmmeshGroup(title = "КЛЮЧ РАДИО") {
+                            OmmeshLinkRow(
+                                icon = OmmeshIcons.Copy,
+                                label = if (copiedKey) "Ключ скопирован" else "Скопировать публичный ключ",
+                                hint = self.publicKey.take(24) + "…",
+                                showChevron = false,
+                                onClick = {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                    cm.setPrimaryClip(ClipData.newPlainText("pubkey", self.publicKey))
+                                    copiedKey = true
+                                }
+                            )
+                            OmmeshRowDivider()
+                            OmmeshLinkRow(
+                                icon = OmmeshIcons.Share,
+                                label = "Поделиться ссылкой контакта",
+                                hint = "meshcore://contact?public_key=…",
+                                showChevron = false,
+                                onClick = {
+                                    val uri = "meshcore://contact?public_key=${self.publicKey}&name=${android.net.Uri.encode(self.name)}"
+                                    val intent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                                        type = "text/plain"
+                                        putExtra(android.content.Intent.EXTRA_TEXT, uri)
+                                    }
+                                    runCatching { context.startActivity(android.content.Intent.createChooser(intent, "Поделиться контактом")) }
+                                }
+                            )
                         }
                     }
                 }

@@ -298,6 +298,7 @@ fun WorkspaceScreen(
                     onSetRadioParams = onSetRadioParams,
                     onSetTxPower = onSetTxPower,
                     onSetPosition = onSetPosition,
+                    onRemoveContact = onRemoveContact,
                     onRebootRadio = onRebootRadio,
                     onDisconnect = onDisconnect,
                     paritySubPage = internalSubPageReq?.second ?: parityRoute?.settingsSubPage,

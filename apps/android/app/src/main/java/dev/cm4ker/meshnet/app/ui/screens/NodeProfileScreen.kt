@@ -570,10 +570,10 @@ fun NodeProfileScreen(
                 defaultHeightM = if (contact.type == 2) 15.0 else 2.0
             ),
             radio = dev.cm4ker.meshnet.app.location.LinkRadio(
-                frequencyKhz = if (selfInfo.radioFreq > 0) selfInfo.radioFreq.toDouble() else 869_525.0,
-                bandwidthHz = if (selfInfo.radioBw > 0) selfInfo.radioBw.toDouble() else 250_000.0,
-                spreadingFactor = if (selfInfo.radioSf in 5..12) selfInfo.radioSf else 11,
-                codingRate = if (selfInfo.radioCr in 5..8) selfInfo.radioCr else 5,
+                frequencyKhz = if (selfInfo.frequencyKhz > 0) selfInfo.frequencyKhz.toDouble() else 869_525.0,
+                bandwidthHz = if (selfInfo.bandwidthHz > 0) selfInfo.bandwidthHz.toDouble() else 250_000.0,
+                spreadingFactor = if (selfInfo.spreadingFactor in 5..12) selfInfo.spreadingFactor else 11,
+                codingRate = if (selfInfo.codingRate in 5..8) selfInfo.codingRate else 5,
                 txPowerDbm = if (selfInfo.txPower > 0) selfInfo.txPower.toDouble() else 22.0
             ),
             onDismiss = { losOpen = false }

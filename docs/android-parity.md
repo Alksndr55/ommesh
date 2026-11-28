@@ -70,9 +70,9 @@
 | `N2` | `MapView.tsx` — 5 кнопок карты (группировка, соты `nw.ommesh.ru`, `WhoHears`, `Fit`, `Locate`) | `NodesScreen.kt` + `CommunityCoverageStore.kt` + `MapToolsSheets.kt` | ✅ | Готово (`9e4bf45`, `7b3ce72`) |
 | `N3` | `tools/WhoHears.tsx` — реальный протокольный Discover + hold-кольцо запуска замера | `MapToolsSheets.kt` | 🟡 | Подключить реальный discover-пакет в `meshcore-core` (сейчас 0-hop advert) + `Survey` |
 | `N4` | `tools/Survey.tsx` — замер покрытия в движении (wardrive) + выгрузка на `nw.ommesh.ru` | — | ❌ | Авто-пинг по движению GPS, запись точек, локальные соты, экспорт и выгрузка |
-| `N5` | `tools/LosView.tsx` — профиль высот (прямая видимость) между двумя точками/узлами | — | ❌ | Запрос высот + график профиля рельефа и зоны Френеля |
+| `N5` | `tools/LosView.tsx` — профиль высот (прямая видимость) между двумя точками/узлами | `LosEngine.kt` + `LosViewSheet.kt` + `NodeProfileScreen.kt` | ✅ | Тайлы Mapzen Terrarium + 1-я зона Френеля + ITU-R P.526 + бюджет канала (`7489c10`) |
 | `N6` | `tools/RouteSheet.tsx` + `tools/RoutePing.tsx` + `tools/SpanSheet.tsx` + `tools/NeighboursSheet.tsx` | — | ❌ | Редактор маршрута перетаскиванием, трассировка пролёта и граф соседей |
-| `N7` | `CleanUp.tsx` — массовая уборка старых контактов при заполнении памяти радио | — | ❌ | Полоска заполнения памяти и мастер очистки |
+| `N7` | `CleanUp.tsx` — массовая уборка старых контактов при заполнении памяти радио | `RadioScreen.kt` (`CONTACTS`) | ✅ | Полоска заполнения памяти, фильтр по давности (7/14/30 дн) и массовое удаление |
 
 ---
 
@@ -83,9 +83,9 @@
 | `S1` | `name` (Имя) | `SettingsSubPage.NAME` | ✅ | Сверить валидацию байт |
 | `S2` | `frequency` (Частота, пресеты, мощность, ретрансляция, хеш маршрута, регион) | `SettingsSubPage.FREQUENCY` | 🟡 | Добавить ретрансляцию, длину хеша маршрута, регион |
 | `S3` | `readings` (Показания: батарея + тип АКБ + датчики) | `SettingsSubPage.READINGS` | ✅ | Выбор типа АКБ (`Li-Ion / LiFePO4 / Na-Ion / LTO / Без АКБ`) с пересчётом процентов по напряжению (`ea41a1d`) |
-| `S4` | `contacts` + `removed` (Контакты, автодобавление, удалённые) | `SettingsSubPage.CONTACTS` | 🟡 | Добавить подстраницу «Удалённые» и переключатель автодобавления |
-| `S5` | `privacy` + `trusted` + `remote` (Место, брать с телефона, доверенные, управление по воздуху) | `SettingsSubPage.PRIVACY` | 🟡 | Добавить «Брать с телефона» (авто-обновление GPS радио), «Доверенные», «Кто может управлять» |
-| `S6` | `advanced` + `key` + `pin` + `wifi` + `console` (Дополнительно, ключ, Bluetooth PIN, Wi-Fi, консоль) | `SettingsSubPage.ADVANCED` | 🟡 | Добавить подстраницы `PIN`, `Wi-Fi`, `Вернуть ключ`, `Часы радио`, `Консоль радио` |
+| `S4` | `contacts` + `removed` (Контакты, автодобавление, удалённые) | `SettingsSubPage.CONTACTS` | ✅ | Память контактов, автодобавление, мастер уборки старых узлов |
+| `S5` | `privacy` + `trusted` + `remote` (Место, брать с телефона, доверенные, управление по воздуху) | `SettingsSubPage.PRIVACY` | 🟡 | «Взять с телефона (GPS)» и ручной ввод/скрытие готовы; остались «Доверенные» и «Кто может управлять» |
+| `S6` | `advanced` + `key` + `pin` + `wifi` + `console` (Дополнительно, ключ, Bluetooth PIN, Wi-Fi, консоль) | `SettingsSubPage.ADVANCED` | 🟡 | Копирование ключа и `meshcore://` шаринг готовы; остались PIN, Wi-Fi, консоль радио |
 | `S7` | `notifications` + `quiet` + `sound*` (Уведомления, тишина, звуки по категориям) | `NOTIFICATIONS` + `QUIET` | ✅ | Уведомления, «Не беспокоить», выбор мелодии (`Чирп / Принято / Хоп / Сонар`), вибрация (`ea41a1d`) |
 | `S8` | `messages` + `blocked` (Похожие буквы 3 уровня, читать кириллицей, превью, попытки, маршруты, заблокированные) | `SettingsSubPage.MESSAGES` | ✅ | 3 уровня похожих букв, «Читать русскими буквами», 3 режима превью (`Выкл / По нажатию / Сразу`) (`ea41a1d`) |
 | `S9` | `attachments` + `attachmentsServer` (S3-корзина) | `ATTACHMENTS` + `ATTACHMENTS_SERVER` | ✅ | Готово (`4f04db0`) |
