@@ -10,13 +10,18 @@ import android.graphics.BitmapShader
 import android.graphics.Paint
 import android.graphics.Shader
 import android.net.Uri
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -60,8 +65,11 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
@@ -102,6 +110,7 @@ import dev.cm4ker.meshnet.app.ui.components.pluralRu
 import dev.cm4ker.meshnet.app.ui.components.routeLabelRu
 import dev.cm4ker.meshnet.app.ui.theme.LocalOmmeshColors
 import dev.cm4ker.meshnet.app.ui.theme.senderNameColor
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -141,6 +150,44 @@ fun packLookalikes(text: String): String {
         out.append(EXACT_LOOKALIKES[ch] ?: ch)
     }
     return out.toString()
+}
+
+private data class ParsedReply(
+    val mention: String?,
+    val quote: String?,
+    val body: String
+)
+
+private val REPLY_MENTION_QUOTE = Regex("^@\\[([^\\]\\n]{1,32})\\]\\s*>([^\\n]+)\\n([\\s\\S]*)$")
+private val REPLY_QUOTE_ONLY = Regex("^>([^\\n]+)\\n([\\s\\S]*)$")
+private val REPLY_MENTION_ONLY = Regex("^@\\[([^\\]\\n]{1,32})\\]\\s+([\\s\\S]+)$")
+
+private fun parseReplyHead(text: String): ParsedReply? {
+    REPLY_MENTION_QUOTE.matchEntire(text)?.let { m ->
+        return ParsedReply(mention = m.groupValues[1], quote = m.groupValues[2].trim(), body = m.groupValues[3])
+    }
+    REPLY_QUOTE_ONLY.matchEntire(text)?.let { m ->
+        return ParsedReply(mention = null, quote = m.groupValues[1].trim(), body = m.groupValues[2])
+    }
+    REPLY_MENTION_ONLY.matchEntire(text)?.let { m ->
+        return ParsedReply(mention = m.groupValues[1], quote = null, body = m.groupValues[2])
+    }
+    return null
+}
+
+/**
+ * Cuts a quoted line at ~24 chars on a word boundary + "..." matching `quoteOf()` in `composer.ts`.
+ */
+private fun buildQuoteSnippet(text: String): String {
+    val clean = text.replace(Regex("^@\\[[^\\]\\n]{1,32}\\]\\s*(?:>[^\\n]+\\n)?"), "")
+        .replace(Regex("^>[^\\n]+\\n"), "")
+        .replace('\n', ' ')
+        .trim()
+    if (clean.length <= 24) return clean
+    val cut = clean.take(24)
+    val space = cut.lastIndexOf(' ')
+    val base = if (space >= 10) cut.substring(0, space) else cut
+    return base.trimEnd(' ', '.', ',', ';', ':', '!', '?', '-') + "..."
 }
 
 private data class ParsedPlace(
@@ -190,6 +237,10 @@ fun ConversationScreen(
     var searching by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     var inspectedMsg by remember { mutableStateOf<MessageRecord?>(null) }
+    var longPressMsg by remember { mutableStateOf<MessageRecord?>(null) }
+    var replyTarget by remember(conversationId) { mutableStateOf<MessageRecord?>(null) }
+    var flashMsgId by remember { mutableStateOf<String?>(null) }
+    var toastMsg by remember { mutableStateOf<String?>(null) }
     var inspectedPlace by remember { mutableStateOf<ParsedPlace?>(null) }
     var headerInfoSheetOpen by remember { mutableStateOf(false) }
     var reactionsByMsg by remember(conversationId) { mutableStateOf<Map<String, Map<String, Int>>>(emptyMap()) }
@@ -198,6 +249,19 @@ fun ConversationScreen(
     var matchCursor by remember { mutableIntStateOf(0) }
     val initialUnread = remember(conversationId) { snapshot.unread[conversationId] ?: 0 }
     val timeFmt = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
+
+    LaunchedEffect(flashMsgId) {
+        if (flashMsgId != null) {
+            delay(1_800)
+            flashMsgId = null
+        }
+    }
+    LaunchedEffect(toastMsg) {
+        if (toastMsg != null) {
+            delay(2_000)
+            toastMsg = null
+        }
+    }
 
     val isChannel = conversationId.startsWith("ch:")
 
@@ -504,7 +568,7 @@ fun ConversationScreen(
                         }
 
                         val isSearchMatch = searching && qLower.isNotEmpty() && index in matchIndices
-                        val isActiveMatch = isSearchMatch && matchIndices.getOrNull(matchCursor) == index
+                        val isActiveMatch = (isSearchMatch && matchIndices.getOrNull(matchCursor) == index) || flashMsgId == msg.id
 
                         MessageRow(
                             msg = msg,
@@ -513,6 +577,7 @@ fun ConversationScreen(
                             showSender = showSenderHeader,
                             showAvatar = showChannelAvatar,
                             largeEmoji = largeEmoji,
+                            selfName = snapshot.selfInfo?.name,
                             timeStr = if (msg.timestamp > 0) timeFmt.format(Date(msg.timestamp * 1000L)) else "",
                             reactions = reactionsByMsg[msg.id].orEmpty(),
                             selfLat = snapshot.selfInfo?.lat,
@@ -524,15 +589,22 @@ fun ConversationScreen(
                                 if (next > 0) cur.remove(emoji) else cur[emoji] = 1
                                 reactionsByMsg = reactionsByMsg + (msg.id to cur)
                             },
-                            onReply = {
-                                val who = msg.senderName?.ifBlank { null } ?: if (!isChannel) title else null
-                                if (who != null) {
-                                    val mention = "@[$who] "
-                                    if (!draft.startsWith(mention)) draft = mention + draft
+                            onReply = { replyTarget = msg },
+                            onJumpToQuote = { mention, quote ->
+                                val qPrefix = quote?.removeSuffix("...")?.trim().orEmpty()
+                                val targetIdx = visibleMessages.indexOfLast { candidate ->
+                                    candidate.id != msg.id &&
+                                        (mention == null || candidate.senderName.equals(mention, ignoreCase = true) || (!isChannel && candidate.direction == MessageDirection.IN)) &&
+                                        (qPrefix.isEmpty() || candidate.text.contains(qPrefix, ignoreCase = true))
+                                }
+                                if (targetIdx >= 0) {
+                                    flashMsgId = visibleMessages[targetIdx].id
+                                    scope.launch { listState.animateScrollToItem(targetIdx) }
                                 }
                             },
                             onOpenPlace = { inspectedPlace = it },
-                            onClick = { inspectedMsg = msg }
+                            onClick = { inspectedMsg = msg },
+                            onLongClick = { longPressMsg = msg }
                         )
                     }
                 }
@@ -574,11 +646,48 @@ fun ConversationScreen(
                     }
                 }
             }
+
+            // Floating toast feedback (e.g. "Скопировано")
+            androidx.compose.animation.AnimatedVisibility(
+                visible = toastMsg != null,
+                enter = fadeIn(tween(150)),
+                exit = fadeOut(tween(200)),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 14.dp)
+            ) {
+                Surface(
+                    color = c.elevated.copy(alpha = 0.96f),
+                    shape = RoundedCornerShape(999.dp),
+                    border = BorderStroke(1.dp, c.borderStrong),
+                    shadowElevation = 4.dp
+                ) {
+                    Text(
+                        text = toastMsg.orEmpty(),
+                        color = c.text,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                    )
+                }
+            }
         }
 
-        // Exact Ommesh Composer (`.compose` / `.compose-box` from composer.css)
-        val wireText = remember(draft, homoglyphsEnabled) {
-            if (homoglyphsEnabled) packLookalikes(draft) else draft
+        // Exact Ommesh Composer (`.compose` / `.compose-box` + `.compose-reply` from composer.css)
+        val replyPrefix = remember(replyTarget, isChannel, title) {
+            val rt = replyTarget ?: return@remember ""
+            val who = rt.senderName?.ifBlank { null }
+                ?: if (rt.direction == MessageDirection.OUT) snapshot.selfInfo?.name else title
+            val snippet = buildQuoteSnippet(rt.text)
+            if (isChannel && !who.isNullOrBlank()) {
+                "@[$who] >$snippet\n"
+            } else {
+                ">$snippet\n"
+            }
+        }
+        val wireText = remember(replyPrefix, draft, homoglyphsEnabled) {
+            val raw = replyPrefix + draft
+            if (homoglyphsEnabled) packLookalikes(raw) else raw
         }
         val byteLen = remember(wireText) { wireText.toByteArray(Charsets.UTF_8).size }
         val overLimit = byteLen > MAX_LORA_BYTES
@@ -592,7 +701,53 @@ fun ConversationScreen(
                 .padding(horizontal = 8.dp, vertical = 8.dp)
         ) {
             Column(modifier = Modifier.fillMaxWidth()) {
-                if (draft.isNotEmpty()) {
+                // Reply Banner above Composer (`.compose-reply`)
+                val rt = replyTarget
+                if (rt != null) {
+                    val replyAuthor = rt.senderName?.ifBlank { null }
+                        ?: if (rt.direction == MessageDirection.OUT) (snapshot.selfInfo?.name ?: "Вы") else title
+                    val replySnippet = remember(rt.text) { buildQuoteSnippet(rt.text) }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 4.dp, end = 4.dp, bottom = 6.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(c.panel)
+                            .padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .width(2.5.dp)
+                                .height(30.dp)
+                                .clip(RoundedCornerShape(2.dp))
+                                .background(c.accent)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Ответ · $replyAuthor",
+                                color = c.accent,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = replySnippet,
+                                color = c.textMuted,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        OmmeshIconButton(onClick = { replyTarget = null }, size = 28.dp) {
+                            OmmeshIcon(OmmeshIcons.Close, tint = c.textFaint, size = 14.dp)
+                        }
+                    }
+                }
+
+                if (draft.isNotEmpty() || replyTarget != null) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -707,9 +862,11 @@ fun ConversationScreen(
                                         .clickable(enabled = canSend) {
                                             val text = draft.trim()
                                             if (text.isNotEmpty()) {
-                                                val payload = if (homoglyphsEnabled) packLookalikes(text) else text
+                                                val full = replyPrefix + text
+                                                val payload = if (homoglyphsEnabled) packLookalikes(full) else full
                                                 onSend(payload)
                                                 draft = ""
+                                                replyTarget = null
                                                 onDraftChange("")
                                             }
                                         },
@@ -748,6 +905,161 @@ fun ConversationScreen(
                                 )
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    // Telegram-style Long-Press Message Action Sheet
+    val lpMsg = longPressMsg
+    if (lpMsg != null) {
+        val lpAuthor = lpMsg.senderName?.ifBlank { null }
+            ?: if (lpMsg.direction == MessageDirection.OUT) (snapshot.selfInfo?.name ?: "Вы") else title
+        val lpParsed = remember(lpMsg.text) { parseReplyHead(lpMsg.text) }
+        val lpBodyText = lpParsed?.body?.ifBlank { lpMsg.text } ?: lpMsg.text
+        val lpSnippet = remember(lpMsg.text) { buildQuoteSnippet(lpMsg.text) }
+        val lpFailed = lpMsg.direction == MessageDirection.OUT && lpMsg.status == MessageStatus.FAILED
+        ModalBottomSheet(
+            onDismissRequest = { longPressMsg = null },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = c.bg,
+            dragHandle = null
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(top = 14.dp, bottom = 20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                // Quick reaction pill bar (6 reactions, matches web Reactions.tsx)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    val curReacts = reactionsByMsg[lpMsg.id].orEmpty()
+                    QUICK_REACTIONS.forEach { emoji ->
+                        val active = (curReacts[emoji] ?: 0) > 0
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(42.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (active) c.accentSubtle else c.panel)
+                                .border(
+                                    width = 1.dp,
+                                    color = if (active) c.accent else c.border,
+                                    shape = RoundedCornerShape(12.dp)
+                                )
+                                .clickable {
+                                    val updated = curReacts.toMutableMap()
+                                    if (active) updated.remove(emoji) else updated[emoji] = 1
+                                    reactionsByMsg = reactionsByMsg + (lpMsg.id to updated)
+                                    longPressMsg = null
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(text = emoji, fontSize = 21.sp)
+                        }
+                    }
+                }
+
+                // Message preview strip
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(c.panel)
+                        .padding(horizontal = 12.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(2.5.dp)
+                            .height(30.dp)
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(c.accent)
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = lpAuthor,
+                            color = c.accent,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = lpSnippet,
+                            color = c.textMuted,
+                            fontSize = 12.5.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                OmmeshGroup {
+                    OmmeshLinkRow(
+                        icon = OmmeshIcons.Send,
+                        label = "Ответить",
+                        showChevron = false,
+                        onClick = {
+                            replyTarget = lpMsg
+                            longPressMsg = null
+                        }
+                    )
+                    OmmeshRowDivider()
+                    OmmeshLinkRow(
+                        icon = OmmeshIcons.Copy,
+                        label = "Скопировать текст",
+                        showChevron = false,
+                        onClick = {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            cm.setPrimaryClip(ClipData.newPlainText("message", lpBodyText))
+                            toastMsg = "Скопировано"
+                            longPressMsg = null
+                        }
+                    )
+                    if (isChannel && !lpMsg.senderName.isNullOrBlank()) {
+                        OmmeshRowDivider()
+                        OmmeshLinkRow(
+                            icon = OmmeshIcons.Search,
+                            label = "Найти сообщения от ${lpMsg.senderName}",
+                            showChevron = false,
+                            onClick = {
+                                searching = true
+                                searchQuery = lpMsg.senderName
+                                longPressMsg = null
+                            }
+                        )
+                    }
+                    OmmeshRowDivider()
+                    OmmeshLinkRow(
+                        icon = OmmeshIcons.Clock,
+                        label = "Как прошло сообщение",
+                        showChevron = false,
+                        onClick = {
+                            longPressMsg = null
+                            inspectedMsg = lpMsg
+                        }
+                    )
+                    if (lpFailed) {
+                        OmmeshRowDivider()
+                        OmmeshLinkRow(
+                            icon = OmmeshIcons.Refresh,
+                            label = "Переотправить",
+                            showChevron = false,
+                            onClick = {
+                                onSend(lpMsg.text)
+                                longPressMsg = null
+                            }
+                        )
                     }
                 }
             }
@@ -868,26 +1180,26 @@ fun ConversationScreen(
                     }
                 }
                 OmmeshGroup {
-                    if (!detailMsg.senderName.isNullOrBlank()) {
-                        OmmeshLinkRow(
-                            icon = OmmeshIcons.Send,
-                            label = "Ответить ${detailMsg.senderName}",
-                            showChevron = false,
-                            onClick = {
-                                val mention = "@[${detailMsg.senderName}] "
-                                if (!draft.startsWith(mention)) draft = mention + draft
-                                inspectedMsg = null
-                            }
-                        )
-                        OmmeshRowDivider()
-                    }
+                    OmmeshLinkRow(
+                        icon = OmmeshIcons.Send,
+                        label = if (!detailMsg.senderName.isNullOrBlank()) "Ответить ${detailMsg.senderName}" else "Ответить",
+                        showChevron = false,
+                        onClick = {
+                            replyTarget = detailMsg
+                            inspectedMsg = null
+                        }
+                    )
+                    OmmeshRowDivider()
                     OmmeshLinkRow(
                         icon = OmmeshIcons.Copy,
                         label = "Скопировать текст",
                         showChevron = false,
                         onClick = {
+                            val parsed = parseReplyHead(detailMsg.text)
+                            val copyText = parsed?.body?.ifBlank { detailMsg.text } ?: detailMsg.text
                             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            cm.setPrimaryClip(ClipData.newPlainText("message", detailMsg.text))
+                            cm.setPrimaryClip(ClipData.newPlainText("message", copyText))
+                            toastMsg = "Скопировано"
                             inspectedMsg = null
                         }
                     )
@@ -1220,6 +1532,7 @@ internal fun TiledChatBackdrop(isDark: Boolean) {
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun MessageRow(
     msg: MessageRecord,
@@ -1228,6 +1541,7 @@ private fun MessageRow(
     showSender: Boolean,
     showAvatar: Boolean,
     largeEmoji: Boolean = true,
+    selfName: String? = null,
     timeStr: String,
     reactions: Map<String, Int>,
     selfLat: Double?,
@@ -1235,10 +1549,13 @@ private fun MessageRow(
     highlightMatch: Boolean = false,
     onToggleReaction: (String) -> Unit,
     onReply: () -> Unit = {},
+    onJumpToQuote: (String?, String?) -> Unit = { _, _ -> },
     onOpenPlace: (ParsedPlace) -> Unit = {},
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    onLongClick: () -> Unit = {}
 ) {
     val c = LocalOmmeshColors.current
+    val haptics = LocalHapticFeedback.current
     val isOut = msg.direction == MessageDirection.OUT
     val isFailed = isOut && msg.status == MessageStatus.FAILED
     val bubbleBg = when {
@@ -1246,18 +1563,23 @@ private fun MessageRow(
         isOut -> c.bubbleOut
         else -> c.bubbleIn
     }
-    val soloEmoji = remember(msg.text, largeEmoji) { largeEmoji && !isFailed && isSoloEmoji(msg.text) }
-    val place = remember(msg.text) { parsePlaceCoords(msg.text) }
+    val replyHead = remember(msg.text) { parseReplyHead(msg.text) }
+    val displayBody = replyHead?.body ?: msg.text
+    val soloEmoji = remember(displayBody, replyHead, largeEmoji, isFailed) {
+        replyHead == null && largeEmoji && !isFailed && isSoloEmoji(displayBody)
+    }
+    val place = remember(displayBody) { parsePlaceCoords(displayBody) }
     val dragOffset = remember(msg.id) { Animatable(0f) }
+    var hapticFired by remember(msg.id) { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
-    val maxPullPx = with(density) { 44.dp.toPx() }
-    val triggerPx = with(density) { 26.dp.toPx() }
+    val maxPullPx = with(density) { 48.dp.toPx() }
+    val triggerPx = with(density) { 28.dp.toPx() }
 
-    val annotatedText = remember(msg.text, c.bubbleAccent) {
+    val annotatedText = remember(displayBody, c.bubbleAccent) {
         buildAnnotatedString {
-            append(msg.text)
-            for (match in URL_REGEX.findAll(msg.text)) {
+            append(displayBody)
+            for (match in URL_REGEX.findAll(displayBody)) {
                 addLink(
                     url = LinkAnnotation.Url(
                         url = match.value,
@@ -1275,271 +1597,386 @@ private fun MessageRow(
         }
     }
 
-    Row(
+    val pullProgress = (dragOffset.value / triggerPx).coerceIn(0f, 1f)
+
+    Box(
         modifier = Modifier
             .fillMaxWidth()
-            .offset { IntOffset(dragOffset.value.roundToInt(), 0) }
-            .pointerInput(msg.id) {
-                detectHorizontalDragGestures(
-                    onDragEnd = {
-                        val shouldReply = dragOffset.value >= triggerPx
-                        scope.launch { dragOffset.animateTo(0f, tween(160)) }
-                        if (shouldReply) onReply()
-                    },
-                    onDragCancel = {
-                        scope.launch { dragOffset.animateTo(0f, tween(160)) }
-                    },
-                    onHorizontalDrag = { _, dragAmount ->
-                        if (dragAmount > 0f || dragOffset.value > 0f) {
-                            scope.launch {
-                                dragOffset.snapTo((dragOffset.value + dragAmount).coerceIn(0f, maxPullPx))
-                            }
-                        }
-                    }
-                )
-            }
-            .padding(top = if (isLead) 8.dp else 1.dp, bottom = 1.dp),
-        horizontalArrangement = if (isOut) Arrangement.End else Arrangement.Start,
-        verticalAlignment = Alignment.Bottom
+            .padding(top = if (isLead) 8.dp else 1.dp, bottom = 1.dp)
     ) {
-        if (isChannel && !isOut) {
+        if (pullProgress > 0.05f) {
             Box(
                 modifier = Modifier
-                    .width(34.dp)
-                    .padding(end = 6.dp),
-                contentAlignment = Alignment.BottomStart
+                    .align(Alignment.CenterStart)
+                    .padding(start = 4.dp)
+                    .size(28.dp)
+                    .alpha(pullProgress)
+                    .clip(CircleShape)
+                    .background(if (pullProgress >= 1f) c.accent else c.elevated)
+                    .border(1.dp, if (pullProgress >= 1f) c.accent else c.borderStrong, CircleShape),
+                contentAlignment = Alignment.Center
             ) {
-                if (showAvatar) {
-                    OmmeshAvatar(
-                        name = msg.senderName ?: "?",
-                        size = 28.dp
-                    )
-                }
+                OmmeshIcon(
+                    OmmeshIcons.Send,
+                    tint = if (pullProgress >= 1f) c.accentContrast else c.textMuted,
+                    size = 13.dp
+                )
             }
         }
 
-        if (soloEmoji) {
-            Column(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(12.dp))
-                    .clickable(onClick = onClick)
-                    .padding(horizontal = 4.dp, vertical = 2.dp),
-                horizontalAlignment = if (isOut) Alignment.End else Alignment.Start
-            ) {
-                if (showSender && !msg.senderName.isNullOrBlank()) {
-                    Text(
-                        text = msg.senderName,
-                        color = senderNameColor(msg.senderName, c.isDark),
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-                Text(text = msg.text.trim(), fontSize = 44.sp, lineHeight = 50.sp)
-                if (timeStr.isNotEmpty()) {
-                    Text(text = timeStr, color = c.textFaint, fontSize = 11.sp)
-                }
-            }
-            return
-        }
-
-        Surface(
-            color = bubbleBg,
-            shape = RoundedCornerShape(14.dp),
-            border = if (highlightMatch) BorderStroke(1.5.dp, c.accent) else null,
+        Row(
             modifier = Modifier
-                .widthIn(min = 56.dp, max = 286.dp)
-                .clip(RoundedCornerShape(14.dp))
-                .clickable(onClick = onClick)
-        ) {
-            Column(modifier = Modifier.width(IntrinsicSize.Max)) {
-                if (place != null) {
-                    // PlaceCard preview strip (matches PlaceCard.tsx)
-                    Box(
-                        modifier = Modifier
-                            .width(240.dp)
-                            .height(110.dp)
-                            .background(if (c.isDark) Color(0xFF1A2220) else Color(0xFFDCE7DF))
-                            .clickable { onOpenPlace(place) },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(if (place.approx) 64.dp else 28.dp)
-                                .clip(CircleShape)
-                                .background(c.accent.copy(alpha = if (place.approx) 0.22f else 0.9f))
-                                .border(
-                                    width = 1.5.dp,
-                                    color = c.accent,
-                                    shape = CircleShape
-                                ),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            if (!place.approx) {
-                                OmmeshIcon(OmmeshIcons.Location, tint = c.accentContrast, size = 16.dp)
+                .fillMaxWidth()
+                .offset { IntOffset(dragOffset.value.roundToInt(), 0) }
+                .pointerInput(msg.id) {
+                    detectHorizontalDragGestures(
+                        onDragStart = { hapticFired = false },
+                        onDragEnd = {
+                            val shouldReply = dragOffset.value >= triggerPx
+                            hapticFired = false
+                            scope.launch { dragOffset.animateTo(0f, tween(160)) }
+                            if (shouldReply) onReply()
+                        },
+                        onDragCancel = {
+                            hapticFired = false
+                            scope.launch { dragOffset.animateTo(0f, tween(160)) }
+                        },
+                        onHorizontalDrag = { _, dragAmount ->
+                            if (dragAmount > 0f || dragOffset.value > 0f) {
+                                val next = (dragOffset.value + dragAmount).coerceIn(0f, maxPullPx)
+                                if (next >= triggerPx && !hapticFired) {
+                                    hapticFired = true
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                }
+                                scope.launch { dragOffset.snapTo(next) }
                             }
                         }
+                    )
+                },
+            horizontalArrangement = if (isOut) Arrangement.End else Arrangement.Start,
+            verticalAlignment = Alignment.Bottom
+        ) {
+            if (isChannel && !isOut) {
+                Box(
+                    modifier = Modifier
+                        .width(34.dp)
+                        .padding(end = 6.dp),
+                    contentAlignment = Alignment.BottomStart
+                ) {
+                    if (showAvatar) {
+                        OmmeshAvatar(
+                            name = msg.senderName ?: "?",
+                            size = 28.dp
+                        )
                     }
                 }
+            }
+
+            if (soloEmoji) {
                 Column(
-                    modifier = Modifier.padding(start = 10.dp, end = 10.dp, top = 6.dp, bottom = 5.dp)
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(12.dp))
+                        .combinedClickable(
+                            onClick = onClick,
+                            onLongClick = {
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                onLongClick()
+                            }
+                        )
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                    horizontalAlignment = if (isOut) Alignment.End else Alignment.Start
                 ) {
                     if (showSender && !msg.senderName.isNullOrBlank()) {
                         Text(
                             text = msg.senderName,
-                            color = senderNameColor(msg.senderName, c.bubbleIsDark),
+                            color = senderNameColor(msg.senderName, c.isDark),
                             fontSize = 11.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(bottom = 1.dp)
+                            fontWeight = FontWeight.SemiBold
                         )
                     }
+                    Text(text = displayBody.trim(), fontSize = 44.sp, lineHeight = 50.sp)
+                    if (timeStr.isNotEmpty()) {
+                        Text(text = timeStr, color = c.textFaint, fontSize = 11.sp)
+                    }
+                }
+                return
+            }
+
+            Surface(
+                color = bubbleBg,
+                shape = RoundedCornerShape(14.dp),
+                border = if (highlightMatch) BorderStroke(1.5.dp, c.accent) else null,
+                modifier = Modifier
+                    .widthIn(min = 56.dp, max = 286.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .combinedClickable(
+                        onClick = onClick,
+                        onLongClick = {
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onLongClick()
+                        }
+                    )
+            ) {
+                Column(modifier = Modifier.width(IntrinsicSize.Max)) {
                     if (place != null) {
-                        val distText = if (selfLat != null && selfLon != null &&
-                            dev.cm4ker.meshnet.app.ui.components.hasValidPosition(selfLat, selfLon)
+                        // PlaceCard preview strip (matches PlaceCard.tsx)
+                        Box(
+                            modifier = Modifier
+                                .width(240.dp)
+                                .height(110.dp)
+                                .background(if (c.isDark) Color(0xFF1A2220) else Color(0xFFDCE7DF))
+                                .clickable { onOpenPlace(place) },
+                            contentAlignment = Alignment.Center
                         ) {
-                            val km = dev.cm4ker.meshnet.app.ui.components.distanceKm(selfLat, selfLon, place.lat, place.lon)
-                            val dir = dev.cm4ker.meshnet.app.ui.components.bearingCompassRu(selfLat, selfLon, place.lat, place.lon)
-                            val prefix = if (place.approx) "≈ " else ""
-                            String.format(Locale.forLanguageTag("ru"), "%s%.1f км · %s", prefix, km, dir)
-                        } else {
-                            String.format(Locale.US, "%.4f, %.4f", place.lat, place.lon)
-                        }
-                        Text(
-                            text = distText,
-                            color = c.bubbleText,
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.Medium
-                        )
-                        if (place.approx) {
-                            Text(
-                                text = "примерно, до 1 км",
-                                color = c.bubbleTextMuted,
-                                fontSize = 11.5.sp
-                            )
-                        }
-                        if (place.caption.isNotEmpty()) {
-                            Text(
-                                text = place.caption,
-                                color = c.bubbleText,
-                                fontSize = 14.sp,
-                                lineHeight = 19.sp,
-                                modifier = Modifier.padding(top = 3.dp)
-                            )
-                        }
-                    }
-                    val inlineMeta = place == null && reactions.isEmpty() && msg.text.length <= 28 && !msg.text.contains('\n') && !isFailed
-                    if (place == null && inlineMeta) {
-                        Row(
-                            verticalAlignment = Alignment.Bottom,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Text(
-                                text = annotatedText,
-                                color = c.bubbleText,
-                                fontSize = 14.sp,
-                                lineHeight = 19.sp
-                            )
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                modifier = Modifier.padding(bottom = 1.dp)
+                            Box(
+                                modifier = Modifier
+                                    .size(if (place.approx) 64.dp else 28.dp)
+                                    .clip(CircleShape)
+                                    .background(c.accent.copy(alpha = if (place.approx) 0.22f else 0.9f))
+                                    .border(
+                                        width = 1.5.dp,
+                                        color = c.accent,
+                                        shape = CircleShape
+                                    ),
+                                contentAlignment = Alignment.Center
                             ) {
-                                if (timeStr.isNotEmpty()) {
-                                    Text(
-                                        text = timeStr,
-                                        color = c.bubbleTextFaint,
-                                        fontSize = 11.sp
-                                    )
-                                }
-                                if (isOut) {
-                                    val (icon, tint) = when (msg.status) {
-                                        MessageStatus.SENDING -> OmmeshIcons.Clock to c.bubbleTextFaint
-                                        MessageStatus.SENT -> OmmeshIcons.Check to c.bubbleTextFaint
-                                        MessageStatus.DELIVERED -> OmmeshIcons.DoubleCheck to c.bubbleAccent
-                                        MessageStatus.FAILED -> OmmeshIcons.Alert to c.bubbleDanger
-                                    }
-                                    OmmeshIcon(icon, tint = tint, size = 13.dp)
+                                if (!place.approx) {
+                                    OmmeshIcon(OmmeshIcons.Location, tint = c.accentContrast, size = 16.dp)
                                 }
                             }
                         }
-                    } else {
-                        if (place == null) {
+                    }
+                    Column(
+                        modifier = Modifier.padding(start = 10.dp, end = 10.dp, top = 6.dp, bottom = 5.dp)
+                    ) {
+                        if (showSender && !msg.senderName.isNullOrBlank()) {
                             Text(
-                                text = annotatedText,
-                                color = c.bubbleText,
-                                fontSize = 14.sp,
-                                lineHeight = 19.sp
+                                text = msg.senderName,
+                                color = senderNameColor(msg.senderName, c.bubbleIsDark),
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(bottom = 1.dp)
                             )
                         }
+                        if (replyHead != null) {
+                            val isSelfMention = !replyHead.mention.isNullOrBlank() &&
+                                !selfName.isNullOrBlank() &&
+                                replyHead.mention.equals(selfName, ignoreCase = true)
+                            if (replyHead.quote != null) {
+                                // Quoted reply block (matches .msg-quote in ChatView.tsx)
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 2.dp, bottom = 4.dp)
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(
+                                            if (c.bubbleIsDark) Color.White.copy(alpha = 0.08f)
+                                            else Color.Black.copy(alpha = 0.06f)
+                                        )
+                                        .clickable { onJumpToQuote(replyHead.mention, replyHead.quote) }
+                                        .padding(horizontal = 7.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .width(2.dp)
+                                            .height(if (replyHead.mention != null) 28.dp else 16.dp)
+                                            .clip(RoundedCornerShape(1.dp))
+                                            .background(c.bubbleAccent)
+                                    )
+                                    Column(modifier = Modifier.weight(1f, fill = false)) {
+                                        if (!replyHead.mention.isNullOrBlank()) {
+                                            Text(
+                                                text = replyHead.mention,
+                                                color = if (isSelfMention) c.bubbleAccent else c.bubbleAccent,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        Text(
+                                            text = replyHead.quote,
+                                            color = c.bubbleTextMuted,
+                                            fontSize = 12.sp,
+                                            lineHeight = 15.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            } else if (!replyHead.mention.isNullOrBlank()) {
+                                // Pure @mention pill (matches .mention in ChatView.tsx)
+                                Box(
+                                    modifier = Modifier
+                                        .padding(bottom = 2.dp)
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(
+                                            if (isSelfMention) c.bubbleAccent.copy(alpha = 0.22f)
+                                            else c.bubbleAccent.copy(alpha = 0.12f)
+                                        )
+                                        .clickable { onJumpToQuote(replyHead.mention, null) }
+                                        .padding(horizontal = 5.dp, vertical = 1.dp)
+                                ) {
+                                    Text(
+                                        text = "@${replyHead.mention}",
+                                        color = c.bubbleAccent,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
+                        }
+                        if (place != null) {
+                            val distText = if (selfLat != null && selfLon != null &&
+                                dev.cm4ker.meshnet.app.ui.components.hasValidPosition(selfLat, selfLon)
+                            ) {
+                                val km = dev.cm4ker.meshnet.app.ui.components.distanceKm(selfLat, selfLon, place.lat, place.lon)
+                                val dir = dev.cm4ker.meshnet.app.ui.components.bearingCompassRu(selfLat, selfLon, place.lat, place.lon)
+                                val prefix = if (place.approx) "≈ " else ""
+                                String.format(Locale.forLanguageTag("ru"), "%s%.1f км · %s", prefix, km, dir)
+                            } else {
+                                String.format(Locale.US, "%.4f, %.4f", place.lat, place.lon)
+                            }
+                            Text(
+                                text = distText,
+                                color = c.bubbleText,
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                            if (place.approx) {
+                                Text(
+                                    text = "примерно, до 1 км",
+                                    color = c.bubbleTextMuted,
+                                    fontSize = 11.5.sp
+                                )
+                            }
+                            if (place.caption.isNotEmpty()) {
+                                Text(
+                                    text = place.caption,
+                                    color = c.bubbleText,
+                                    fontSize = 14.sp,
+                                    lineHeight = 19.sp,
+                                    modifier = Modifier.padding(top = 3.dp)
+                                )
+                            }
+                        }
+                        val inlineMeta = place == null && replyHead == null && reactions.isEmpty() && displayBody.length <= 28 && !displayBody.contains('\n') && !isFailed
+                        if (place == null && inlineMeta) {
+                            Row(
+                                verticalAlignment = Alignment.Bottom,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = annotatedText,
+                                    color = c.bubbleText,
+                                    fontSize = 14.sp,
+                                    lineHeight = 19.sp
+                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    modifier = Modifier.padding(bottom = 1.dp)
+                                ) {
+                                    if (timeStr.isNotEmpty()) {
+                                        Text(
+                                            text = timeStr,
+                                            color = c.bubbleTextFaint,
+                                            fontSize = 11.sp
+                                        )
+                                    }
+                                    if (isOut) {
+                                        val (icon, tint) = when (msg.status) {
+                                            MessageStatus.SENDING -> OmmeshIcons.Clock to c.bubbleTextFaint
+                                            MessageStatus.SENT -> OmmeshIcons.Check to c.bubbleTextFaint
+                                            MessageStatus.DELIVERED -> OmmeshIcons.DoubleCheck to c.bubbleAccent
+                                            MessageStatus.FAILED -> OmmeshIcons.Alert to c.bubbleDanger
+                                        }
+                                        OmmeshIcon(icon, tint = tint, size = 13.dp)
+                                    }
+                                }
+                            }
+                        } else {
+                            if (place == null && displayBody.isNotEmpty()) {
+                                Text(
+                                    text = annotatedText,
+                                    color = c.bubbleText,
+                                    fontSize = 14.sp,
+                                    lineHeight = 19.sp
+                                )
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                if (reactions.isNotEmpty()) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                        reactions.forEach { (emoji, count) ->
+                                            Row(
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(999.dp))
+                                                    .background(c.accentSubtle)
+                                                    .clickable { onToggleReaction(emoji) }
+                                                    .padding(horizontal = 7.dp, vertical = 2.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                            ) {
+                                                Text(text = emoji, fontSize = 12.sp)
+                                                Text(text = "$count", color = c.bubbleText, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    Spacer(Modifier.width(1.dp))
+                                }
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    if (timeStr.isNotEmpty()) {
+                                        Text(
+                                            text = timeStr,
+                                            color = c.bubbleTextFaint,
+                                            fontSize = 11.sp
+                                        )
+                                    }
+                                    if (isOut) {
+                                        val (icon, tint) = when (msg.status) {
+                                            MessageStatus.SENDING -> OmmeshIcons.Clock to c.bubbleTextFaint
+                                            MessageStatus.SENT -> OmmeshIcons.Check to c.bubbleTextFaint
+                                            MessageStatus.DELIVERED -> OmmeshIcons.DoubleCheck to c.bubbleAccent
+                                            MessageStatus.FAILED -> OmmeshIcons.Alert to c.bubbleDanger
+                                        }
+                                        OmmeshIcon(icon, tint = tint, size = 13.dp)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (isFailed && !msg.error.isNullOrBlank()) {
+                        HorizontalDivider(
+                            color = c.bubbleDanger.copy(alpha = 0.45f),
+                            thickness = 1.dp
+                        )
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(top = 3.dp),
+                                .padding(horizontal = 11.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            if (reactions.isNotEmpty()) {
-                                Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                                    reactions.forEach { (emoji, count) ->
-                                        Row(
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(999.dp))
-                                                .background(c.accentSubtle)
-                                                .clickable { onToggleReaction(emoji) }
-                                                .padding(horizontal = 7.dp, vertical = 2.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(3.dp)
-                                        ) {
-                                            Text(text = emoji, fontSize = 12.sp)
-                                            Text(text = "$count", color = c.bubbleText, fontSize = 11.sp, fontWeight = FontWeight.Medium)
-                                        }
-                                    }
-                                }
-                            } else {
-                                Spacer(Modifier.width(1.dp))
-                            }
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                if (timeStr.isNotEmpty()) {
-                                    Text(
-                                        text = timeStr,
-                                        color = c.bubbleTextFaint,
-                                        fontSize = 11.sp
-                                    )
-                                }
-                                if (isOut) {
-                                    val (icon, tint) = when (msg.status) {
-                                        MessageStatus.SENDING -> OmmeshIcons.Clock to c.bubbleTextFaint
-                                        MessageStatus.SENT -> OmmeshIcons.Check to c.bubbleTextFaint
-                                        MessageStatus.DELIVERED -> OmmeshIcons.DoubleCheck to c.bubbleAccent
-                                        MessageStatus.FAILED -> OmmeshIcons.Alert to c.bubbleDanger
-                                    }
-                                    OmmeshIcon(icon, tint = tint, size = 13.dp)
-                                }
-                            }
+                            OmmeshIcon(OmmeshIcons.Alert, tint = c.bubbleDanger, size = 14.dp)
+                            Text(
+                                text = msg.error,
+                                color = c.bubbleDanger,
+                                fontSize = 11.sp,
+                                lineHeight = 14.sp
+                            )
                         }
-                    }
-                }
-                if (isFailed && !msg.error.isNullOrBlank()) {
-                    HorizontalDivider(
-                        color = c.bubbleDanger.copy(alpha = 0.45f),
-                        thickness = 1.dp
-                    )
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 11.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        OmmeshIcon(OmmeshIcons.Alert, tint = c.bubbleDanger, size = 14.dp)
-                        Text(
-                            text = msg.error,
-                            color = c.bubbleDanger,
-                            fontSize = 11.sp,
-                            lineHeight = 14.sp
-                        )
                     }
                 }
             }
