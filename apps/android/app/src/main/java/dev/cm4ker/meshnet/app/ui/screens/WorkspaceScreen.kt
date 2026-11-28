@@ -212,6 +212,10 @@ fun WorkspaceScreen(
                 val nextSeq = (internalSubPageReq?.first ?: 0) + 1
                 internalSubPageReq = nextSeq to SettingsSubPage.ATTACHMENTS
             },
+            onShowOnMeshMap = { _, _ ->
+                activeConversation = null
+                tab = WorkspaceTab.MESH
+            },
             onBack = { activeConversation = null },
             onSend = { text ->
                 when {

@@ -1049,3 +1049,294 @@ fun PlacePickerScreen(
         }
     }
 }
+
+/**
+ * Full-screen 1-to-1 port of `apps/web/src/components/PlaceView.tsx`:
+ * Interactive OSM map showing a shared place (pin or rough 1km dashed circle), dashed line to `me`,
+ * "Вы и место" fit button, distance/bearing, coordinates copy, "На карте Сети", and external maps intent.
+ */
+@Composable
+fun PlaceViewScreen(
+    lat: Double,
+    lon: Double,
+    approx: Boolean,
+    caption: String,
+    title: String = "Место",
+    isOutgoing: Boolean = false,
+    me: LatLon?,
+    onShowOnMeshMap: ((Double, Double) -> Unit)? = null,
+    onBack: () -> Unit
+) {
+    val c = LocalOmmeshColors.current
+    val context = LocalContext.current
+    val density = LocalDensity.current
+    val tilePaint = remember(c.isDark) { OsmTileCache.tilePaint(c.isDark) }
+
+    BackHandler(onBack = onBack)
+
+    var centerLat by remember(lat, lon) { mutableDoubleStateOf(lat) }
+    var centerLon by remember(lat, lon) { mutableDoubleStateOf(lon) }
+    var zoom by remember(lat, lon, approx) { mutableDoubleStateOf(if (approx) 13.0 else 15.0) }
+    var tileTick by remember { mutableIntStateOf(0) }
+    var copied by remember { mutableStateOf(false) }
+
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(1_800)
+            copied = false
+        }
+    }
+
+    val coordStr = remember(lat, lon, approx) {
+        if (approx) String.format(java.util.Locale.US, "%.2f, %.2f", lat, lon)
+        else String.format(java.util.Locale.US, "%.5f, %.5f", lat, lon)
+    }
+
+    val distLabel = remember(lat, lon, approx, isOutgoing, me) {
+        if (me != null && hasValidPosition(me.lat, me.lon)) {
+            val km = distanceKm(me.lat, me.lon, lat, lon)
+            when {
+                !approx && km < 0.03 -> if (isOutgoing) "Ваше место" else "Рядом с вами"
+                else -> {
+                    val dir = bearingCompassRu(me.lat, me.lon, lat, lon)
+                    val prefix = if (approx) "≈ " else ""
+                    if (km < 1.0) String.format(java.util.Locale.forLanguageTag("ru"), "%s%d м · %s", prefix, (km * 1000).roundToInt(), dir)
+                    else String.format(java.util.Locale.forLanguageTag("ru"), "%s%.1f км · %s", prefix, km, dir)
+                }
+            }
+        } else null
+    }
+
+    fun fitMeAndPlace() {
+        val m = me ?: return
+        centerLat = (m.lat + lat) / 2.0
+        centerLon = (m.lon + lon) / 2.0
+        val km = distanceKm(m.lat, m.lon, lat, lon)
+        zoom = when {
+            km < 0.2 -> 16.0
+            km < 1.0 -> 14.0
+            km < 4.0 -> 12.0
+            km < 15.0 -> 10.0
+            km < 60.0 -> 8.0
+            km < 250.0 -> 6.0
+            else -> 4.0
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(c.bg)
+    ) {
+        // Header
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .statusBarsPadding()
+                .heightIn(min = 52.dp)
+                .padding(horizontal = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            OmmeshIconButton(onClick = onBack) {
+                OmmeshIcon(OmmeshIcons.Back, tint = c.text, size = 20.dp)
+            }
+            Text(
+                text = title,
+                color = c.text,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            if (me != null) {
+                OmmeshButton(
+                    onClick = { fitMeAndPlace() },
+                    size = OmmeshButtonSize.SM
+                ) {
+                    Text("Вы и место", color = c.text, fontSize = 12.sp)
+                }
+            }
+        }
+        HorizontalDivider(color = c.border, thickness = 1.dp)
+
+        // Interactive OSM map
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .background(c.panel)
+                .pointerInput(Unit) {
+                    detectTransformGestures { _, pan, zoomChange, _ ->
+                        val nextZoom = (zoom + kotlin.math.ln(zoomChange.toDouble()) / kotlin.math.ln(2.0)).coerceIn(3.0, 18.0)
+                        zoom = nextZoom
+                        val tilePx = 256.0 * density.density
+                        val worldPx = tilePx * 2.0.pow(nextZoom)
+                        val cxTile = OsmTileCache.lonToTileX(centerLon, nextZoom) - pan.x / tilePx
+                        val cyTile = OsmTileCache.latToTileY(centerLat, nextZoom) - pan.y / tilePx
+                        val n = 2.0.pow(nextZoom)
+                        centerLon = ((cxTile / n) * 360.0 - 180.0).coerceIn(-180.0, 180.0)
+                        val latRad = atan(sinh(PI * (1.0 - 2.0 * cyTile / n)))
+                        centerLat = (latRad * 180.0 / PI).coerceIn(-85.0, 85.0)
+                        if (worldPx < 0) Unit
+                    }
+                }
+        ) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val tick = tileTick
+                if (tick < 0) return@Canvas
+                val w = size.width
+                val h = size.height
+                val zInt = zoom.roundToInt().coerceIn(3, 18)
+                val scale = 2.0.pow(zoom - zInt).toFloat()
+                val tilePx = 256f * density.density * scale
+                val cxTile = OsmTileCache.lonToTileX(centerLon, zInt.toDouble())
+                val cyTile = OsmTileCache.latToTileY(centerLat, zInt.toDouble())
+                val halfTilesX = ceil((w / 2f) / tilePx).toInt() + 1
+                val halfTilesY = ceil((h / 2f) / tilePx).toInt() + 1
+                val baseX = floor(cxTile).toInt()
+                val baseY = floor(cyTile).toInt()
+
+                for (ty in (baseY - halfTilesY)..(baseY + halfTilesY)) {
+                    for (tx in (baseX - halfTilesX)..(baseX + halfTilesX)) {
+                        val bmp = OsmTileCache.getOrFetch(context, zInt, tx, ty) { tileTick += 1 }
+                        if (bmp != null) {
+                            val left = w / 2f + ((tx - cxTile) * tilePx).toFloat()
+                            val top = h / 2f + ((ty - cyTile) * tilePx).toFloat()
+                            drawContext.canvas.nativeCanvas.drawBitmap(
+                                bmp,
+                                null,
+                                RectF(left, top, left + tilePx + 0.5f, top + tilePx + 0.5f),
+                                tilePaint
+                            )
+                        }
+                    }
+                }
+
+                val px = w / 2f + ((OsmTileCache.lonToTileX(lon, zInt.toDouble()) - cxTile) * tilePx).toFloat()
+                val py = h / 2f + ((OsmTileCache.latToTileY(lat, zInt.toDouble()) - cyTile) * tilePx).toFloat()
+
+                // Dashed line from me -> place
+                if (me != null) {
+                    val mx = w / 2f + ((OsmTileCache.lonToTileX(me.lon, zInt.toDouble()) - cxTile) * tilePx).toFloat()
+                    val my = h / 2f + ((OsmTileCache.latToTileY(me.lat, zInt.toDouble()) - cyTile) * tilePx).toFloat()
+                    drawLine(
+                        color = c.accent.copy(alpha = 0.7f),
+                        start = Offset(mx, my),
+                        end = Offset(px, py),
+                        strokeWidth = 2.dp.toPx(),
+                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(7.dp.toPx(), 5.dp.toPx()))
+                    )
+                    drawCircle(color = c.accent.copy(alpha = 0.22f), radius = 14.dp.toPx(), center = Offset(mx, my))
+                    drawCircle(color = c.bg, radius = 7.dp.toPx(), center = Offset(mx, my))
+                    drawCircle(color = c.accent, radius = 5.dp.toPx(), center = Offset(mx, my))
+                }
+
+                // Target marker (rough 1km circle or pin)
+                if (approx) {
+                    val metresPerPx = PlaceFormat.tileMetresPerPixel(lat, zInt) / scale
+                    val rPx = (ROUGH_M / metresPerPx).toFloat() * density.density
+                    drawCircle(color = c.accent.copy(alpha = 0.16f), radius = rPx, center = Offset(px, py))
+                    drawCircle(
+                        color = c.accent,
+                        radius = rPx,
+                        center = Offset(px, py),
+                        style = Stroke(
+                            width = 2.dp.toPx(),
+                            pathEffect = PathEffect.dashPathEffect(floatArrayOf(6.dp.toPx(), 4.dp.toPx()))
+                        )
+                    )
+                } else {
+                    drawPlacePin(px, py, 28.dp.toPx(), 36.dp.toPx(), c.accent, c.bg)
+                }
+            }
+
+            Text(
+                text = "© OpenStreetMap",
+                color = c.textMuted.copy(alpha = 0.75f),
+                fontSize = 10.sp,
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(8.dp)
+            )
+        }
+
+        // Bottom info & actions card
+        HorizontalDivider(color = c.border, thickness = 1.dp)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(c.bg)
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            if (distLabel != null || approx) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (distLabel != null) {
+                        Text(distLabel, color = c.text, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    if (approx) {
+                        Text("примерно, до 1 км", color = c.textMuted, fontSize = 12.sp)
+                    }
+                }
+            }
+            if (caption.isNotBlank()) {
+                Text(caption, color = c.text, fontSize = 14.sp, lineHeight = 19.sp)
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = coordStr,
+                    color = c.textMuted,
+                    fontSize = 12.5.sp,
+                    fontFamily = FontFamily.Monospace
+                )
+                OmmeshButton(
+                    onClick = {
+                        val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                        cm?.setPrimaryClip(android.content.ClipData.newPlainText("coords", coordStr))
+                        copied = true
+                    },
+                    size = OmmeshButtonSize.SM
+                ) {
+                    Text(if (copied) "Скопировано" else "Копировать", color = c.text, fontSize = 12.sp)
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (onShowOnMeshMap != null) {
+                    OmmeshButton(
+                        onClick = { onShowOnMeshMap(lat, lon) },
+                        modifier = Modifier.weight(1f),
+                        size = OmmeshButtonSize.DEFAULT
+                    ) {
+                        Text("На карте Сети", color = c.text, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+                OmmeshButton(
+                    onClick = {
+                        val uri = android.net.Uri.parse(
+                            String.format(java.util.Locale.US, "geo:%.5f,%.5f?q=%.5f,%.5f", lat, lon, lat, lon)
+                        )
+                        runCatching { context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, uri)) }
+                    },
+                    modifier = Modifier.weight(1f),
+                    variant = OmmeshButtonVariant.PRIMARY,
+                    size = OmmeshButtonSize.DEFAULT
+                ) {
+                    Text("В картах", color = c.accentContrast, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
+    }
+}

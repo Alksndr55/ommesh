@@ -327,6 +327,7 @@ fun ConversationScreen(
     onOpenChannelInfo: ((Int) -> Unit)? = null,
     onOpenContactProfile: ((String) -> Unit)? = null,
     onOpenAttachmentsSettings: () -> Unit = {},
+    onShowOnMeshMap: ((Double, Double) -> Unit)? = null,
     onBack: () -> Unit,
     onSend: (String) -> Unit
 ) {
@@ -633,6 +634,27 @@ fun ConversationScreen(
                 placePickerOpen = false
             },
             onBack = { placePickerOpen = false }
+        )
+        return
+    }
+
+    val placeDetailFull = inspectedPlace
+    if (placeDetailFull != null) {
+        val mePos = phoneState.fix?.let { LatLon(it.lat, it.lon) } ?: radioAt
+        dev.cm4ker.meshnet.app.ui.components.PlaceViewScreen(
+            lat = placeDetailFull.lat,
+            lon = placeDetailFull.lon,
+            approx = placeDetailFull.approx,
+            caption = placeDetailFull.caption,
+            title = "Место",
+            me = mePos,
+            onShowOnMeshMap = onShowOnMeshMap?.let { cb ->
+                { lat, lon ->
+                    inspectedPlace = null
+                    cb(lat, lon)
+                }
+            },
+            onBack = { inspectedPlace = null }
         )
         return
     }
@@ -2582,65 +2604,6 @@ fun ConversationScreen(
             }
         }
     }
-
-    // Place View Sheet (tap on PlaceCard)
-    val placeDetail = inspectedPlace
-    if (placeDetail != null) {
-        ModalBottomSheet(
-            onDismissRequest = { inspectedPlace = null },
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-            containerColor = c.bg,
-            dragHandle = null
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .padding(top = 14.dp, bottom = 22.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text("Местоположение", color = c.text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-                    OmmeshIconButton(onClick = { inspectedPlace = null }) {
-                        OmmeshIcon(OmmeshIcons.Close, tint = c.textMuted, size = 18.dp)
-                    }
-                }
-                OmmeshGroup {
-                    OmmeshLinkRow(
-                        label = "Координаты",
-                        value = String.format(Locale.US, "%.5f, %.5f", placeDetail.lat, placeDetail.lon),
-                        showChevron = false
-                    )
-                    if (placeDetail.approx) {
-                        OmmeshRowDivider()
-                        OmmeshLinkRow(label = "Точность", value = "примерно, до 1 км", showChevron = false)
-                    }
-                    if (placeDetail.caption.isNotEmpty()) {
-                        OmmeshRowDivider()
-                        OmmeshLinkRow(label = "Подпись", value = placeDetail.caption, showChevron = false)
-                    }
-                    OmmeshRowDivider()
-                    OmmeshLinkRow(
-                        icon = OmmeshIcons.Location,
-                        label = "Открыть в картах",
-                        onClick = {
-                            val uri = Uri.parse(
-                                String.format(Locale.US, "geo:%.5f,%.5f?q=%.5f,%.5f", placeDetail.lat, placeDetail.lon, placeDetail.lat, placeDetail.lon)
-                            )
-                            runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, uri)) }
-                            inspectedPlace = null
-                        }
-                    )
-                }
-            }
-        }
-    }
 }
 
 @Composable
@@ -3129,27 +3092,24 @@ private fun MessageBubbleSurface(
         // Single-pass Column (NO IntrinsicSize.Max double-measure!)
         Column {
             if (place != null) {
-                Box(
-                    modifier = Modifier
-                        .width(240.dp)
-                        .height(110.dp)
-                        .background(if (c.isDark) Color(0xFF1A2220) else Color(0xFFDCE7DF))
-                        .clickable { onOpenPlace(place) },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(if (place.approx) 64.dp else 28.dp)
-                            .clip(CircleShape)
-                            .background(c.accent.copy(alpha = if (place.approx) 0.22f else 0.9f))
-                            .border(1.5.dp, c.accent, CircleShape),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        if (!place.approx) {
-                            OmmeshIcon(OmmeshIcons.Location, tint = c.accentContrast, size = 16.dp)
-                        }
-                    }
+                val placeDraft = remember(place.lat, place.lon, place.approx) {
+                    PlaceDraft(
+                        source = PlaceSource.POINT,
+                        lat = place.lat,
+                        lon = place.lon,
+                        accuracy = null,
+                        rough = place.approx,
+                        open = false
+                    )
                 }
+                dev.cm4ker.meshnet.app.ui.components.PlaceThumbCanvas(
+                    place = placeDraft,
+                    height = 118.dp,
+                    phoneProblem = null,
+                    modifier = Modifier
+                        .width(248.dp)
+                        .clickable { onOpenPlace(place) }
+                )
             }
             Column(
                 modifier = Modifier.padding(start = 11.dp, end = 11.dp, top = 7.dp, bottom = 5.dp)
@@ -3171,9 +3131,15 @@ private fun MessageBubbleSurface(
                         dev.cm4ker.meshnet.app.ui.components.hasValidPosition(selfLat, selfLon)
                     ) {
                         val km = dev.cm4ker.meshnet.app.ui.components.distanceKm(selfLat, selfLon, place.lat, place.lon)
-                        val dir = dev.cm4ker.meshnet.app.ui.components.bearingCompassRu(selfLat, selfLon, place.lat, place.lon)
-                        val prefix = if (place.approx) "≈ " else ""
-                        String.format(Locale.forLanguageTag("ru"), "%s%.1f км · %s", prefix, km, dir)
+                        when {
+                            !place.approx && km < 0.03 -> if (isOut) "Ваше место" else "Рядом с вами"
+                            else -> {
+                                val dir = dev.cm4ker.meshnet.app.ui.components.bearingCompassRu(selfLat, selfLon, place.lat, place.lon)
+                                val prefix = if (place.approx) "≈ " else ""
+                                if (km < 1.0) String.format(Locale.forLanguageTag("ru"), "%s%d м · %s", prefix, (km * 1000).toInt(), dir)
+                                else String.format(Locale.forLanguageTag("ru"), "%s%.1f км · %s", prefix, km, dir)
+                            }
+                        }
                     } else {
                         String.format(Locale.US, "%.4f, %.4f", place.lat, place.lon)
                     }
