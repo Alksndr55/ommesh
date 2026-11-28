@@ -985,9 +985,12 @@ fun NodesScreen(
     }
 
     // Long-press on map spot menu (`openSpotMenu` in Mesh.tsx:717-743)
+    var spotLosTarget by remember { mutableStateOf<LatLon?>(null) }
     val spot = spotMenu
     if (spot != null) {
         val coordsText = PlaceFormat.coordsText(spot.lat, spot.lon)
+        val selfInfo = snapshot.selfInfo
+        val selfHasPos = selfInfo != null && hasValidPosition(selfInfo.lat, selfInfo.lon)
         ModalBottomSheet(
             onDismissRequest = { spotMenu = null },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -1007,6 +1010,18 @@ fun NodesScreen(
                     fontWeight = FontWeight.Medium,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
                 )
+                if (selfHasPos) {
+                    OmmeshLinkRow(
+                        icon = OmmeshIcons.Radio,
+                        label = "Прямая видимость сюда",
+                        hint = "Профиль высот и зона Френеля от вашего радио",
+                        showChevron = false,
+                        onClick = {
+                            spotLosTarget = spot
+                            spotMenu = null
+                        }
+                    )
+                }
                 OmmeshLinkRow(
                     icon = OmmeshIcons.Location,
                     label = "Поставить это радио сюда",
@@ -1030,6 +1045,35 @@ fun NodesScreen(
                 )
             }
         }
+    }
+
+    val losSpot = spotLosTarget
+    val losSelf = snapshot.selfInfo
+    if (losSpot != null && losSelf != null && hasValidPosition(losSelf.lat, losSelf.lon)) {
+        dev.cm4ker.meshnet.app.ui.components.LosViewSheet(
+            from = dev.cm4ker.meshnet.app.ui.components.LosEnd(
+                name = losSelf.name.ifBlank { "Вы" },
+                lat = losSelf.lat,
+                lon = losSelf.lon,
+                key = "self",
+                defaultHeightM = 2.0
+            ),
+            to = dev.cm4ker.meshnet.app.ui.components.LosEnd(
+                name = "Точка на карте",
+                lat = losSpot.lat,
+                lon = losSpot.lon,
+                key = null,
+                defaultHeightM = 2.0
+            ),
+            radio = dev.cm4ker.meshnet.app.location.LinkRadio(
+                frequencyKhz = if (losSelf.frequencyKhz > 0) losSelf.frequencyKhz.toDouble() else 869_525.0,
+                bandwidthHz = if (losSelf.bandwidthHz > 0) losSelf.bandwidthHz.toDouble() else 250_000.0,
+                spreadingFactor = if (losSelf.spreadingFactor in 5..12) losSelf.spreadingFactor else 11,
+                codingRate = if (losSelf.codingRate in 5..8) losSelf.codingRate else 5,
+                txPowerDbm = if (losSelf.txPower > 0) losSelf.txPower.toDouble() else 22.0
+            ),
+            onDismiss = { spotLosTarget = null }
+        )
     }
 
     // Batch delete confirmation

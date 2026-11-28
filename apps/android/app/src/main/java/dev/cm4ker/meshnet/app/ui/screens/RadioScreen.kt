@@ -75,6 +75,7 @@ import dev.cm4ker.meshnet.app.ui.components.OmmeshSearchField
 import dev.cm4ker.meshnet.app.ui.components.OmmeshSwitch
 import dev.cm4ker.meshnet.app.ui.components.OmmeshTextInput
 import dev.cm4ker.meshnet.app.location.PhoneLocationStore
+import dev.cm4ker.meshnet.app.ui.components.RegionSheet
 import dev.cm4ker.meshnet.app.ui.components.formatAgo
 import dev.cm4ker.meshnet.app.ui.components.hasValidPosition
 import dev.cm4ker.meshnet.app.ui.theme.AllOmmeshThemes
@@ -761,6 +762,51 @@ private fun SettingsSubPageView(
                                     )
                                 )
                             }
+                        }
+
+                        val freqPrefs = remember { context.getSharedPreferences("ommesh_prefs", Context.MODE_PRIVATE) }
+                        var radioRegion by rememberSaveable { mutableStateOf(freqPrefs.getString("radio_region", "") ?: "") }
+                        var regionSheetOpen by remember { mutableStateOf(false) }
+                        var pathHashSize by rememberSaveable { mutableStateOf(freqPrefs.getInt("path_hash_size", 1).coerceIn(1, 3)) }
+                        var repeatEnabled by rememberSaveable { mutableStateOf(freqPrefs.getBoolean("radio_repeat_enabled", false)) }
+                        OmmeshGroup(title = "СЕТЬ И РЕГИОН") {
+                            OmmeshLinkRow(
+                                icon = OmmeshIcons.Location,
+                                label = "Регион радио",
+                                value = radioRegion.ifBlank { "Вся сеть" },
+                                onClick = { regionSheetOpen = true }
+                            )
+                            OmmeshRowDivider()
+                            OmmeshLinkRow(
+                                label = "Длина хеша маршрута",
+                                hint = "Байт на один хоп в заголовке пакета",
+                                value = "$pathHashSize Б",
+                                showChevron = false,
+                                onClick = {
+                                    val next = if (pathHashSize >= 3) 1 else pathHashSize + 1
+                                    pathHashSize = next
+                                    freqPrefs.edit().putInt("path_hash_size", next).apply()
+                                }
+                            )
+                            OmmeshRowDivider()
+                            SettingsSwitchRow(
+                                title = "Ретрансляция",
+                                hint = "Помогать сети пересылать чужие пакеты",
+                                checked = repeatEnabled,
+                                onCheckedChange = {
+                                    repeatEnabled = it
+                                    freqPrefs.edit().putBoolean("radio_repeat_enabled", it).apply()
+                                }
+                            )
+                        }
+                        if (regionSheetOpen) {
+                            RegionSheet(
+                                title = "Регион радио",
+                                prefKey = "radio_region",
+                                currentRegion = radioRegion,
+                                onSelect = { radioRegion = it },
+                                onDismiss = { regionSheetOpen = false }
+                            )
                         }
                     }
                 }

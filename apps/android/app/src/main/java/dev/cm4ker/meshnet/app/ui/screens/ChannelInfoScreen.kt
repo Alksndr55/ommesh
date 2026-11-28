@@ -290,6 +290,26 @@ fun ChannelInfoScreen(
                         value = bgLabel,
                         onClick = { pickerKind = "bg" }
                     )
+                    OmmeshRowDivider()
+                    var regionTag by remember(channel.conversationId) {
+                        mutableStateOf(prefs.getString("region_${channel.conversationId}", "") ?: "")
+                    }
+                    var regionSheetOpen by remember { mutableStateOf(false) }
+                    OmmeshLinkRow(
+                        icon = OmmeshIcons.Location,
+                        label = "Регион",
+                        value = regionTag.ifBlank { "Вся сеть" },
+                        onClick = { regionSheetOpen = true }
+                    )
+                    if (regionSheetOpen) {
+                        dev.cm4ker.meshnet.app.ui.components.RegionSheet(
+                            title = "Регион канала",
+                            prefKey = "region_${channel.conversationId}",
+                            currentRegion = regionTag,
+                            onSelect = { regionTag = it },
+                            onDismiss = { regionSheetOpen = false }
+                        )
+                    }
                 }
 
                 // Writers row with overlapping 22dp mini-avatars -> opens full ChannelWriters screen
