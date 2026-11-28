@@ -100,7 +100,7 @@
 
 | ID | Эталон (`apps/web`) | Натив (`apps/android`) | Статус | Что осталось |
 |---|---|---|---|---|
-| `A1` | `AppsHome.tsx` + `AppsStoreView.tsx` + `MiniAppHostView.tsx` | — | ❌ | Каталог и песочница мини-приложений (шахматы, шашки, морской бой) |
+| `A1` | `AppsHome.tsx` + `AppsStoreView.tsx` + `MiniAppHostView.tsx` | `MiniAppsStore.kt` + `MiniAppsScreens.kt` + `WorkspaceScreen.kt` | ✅ | 4-я вкладка «Приложения», каталог `cm4ker.github.io/ommesh-miniapps`, проверка SHA-256, sideload `.omapp`, офлайн-песочница WebView |
 | `A2` | `shareIn.ts` (приём текста/координат из других приложений Android `ACTION_SEND`) | `AndroidManifest.xml` + `MainActivity.kt` + `WorkspaceScreen.kt` | ✅ | `ACTION_SEND` (`text/plain`) + выбор чата с вставкой в черновик |
 | `A3` | Офлайн-очередь и автоповторы доставки (`sendTries`, `retry`) | `OmmeshController.kt` | 🟡 | Автоповторы неподтверждённых сообщений и полоска попыток на пузыре |
 

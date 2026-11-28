@@ -44,6 +44,7 @@ import dev.cm4ker.meshnet.app.ui.theme.LocalOmmeshColors
 enum class WorkspaceTab(val title: String) {
     CHATS("Чаты"),
     MESH("Сеть"),
+    APPS("Приложения"),
     SETTINGS("Настройки")
 }
 
@@ -100,6 +101,7 @@ fun WorkspaceScreen(
     var openChannelInfoIdx by rememberSaveable { mutableStateOf<Int?>(null) }
     var openProfileKey by rememberSaveable { mutableStateOf<String?>(null) }
     var openConsoleKey by rememberSaveable { mutableStateOf<String?>(null) }
+    var openMiniAppId by rememberSaveable { mutableStateOf<String?>(null) }
     var drafts by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     var internalSubPageReq by remember { mutableStateOf<Pair<Int, SettingsSubPage>?>(null) }
 
@@ -166,6 +168,24 @@ fun WorkspaceScreen(
             return
         } else {
             openChannelInfoIdx = null
+        }
+    }
+
+    val miniAppId = openMiniAppId
+    if (miniAppId != null) {
+        val ctx = androidx.compose.ui.platform.LocalContext.current
+        remember(ctx) { dev.cm4ker.meshnet.app.miniapps.MiniAppsStore.ensureLoaded(ctx) }
+        val pkg = dev.cm4ker.meshnet.app.miniapps.MiniAppsStore.state.value.installed[miniAppId]
+        if (pkg != null) {
+            BackHandler { openMiniAppId = null }
+            MiniAppHostScreen(
+                pkg = pkg,
+                onUninstall = { dev.cm4ker.meshnet.app.miniapps.MiniAppsStore.uninstall(ctx, pkg.id) },
+                onBack = { openMiniAppId = null }
+            )
+            return
+        } else {
+            openMiniAppId = null
         }
     }
 
@@ -308,6 +328,9 @@ fun WorkspaceScreen(
                     onSetPosition = onSetPosition,
                     onSendAdvert = onSendAdvert
                 )
+                WorkspaceTab.APPS -> MiniAppsScreen(
+                    onOpenApp = { openMiniAppId = it }
+                )
                 WorkspaceTab.SETTINGS -> RadioScreen(
                     snapshot = snapshot,
                     transportLabel = transportLabel,
@@ -369,6 +392,16 @@ fun WorkspaceScreen(
                 modifier = Modifier.weight(1f)
             ) { tint, _ ->
                 OmmeshIcon(OmmeshIcons.Nodes, tint = tint, size = 22.dp)
+            }
+            TabBarItem(
+                label = WorkspaceTab.APPS.title,
+                selected = tab == WorkspaceTab.APPS,
+                badgeCount = 0,
+                showErrorDot = false,
+                onClick = { tab = WorkspaceTab.APPS },
+                modifier = Modifier.weight(1f)
+            ) { tint, _ ->
+                OmmeshIcon(OmmeshIcons.Coverage, tint = tint, size = 22.dp)
             }
             TabBarItem(
                 label = WorkspaceTab.SETTINGS.title,
