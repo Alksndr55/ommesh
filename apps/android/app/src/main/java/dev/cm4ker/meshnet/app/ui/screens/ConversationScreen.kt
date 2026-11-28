@@ -75,7 +75,9 @@ import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
@@ -84,7 +86,11 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Outline
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
@@ -242,6 +248,8 @@ private fun isSoloEmoji(text: String): Boolean {
     return firstCp >= 0x2000
 }
 
+private val BUBBLE_SHAPE = RoundedCornerShape(16.dp)
+
 private data class PreparedMessageRow(
     val msg: MessageRecord,
     val showDay: Boolean,
@@ -249,7 +257,12 @@ private data class PreparedMessageRow(
     val isLead: Boolean,
     val showSenderHeader: Boolean,
     val showChannelAvatar: Boolean,
-    val timeStr: String
+    val timeStr: String,
+    val replyHead: ParsedReply?,
+    val displayBody: String,
+    val isSoloEmojiText: Boolean,
+    val place: ParsedPlace?,
+    val hasLinks: Boolean
 )
 
 private fun fastDayBucket(tsSec: Long, tzOffsetSec: Long): Long =
@@ -434,6 +447,13 @@ fun ConversationScreen(
     }
 
     val visibleMessages = messages
+
+    LaunchedEffect(visibleMessages.size) {
+        if (visibleMessages.isNotEmpty() && !searching) {
+            listState.scrollToItem(visibleMessages.lastIndex)
+        }
+    }
+
     val preparedRows = remember(visibleMessages, isChannel) {
         val tzOffsetSec = TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 1000L
         val fmt = SimpleDateFormat("HH:mm", Locale.getDefault())
@@ -455,6 +475,10 @@ fun ConversationScreen(
                     next.direction == msg.direction &&
                     next.senderName == msg.senderName &&
                     day == nextDay
+                val replyHead = parseReplyHead(msg.text)
+                val displayBody = replyHead?.body ?: msg.text
+                val hasLinks = displayBody.contains("http://") || displayBody.contains("https://")
+                val place = if (displayBody.contains(',') && displayBody.any { it.isDigit() }) parsePlaceCoords(displayBody) else null
                 add(
                     PreparedMessageRow(
                         msg = msg,
@@ -463,30 +487,15 @@ fun ConversationScreen(
                         isLead = !samePrevSender && i > 0 && !showDay,
                         showSenderHeader = isChannel && isIn && !samePrevSender && !msg.senderName.isNullOrBlank(),
                         showChannelAvatar = isChannel && isIn && !sameNextSender,
-                        timeStr = if (msg.timestamp > 0L) fmt.format(Date(msg.timestamp * 1000L)) else ""
+                        timeStr = if (msg.timestamp > 0L) fmt.format(Date(msg.timestamp * 1000L)) else "",
+                        replyHead = replyHead,
+                        displayBody = displayBody,
+                        isSoloEmojiText = replyHead == null && isSoloEmoji(displayBody),
+                        place = place,
+                        hasLinks = hasLinks
                     )
                 )
             }
-        }
-    }
-
-    LaunchedEffect(visibleMessages.size) {
-        if (visibleMessages.isNotEmpty() && !searching) {
-            listState.scrollToItem(visibleMessages.lastIndex)
-        }
-    }
-
-    val showJumpButton by remember {
-        derivedStateOf {
-            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-            visibleMessages.isNotEmpty() && lastVisible < visibleMessages.lastIndex - 1
-        }
-    }
-    val unreadBelow by remember(visibleMessages.size, initialUnread) {
-        derivedStateOf {
-            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: visibleMessages.lastIndex
-            val hiddenBelow = (visibleMessages.lastIndex - lastVisible).coerceAtLeast(0)
-            if (initialUnread > 0) minOf(initialUnread, hiddenBelow) else 0
         }
     }
 
@@ -781,14 +790,11 @@ fun ConversationScreen(
                             }
                         } else {
                             MessageRow(
-                                msg = msg,
+                                row = row,
                                 isChannel = isChannel,
-                                isLead = row.isLead,
-                                showSender = row.showSenderHeader,
-                                showAvatar = row.showChannelAvatar,
                                 largeEmoji = largeEmoji,
                                 selfName = snapshot.selfInfo?.name,
-                                timeStr = row.timeStr,
+                                scope = scope,
                                 reactions = reactionsByMsg[msg.id].orEmpty(),
                                 selfLat = snapshot.selfInfo?.lat,
                                 selfLon = snapshot.selfInfo?.lon,
@@ -836,42 +842,22 @@ fun ConversationScreen(
                 }
             }
 
-            // `.chat-jump` floating scroll-to-bottom button with optional unread badge
-            if (showJumpButton) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(end = 12.dp, bottom = 14.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(40.dp)
-                            .shadow(4.dp, CircleShape)
-                            .clip(CircleShape)
-                            .background(c.elevated)
-                            .border(1.dp, c.borderStrong, CircleShape)
-                            .clickable {
-                                scope.launch {
-                                    if (visibleMessages.isNotEmpty()) {
-                                        listState.animateScrollToItem(visibleMessages.lastIndex)
-                                    }
-                                }
-                            },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        OmmeshIcon(OmmeshIcons.ChevronDown, tint = c.textMuted, size = 18.dp)
+            // `.chat-jump` isolated into its own composable so scrolling NEVER recomposes ConversationScreen!
+            ChatJumpButtonOverlay(
+                listState = listState,
+                totalCount = preparedRows.size,
+                initialUnread = initialUnread,
+                onJumpBottom = {
+                    scope.launch {
+                        if (preparedRows.isNotEmpty()) {
+                            listState.animateScrollToItem(preparedRows.lastIndex)
+                        }
                     }
-                    if (unreadBelow > 0) {
-                        OmmeshBadge(
-                            count = unreadBelow,
-                            compact = true,
-                            modifier = Modifier
-                                .align(Alignment.TopEnd)
-                                .offset(x = 4.dp, y = (-6).dp)
-                        )
-                    }
-                }
-            }
+                },
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 12.dp, bottom = 14.dp)
+            )
 
             // Floating toast feedback (e.g. "Скопировано")
             androidx.compose.animation.AnimatedVisibility(
@@ -1305,17 +1291,28 @@ fun ConversationScreen(
                 }
             }
 
-            val expandFraction = (1f - (sheetOffsetPx / riseRangePx)).coerceIn(0f, 1f)
-            val currentPickerH = openPickerH + (tallPickerH - openPickerH) * expandFraction
             val bubbleTravelPx = with(density) { (compactBubbleTop - topSafe).coerceAtLeast(0.dp).toPx() }
-            val currentTranslateY = if (holdMenuExpanded) {
-                if (sheetOffsetPx <= riseRangePx) {
-                    bubbleTravelPx * (1f - expandFraction)
-                } else {
-                    bubbleTravelPx + (sheetOffsetPx - riseRangePx)
+            val openPickerHPx = with(density) { openPickerH.toPx() }
+            val tallPickerHPx = with(density) { tallPickerH.toPx() }
+            val corner18Px = with(density) { 18.dp.toPx() }
+            // Pure GPU Draw-phase rounded clip shape (ZERO Measure/Layout passes while dragging!)
+            val dynamicPickerShape = remember(riseRangePx, openPickerHPx, tallPickerHPx, corner18Px) {
+                object : Shape {
+                    override fun createOutline(size: androidx.compose.ui.geometry.Size, layoutDirection: LayoutDirection, density: Density): Outline {
+                        val frac = (1f - (sheetOffsetPx / riseRangePx)).coerceIn(0f, 1f)
+                        val visH = (openPickerHPx + (tallPickerHPx - openPickerHPx) * frac).coerceIn(1f, size.height)
+                        return Outline.Rounded(
+                            RoundRect(
+                                left = 0f,
+                                top = 0f,
+                                right = size.width,
+                                bottom = visH,
+                                cornerRadius = CornerRadius(corner18Px, corner18Px)
+                            )
+                        )
+                    }
                 }
-            } else 0f
-            val bottomCornerDp = if (holdMenuExpanded) 18.dp else 14.dp
+            }
 
             Box(
                 modifier = Modifier
@@ -1339,7 +1336,11 @@ fun ConversationScreen(
                             end = if (holdMenuExpanded) 8.dp else 12.dp
                         )
                         .graphicsLayer {
-                            translationY = currentTranslateY
+                            translationY = if (holdMenuExpanded) {
+                                val frac = (1f - (sheetOffsetPx / riseRangePx)).coerceIn(0f, 1f)
+                                if (sheetOffsetPx <= riseRangePx) bubbleTravelPx * (1f - frac)
+                                else bubbleTravelPx + (sheetOffsetPx - riseRangePx)
+                            } else 0f
                         },
                     horizontalAlignment = if (lpIsOut) Alignment.End else Alignment.Start
                 ) {
@@ -1373,21 +1374,20 @@ fun ConversationScreen(
 
                     Spacer(Modifier.height(8.dp))
 
-                    // Floating rounded 18dp card in compact mode, expanding smoothly to full height without re-measuring LazyColumn
+                    // Fixed tallPickerH + GPU Draw-phase rounded clip = ZERO relayouts during drag/fling!
                     Surface(
                         color = c.elevated,
-                        shape = RoundedCornerShape(
-                            topStart = if (holdMenuExpanded) 18.dp else 14.dp,
-                            topEnd = if (holdMenuExpanded) 18.dp else 14.dp,
-                            bottomStart = bottomCornerDp,
-                            bottomEnd = bottomCornerDp
-                        ),
-                        shadowElevation = 14.dp,
+                        shape = if (holdMenuExpanded) dynamicPickerShape else RoundedCornerShape(14.dp),
+                        shadowElevation = if (holdMenuExpanded) 0.dp else 14.dp,
                         modifier = Modifier
                             .then(
                                 if (holdMenuExpanded) Modifier
                                     .fillMaxWidth()
-                                    .height(currentPickerH)
+                                    .height(tallPickerH)
+                                    .graphicsLayer {
+                                        clip = true
+                                        shape = dynamicPickerShape
+                                    }
                                 else Modifier.width(250.dp)
                             )
                             .clickable(
@@ -1944,6 +1944,54 @@ fun ConversationScreen(
 }
 
 @Composable
+private fun ChatJumpButtonOverlay(
+    listState: androidx.compose.foundation.lazy.LazyListState,
+    totalCount: Int,
+    initialUnread: Int,
+    onJumpBottom: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val c = LocalOmmeshColors.current
+    val showJumpButton by remember(totalCount) {
+        derivedStateOf {
+            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+            totalCount > 0 && lastVisible < totalCount - 2
+        }
+    }
+    if (!showJumpButton) return
+    val unreadBelow by remember(totalCount, initialUnread) {
+        derivedStateOf {
+            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: (totalCount - 1)
+            val hiddenBelow = (totalCount - 1 - lastVisible).coerceAtLeast(0)
+            if (initialUnread > 0) minOf(initialUnread, hiddenBelow) else 0
+        }
+    }
+    Box(modifier = modifier) {
+        Box(
+            modifier = Modifier
+                .size(40.dp)
+                .shadow(4.dp, CircleShape)
+                .clip(CircleShape)
+                .background(c.elevated)
+                .border(1.dp, c.borderStrong, CircleShape)
+                .clickable(onClick = onJumpBottom),
+            contentAlignment = Alignment.Center
+        ) {
+            OmmeshIcon(OmmeshIcons.ChevronDown, tint = c.textMuted, size = 18.dp)
+        }
+        if (unreadBelow > 0) {
+            OmmeshBadge(
+                count = unreadBelow,
+                compact = true,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .offset(x = 4.dp, y = (-6).dp)
+            )
+        }
+    }
+}
+
+@Composable
 internal fun TiledChatBackdrop(isDark: Boolean) {
     val context = LocalContext.current
     val density = LocalDensity.current
@@ -1964,7 +2012,11 @@ internal fun TiledChatBackdrop(isDark: Boolean) {
         }
     }
 
-    Canvas(modifier = Modifier.fillMaxSize()) {
+    Canvas(
+        modifier = Modifier
+            .fillMaxSize()
+            .graphicsLayer {}
+    ) {
         drawIntoCanvas { canvas ->
             canvas.nativeCanvas.drawRect(0f, 0f, size.width, size.height, shaderPaint)
         }
@@ -2013,14 +2065,11 @@ private fun HoldMenuRow(
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun MessageRow(
-    msg: MessageRecord,
+    row: PreparedMessageRow,
     isChannel: Boolean,
-    isLead: Boolean,
-    showSender: Boolean,
-    showAvatar: Boolean,
     largeEmoji: Boolean = true,
     selfName: String? = null,
-    timeStr: String,
+    scope: kotlinx.coroutines.CoroutineScope,
     reactions: Map<String, Int>,
     selfLat: Double?,
     selfLon: Double?,
@@ -2034,30 +2083,25 @@ private fun MessageRow(
     onClick: () -> Unit,
     onLongClick: (Float) -> Unit = {}
 ) {
+    val msg = row.msg
     val c = LocalOmmeshColors.current
     val haptics = LocalHapticFeedback.current
     val isOut = msg.direction == MessageDirection.OUT
     val isFailed = isOut && msg.status == MessageStatus.FAILED
-    val replyHead = remember(msg.text) { parseReplyHead(msg.text) }
-    val displayBody = replyHead?.body ?: msg.text
-    val soloEmoji = remember(displayBody, replyHead, largeEmoji, isFailed) {
-        replyHead == null && largeEmoji && !isFailed && isSoloEmoji(displayBody)
-    }
-    val dragOffset = remember(msg.id) { Animatable(0f) }
-    var hapticFired by remember(msg.id) { mutableStateOf(false) }
-    // Non-observable holder so onGloballyPositioned NEVER triggers recomposition during scroll!
+    val soloEmoji = largeEmoji && !isFailed && row.isSoloEmojiText
+    var dragOffsetPx by remember(msg.id) { mutableFloatStateOf(0f) }
+    val hapticFired = remember(msg.id) { booleanArrayOf(false) }
     val rowTopY = remember(msg.id) { floatArrayOf(300f) }
-    val scope = rememberCoroutineScope()
     val density = LocalDensity.current
     val maxPullPx = with(density) { 48.dp.toPx() }
     val triggerPx = with(density) { 28.dp.toPx() }
-    val pullProgress = (dragOffset.value / triggerPx).coerceIn(0f, 1f)
+    val pullProgress = (dragOffsetPx / triggerPx).coerceIn(0f, 1f)
 
     Box(
         modifier = Modifier
             .fillMaxWidth()
             .onGloballyPositioned { coords -> rowTopY[0] = coords.positionInRoot().y }
-            .padding(top = if (isLead) 8.dp else 1.dp, bottom = 1.dp)
+            .padding(top = if (row.isLead) 8.dp else 1.dp, bottom = 1.dp)
             .let { mod -> if (selecting) mod.clickable(onClick = onClick) else mod }
     ) {
         if (pullProgress > 0.05f && !selecting) {
@@ -2103,29 +2147,39 @@ private fun MessageRow(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(start = if (selecting) 34.dp else 0.dp)
-                .graphicsLayer { translationX = dragOffset.value }
+                .graphicsLayer { translationX = dragOffsetPx }
                 .pointerInput(msg.id, selecting) {
                     if (selecting) return@pointerInput
                     detectHorizontalDragGestures(
-                        onDragStart = { hapticFired = false },
+                        onDragStart = { hapticFired[0] = false },
                         onDragEnd = {
-                            val shouldReply = dragOffset.value >= triggerPx
-                            hapticFired = false
-                            scope.launch { dragOffset.animateTo(0f, tween(160)) }
+                            val shouldReply = dragOffsetPx >= triggerPx
+                            hapticFired[0] = false
+                            val start = dragOffsetPx
+                            if (start > 0f) {
+                                scope.launch {
+                                    animate(start, 0f, animationSpec = tween(150)) { v, _ -> dragOffsetPx = v }
+                                }
+                            }
                             if (shouldReply) onReply()
                         },
                         onDragCancel = {
-                            hapticFired = false
-                            scope.launch { dragOffset.animateTo(0f, tween(160)) }
+                            hapticFired[0] = false
+                            val start = dragOffsetPx
+                            if (start > 0f) {
+                                scope.launch {
+                                    animate(start, 0f, animationSpec = tween(150)) { v, _ -> dragOffsetPx = v }
+                                }
+                            }
                         },
                         onHorizontalDrag = { _, dragAmount ->
-                            if (dragAmount > 0f || dragOffset.value > 0f) {
-                                val next = (dragOffset.value + dragAmount).coerceIn(0f, maxPullPx)
-                                if (next >= triggerPx && !hapticFired) {
-                                    hapticFired = true
+                            if (dragAmount > 0f || dragOffsetPx > 0f) {
+                                val next = (dragOffsetPx + dragAmount).coerceIn(0f, maxPullPx)
+                                if (next >= triggerPx && !hapticFired[0]) {
+                                    hapticFired[0] = true
                                     haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 }
-                                scope.launch { dragOffset.snapTo(next) }
+                                dragOffsetPx = next
                             }
                         }
                     )
@@ -2140,7 +2194,7 @@ private fun MessageRow(
                         .padding(end = 6.dp),
                     contentAlignment = Alignment.BottomStart
                 ) {
-                    if (showAvatar) {
+                    if (row.showChannelAvatar) {
                         OmmeshAvatar(
                             name = msg.senderName ?: "?",
                             size = 28.dp
@@ -2152,7 +2206,7 @@ private fun MessageRow(
             if (soloEmoji) {
                 Column(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(16.dp))
+                        .clip(BUBBLE_SHAPE)
                         .background(if (picked) c.accent.copy(alpha = 0.35f) else Color.Transparent)
                         .combinedClickable(
                             onClick = onClick,
@@ -2166,7 +2220,7 @@ private fun MessageRow(
                         .padding(horizontal = 4.dp, vertical = 2.dp),
                     horizontalAlignment = if (isOut) Alignment.End else Alignment.Start
                 ) {
-                    if (showSender && !msg.senderName.isNullOrBlank()) {
+                    if (row.showSenderHeader && !msg.senderName.isNullOrBlank()) {
                         Text(
                             text = msg.senderName,
                             color = senderNameColor(msg.senderName, c.isDark),
@@ -2174,15 +2228,15 @@ private fun MessageRow(
                             fontWeight = FontWeight.SemiBold
                         )
                     }
-                    Text(text = displayBody.trim(), fontSize = 52.sp, lineHeight = 56.sp)
-                    if (timeStr.isNotEmpty()) {
+                    Text(text = row.displayBody.trim(), fontSize = 52.sp, lineHeight = 56.sp)
+                    if (row.timeStr.isNotEmpty()) {
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(c.panel)
                                 .padding(horizontal = 7.dp, vertical = 1.dp)
                         ) {
-                            Text(text = timeStr, color = c.textFaint, fontSize = 11.sp)
+                            Text(text = row.timeStr, color = c.textFaint, fontSize = 11.sp)
                         }
                     }
                 }
@@ -2191,14 +2245,18 @@ private fun MessageRow(
 
             MessageBubbleSurface(
                 msg = msg,
-                showSender = showSender,
+                showSender = row.showSenderHeader,
                 selfName = selfName,
-                timeStr = timeStr,
+                timeStr = row.timeStr,
                 reactions = reactions,
                 selfLat = selfLat,
                 selfLon = selfLon,
                 highlightMatch = highlightMatch,
                 picked = picked,
+                preReplyHead = row.replyHead,
+                preDisplayBody = row.displayBody,
+                prePlace = row.place,
+                preHasLinks = row.hasLinks,
                 onToggleReaction = onToggleReaction,
                 onJumpToQuote = onJumpToQuote,
                 onOpenPlace = onOpenPlace,
@@ -2226,6 +2284,10 @@ private fun MessageBubbleSurface(
     selfLon: Double?,
     highlightMatch: Boolean,
     picked: Boolean,
+    preReplyHead: ParsedReply? = null,
+    preDisplayBody: String? = null,
+    prePlace: ParsedPlace? = null,
+    preHasLinks: Boolean? = null,
     onToggleReaction: (String) -> Unit,
     onJumpToQuote: (String?, String?) -> Unit,
     onOpenPlace: (ParsedPlace) -> Unit,
@@ -2247,13 +2309,15 @@ private fun MessageBubbleSurface(
     val accentColor = if (picked) c.accentContrast else c.bubbleAccent
     val dangerColor = if (picked) c.accentContrast else c.bubbleDanger
 
-    val replyHead = remember(msg.text) { parseReplyHead(msg.text) }
-    val displayBody = replyHead?.body ?: msg.text
-    val place = remember(displayBody) { parsePlaceCoords(displayBody) }
-
-    // Exact inline ReplyHeadText + rich body matching ChatView.tsx:1544-1584 & orig_msg_reply_sent.png
-    val fullAnnotatedText = remember(msg.text, replyHead, displayBody, selfName, accentColor, textColor, c.accentSubtle) {
-        buildAnnotatedString {
+    val replyHead = if (preDisplayBody != null) preReplyHead else remember(msg.text) { parseReplyHead(msg.text) }
+    val displayBody = preDisplayBody ?: (replyHead?.body ?: msg.text)
+    val place = if (preDisplayBody != null) prePlace else remember(displayBody) { parsePlaceCoords(displayBody) }
+    val hasLinks = preHasLinks ?: remember(displayBody) { displayBody.contains("http://") || displayBody.contains("https://") }
+    val needsRichText = replyHead != null || hasLinks
+    // Exact inline ReplyHeadText + rich body; plain messages skip AnnotatedString/Regex completely!
+    val fullAnnotatedText = remember(msg.text, replyHead, displayBody, hasLinks, selfName, accentColor, textColor, c.accentSubtle) {
+        if (!needsRichText) null
+        else buildAnnotatedString {
             if (replyHead != null) {
                 val headStart = length
                 if (!replyHead.mention.isNullOrBlank()) {
@@ -2289,37 +2353,40 @@ private fun MessageBubbleSurface(
             }
             val bodyStart = length
             append(displayBody)
-            for (match in URL_REGEX.findAll(displayBody)) {
-                addLink(
-                    url = LinkAnnotation.Url(
-                        url = match.value,
-                        styles = TextLinkStyles(
-                            style = SpanStyle(
-                                color = accentColor,
-                                textDecoration = TextDecoration.Underline
+            if (hasLinks) {
+                for (match in URL_REGEX.findAll(displayBody)) {
+                    addLink(
+                        url = LinkAnnotation.Url(
+                            url = match.value,
+                            styles = TextLinkStyles(
+                                style = SpanStyle(
+                                    color = accentColor,
+                                    textDecoration = TextDecoration.Underline
+                                )
                             )
-                        )
-                    ),
-                    start = bodyStart + match.range.first,
-                    end = bodyStart + match.range.last + 1
-                )
+                        ),
+                        start = bodyStart + match.range.first,
+                        end = bodyStart + match.range.last + 1
+                    )
+                }
             }
         }
     }
 
-    Surface(
-        color = bubbleBg,
-        shape = RoundedCornerShape(16.dp),
-        border = if (highlightMatch) BorderStroke(2.dp, c.accent) else null,
+    // Lightweight Box instead of Material3 Surface (cuts 6 Compose nodes & CompositionLocalProviders per bubble!)
+    Box(
         modifier = Modifier
             .widthIn(min = 56.dp, max = 288.dp)
-            .clip(RoundedCornerShape(16.dp))
+            .clip(BUBBLE_SHAPE)
+            .background(bubbleBg)
+            .let { mod -> if (highlightMatch) mod.border(2.dp, c.accent, BUBBLE_SHAPE) else mod }
             .combinedClickable(
                 onClick = onClick,
                 onLongClick = onLongClick
             )
     ) {
-        Column(modifier = Modifier.width(IntrinsicSize.Max)) {
+        // Single-pass Column (NO IntrinsicSize.Max double-measure!)
+        Column {
             if (place != null) {
                 Box(
                     modifier = Modifier
@@ -2380,18 +2447,29 @@ private fun MessageBubbleSurface(
                         )
                     }
                 }
-                val inlineMeta = place == null && reactions.isEmpty() && fullAnnotatedText.length <= 28 && !fullAnnotatedText.contains('\n') && !isFailed
+                val textLen = fullAnnotatedText?.length ?: displayBody.length
+                val hasNewline = fullAnnotatedText?.contains('\n') ?: displayBody.contains('\n')
+                val inlineMeta = place == null && reactions.isEmpty() && textLen <= 28 && !hasNewline && !isFailed
                 if (place == null && inlineMeta) {
                     Row(
                         verticalAlignment = Alignment.Bottom,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Text(
-                            text = fullAnnotatedText,
-                            color = textColor,
-                            fontSize = 14.sp,
-                            lineHeight = 19.sp
-                        )
+                        if (fullAnnotatedText != null) {
+                            Text(
+                                text = fullAnnotatedText,
+                                color = textColor,
+                                fontSize = 14.sp,
+                                lineHeight = 19.sp
+                            )
+                        } else {
+                            Text(
+                                text = displayBody,
+                                color = textColor,
+                                fontSize = 14.sp,
+                                lineHeight = 19.sp
+                            )
+                        }
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -2412,20 +2490,29 @@ private fun MessageBubbleSurface(
                         }
                     }
                 } else {
-                    if (place == null && fullAnnotatedText.isNotEmpty()) {
-                        Text(
-                            text = fullAnnotatedText,
-                            color = textColor,
-                            fontSize = 14.sp,
-                            lineHeight = 19.sp
-                        )
+                    if (place == null && textLen > 0) {
+                        if (fullAnnotatedText != null) {
+                            Text(
+                                text = fullAnnotatedText,
+                                color = textColor,
+                                fontSize = 14.sp,
+                                lineHeight = 19.sp
+                            )
+                        } else {
+                            Text(
+                                text = displayBody,
+                                color = textColor,
+                                fontSize = 14.sp,
+                                lineHeight = 19.sp
+                            )
+                        }
                     }
                     Row(
                         modifier = Modifier
-                            .fillMaxWidth()
+                            .align(Alignment.End)
                             .padding(top = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         if (reactions.isNotEmpty()) {
                             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -2444,8 +2531,6 @@ private fun MessageBubbleSurface(
                                     }
                                 }
                             }
-                        } else {
-                            Spacer(Modifier.width(1.dp))
                         }
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
