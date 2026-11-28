@@ -3,6 +3,10 @@ package dev.cm4ker.meshnet.app.ui.screens
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -10,14 +14,17 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -56,6 +63,7 @@ import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -86,7 +94,9 @@ import dev.cm4ker.meshnet.app.ui.components.nodeKindRu
 import dev.cm4ker.meshnet.app.ui.components.pluralRu
 import dev.cm4ker.meshnet.app.ui.components.routeLabelRu
 import dev.cm4ker.meshnet.app.ui.theme.LocalOmmeshColors
+import kotlinx.coroutines.launch
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.max
 
@@ -113,11 +123,16 @@ fun NodesScreen(
 ) {
     val c = LocalOmmeshColors.current
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val density = LocalDensity.current
     var query by rememberSaveable { mutableStateOf("") }
     var kindFilter by rememberSaveable { mutableStateOf(NodeKindFilter.ALL) }
     var sortOrder by rememberSaveable { mutableStateOf(NodeSortOrder.RECENT) }
     var filterOpen by remember { mutableStateOf(false) }
-    var sheetExpanded by rememberSaveable { mutableStateOf(false) }
+    var toolsOpen by remember { mutableStateOf(false) }
+    var directOnly by rememberSaveable { mutableStateOf(false) }
+    // Smooth 3-detent sheet fraction: 0.14 (peek), 0.44 (half), 0.94 (full)
+    val sheetFraction = remember { Animatable(0.44f) }
     var selectedNode by remember { mutableStateOf<ContactRecord?>(null) }
     var showLinks by rememberSaveable { mutableStateOf(true) }
     var showCoverage by rememberSaveable { mutableStateOf(false) }
@@ -127,9 +142,9 @@ fun NodesScreen(
 
     val self = snapshot.selfInfo
     val selfHasPos = self != null && hasValidPosition(self.lat, self.lon)
-    val filterChanged = kindFilter != NodeKindFilter.ALL || sortOrder != NodeSortOrder.RECENT
+    val filterChanged = kindFilter != NodeKindFilter.ALL || sortOrder != NodeSortOrder.RECENT || directOnly
 
-    val filteredNodes = remember(snapshot.contacts, query, kindFilter, sortOrder, self) {
+    val filteredNodes = remember(snapshot.contacts, query, kindFilter, sortOrder, directOnly, self) {
         val q = query.trim().lowercase()
         snapshot.contacts.filter { node ->
             val matchesQuery = q.isEmpty() ||
@@ -143,7 +158,8 @@ fun NodesScreen(
                 NodeKindFilter.ROOMS -> node.type == 3
                 NodeKindFilter.SENSORS -> node.type == 4
             }
-            matchesQuery && matchesKind
+            val matchesDirect = !directOnly || node.outPathLen == 0
+            matchesQuery && matchesKind && matchesDirect
         }.sortedWith(
             when (sortOrder) {
                 NodeSortOrder.RECENT -> compareByDescending<ContactRecord> { (it.flags and 1) != 0 }
@@ -159,104 +175,130 @@ fun NodesScreen(
         )
     }
 
-    Column(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .background(if (c.isDark) Color(0xFF14181C) else Color(0xFFE7ECEF))
     ) {
-        // Top half: Mesh Map Canvas (matches web ~56% height)
-        if (!sheetExpanded) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(0.56f)
-            ) {
-                MeshMapCanvas(
-                    snapshot = snapshot,
-                    nodes = filteredNodes,
-                    showLinks = showLinks,
-                    panX = panX,
-                    panY = panY,
-                    zoom = zoom,
-                    onTransform = { dx, dy, zoomFactor ->
-                        panX += dx
-                        panY += dy
-                        zoom = (zoom * zoomFactor).coerceIn(0.45f, 3.5f)
-                    },
-                    onSelectNode = { selectedNode = it },
-                    modifier = Modifier.fillMaxSize()
-                )
+        val totalHeightPx = with(density) { maxHeight.toPx() }.coerceAtLeast(1f)
+        val sheetFrac = sheetFraction.value.coerceIn(0.14f, 0.94f)
+        val mapFrac = (1f - sheetFrac).coerceAtLeast(0.06f)
 
-                // Top-right floating map controls (exact 5 buttons from web Mesh.tsx)
-                Column(
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .statusBarsPadding()
-                        .padding(top = 8.dp, end = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    MapControlButton(
-                        icon = OmmeshIcons.Group,
-                        active = false,
-                        onClick = { filterOpen = true }
-                    )
-                    MapControlButton(
-                        icon = OmmeshIcons.Radio,
-                        active = showCoverage,
-                        onClick = { showCoverage = !showCoverage }
-                    )
-                    MapControlButton(
-                        icon = OmmeshIcons.Waves,
-                        active = showLinks,
-                        onClick = { showLinks = !showLinks }
-                    )
-                    MapControlButton(
-                        icon = OmmeshIcons.Fit,
-                        active = false,
-                        onClick = {
-                            panX = 0f
-                            panY = 0f
-                            zoom = 0.85f
-                        }
-                    )
-                    MapControlButton(
-                        icon = OmmeshIcons.Locate,
-                        active = false,
-                        onClick = {
-                            panX = 0f
-                            panY = 0f
-                            zoom = 1.15f
-                        }
-                    )
-                }
+        // Top: Mesh Map Canvas
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .fillMaxHeight(mapFrac + 0.03f)
+                .align(Alignment.TopCenter)
+        ) {
+            MeshMapCanvas(
+                snapshot = snapshot,
+                nodes = filteredNodes,
+                showLinks = showLinks,
+                showCoverage = showCoverage,
+                panX = panX,
+                panY = panY,
+                zoom = zoom,
+                onTransform = { dx, dy, zoomFactor ->
+                    panX += dx
+                    panY += dy
+                    zoom = (zoom * zoomFactor).coerceIn(0.45f, 3.5f)
+                },
+                onSelectNode = { selectedNode = it },
+                modifier = Modifier.fillMaxSize()
+            )
+
+            // OSM attribution (top-left, matching web Mesh.tsx)
+            Text(
+                text = "© участники OpenStreetMap",
+                color = c.textMuted.copy(alpha = 0.8f),
+                fontSize = 10.sp,
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .statusBarsPadding()
+                    .padding(start = 8.dp, top = 6.dp)
+            )
+
+            // Top-right floating map controls (exact 5 buttons from web Mesh.tsx)
+            Column(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .statusBarsPadding()
+                    .padding(top = 8.dp, end = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                MapControlButton(
+                    icon = OmmeshIcons.Group,
+                    active = directOnly,
+                    onClick = { toolsOpen = true }
+                )
+                MapControlButton(
+                    icon = OmmeshIcons.Radio,
+                    active = showCoverage,
+                    onClick = { showCoverage = !showCoverage }
+                )
+                MapControlButton(
+                    icon = OmmeshIcons.Waves,
+                    active = showLinks,
+                    onClick = { showLinks = !showLinks }
+                )
+                MapControlButton(
+                    icon = OmmeshIcons.Fit,
+                    active = false,
+                    onClick = {
+                        panX = 0f
+                        panY = 0f
+                        zoom = 0.85f
+                    }
+                )
+                MapControlButton(
+                    icon = OmmeshIcons.Locate,
+                    active = false,
+                    onClick = {
+                        panX = 0f
+                        panY = 0f
+                        zoom = 1.15f
+                    }
+                )
             }
         }
 
-        // Bottom half: Pull-sheet with node search, filter & list (matches web ~44% height)
+        // Bottom: Smooth 3-detent Pull-Sheet (peek 14% / half 44% / full 94%)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(if (sheetExpanded) 1f else 0.44f)
-                .let { if (sheetExpanded) it.statusBarsPadding() else it }
+                .fillMaxHeight(sheetFrac)
+                .align(Alignment.BottomCenter)
                 .clip(RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp))
                 .background(c.bg)
         ) {
-            // Grab handle pill (tap or drag vertically to expand/collapse)
+            // Grab handle pill (follows finger 1:1 and snaps to peek / half / full)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .pointerInput(Unit) {
-                        var totalDrag = 0f
+                    .pointerInput(totalHeightPx) {
                         detectVerticalDragGestures(
-                            onDragStart = { totalDrag = 0f },
-                            onVerticalDrag = { _, dragAmount -> totalDrag += dragAmount },
+                            onVerticalDrag = { _, dragAmount ->
+                                val deltaFrac = -dragAmount / totalHeightPx
+                                scope.launch {
+                                    sheetFraction.snapTo((sheetFraction.value + deltaFrac).coerceIn(0.14f, 0.94f))
+                                }
+                            },
                             onDragEnd = {
-                                if (totalDrag < -36f) sheetExpanded = true
-                                else if (totalDrag > 36f) sheetExpanded = false
+                                val detents = listOf(0.14f, 0.44f, 0.94f)
+                                val nearest = detents.minBy { abs(it - sheetFraction.value) }
+                                scope.launch { sheetFraction.animateTo(nearest, tween(200)) }
                             }
                         )
                     }
-                    .clickable { sheetExpanded = !sheetExpanded }
+                    .clickable {
+                        val next = when {
+                            sheetFraction.value < 0.30f -> 0.44f
+                            sheetFraction.value < 0.70f -> 0.94f
+                            else -> 0.44f
+                        }
+                        scope.launch { sheetFraction.animateTo(next, tween(220)) }
+                    }
                     .padding(top = 10.dp, bottom = 10.dp),
                 contentAlignment = Alignment.Center
             ) {
@@ -438,10 +480,93 @@ fun NodesScreen(
                             onClick = {
                                 kindFilter = NodeKindFilter.ALL
                                 sortOrder = NodeSortOrder.RECENT
+                                directOnly = false
                                 filterOpen = false
                             }
                         )
                     }
+                }
+            }
+        }
+    }
+
+    // Map Tools Sheet (top-right tools button, matching Mesh.tsx tools menu)
+    if (toolsOpen) {
+        ModalBottomSheet(
+            onDismissRequest = { toolsOpen = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = c.bg,
+            dragHandle = null
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(top = 14.dp, bottom = 20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "Инструменты карты",
+                        color = c.text,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    OmmeshIconButton(onClick = { toolsOpen = false }) {
+                        OmmeshIcon(OmmeshIcons.Close, tint = c.textMuted, size = 18.dp)
+                    }
+                }
+                OmmeshGroup {
+                    OmmeshLinkRow(
+                        icon = OmmeshIcons.Group,
+                        label = "Кто меня слышит напрямую",
+                        value = if (directOnly) "Вкл" else "Все",
+                        showChevron = false,
+                        onClick = {
+                            directOnly = !directOnly
+                            toolsOpen = false
+                        }
+                    )
+                    OmmeshRowDivider()
+                    OmmeshLinkRow(
+                        icon = OmmeshIcons.Radio,
+                        label = "Зоны покрытия репитеров",
+                        value = if (showCoverage) "Вкл" else "Выкл",
+                        showChevron = false,
+                        onClick = {
+                            showCoverage = !showCoverage
+                            toolsOpen = false
+                        }
+                    )
+                    OmmeshRowDivider()
+                    OmmeshLinkRow(
+                        icon = OmmeshIcons.Waves,
+                        label = "Линии связей",
+                        value = if (showLinks) "Вкл" else "Выкл",
+                        showChevron = false,
+                        onClick = {
+                            showLinks = !showLinks
+                            toolsOpen = false
+                        }
+                    )
+                    OmmeshRowDivider()
+                    OmmeshLinkRow(
+                        icon = OmmeshIcons.Fit,
+                        label = "Вписать все узлы",
+                        showChevron = false,
+                        onClick = {
+                            panX = 0f
+                            panY = 0f
+                            zoom = 0.85f
+                            toolsOpen = false
+                        }
+                    )
                 }
             }
         }
@@ -540,9 +665,15 @@ fun NodesScreen(
                     if (hasValidPosition(node.lat, node.lon)) {
                         OmmeshRowDivider()
                         OmmeshLinkRow(
+                            icon = OmmeshIcons.Location,
                             label = "Координаты",
                             value = String.format(Locale.US, "%.4f, %.4f", node.lat, node.lon),
-                            showChevron = false
+                            onClick = {
+                                val uri = Uri.parse(
+                                    String.format(Locale.US, "geo:%.5f,%.5f?q=%.5f,%.5f(%s)", node.lat, node.lon, node.lat, node.lon, Uri.encode(node.name))
+                                )
+                                runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, uri)) }
+                            }
                         )
                     }
                     OmmeshRowDivider()
@@ -631,13 +762,13 @@ private fun NodeListRow(
             .fillMaxWidth()
             .heightIn(min = 66.dp)
             .clickable(onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 8.dp),
+            .padding(horizontal = 12.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         OmmeshAvatar(
             name = node.name.ifBlank { node.publicKey.take(8) },
-            size = 42.dp,
+            size = 44.dp,
             nodeType = node.type
         )
         Column(
@@ -707,6 +838,7 @@ private fun MeshMapCanvas(
     snapshot: SessionSnapshot,
     nodes: List<ContactRecord>,
     showLinks: Boolean,
+    showCoverage: Boolean,
     panX: Float,
     panY: Float,
     zoom: Float,
@@ -833,6 +965,23 @@ private fun MeshMapCanvas(
                     val top = cy + ((ty - cTyAtZ) * tileDrawSize).toFloat()
                     val dst = android.graphics.RectF(left, top, left + tileDrawSize + 1f, top + tileDrawSize + 1f)
                     nativeCanvas.drawBitmap(bmp, null, dst, tilePaint)
+                }
+            }
+        }
+
+        // Radio coverage rings (repeaters + self) when Coverage layer is active
+        if (showCoverage) {
+            val kmPerTile = 40075.016686 * cos(Math.toRadians(centerLat)) / Math.pow(2.0, mapZoom)
+            val pxPerKm = (tileSizePx / kmPerTile).toFloat()
+            val selfRadiusPx = (3.5f * pxPerKm).coerceIn(40f, 600f)
+            drawCircle(c.accent.copy(alpha = 0.09f), radius = selfRadiusPx, center = Offset(cx, cy))
+            drawCircle(c.accent.copy(alpha = 0.32f), radius = selfRadiusPx, center = Offset(cx, cy), style = Stroke(width = 2f))
+            for (n in placedNodes) {
+                if (n.type == 2 || n.type == 3) {
+                    val p = project(n.lat, n.lon)
+                    val repRadiusPx = (6.0f * pxPerKm).coerceIn(55f, 900f)
+                    drawCircle(c.success.copy(alpha = 0.08f), radius = repRadiusPx, center = p)
+                    drawCircle(c.success.copy(alpha = 0.30f), radius = repRadiusPx, center = p, style = Stroke(width = 2f))
                 }
             }
         }
