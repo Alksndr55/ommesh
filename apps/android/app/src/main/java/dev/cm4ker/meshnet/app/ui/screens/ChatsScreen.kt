@@ -247,22 +247,32 @@ fun ChatsScreen(
 
     val matchedChats = remember(allItems, q, comparator) {
         if (q.isEmpty()) emptyList()
-        else allItems.filter { it.title.lowercase().contains(q) }.sortedWith(comparator)
+        else allItems.filter { it.title.contains(q, ignoreCase = true) }.sortedWith(comparator)
     }
-    val matchedMessages = remember(snapshot.messages, allItems, q) {
-        if (q.length < 2) emptyList()
-        else {
+    // Off-UI-thread debounced global message search with zero-allocation ignoreCase matching
+    var matchedMessages by remember { mutableStateOf<List<MessageSearchHit>>(emptyList()) }
+    LaunchedEffect(snapshot.messages, allItems, q) {
+        if (q.length < 2) {
+            matchedMessages = emptyList()
+            return@LaunchedEffect
+        }
+        delay(45)
+        matchedMessages = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
             val byId = allItems.associateBy { it.conversationId }
-            buildList {
-                for ((convId, msgs) in snapshot.messages) {
-                    val chat = byId[convId] ?: continue
-                    for (m in msgs) {
-                        if (m.text.lowercase().contains(q) || (m.senderName?.lowercase()?.contains(q) == true)) {
-                            add(MessageSearchHit(m, chat))
-                        }
+            val hits = ArrayList<MessageSearchHit>(48)
+            for ((convId, msgs) in snapshot.messages) {
+                val chat = byId[convId] ?: continue
+                for (i in msgs.indices) {
+                    val m = msgs[i]
+                    if (m.text.contains(q, ignoreCase = true) ||
+                        (m.senderName?.contains(q, ignoreCase = true) == true)
+                    ) {
+                        hits.add(MessageSearchHit(m, chat))
                     }
                 }
-            }.sortedByDescending { it.message.timestamp }.take(40)
+            }
+            hits.sortByDescending { it.message.timestamp }
+            if (hits.size > 40) hits.subList(0, 40) else hits
         }
     }
 
@@ -370,7 +380,7 @@ fun ChatsScreen(
                         item {
                             ListGroupLabel("ЧАТЫ")
                         }
-                        items(matchedChats, key = { "sc:${it.conversationId}" }) { item ->
+                        items(matchedChats, key = { "sc:${it.conversationId}" }, contentType = { "chat" }) { item ->
                             SwipeableChatRow(
                                 item = item,
                                 pinned = item.conversationId in pinnedIds,
@@ -386,7 +396,7 @@ fun ChatsScreen(
                         item {
                             ListGroupLabel("СООБЩЕНИЯ · ${matchedMessages.size}")
                         }
-                        items(matchedMessages, key = { "sm:${it.message.id}" }) { hit ->
+                        items(matchedMessages, key = { "sm:${it.message.id}" }, contentType = { "msg_hit" }) { hit ->
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()

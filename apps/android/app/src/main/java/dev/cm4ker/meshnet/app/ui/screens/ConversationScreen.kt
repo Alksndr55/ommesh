@@ -131,12 +131,14 @@ import dev.cm4ker.meshnet.app.ui.components.pluralRu
 import dev.cm4ker.meshnet.app.ui.components.routeLabelRu
 import dev.cm4ker.meshnet.app.ui.theme.LocalOmmeshColors
 import dev.cm4ker.meshnet.app.ui.theme.senderNameColor
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
-import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 import kotlin.math.roundToInt
 
 private const val MAX_LORA_BYTES = 150
@@ -239,6 +241,19 @@ private fun isSoloEmoji(text: String): Boolean {
     val firstCp = s.codePointAt(0)
     return firstCp >= 0x2000
 }
+
+private data class PreparedMessageRow(
+    val msg: MessageRecord,
+    val showDay: Boolean,
+    val dayLabel: String,
+    val isLead: Boolean,
+    val showSenderHeader: Boolean,
+    val showChannelAvatar: Boolean,
+    val timeStr: String
+)
+
+private fun fastDayBucket(tsSec: Long, tzOffsetSec: Long): Long =
+    if (tsSec <= 0L) -1L else (tsSec + tzOffsetSec) / 86_400L
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -379,22 +394,81 @@ fun ConversationScreen(
     val (title, subtitle, avatarMeta) = headerInfo
     val (nodeType, channelAccess) = avatarMeta
 
-    val qLower = searchQuery.trim().lowercase()
-    val matchIndices = remember(messages, searching, qLower) {
-        if (!searching || qLower.isEmpty()) emptyList()
-        else messages.mapIndexedNotNull { idx, m ->
-            if (m.text.lowercase().contains(qLower) || (m.senderName?.lowercase()?.contains(qLower) == true)) idx else null
+    val qTrim = searchQuery.trim()
+    val qLower = qTrim.lowercase()
+    var matchIndices by remember(conversationId) { mutableStateOf<List<Int>>(emptyList()) }
+    var matchIndexSet by remember(conversationId) { mutableStateOf<Set<Int>>(emptySet()) }
+
+    LaunchedEffect(messages, searching, qTrim) {
+        if (!searching || qTrim.isEmpty()) {
+            matchIndices = emptyList()
+            matchIndexSet = emptySet()
+            matchCursor = 0
+            return@LaunchedEffect
         }
-    }
-    LaunchedEffect(matchIndices.size, qLower) {
-        if (matchIndices.isNotEmpty()) {
-            matchCursor = matchIndices.lastIndex
-            listState.animateScrollToItem(matchIndices[matchCursor])
+        val hits = withContext(Dispatchers.Default) {
+            val out = ArrayList<Int>(32)
+            for (i in messages.indices) {
+                val m = messages[i]
+                if (m.text.contains(qTrim, ignoreCase = true) ||
+                    (m.senderName?.contains(qTrim, ignoreCase = true) == true)
+                ) {
+                    out.add(i)
+                }
+            }
+            out
+        }
+        matchIndices = hits
+        matchIndexSet = hits.toHashSet()
+        if (hits.isNotEmpty()) {
+            matchCursor = hits.lastIndex
+            val target = hits[matchCursor]
+            if (kotlin.math.abs(target - listState.firstVisibleItemIndex) > 25) {
+                listState.scrollToItem(target)
+            } else {
+                listState.animateScrollToItem(target)
+            }
         } else {
             matchCursor = 0
         }
     }
+
     val visibleMessages = messages
+    val preparedRows = remember(visibleMessages, isChannel) {
+        val tzOffsetSec = TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 1000L
+        val fmt = SimpleDateFormat("HH:mm", Locale.getDefault())
+        ArrayList<PreparedMessageRow>(visibleMessages.size).apply {
+            for (i in visibleMessages.indices) {
+                val msg = visibleMessages[i]
+                val prev = if (i > 0) visibleMessages[i - 1] else null
+                val next = if (i + 1 < visibleMessages.size) visibleMessages[i + 1] else null
+                val day = fastDayBucket(msg.timestamp, tzOffsetSec)
+                val prevDay = if (prev != null) fastDayBucket(prev.timestamp, tzOffsetSec) else -1L
+                val nextDay = if (next != null) fastDayBucket(next.timestamp, tzOffsetSec) else -1L
+                val showDay = msg.timestamp > 0L && (prev == null || day != prevDay)
+                val isIn = msg.direction == MessageDirection.IN
+                val samePrevSender = prev != null &&
+                    prev.direction == msg.direction &&
+                    prev.senderName == msg.senderName &&
+                    !showDay
+                val sameNextSender = next != null &&
+                    next.direction == msg.direction &&
+                    next.senderName == msg.senderName &&
+                    day == nextDay
+                add(
+                    PreparedMessageRow(
+                        msg = msg,
+                        showDay = showDay,
+                        dayLabel = if (showDay) formatDayLabel(msg.timestamp) else "",
+                        isLead = !samePrevSender && i > 0 && !showDay,
+                        showSenderHeader = isChannel && isIn && !samePrevSender && !msg.senderName.isNullOrBlank(),
+                        showChannelAvatar = isChannel && isIn && !sameNextSender,
+                        timeStr = if (msg.timestamp > 0L) fmt.format(Date(msg.timestamp * 1000L)) else ""
+                    )
+                )
+            }
+        }
+    }
 
     LaunchedEffect(visibleMessages.size) {
         if (visibleMessages.isNotEmpty() && !searching) {
@@ -624,26 +698,20 @@ fun ConversationScreen(
                     contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 20.dp),
                     verticalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
-                    itemsIndexed(visibleMessages, key = { _, m -> m.id }) { index, msg ->
-                        val prev = visibleMessages.getOrNull(index - 1)
-                        val next = visibleMessages.getOrNull(index + 1)
+                    itemsIndexed(
+                        items = preparedRows,
+                        key = { _, row -> row.msg.id },
+                        contentType = { _, row ->
+                            when {
+                                row.showDay -> "day_msg"
+                                row.msg.direction == MessageDirection.OUT -> "out"
+                                else -> "in"
+                            }
+                        }
+                    ) { index, row ->
+                        val msg = row.msg
 
-                        val showDay = msg.timestamp > 0 && (prev == null || !sameDay(prev.timestamp, msg.timestamp))
-                        val isIn = msg.direction == MessageDirection.IN
-                        val samePrevSender = prev != null &&
-                            prev.direction == msg.direction &&
-                            prev.senderName == msg.senderName &&
-                            !showDay
-                        val sameNextSender = next != null &&
-                            next.direction == msg.direction &&
-                            next.senderName == msg.senderName &&
-                            sameDay(msg.timestamp, next.timestamp)
-
-                        val isLead = !samePrevSender && index > 0 && !showDay
-                        val showSenderHeader = isChannel && isIn && !samePrevSender && !msg.senderName.isNullOrBlank()
-                        val showChannelAvatar = isChannel && isIn && !sameNextSender
-
-                        if (showDay) {
+                        if (row.showDay) {
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -657,7 +725,7 @@ fun ConversationScreen(
                                         .padding(horizontal = 8.dp, vertical = 2.dp)
                                 ) {
                                     Text(
-                                        text = formatDayLabel(msg.timestamp),
+                                        text = row.dayLabel,
                                         color = c.textMuted,
                                         fontSize = 11.sp
                                     )
@@ -665,8 +733,8 @@ fun ConversationScreen(
                             }
                         }
 
-                        val firstUnreadIndex = if (initialUnread in 1..visibleMessages.size) {
-                            visibleMessages.size - initialUnread
+                        val firstUnreadIndex = if (initialUnread in 1..preparedRows.size) {
+                            preparedRows.size - initialUnread
                         } else -1
                         if (index == firstUnreadIndex && !searching) {
                             Box(
@@ -686,7 +754,7 @@ fun ConversationScreen(
                             }
                         }
 
-                        val isSearchMatch = searching && qLower.isNotEmpty() && index in matchIndices
+                        val isSearchMatch = searching && qLower.isNotEmpty() && index in matchIndexSet
                         val isActiveMatch = (isSearchMatch && matchIndices.getOrNull(matchCursor) == index) || flashMsgId == msg.id
                         val isBlockedSender = isChannel &&
                             msg.direction == MessageDirection.IN &&
@@ -715,12 +783,12 @@ fun ConversationScreen(
                             MessageRow(
                                 msg = msg,
                                 isChannel = isChannel,
-                                isLead = isLead,
-                                showSender = showSenderHeader,
-                                showAvatar = showChannelAvatar,
+                                isLead = row.isLead,
+                                showSender = row.showSenderHeader,
+                                showAvatar = row.showChannelAvatar,
                                 largeEmoji = largeEmoji,
                                 selfName = snapshot.selfInfo?.name,
-                                timeStr = if (msg.timestamp > 0) timeFmt.format(Date(msg.timestamp * 1000L)) else "",
+                                timeStr = row.timeStr,
                                 reactions = reactionsByMsg[msg.id].orEmpty(),
                                 selfLat = snapshot.selfInfo?.lat,
                                 selfLon = snapshot.selfInfo?.lon,
@@ -1977,7 +2045,8 @@ private fun MessageRow(
     }
     val dragOffset = remember(msg.id) { Animatable(0f) }
     var hapticFired by remember(msg.id) { mutableStateOf(false) }
-    var rowTopYPx by remember(msg.id) { mutableStateOf(300f) }
+    // Non-observable holder so onGloballyPositioned NEVER triggers recomposition during scroll!
+    val rowTopY = remember(msg.id) { floatArrayOf(300f) }
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
     val maxPullPx = with(density) { 48.dp.toPx() }
@@ -1987,7 +2056,7 @@ private fun MessageRow(
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .onGloballyPositioned { coords -> rowTopYPx = coords.positionInRoot().y }
+            .onGloballyPositioned { coords -> rowTopY[0] = coords.positionInRoot().y }
             .padding(top = if (isLead) 8.dp else 1.dp, bottom = 1.dp)
             .let { mod -> if (selecting) mod.clickable(onClick = onClick) else mod }
     ) {
@@ -2034,7 +2103,7 @@ private fun MessageRow(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(start = if (selecting) 34.dp else 0.dp)
-                .offset { IntOffset(dragOffset.value.roundToInt(), 0) }
+                .graphicsLayer { translationX = dragOffset.value }
                 .pointerInput(msg.id, selecting) {
                     if (selecting) return@pointerInput
                     detectHorizontalDragGestures(
@@ -2090,7 +2159,7 @@ private fun MessageRow(
                             onLongClick = {
                                 if (!selecting) {
                                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    onLongClick(rowTopYPx)
+                                    onLongClick(rowTopY[0])
                                 }
                             }
                         )
@@ -2137,7 +2206,7 @@ private fun MessageRow(
                 onLongClick = {
                     if (!selecting) {
                         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                        onLongClick(rowTopYPx)
+                        onLongClick(rowTopY[0])
                     }
                 }
             )
@@ -2423,10 +2492,4 @@ private fun MessageBubbleSurface(
     }
 }
 
-private fun sameDay(ts1: Long, ts2: Long): Boolean {
-    if (ts1 <= 0L || ts2 <= 0L) return false
-    val c1 = Calendar.getInstance().apply { timeInMillis = ts1 * 1000L }
-    val c2 = Calendar.getInstance().apply { timeInMillis = ts2 * 1000L }
-    return c1.get(Calendar.YEAR) == c2.get(Calendar.YEAR) &&
-        c1.get(Calendar.DAY_OF_YEAR) == c2.get(Calendar.DAY_OF_YEAR)
-}
+
