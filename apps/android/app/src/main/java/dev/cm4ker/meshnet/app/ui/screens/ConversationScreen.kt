@@ -31,6 +31,8 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -140,6 +142,7 @@ import dev.cm4ker.meshnet.app.model.MessageRecord
 import dev.cm4ker.meshnet.app.model.MessageStatus
 import dev.cm4ker.meshnet.app.model.SessionSnapshot
 import dev.cm4ker.meshnet.app.model.SessionStatus
+import dev.cm4ker.meshnet.app.text.ComposerEngine
 import dev.cm4ker.meshnet.app.ui.components.AttachComposerBar
 import dev.cm4ker.meshnet.app.ui.components.AttachMenuSheet
 import dev.cm4ker.meshnet.app.ui.components.ChannelAccess
@@ -309,7 +312,7 @@ private data class PreparedMessageRow(
 private fun fastDayBucket(tsSec: Long, tzOffsetSec: Long): Long =
     if (tsSec <= 0L) -1L else (tsSec + tzOffsetSec) / 86_400L
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun ConversationScreen(
     conversationId: String,
@@ -358,6 +361,9 @@ fun ConversationScreen(
     var whoUnknownMsg by remember { mutableStateOf<MessageRecord?>(null) }
     var reactionsByMsg by remember(conversationId) { mutableStateOf<Map<String, Map<String, Int>>>(emptyMap()) }
     var attachMenuOpen by remember { mutableStateOf(false) }
+    var sendMenuOpen by remember { mutableStateOf(false) }
+    var cursiveOverride by remember(conversationId) { mutableStateOf(false) }
+    var shorteningLink by remember(conversationId) { mutableStateOf(false) }
     var placePickerOpen by remember { mutableStateOf(false) }
     var staged by remember(conversationId) { mutableStateOf<StagedAttachment?>(null) }
     var uploadJob by remember(conversationId) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
@@ -1255,20 +1261,82 @@ fun ConversationScreen(
             }
         }
         val emptyText = userBodyAfterQuote.isEmpty()
+        if (emptyText && cursiveOverride) cursiveOverride = false
         val nothing = emptyText && place == null
         val placeLine = remember(place) { place?.wireLine().orEmpty() }
-        val wireText = remember(mentionPrefix, placeLine, draft.text, emptyText, homoglyphsEnabled) {
-            val placePrefix = if (placeLine.isNotEmpty()) {
-                if (emptyText) placeLine else "$placeLine "
-            } else ""
-            val raw = mentionPrefix + placePrefix + if (emptyText) "" else draft.text.trim()
-            if (homoglyphsEnabled) packLookalikes(raw) else raw
+        val placePrefix = if (placeLine.isNotEmpty()) {
+            if (emptyText) placeLine else "$placeLine "
+        } else ""
+        val prefixBytes = remember(mentionPrefix, placePrefix) {
+            ComposerEngine.utf8Bytes(mentionPrefix + placePrefix)
         }
-        val byteLen = remember(wireText) { wireText.toByteArray(Charsets.UTF_8).size }
-        val overLimit = byteLen > MAX_LORA_BYTES
+        val textBudget = (MAX_LORA_BYTES - prefixBytes).coerceAtLeast(16)
+        val bodyTrim = if (emptyText) "" else draft.text.trim()
+        val typedBodyBytes = remember(bodyTrim) { ComposerEngine.utf8Bytes(bodyTrim) }
+        val packedBody = remember(bodyTrim, homoglyphsEnabled, cursiveOverride) {
+            ComposerEngine.packLookalikes(
+                bodyTrim,
+                on = homoglyphsEnabled || cursiveOverride,
+                near = cursiveOverride,
+                cursive = cursiveOverride
+            )
+        }
+        val packedBodyBytes = remember(packedBody) { ComposerEngine.utf8Bytes(packedBody) }
+        val savedBytes = (typedBodyBytes - packedBodyBytes).coerceAtLeast(0)
+        val byteLen = prefixBytes + packedBodyBytes
+        val overBytes = (packedBodyBytes - textBudget).coerceAtLeast(0)
+        val overLimit = overBytes > 0
         val nearLimit = byteLen > (MAX_LORA_BYTES * 0.8f).toInt()
         val online = snapshot.status == SessionStatus.READY
         val uploading = staged?.phase == StagedPhase.UPLOADING
+
+        // Mention candidates (`@name`) in channels and rooms
+        val mentionPeople = remember(isMany, messages, snapshot.contacts, snapshot.selfInfo?.name) {
+            if (!isMany) emptyList()
+            else {
+                val selfN = snapshot.selfInfo?.name.orEmpty()
+                val fromMsgs = messages.asReversed().mapNotNull { it.senderName?.ifBlank { null } }
+                val fromContacts = snapshot.contacts.filter { it.type == 1 }.mapNotNull { it.name.ifBlank { null } }
+                (fromMsgs + fromContacts).distinct().filter { !it.equals(selfN, ignoreCase = true) }
+            }
+        }
+        val activeMention = remember(draft, isMany) {
+            if (!isMany || draft.selection.start != draft.selection.end) null
+            else ComposerEngine.mentionQuery(draft.text, draft.selection.start)
+        }
+        val mentionMatches = remember(activeMention, mentionPeople) {
+            if (activeMention == null) emptyList()
+            else ComposerEngine.findMentionMatches(mentionPeople, activeMention.query)
+        }
+
+        // Overflow recovery options (Composer.tsx:650-655)
+        val longLink = remember(overLimit, draft.text) {
+            if (overLimit) ComposerEngine.longestLink(draft.text) else null
+        }
+        val hasCyr = remember(overLimit, draft.text) {
+            overLimit && ComposerEngine.hasCyrillic(draft.text)
+        }
+        val cursiveCost = remember(overLimit, cursiveOverride, hasCyr, bodyTrim) {
+            if (!overLimit || cursiveOverride || !hasCyr) null
+            else {
+                val all = ComposerEngine.utf8Bytes(ComposerEngine.packLookalikes(bodyTrim, on = true, near = true, cursive = true))
+                if (all < packedBodyBytes) all else null
+            }
+        }
+        val translitCost = remember(overLimit, hasCyr, bodyTrim, homoglyphsEnabled, cursiveOverride) {
+            if (!overLimit || !hasCyr) null
+            else ComposerEngine.utf8Bytes(
+                ComposerEngine.packLookalikes(
+                    ComposerEngine.translit(bodyTrim),
+                    on = homoglyphsEnabled || cursiveOverride,
+                    near = cursiveOverride,
+                    cursive = cursiveOverride
+                )
+            )
+        }
+        val splitCount = remember(overLimit, packedBody, textBudget) {
+            if (overLimit) ComposerEngine.splitParts(packedBody, textBudget).size else 0
+        }
 
         if (selecting) {
             // Exact `.chat-pick-bar` (messages.css:528-564)
@@ -1336,7 +1404,59 @@ fun ConversationScreen(
                     .padding(horizontal = 8.dp, vertical = 8.dp)
             ) {
                 Column(modifier = Modifier.fillMaxWidth()) {
-                    if (!nothing) {
+                    // Mention autocomplete popup (`.compose-pop` from Composer.tsx:658-676)
+                    if (activeMention != null && mentionMatches.isNotEmpty()) {
+                        Surface(
+                            color = c.elevated,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, c.borderStrong),
+                            shadowElevation = 6.dp,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 6.dp)
+                                .heightIn(max = 190.dp)
+                        ) {
+                            LazyColumn(modifier = Modifier.padding(4.dp)) {
+                                itemsIndexed(mentionMatches) { _, who ->
+                                    val tag = ComposerEngine.mentionOf(who)
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .clickable {
+                                                val start = activeMention.start
+                                                val end = draft.selection.start.coerceAtLeast(start)
+                                                val next = draft.text.substring(0, start) + tag + draft.text.substring(end)
+                                                val caret = start + tag.length
+                                                draft = TextFieldValue(next, selection = TextRange(caret))
+                                                onDraftChange(next)
+                                            }
+                                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        OmmeshAvatar(name = who, size = 24.dp)
+                                        Text(
+                                            text = who,
+                                            color = c.text,
+                                            fontSize = 13.5.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Text(
+                                            text = "${ComposerEngine.utf8Bytes(tag)} Б",
+                                            color = c.textFaint,
+                                            fontSize = 11.sp,
+                                            fontFamily = FontFamily.Monospace
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (!nothing && mentionMatches.isEmpty()) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -1358,16 +1478,30 @@ fun ConversationScreen(
                                     )
                                     .padding(horizontal = 7.dp, vertical = 2.dp)
                             ) {
-                                Text(
-                                    text = if (overLimit) "+${byteLen - MAX_LORA_BYTES} Б" else "$byteLen Б",
-                                    color = when {
-                                        overLimit -> c.danger
-                                        nearLimit -> c.warning
-                                        else -> c.textMuted
-                                    },
-                                    fontSize = 11.sp,
-                                    fontFamily = FontFamily.Monospace
-                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text(
+                                        text = when {
+                                            overLimit -> "$overBytes Б сверх"
+                                            nearLimit -> "$byteLen / $MAX_LORA_BYTES Б"
+                                            else -> "$byteLen Б"
+                                        },
+                                        color = when {
+                                            overLimit -> c.danger
+                                            nearLimit -> c.warning
+                                            else -> c.textMuted
+                                        },
+                                        fontSize = 11.sp,
+                                        fontFamily = FontFamily.Monospace
+                                    )
+                                    if (!overLimit && !nearLimit && savedBytes > 0) {
+                                        Text(
+                                            text = "−$savedBytes",
+                                            color = c.success,
+                                            fontSize = 11.sp,
+                                            fontFamily = FontFamily.Monospace
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -1477,6 +1611,94 @@ fun ConversationScreen(
                                 }
                             }
 
+                            // Exact `.compose-over` recovery bar inside `.compose-box` (Composer.tsx:720-752)
+                            if (overLimit || cursiveOverride) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = if (overLimit) "$overBytes Б сверх лимита · радио берёт $textBudget"
+                                        else "В этом сообщении ещё т → m, п → n, и → u, у → y",
+                                        color = if (overLimit) c.danger else c.textMuted,
+                                        fontSize = 12.5.sp
+                                    )
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        if (overLimit && longLink != null) {
+                                            ComposerRecoveryChip(
+                                                label = if (shorteningLink) "Сокращаю…" else "Сократить",
+                                                cost = "живёт сутки",
+                                                enabled = !shorteningLink
+                                            ) {
+                                                shorteningLink = true
+                                                scope.launch {
+                                                    val res = ComposerEngine.shortenLink(longLink.href)
+                                                    shorteningLink = false
+                                                    res.onSuccess { short ->
+                                                        val cur = draft.text
+                                                        val idx = cur.indexOf(longLink.text)
+                                                        if (idx >= 0) {
+                                                            val next = cur.substring(0, idx) + short + cur.substring(idx + longLink.text.length)
+                                                            draft = TextFieldValue(next, selection = TextRange(next.length))
+                                                            onDraftChange(next)
+                                                        }
+                                                    }.onFailure { err ->
+                                                        showToast(if (err.message == "busy") "Сервер просит подождать" else "Не удалось сократить ссылку")
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if (overLimit && longLink == null && splitCount >= 2) {
+                                            ComposerRecoveryChip(label = "Разбить на $splitCount") {
+                                                val parts = ComposerEngine.splitParts(packedBody, textBudget)
+                                                val p = place
+                                                val firstLead = mentionPrefix + if (p != null) {
+                                                    if (p.source != PlaceSource.POINT) PlaceDraftStore.rememberRough(context, radioKey, conversationId, p.rough)
+                                                    PlaceDraftStore.set(context, radioKey, conversationId, null)
+                                                    "${p.wireLine()} "
+                                                } else ""
+                                                draft = TextFieldValue("")
+                                                replyTarget = null
+                                                autoQuoteLine = ""
+                                                cursiveOverride = false
+                                                onDraftChange("")
+                                                parts.forEachIndexed { idx, part ->
+                                                    onSend((if (idx == 0) firstLead else "") + part)
+                                                }
+                                            }
+                                        }
+                                        if (cursiveOverride) {
+                                            ComposerRecoveryChip(label = "✓ Как в рукописном", active = true) {
+                                                cursiveOverride = false
+                                            }
+                                        } else if (cursiveCost != null) {
+                                            ComposerRecoveryChip(
+                                                label = "Как в рукописном",
+                                                cost = if (cursiveCost <= textBudget) "влезает" else "−${packedBodyBytes - cursiveCost} Б"
+                                            ) {
+                                                cursiveOverride = true
+                                            }
+                                        }
+                                        if (translitCost != null) {
+                                            ComposerRecoveryChip(
+                                                label = "Транслит",
+                                                cost = if (translitCost <= textBudget) "влезает" else "−${packedBodyBytes - translitCost} Б"
+                                            ) {
+                                                val next = ComposerEngine.translit(draft.text)
+                                                draft = TextFieldValue(next, selection = TextRange(next.length))
+                                                onDraftChange(next)
+                                            }
+                                        }
+                                    }
+                                }
+                                HorizontalDivider(color = c.text.copy(alpha = 0.12f), thickness = 1.dp)
+                            }
+
                             // Exact `.attach-bar` inside `.compose-box` (Composer.tsx:753-778)
                             val curStaged = staged
                             if (curStaged != null) {
@@ -1552,10 +1774,11 @@ fun ConversationScreen(
                                     )
                                 }
 
-                                // Right button: Uploading -> Clock; Nothing -> Pin (hold 480ms); Place locating -> disabled Send; Over -> red Send; Ready/Queue -> Send/Clock
-                                val sendNow: () -> Unit = {
+                                // Right button: Uploading -> Clock; Nothing -> Pin (hold 480ms); Place locating -> disabled Send; Over -> red Send; Ready/Queue -> Send/Clock (hold for raw send menu)
+                                val sendNow: (Boolean) -> Unit = { raw ->
                                     val p = place
-                                    if (!nothing && !(p != null && !p.isReady()) && !overLimit && !uploading) {
+                                    val rawFits = typedBodyBytes <= textBudget
+                                    if (!nothing && !(p != null && !p.isReady()) && !(if (raw) !rawFits else overLimit) && !uploading) {
                                         val pLine = if (p != null) {
                                             if (p.source != PlaceSource.POINT) {
                                                 PlaceDraftStore.rememberRough(context, radioKey, conversationId, p.rough)
@@ -1563,13 +1786,12 @@ fun ConversationScreen(
                                             PlaceDraftStore.set(context, radioKey, conversationId, null)
                                             if (emptyText) p.wireLine() else "${p.wireLine()} "
                                         } else ""
-                                        val bodyPart = if (emptyText) "" else draft.text.trim()
-                                        val full = mentionPrefix + pLine + bodyPart
-                                        val payload = if (homoglyphsEnabled) packLookalikes(full) else full
-                                        onSend(payload)
+                                        val bodyPart = if (emptyText) "" else if (raw) bodyTrim else packedBody
+                                        onSend(mentionPrefix + pLine + bodyPart)
                                         draft = TextFieldValue("")
                                         replyTarget = null
                                         autoQuoteLine = ""
+                                        cursiveOverride = false
                                         onDraftChange("")
                                     }
                                 }
@@ -1600,25 +1822,21 @@ fun ConversationScreen(
                                         }
                                     }
                                     online -> {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(36.dp)
-                                                .clip(CircleShape)
-                                                .background(c.accent)
-                                                .clickable(onClick = sendNow),
-                                            contentAlignment = Alignment.Center
+                                        HoldRingButton(
+                                            onTap = { sendNow(false) },
+                                            onHold = { if (savedBytes > 0) sendMenuOpen = true },
+                                            background = c.accent,
+                                            showHoldRing = false
                                         ) {
                                             OmmeshIcon(OmmeshIcons.Send, tint = c.accentContrast, size = 18.dp)
                                         }
                                     }
                                     else -> {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(36.dp)
-                                                .clip(CircleShape)
-                                                .background(c.chrome)
-                                                .clickable(onClick = sendNow),
-                                            contentAlignment = Alignment.Center
+                                        HoldRingButton(
+                                            onTap = { sendNow(false) },
+                                            onHold = { if (savedBytes > 0) sendMenuOpen = true },
+                                            background = c.chrome,
+                                            showHoldRing = false
                                         ) {
                                             OmmeshIcon(OmmeshIcons.Clock, tint = c.text, size = 18.dp)
                                         }
@@ -2133,6 +2351,48 @@ fun ConversationScreen(
         )
     }
 
+    // Hold-on-Send menu ("Отправить как набрано")
+    if (sendMenuOpen) {
+        val rawFits = typedBodyBytes <= textBudget
+        ModalBottomSheet(
+            onDismissRequest = { sendMenuOpen = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = c.elevated,
+            dragHandle = null
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(top = 12.dp, bottom = 18.dp)
+            ) {
+                OmmeshLinkRow(
+                    icon = OmmeshIcons.TextIcon,
+                    label = "Отправить как набрано",
+                    hint = if (rawFits) "Без похожих букв, на $savedBytes Б больше" else "Без похожих букв слишком длинно",
+                    showChevron = false,
+                    onClick = {
+                        if (rawFits) {
+                            val p = place
+                            val pLine = if (p != null) {
+                                if (p.source != PlaceSource.POINT) PlaceDraftStore.rememberRough(context, radioKey, conversationId, p.rough)
+                                PlaceDraftStore.set(context, radioKey, conversationId, null)
+                                if (emptyText) p.wireLine() else "${p.wireLine()} "
+                            } else ""
+                            onSend(mentionPrefix + pLine + bodyTrim)
+                            draft = TextFieldValue("")
+                            replyTarget = null
+                            autoQuoteLine = ""
+                            cursiveOverride = false
+                            onDraftChange("")
+                        }
+                        sendMenuOpen = false
+                    }
+                )
+            }
+        }
+    }
+
     // Multiple contacts with the same sender name (`pickProfile` in ChannelWriters.tsx)
     val sameNameMatches = whoPickMatches
     if (sameNameMatches != null) {
@@ -2376,6 +2636,32 @@ fun ConversationScreen(
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun ComposerRecoveryChip(
+    label: String,
+    cost: String? = null,
+    active: Boolean = false,
+    enabled: Boolean = true,
+    onClick: () -> Unit
+) {
+    val c = LocalOmmeshColors.current
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (active) c.selected else c.bg)
+            .border(1.dp, c.borderStrong, RoundedCornerShape(10.dp))
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        Text(text = label, color = c.text, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+        if (!cost.isNullOrBlank()) {
+            Text(text = cost, color = c.textFaint, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
         }
     }
 }
