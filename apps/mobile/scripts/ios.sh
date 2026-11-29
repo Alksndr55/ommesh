@@ -122,7 +122,7 @@ case "$mode" in
         -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID"
       rm -rf "$archive" "$cache/export" "$cache/export-review.plist" "$derived"
       # The radio core's Rust build, a gigabyte; the next ship starts from a fresh tree anyway.
-      rm -rf "$repo/crates/meshcore-core/target"
+      rm -rf "$repo/crates/target"
     fi
     ;;
 

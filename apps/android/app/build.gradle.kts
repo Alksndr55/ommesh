@@ -1,3 +1,4 @@
+import groovy.json.JsonSlurper
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import java.io.File
 
@@ -6,6 +7,14 @@ plugins {
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
+
+@Suppress("UNCHECKED_CAST")
+val repoVersion = (JsonSlurper().parse(rootProject.file("../../package.json")) as Map<String, Any>)["version"] as String
+val appVersion = System.getenv("MESHNET_VERSION") ?: "$repoVersion-native"
+val buildNumberStr = System.getenv("ANDROID_VERSION_CODE") ?: "1"
+val buildNumber = buildNumberStr.toIntOrNull()?.takeIf { it in 1..2_100_000_000 }
+    ?: throw GradleException("ANDROID_VERSION_CODE must be an integer from 1 to 2100000000.")
+val debugStore = System.getenv("ANDROID_DEBUG_KEYSTORE_PATH")
 
 val rustOut = layout.buildDirectory.dir("rust").get().asFile
 val rustAbis = (findProperty("rustAbis") as String?)
@@ -22,11 +31,19 @@ android {
         applicationId = "dev.cm4ker.meshnet.native"
         minSdk = 24
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0-native"
+        versionCode = buildNumber
+        versionName = appVersion
 
         ndk {
             abiFilters.addAll(rustAbis)
+        }
+    }
+
+    signingConfigs {
+        if (!debugStore.isNullOrBlank()) {
+            getByName("debug") {
+                storeFile = file(debugStore)
+            }
         }
     }
 
@@ -80,6 +97,7 @@ val buildRustCore = tasks.register<Exec>("buildRustCore") {
     workingDir = rustCore
     inputs.dir(File(rustCore, "src"))
     inputs.dir(File(rustWorkspace, "meshcore-protocol/src"))
+    inputs.dir(File(rustWorkspace, "meshcore-domain/src"))
     inputs.dir(File(rustWorkspace, "meshcore-session/src"))
     inputs.files(
         File(rustCore, "Cargo.toml"),
