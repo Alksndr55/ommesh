@@ -287,7 +287,7 @@ fun NodeProfileScreen(
                     HeroActionTile(
                         icon = OmmeshIcons.Location,
                         label = "На карте",
-                        primary = !isConversation,
+                        primary = !isConversation && !(isNode && onSendLogin != null && !signedIn),
                         onClick = { if (onShowOnMap != null) onShowOnMap() else openExternalMaps() },
                         modifier = Modifier.weight(1f)
                     )

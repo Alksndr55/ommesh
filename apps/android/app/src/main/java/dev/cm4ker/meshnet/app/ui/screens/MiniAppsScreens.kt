@@ -349,7 +349,63 @@ fun MiniAppHostScreen(
             html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); font-family: system-ui, sans-serif; }
         """.trimIndent()
         val csp = "default-src 'none'; script-src 'unsafe-inline' blob:; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; form-action 'none'; frame-src 'none';"
-        val inject = "<meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1,maximum-scale=1\"><meta http-equiv=\"Content-Security-Policy\" content=\"$csp\"><style>$cssVars</style>"
+        val sdkShim = """
+            <script>
+            (function(){
+              var ctx = {
+                appId: ${pkg.appId},
+                self: null,
+                locale: "ru",
+                theme: { id: "native", appearance: "${if (c.isDark) "dark" else "light"}", textScale: 1, tokens: {} },
+                viewport: { width: window.innerWidth || 360, height: window.innerHeight || 640, safeBottom: 0, safeLeft: 0, safeRight: 0, keyboardHeight: 0, keyboardOpen: false, mobile: true },
+                radio: { connected: true, maxPayloadBytes: 120, supportsPeerData: false },
+                initialActivityId: null,
+                grantedPeers: []
+              };
+              var noop = function(){ return function(){}; };
+              var api = {
+                get context(){ return ctx; },
+                peers: {
+                  list: function(){ return Promise.resolve([]); },
+                  pick: function(){ return Promise.resolve(null); }
+                },
+                transport: {
+                  send: function(){ return Promise.reject(new Error("peerData unavailable")); },
+                  onPacket: noop,
+                  onDelivery: noop
+                },
+                storage: {
+                  get: function(k){
+                    try {
+                      var v = window.OmmeshNative ? window.OmmeshNative.kvGet(String(k)) : "";
+                      return Promise.resolve(v ? JSON.parse(v) : null);
+                    } catch(e){ return Promise.resolve(null); }
+                  },
+                  set: function(k, v){
+                    try { if (window.OmmeshNative) window.OmmeshNative.kvSet(String(k), JSON.stringify(v)); } catch(e){}
+                    return Promise.resolve();
+                  },
+                  delete: function(k){
+                    try { if (window.OmmeshNative) window.OmmeshNative.kvDelete(String(k)); } catch(e){}
+                    return Promise.resolve();
+                  },
+                  list: function(){ return Promise.resolve([]); }
+                },
+                ui: {
+                  setActivities: function(){ return Promise.resolve(); },
+                  notify: function(){ return Promise.resolve(); },
+                  onThemeChange: noop,
+                  onViewportChange: noop,
+                  onOpenActivity: noop,
+                  close: function(){}
+                }
+              };
+              window.ommesh = api;
+              window.ommeshReady = Promise.resolve(api);
+            })();
+            </script>
+        """.trimIndent()
+        val inject = "<meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1,maximum-scale=1\"><meta http-equiv=\"Content-Security-Policy\" content=\"$csp\"><style>$cssVars</style>$sdkShim"
         if (pkg.html.contains("<head", ignoreCase = true)) {
             pkg.html.replaceFirst(Regex("<head([^>]*)>", RegexOption.IGNORE_CASE), "<head$1>$inject")
         } else {
