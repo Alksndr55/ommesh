@@ -23,6 +23,7 @@
 //! write it asked of the owner was done.
 
 pub mod codes;
+mod domain_ffi;
 mod ffi;
 mod format;
 pub mod frames;

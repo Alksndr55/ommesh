@@ -130,8 +130,13 @@ fn complete_handshake(session: &mut MeshSession, now_ms: i64) {
     assert_eq!(sent_frames(&eff)[0].1[0], CMD_GET_BATT_AND_STORAGE);
     ack_writes(session, &eff, now_ms);
 
-    // Battery -> pumps getChannel(0)
+    // Battery -> pumps getDefaultFloodScope
     let eff = session.on_frame(&build_batt(4120), now_ms);
+    assert_eq!(sent_frames(&eff)[0].1[0], CMD_GET_DEFAULT_FLOOD_SCOPE);
+    ack_writes(session, &eff, now_ms);
+
+    // DefaultFloodScope (none) -> pumps getChannel(0)
+    let eff = session.on_frame(&[RESP_DEFAULT_FLOOD_SCOPE, 0], now_ms);
     assert_eq!(sent_frames(&eff)[0].1[0], CMD_GET_CHANNEL);
     ack_writes(session, &eff, now_ms);
 
@@ -350,4 +355,167 @@ fn msg_waiting_during_connecting_does_not_race_ahead_of_contacts() {
     // Push arrives while still in Connecting (before RESP_SELF_INFO)
     let push_eff = session.on_frame(&[PUSH_MSG_WAITING], now + 5);
     assert!(sent_frames(&push_eff).is_empty());
+}
+
+#[test]
+fn remove_contact_preserves_local_chat_history() {
+    let mut session = MeshSession::new("Ommesh");
+    let now = 1_730_000_500_000;
+    complete_handshake(&mut session, now);
+
+    let alice_hex = "aa".repeat(32);
+    let conv = contact_conversation(&alice_hex);
+    let eff = session.send_direct(&alice_hex, "Keep my history", now + 100);
+    ack_writes(&mut session, &eff, now + 100);
+    let mut sent = ByteWriter::new();
+    sent.u8(RESP_SENT).u8(0).u32(0x1122_3344).u32(1500);
+    session.on_frame(&sent.into_bytes(), now + 110);
+    assert_eq!(session.snapshot().messages[&conv].len(), 1);
+
+    let eff = session.remove_contact(&alice_hex, now + 200);
+    ack_writes(&mut session, &eff, now + 200);
+    session.on_frame(&[RESP_OK], now + 210);
+
+    let snap = session.snapshot();
+    assert!(!snap.contacts.iter().any(|c| c.public_key == alice_hex));
+    assert_eq!(snap.messages[&conv].len(), 1);
+    assert_eq!(snap.messages[&conv][0].text, "Keep my history");
+}
+
+#[test]
+fn channel_reaction_updates_message_and_tracks_unread() {
+    let mut session = MeshSession::new("Ommesh");
+    let now = 1_730_000_500_000;
+    complete_handshake(&mut session, now);
+
+    let ch_conv = channel_conversation(0);
+    let eff = session.send_channel(0, "Hello mesh", now + 100);
+    ack_writes(&mut session, &eff, now + 100);
+    session.on_frame(&[RESP_OK], now + 110);
+    let msg_id = session.snapshot().messages[&ch_conv][0].id.clone();
+
+    let eff = session.send_reaction(&ch_conv, &msg_id, "🔥", now + 200);
+    let sends = sent_frames(&eff);
+    assert!(!sends.is_empty());
+    assert_eq!(sends[0].1[0], CMD_SEND_CHANNEL_DATA);
+    ack_writes(&mut session, &eff, now + 200);
+
+    let snap = session.snapshot();
+    assert_eq!(snap.messages[&ch_conv][0].reactions.len(), 1);
+    assert_eq!(snap.messages[&ch_conv][0].reactions[0].emoji, "🔥");
+}
+
+#[test]
+fn favourite_toggle_and_own_cli_console_work() {
+    let mut session = MeshSession::new("Ommesh");
+    let now = 1_730_000_500_000;
+    complete_handshake(&mut session, now);
+
+    let alice_hex = "aa".repeat(32);
+    let eff = session.set_contact_favourite(&alice_hex, true, now + 100);
+    ack_writes(&mut session, &eff, now + 100);
+    session.on_frame(&[RESP_OK], now + 110);
+    let alice = session
+        .snapshot()
+        .contacts
+        .into_iter()
+        .find(|c| c.public_key == alice_hex)
+        .unwrap();
+    assert_ne!(alice.flags & 0x01, 0);
+
+    let eff = session.run_own_cli("ver", now + 200);
+    assert_eq!(sent_frames(&eff)[0].1[0], CMD_RUN_CLI_COMMAND);
+    ack_writes(&mut session, &eff, now + 200);
+    let mut reply = ByteWriter::new();
+    reply.u8(RESP_CLI_REPLY).string("v1.18.0-test");
+    session.on_frame(&reply.into_bytes(), now + 210);
+    let snap = session.snapshot();
+    assert_eq!(snap.own_console.len(), 1);
+    assert_eq!(snap.own_console[0].reply.as_deref(), Some("v1.18.0-test"));
+}
+
+#[test]
+fn restore_backup_merges_messages() {
+    let mut session = MeshSession::new("Ommesh");
+    let now = 1_730_000_500_000;
+    complete_handshake(&mut session, now);
+    let alice_hex = "aa".repeat(32);
+    let conv = contact_conversation(&alice_hex);
+    let eff = session.send_direct(&alice_hex, "From backup", now + 100);
+    ack_writes(&mut session, &eff, now + 100);
+    let backup = session.snapshot();
+
+    let mut fresh = MeshSession::new("Ommesh");
+    complete_handshake(&mut fresh, now + 1000);
+    fresh.restore_backup(backup);
+    assert_eq!(fresh.snapshot().messages[&conv].len(), 1);
+    assert_eq!(fresh.snapshot().messages[&conv][0].text, "From backup");
+}
+
+#[test]
+fn who_hears_sorts_by_heard_us_and_add_heard_uses_direct_zero_advert() {
+    let mut session = MeshSession::new("Ommesh");
+    let now = 1_730_000_500_000;
+    complete_handshake(&mut session, now);
+
+    // Ask repeaters only (`1 << ADV_TYPE_REPEATER` = 0x04)
+    let eff = session.send_node_discover(1 << ADV_TYPE_REPEATER, now + 100);
+    let sent = sent_frames(&eff);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].1[0], CMD_SEND_CONTROL_DATA);
+    assert_eq!(sent[0].1[2], 1 << ADV_TYPE_REPEATER);
+    let tag_bytes = [sent[0].1[3], sent[0].1[4], sent[0].1[5], sent[0].1[6]];
+    ack_writes(&mut session, &eff, now + 100);
+    session.on_frame(&[RESP_OK], now + 110);
+
+    // Repeater A: heardUs = -2.0 dB (q4 = -8), heardThem = +10.0 dB (q4 = 40)
+    let rep_a = [0x22u8; 32];
+    let mut f_a = vec![PUSH_CONTROL_DATA, 40u8, (-80i8) as u8, 0];
+    f_a.push(CTL_NODE_DISCOVER_RESP | ADV_TYPE_REPEATER);
+    f_a.push((-8i8) as u8);
+    f_a.extend_from_slice(&tag_bytes);
+    f_a.extend_from_slice(&rep_a);
+    session.on_frame(&f_a, now + 150);
+
+    // Repeater B: heardUs = +6.0 dB (q4 = 24), heardThem = +1.0 dB (q4 = 4)
+    let rep_b = [0x33u8; 32];
+    let mut f_b = vec![PUSH_CONTROL_DATA, 4u8, (-92i8) as u8, 0];
+    f_b.push(CTL_NODE_DISCOVER_RESP | ADV_TYPE_REPEATER);
+    f_b.push(24u8);
+    f_b.extend_from_slice(&tag_bytes);
+    f_b.extend_from_slice(&rep_b);
+    session.on_frame(&f_b, now + 180);
+
+    // Stop listening; late response C should be ignored.
+    session.stop_node_discover();
+    let rep_c = [0x44u8; 32];
+    let mut f_c = vec![PUSH_CONTROL_DATA, 48u8, (-70i8) as u8, 0];
+    f_c.push(CTL_NODE_DISCOVER_RESP | ADV_TYPE_REPEATER);
+    f_c.push(48u8);
+    f_c.extend_from_slice(&tag_bytes);
+    f_c.extend_from_slice(&rep_c);
+    session.on_frame(&f_c, now + 220);
+
+    let hits = session.snapshot().discovered_nodes;
+    assert_eq!(hits.len(), 2);
+    // Must be sorted by `snr_in` (`heardUs`): rep_b (+6.0 dB) before rep_a (-2.0 dB).
+    assert_eq!(hits[0].key_hex, "33".repeat(32));
+    assert!((hits[0].snr_in - 6.0).abs() < 0.01);
+    assert!((hits[0].snr_out - 1.0).abs() < 0.01);
+    assert_eq!(hits[1].key_hex, "22".repeat(32));
+
+    // Adding an unknown repeater via `add_heard_contact` writes direct route (0), empty name, last_advert=0.
+    let eff = session.add_heard_contact(&"33".repeat(32), ADV_TYPE_REPEATER, now + 300);
+    ack_writes(&mut session, &eff, now + 300);
+    session.on_frame(&[RESP_OK], now + 310);
+    let added = session
+        .snapshot()
+        .contacts
+        .into_iter()
+        .find(|c| c.public_key == "33".repeat(32))
+        .expect("repeater added");
+    assert_eq!(added.kind, ADV_TYPE_REPEATER);
+    assert_eq!(added.out_path_len, 0);
+    assert_eq!(added.name, "");
+    assert_eq!(added.last_advert, 0);
 }

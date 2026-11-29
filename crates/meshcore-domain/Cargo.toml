@@ -1,0 +1,12 @@
+[package]
+name = "meshcore-domain"
+version = "0.1.0"
+edition = "2021"
+description = "Shared pure domain logic for Ommesh (Desktop GPUI, Android, iOS, WASM): battery curves, LoRa presets, text tools, LOS/Terrarium math, community coverage, and node ordering"
+publish = false
+
+[dependencies]
+meshcore-protocol = { path = "../meshcore-protocol" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+unicode-segmentation = "1"

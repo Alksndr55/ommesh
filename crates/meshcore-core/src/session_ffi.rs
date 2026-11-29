@@ -90,6 +90,7 @@ struct PendingDbDeltas {
     persist_meta: bool,
     added: Vec<MessageRecord>,
     updated: Vec<MessageRecord>,
+    deleted: Vec<String>,
     cleared: Vec<String>,
     unread: BTreeMap<String, u32>,
     last_ts: i64,
@@ -100,6 +101,7 @@ impl PendingDbDeltas {
         !self.persist_meta
             && self.added.is_empty()
             && self.updated.is_empty()
+            && self.deleted.is_empty()
             && self.cleared.is_empty()
             && self.unread.is_empty()
     }
@@ -169,6 +171,7 @@ impl SessionInner {
             meta_json.as_deref(),
             &pending.added,
             &pending.updated,
+            &pending.deleted,
             &pending.cleared,
             &unread_vec,
             ts,
@@ -226,6 +229,12 @@ impl SessionInner {
                         message: FfiMessage::from(&message),
                     });
                     self.pending_db.updated.push(message);
+                }
+                SessionEffect::MessageDeleted { message_id, .. } => {
+                    self.pending_db.added.retain(|m| m.id != message_id);
+                    self.pending_db.updated.retain(|m| m.id != message_id);
+                    self.pending_db.deleted.push(message_id);
+                    force_flush = true;
                 }
                 SessionEffect::ConversationCleared { conversation } => {
                     actions.push(SessionAction::ConversationCleared {
@@ -342,19 +351,7 @@ fn load_normalized(
         if msg_count == 0 {
             return Ok(None);
         }
-        let mut meta = MetaSnapshot {
-            status: meshcore_session::SessionStatus::Disconnected,
-            self_info: None,
-            device_info: None,
-            battery: None,
-            contacts: Vec::new(),
-            channels: Vec::new(),
-            unread: BTreeMap::new(),
-            focused: None,
-            error: None,
-            logins: BTreeMap::new(),
-            consoles: BTreeMap::new(),
-        };
+        let mut meta = MetaSnapshot::default();
         load_unread_into(conn, &mut meta.unread)?;
         let messages = load_all_messages(conn)?;
         return Ok(Some((meta, messages)));
@@ -413,6 +410,8 @@ fn load_all_messages(conn: &Connection) -> rusqlite::Result<BTreeMap<String, Vec
             ack_tag: ack_i.map(|v| v.max(0) as u32),
             round_trip_ms: rtt_i.map(|v| v.max(0) as u32),
             error: row.get(12)?,
+            reactions: Vec::new(),
+            attempt: 0,
         };
         out.entry(conv).or_default().push(rec);
     }
@@ -477,6 +476,7 @@ fn persist_deltas(
     meta_json: Option<&str>,
     added: &[MessageRecord],
     updated: &[MessageRecord],
+    deleted: &[String],
     cleared: &[String],
     unread_updates: &[(String, u32)],
     now_ms: i64,
@@ -488,6 +488,13 @@ fn persist_deltas(
         del_m.execute(params![conv])?;
         let mut del_u = tx.prepare_cached("DELETE FROM unread WHERE conversation = ?1")?;
         del_u.execute(params![conv])?;
+    }
+
+    if !deleted.is_empty() {
+        let mut del_one = tx.prepare_cached("DELETE FROM messages WHERE id = ?1")?;
+        for id in deleted {
+            del_one.execute(params![id])?;
+        }
     }
 
     if !added.is_empty() {
@@ -781,6 +788,198 @@ impl Session {
         inner.apply(effects, 0)
     }
 
+    pub fn send_reaction(
+        &self,
+        conversation: String,
+        message_id: String,
+        emoji: String,
+        now_ms: i64,
+    ) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner
+            .session
+            .send_reaction(&conversation, &message_id, &emoji, now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn clear_unread_reactions(&self, conversation: String) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.clear_unread_reactions(&conversation);
+        inner.apply(effects, 0)
+    }
+
+    pub fn delete_message(&self, conversation: String, message_id: String) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.delete_message(&conversation, &message_id);
+        inner.apply(effects, 0)
+    }
+
+    pub fn retry_message(
+        &self,
+        conversation: String,
+        message_id: String,
+        flood: bool,
+        now_ms: i64,
+    ) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner
+            .session
+            .retry_message(&conversation, &message_id, flood, now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn add_contact_by_key(
+        &self,
+        public_key_hex: String,
+        name: String,
+        kind: u8,
+        now_ms: i64,
+    ) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner
+            .session
+            .add_contact_by_key(&public_key_hex, &name, kind, now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn add_heard_contact(
+        &self,
+        public_key_hex: String,
+        kind: u8,
+        now_ms: i64,
+    ) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner
+            .session
+            .add_heard_contact(&public_key_hex, kind, now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn set_contact_favourite(
+        &self,
+        public_key_hex: String,
+        favourite: bool,
+        now_ms: i64,
+    ) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner
+            .session
+            .set_contact_favourite(&public_key_hex, favourite, now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn rename_contact(
+        &self,
+        public_key_hex: String,
+        name: String,
+        now_ms: i64,
+    ) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.rename_contact(&public_key_hex, &name, now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn share_contact(&self, public_key_hex: String, now_ms: i64) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.share_contact(&public_key_hex, now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn resync(&self, now_ms: i64) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.resync(now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn set_path_hash_mode(&self, mode: u8, now_ms: i64) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.set_path_hash_mode(mode, now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn set_default_flood_scope(
+        &self,
+        region: Option<String>,
+        now_ms: i64,
+    ) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner
+            .session
+            .set_default_flood_scope(region.as_deref(), now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn set_device_pin(&self, pin: u32, now_ms: i64) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.set_device_pin(pin, now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn send_telemetry_req(
+        &self,
+        public_key_hex: Option<String>,
+        now_ms: i64,
+    ) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner
+            .session
+            .send_telemetry_req(public_key_hex.as_deref(), now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn send_status_req(&self, public_key_hex: String, now_ms: i64) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.send_status_req(&public_key_hex, now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn send_neighbours_req(
+        &self,
+        public_key_hex: String,
+        count: u8,
+        offset: u16,
+        now_ms: i64,
+    ) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner
+            .session
+            .send_neighbours_req(&public_key_hex, count, offset, now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn send_trace_path(&self, path_bytes: Vec<u8>, flags: u8, now_ms: i64) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.send_trace_path(&path_bytes, flags, now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn send_node_discover(&self, filter: u8, now_ms: i64) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.send_node_discover(filter, now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn stop_node_discover(&self) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.stop_node_discover();
+        inner.apply(effects, 0)
+    }
+
+    pub fn logout(&self, public_key_hex: String, now_ms: i64) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.logout(&public_key_hex, now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn restore_backup_json(&self, snapshot_json: String) -> Vec<SessionAction> {
+        let Ok(snap) = serde_json::from_str::<SessionSnapshot>(&snapshot_json) else {
+            return Vec::new();
+        };
+        let mut inner = self.lock();
+        let effects = inner.session.restore_backup(snap);
+        inner.apply(effects, 0)
+    }
+
     pub fn meta_snapshot_json(&self) -> String {
         let inner = self.lock();
         serde_json::to_string(&inner.session.meta_snapshot()).unwrap_or_else(|_| "{}".to_string())
@@ -942,6 +1141,8 @@ mod tests {
         let mut batt = ByteWriter::new();
         batt.u8(RESP_BATT_AND_STORAGE).u16(4000).u32(10).u32(512);
         let actions = s.from_radio(batt.into_bytes(), now + 10);
+        ack_first_write(&s, &actions, now + 11);
+        let actions = s.from_radio(vec![RESP_DEFAULT_FLOOD_SCOPE, 0], now + 11);
         ack_first_write(&s, &actions, now + 11);
         let mut ch0 = ByteWriter::new();
         ch0.u8(RESP_CHANNEL_INFO).u8(0).bytes(&[b'P'; 32]).bytes(&[1u8; 16]);

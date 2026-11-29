@@ -12,7 +12,9 @@ pub use client::{
     MeshCoreClient, RequestId, RequestSpec,
 };
 pub use session::{
-    channel_conversation, contact_conversation, prefix_conversation, BatteryInfo, ChannelRecord,
-    ConsoleEntryRecord, ContactRecord, MeshSession, MessageDirection, MessageRecord,
-    MessageStatus, MetaSnapshot, SelfInfoRecord, SessionEffect, SessionSnapshot, SessionStatus,
+    channel_conversation, contact_conversation, prefix_conversation, AirPacketRecord, BatteryInfo,
+    ChannelRecord, ConsoleEntryRecord, ContactRecord, DiscoverHitRecord, LoginRecord, MeshSession,
+    MessageDirection, MessageRecord, MessageStatus, MetaSnapshot, NeighbourRecord, NodeStatsRecord,
+    OwnStatsRecord, ReactionRecord, SelfInfoRecord, SessionEffect, SessionSnapshot, SessionStatus,
+    TelemetryRecord, TraceRecord,
 };

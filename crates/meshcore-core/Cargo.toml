@@ -11,6 +11,7 @@ name = "meshcore_core"
 crate-type = ["lib", "cdylib", "staticlib"]
 
 [dependencies]
+meshcore-domain = { path = "../meshcore-domain" }
 meshcore-protocol = { path = "../meshcore-protocol" }
 meshcore-session = { path = "../meshcore-session" }
 # The inboxes on disk (`store.rs`). SQLite is built in: Android has no SQLite for native code to link.

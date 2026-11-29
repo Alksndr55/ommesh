@@ -170,6 +170,7 @@ class DemoTransport : RadioTransport {
                 emit(u8AndU32(0x04, nowSec)) // RESP_END_OF_CONTACTS
             }
             0x14 -> emit(buildBatt(3980, 28, 512))              // CMD_GET_BATT_AND_STORAGE
+            0x40 -> emit(byteArrayOf(0x1C, 0x00))               // CMD_GET_DEFAULT_FLOOD_SCOPE -> none
             0x1F -> {                                           // CMD_GET_CHANNEL
                 val idx = frame.getOrNull(1)?.toInt()?.and(0xFF) ?: 0
                 when (idx) {
