@@ -11,6 +11,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -61,6 +62,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -72,6 +74,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
@@ -109,8 +112,11 @@ import dev.cm4ker.meshnet.app.model.ContactRecord
 import dev.cm4ker.meshnet.app.model.SessionSnapshot
 import dev.cm4ker.meshnet.app.model.SessionStatus
 import dev.cm4ker.meshnet.app.ui.components.CoverageCellPanel
+import dev.cm4ker.meshnet.app.ui.components.MapCameraState
 import dev.cm4ker.meshnet.app.ui.components.OmmeshAvatar
 import dev.cm4ker.meshnet.app.ui.components.WhoHearsPanel
+import dev.cm4ker.meshnet.app.ui.components.mapGestures
+import dev.cm4ker.meshnet.app.ui.components.rememberMapCameraState
 import dev.cm4ker.meshnet.app.ui.components.OmmeshButton
 import dev.cm4ker.meshnet.app.ui.components.OmmeshButtonSize
 import dev.cm4ker.meshnet.app.ui.components.OmmeshButtonVariant
@@ -171,6 +177,13 @@ private val SILENT_DAY_OPTIONS = listOf(
 @Composable
 fun NodesScreen(
     snapshot: SessionSnapshot,
+    selectedProfileKey: String? = null,
+    onSelectProfile: ((String?) -> Unit)? = null,
+    mutedIds: Set<String> = emptySet(),
+    onToggleMute: (String) -> Unit = {},
+    onSendLogin: (String, String) -> Unit = { _, _ -> },
+    onSendCli: (String, String) -> Unit = { _, _ -> },
+    onOpenConsole: (String) -> Unit = {},
     onOpenConversation: (String) -> Unit,
     onOpenProfile: ((String) -> Unit)? = null,
     onResetContactPath: (String) -> Unit = {},
@@ -195,6 +208,16 @@ fun NodesScreen(
     var grouping by remember { mutableStateOf(mapPrefs.getBoolean("grouping_on", true)) }
     var showLinks by rememberSaveable { mutableStateOf(true) }
     var selectedNode by remember { mutableStateOf<ContactRecord?>(null) }
+    var internalProfileKey by remember { mutableStateOf<String?>(null) }
+    val activeProfileKey = if (onSelectProfile != null) selectedProfileKey else internalProfileKey
+    val setActiveProfileKey: (String?) -> Unit = { key ->
+        if (onSelectProfile != null) onSelectProfile(key) else internalProfileKey = key
+    }
+    val activeProfileContact = remember(activeProfileKey, snapshot.contacts) {
+        activeProfileKey?.let { key ->
+            snapshot.contacts.find { it.publicKey.equals(key, ignoreCase = true) }
+        }
+    }
     var groupNodes by remember { mutableStateOf<List<ContactRecord>?>(null) }
     var pickedCoverageCellId by remember { mutableStateOf<String?>(null) }
     var whoHearsOpen by remember { mutableStateOf(false) }
@@ -216,10 +239,14 @@ fun NodesScreen(
         if (!coverageLayer.on) pickedCoverageCellId = null
     }
 
-    // Map camera state
-    var panX by remember { mutableFloatStateOf(0f) }
-    var panY by remember { mutableFloatStateOf(0f) }
-    var zoom by remember { mutableFloatStateOf(1f) }
+    val self = snapshot.selfInfo
+    val selfHasPos = self != null && hasValidPosition(self.lat, self.lon)
+    val baseLat = if (selfHasPos) self!!.lat else 55.00
+    val baseLon = if (selfHasPos) self!!.lon else 73.37
+
+    // Draw-phase-only geographic camera (0 recompositions during pan/pinch/fling/flyTo!)
+    val camera = rememberMapCameraState(baseLat, baseLon, 10.5)
+    var camInitialized by remember { mutableStateOf(false) }
     var showPhoneDot by remember { mutableStateOf(false) }
 
     val phoneState by PhoneLocationStore.state.collectAsState()
@@ -250,8 +277,10 @@ fun NodesScreen(
     val listState = rememberLazyListState()
 
     // Smooth GPU-translated 3-detent Pull-Sheet (peek / half / full)
-    // Value is sheet height fraction (0.14 = peek, 0.46 = half, 0.92 = full)
     val sheetFracAnim = remember { Animatable(0.46f) }
+    // Separate Pull-Sheet for Node Profile (`PULL_HALF = 0.56f`, `full = 0.92f` matching PullSheet.tsx)
+    val profileSheetFracAnim = remember { Animatable(0f) }
+    val profileScrollState = rememberScrollState()
 
     LaunchedEffect(toastMsg) {
         if (toastMsg != null) {
@@ -259,11 +288,6 @@ fun NodesScreen(
             toastMsg = null
         }
     }
-
-    val self = snapshot.selfInfo
-    val selfHasPos = self != null && hasValidPosition(self.lat, self.lon)
-    val baseLat = if (selfHasPos) self!!.lat else 55.00
-    val baseLon = if (selfHasPos) self!!.lon else 73.37
 
     val filterChanged = kindFilter != NodeKindFilter.ALL ||
         sortOrder != NodeSortOrder.RECENT ||
@@ -319,41 +343,56 @@ fun NodesScreen(
         scope.launch { sheetFracAnim.animateTo(target, tween(210)) }
     }
 
-    fun locatePhone(viewH: Float) {
+    fun dismissProfileSheet() {
+        scope.launch {
+            profileSheetFracAnim.animateTo(0f, tween(200, easing = FastOutSlowInEasing))
+            setActiveProfileKey(null)
+        }
+    }
+
+    fun settleProfileSheet(velocityYPxPerSec: Float = 0f) {
+        val cur = profileSheetFracAnim.value
+        val half = 0.56f
+        val full = 0.92f
+        val target = when {
+            velocityYPxPerSec < -550f -> if (cur < half - 0.02f) half else full
+            velocityYPxPerSec > 550f -> if (cur > half + 0.02f) half else 0f
+            cur < half - 0.14f -> 0f
+            abs(cur - half) <= abs(cur - full) -> half
+            else -> full
+        }
+        if (target <= 0.01f) {
+            dismissProfileSheet()
+        } else {
+            scope.launch { profileSheetFracAnim.animateTo(target, tween(210, easing = FastOutSlowInEasing)) }
+        }
+    }
+
+    fun locatePhone(viewW: Float, viewH: Float) {
         if (locating) return
         locating = true
+        val coverFrac = if (activeProfileContact != null) profileSheetFracAnim.value else sheetFracAnim.value
         scope.launch {
             val res = PhoneLocationStore.locateOnce(context)
             locating = false
             res.onSuccess { fix ->
                 showPhoneDot = true
-                val mapZoom = max(14.0, (10.5 + ln(zoom.toDouble()) / ln(2.0)))
-                val tilePx = 256f * density.density
-                val dx = ((OsmTileCache.lonToTileX(fix.lon, mapZoom) - OsmTileCache.lonToTileX(baseLon, mapZoom)) * tilePx).toFloat()
-                val dy = ((OsmTileCache.latToTileY(fix.lat, mapZoom) - OsmTileCache.latToTileY(baseLat, mapZoom)) * tilePx).toFloat()
-                val visibleCenterY = ((1f - sheetFracAnim.value) * viewH) / 2f
-                val defaultCy = viewH * 0.34f
-                zoom = 2.0.pow(mapZoom - 10.5).toFloat().coerceIn(0.45f, 16f)
-                panX = -dx
-                panY = -dy + (visibleCenterY - defaultCy)
+                val visibleCenterY = max(140f, (1f - coverFrac) * viewH) / 2f
+                camera.easeTo(fix.lat, fix.lon, max(14.0, camera.zoom), viewW, viewH, density.density, scope, viewW / 2f, visibleCenterY)
             }.onFailure {
                 toastMsg = locateErrorMessageRu(PhoneLocationStore.state.value.problem)
-                // Fallback: center on radio if it has a position (`toRadio()` in MapView.tsx)
                 if (selfHasPos) {
-                    val visibleCenterY = ((1f - sheetFracAnim.value) * viewH) / 2f
-                    val defaultCy = viewH * 0.34f
-                    panX = 0f
-                    panY = visibleCenterY - defaultCy
-                    zoom = max(zoom, 2.0.pow(13.0 - 10.5).toFloat())
+                    val visibleCenterY = max(140f, (1f - coverFrac) * viewH) / 2f
+                    camera.easeTo(self!!.lat, self.lon, max(13.0, camera.zoom), viewW, viewH, density.density, scope, viewW / 2f, visibleCenterY)
                 }
             }
         }
     }
 
-    var pendingLocateViewH by remember { mutableFloatStateOf(0f) }
+    var pendingLocateSize by remember { mutableStateOf(1080f to 1600f) }
     val locPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { granted ->
         if (granted.values.any { it }) {
-            locatePhone(pendingLocateViewH.coerceAtLeast(800f))
+            locatePhone(pendingLocateSize.first.coerceAtLeast(400f), pendingLocateSize.second.coerceAtLeast(800f))
         } else {
             toastMsg = "Нет доступа к местоположению."
         }
@@ -364,41 +403,8 @@ fun NodesScreen(
             if (selfHasPos) add(LatLon(self!!.lat, self.lon))
             filteredNodes.filter { hasValidPosition(it.lat, it.lon) }.forEach { add(LatLon(it.lat, it.lon)) }
         }
-        val visibleH = max(140f, (1f - sheetFracAnim.value) * viewH)
-        val visibleCenterY = visibleH / 2f
-        val defaultCy = viewH * 0.34f
-        if (pts.isEmpty()) {
-            panX = 0f
-            panY = visibleCenterY - defaultCy
-            zoom = 0.85f
-            return
-        }
-        if (pts.size == 1) {
-            panX = 0f
-            panY = visibleCenterY - defaultCy
-            zoom = 2.0.pow(13.0 - 10.5).toFloat()
-            return
-        }
-        val minLat = pts.minOf { it.lat }
-        val maxLat = pts.maxOf { it.lat }
-        val minLon = pts.minOf { it.lon }
-        val maxLon = pts.maxOf { it.lon }
-        val midLat = (minLat + maxLat) / 2.0
-        val midLon = (minLon + maxLon) / 2.0
-        val spanLat = max(0.005, maxLat - minLat)
-        val spanLon = max(0.005, maxLon - minLon)
-        val tilePx = 256.0 * density.density
-        val usableW = max(120.0, viewW * 0.72)
-        val usableH = max(120.0, visibleH * 0.72)
-        val zLon = ln((usableW * 360.0) / (spanLon * tilePx)) / ln(2.0)
-        val zLat = ln((usableH * 180.0) / (spanLat * tilePx)) / ln(2.0)
-        val targetMapZoom = minOf(zLon, zLat).coerceIn(4.0, 14.0)
-        val nextZoom = 2.0.pow(targetMapZoom - 10.5).toFloat().coerceIn(0.15f, 16f)
-        val dx = ((OsmTileCache.lonToTileX(midLon, targetMapZoom) - OsmTileCache.lonToTileX(baseLon, targetMapZoom)) * tilePx).toFloat()
-        val dy = ((OsmTileCache.latToTileY(midLat, targetMapZoom) - OsmTileCache.latToTileY(baseLat, targetMapZoom)) * tilePx).toFloat()
-        zoom = nextZoom
-        panX = -dx
-        panY = -dy + (visibleCenterY - defaultCy)
+        val coverFrac = if (activeProfileContact != null) profileSheetFracAnim.value else sheetFracAnim.value
+        camera.fitPoints(pts, baseLat, baseLon, viewW, viewH, density.density, coverFrac, scope)
     }
 
     fun startWhoHearsAsk() {
@@ -421,9 +427,10 @@ fun NodesScreen(
         }
     }
 
-    // Back button steps: exit picking -> close active map tool/group -> fold full sheet to half
-    BackHandler(enabled = picking || groupNodes != null || pickedCoverageCellId != null || whoHearsOpen || sheetFracAnim.value > 0.75f) {
+    // Back button steps: dismiss profile sheet -> exit picking -> close active map tool/group -> fold full sheet to half
+    BackHandler(enabled = activeProfileContact != null || picking || groupNodes != null || pickedCoverageCellId != null || whoHearsOpen || sheetFracAnim.value > 0.75f) {
         when {
+            activeProfileContact != null -> dismissProfileSheet()
             picking -> {
                 picking = false
                 pickedKeys = emptySet()
@@ -446,6 +453,33 @@ fun NodesScreen(
         val fullSheetHPx = totalHeightPx * 0.92f
         val peekFrac = 0.14f
         val fullFrac = 0.92f
+
+        // Center initial view on radio in the visible top half above the half-open list sheet (once measured)
+        LaunchedEffect(totalWidthPx, totalHeightPx) {
+            if (!camInitialized && totalHeightPx > 100f) {
+                camInitialized = true
+                val visibleCenterY = max(140f, (1f - sheetFracAnim.value) * totalHeightPx) / 2f
+                camera.snapPointTo(baseLat, baseLon, camera.zoom, totalWidthPx, totalHeightPx, density.density, totalWidthPx / 2f, visibleCenterY)
+            }
+        }
+
+        // When a node profile is opened or swapped: slide Profile PullSheet to half (placed) or full (unplaced),
+        // scroll to top, and smoothly ease the map camera so the selected node sits centered in the visible top 44%!
+        LaunchedEffect(activeProfileContact?.publicKey) {
+            val contact = activeProfileContact
+            if (contact != null) {
+                profileScrollState.scrollTo(0)
+                val placed = hasValidPosition(contact.lat, contact.lon)
+                val targetDetent = if (placed) 0.56f else 0.92f
+                if (placed) {
+                    val visibleCenterY = max(120f, (1f - 0.56f) * totalHeightPx) / 2f
+                    camera.easeTo(contact.lat, contact.lon, max(camera.zoom, 12.2), totalWidthPx, totalHeightPx, density.density, scope, totalWidthPx / 2f, visibleCenterY)
+                }
+                profileSheetFracAnim.animateTo(targetDetent, tween(230, easing = FastOutSlowInEasing))
+            } else {
+                profileSheetFracAnim.snapTo(0f)
+            }
+        }
 
         // NestedScrollConnection: dragging the list pulls the sheet up from peek/half,
         // and pulls it down from full when scrolled to the top!
@@ -502,37 +536,70 @@ fun NodesScreen(
             }
         }
 
-        // Full-bleed Mesh Map Canvas behind the GPU-translated sheet
-        Box(modifier = Modifier.fillMaxSize()) {
+        // Full-bleed Mesh Map Canvas behind the GPU-translated sheets (strictly clipped, 0 recompositions on pan/pinch/fling!)
+        Box(modifier = Modifier.fillMaxSize().clipToBounds()) {
             MeshMapCanvas(
                 snapshot = snapshot,
                 nodes = filteredNodes,
+                selectedNodeKey = activeProfileContact?.publicKey,
                 showLinks = showLinks || whoHearsOpen,
                 highlightDirect = whoHearsOpen,
                 communityCoverage = if (coverageLayer.on) coverageLayer.data else null,
                 pickedCoverageCellId = pickedCoverageCellId,
                 grouping = grouping,
                 phoneFix = if (showPhoneDot) phoneState.fix?.let { LatLon(it.lat, it.lon) } else null,
-                panX = panX,
-                panY = panY,
-                zoom = zoom,
-                onTransform = { dx, dy, zoomFactor ->
-                    panX += dx
-                    panY += dy
-                    zoom = (zoom * zoomFactor).coerceIn(0.15f, 16f)
+                camera = camera,
+                scope = scope,
+                onTapEmpty = {
+                    when {
+                        activeProfileContact != null -> dismissProfileSheet()
+                        pickedCoverageCellId != null -> pickedCoverageCellId = null
+                        groupNodes != null -> groupNodes = null
+                    }
                 },
                 onSelectNode = { node ->
                     groupNodes = null
                     pickedCoverageCellId = null
-                    if (onOpenProfile != null) onOpenProfile(node.publicKey) else selectedNode = node
+                    whoHearsOpen = false
+                    setActiveProfileKey(node.publicKey)
                 },
                 onSelectGroup = { members ->
-                    pickedCoverageCellId = null
-                    whoHearsOpen = false
-                    groupNodes = members
-                    scope.launch { sheetFracAnim.animateTo(0.46f, tween(210)) }
+                    // Exact web MapView.tsx:43 SAME_SPOT_M = 25m: zoom in if spread > 25m, else show "В одном месте"
+                    val placedMembers = members.filter { hasValidPosition(it.lat, it.lon) }
+                    val spreadM = if (placedMembers.size >= 2) {
+                        var maxKm = 0.0
+                        for (i in placedMembers.indices) {
+                            for (j in i + 1 until placedMembers.size) {
+                                val d = distanceKm(placedMembers[i].lat, placedMembers[i].lon, placedMembers[j].lat, placedMembers[j].lon)
+                                if (d > maxKm) maxKm = d
+                            }
+                        }
+                        maxKm * 1000.0
+                    } else 0.0
+                    if (spreadM > 25.0 && camera.zoom < 17.5) {
+                        val coverFrac = if (activeProfileContact != null) profileSheetFracAnim.value else sheetFracAnim.value
+                        camera.fitPoints(
+                            pts = placedMembers.map { LatLon(it.lat, it.lon) },
+                            fallbackLat = baseLat,
+                            fallbackLon = baseLon,
+                            viewW = totalWidthPx,
+                            viewH = totalHeightPx,
+                            density = density.density,
+                            coverBottomFrac = coverFrac,
+                            scope = scope,
+                            minZoom = max(camera.zoom + 1.5, 11.5),
+                            maxZoom = 17.5
+                        )
+                    } else {
+                        if (activeProfileContact != null) setActiveProfileKey(null)
+                        pickedCoverageCellId = null
+                        whoHearsOpen = false
+                        groupNodes = members
+                        scope.launch { sheetFracAnim.animateTo(0.46f, tween(210)) }
+                    }
                 },
                 onSelectCoverageCell = { cell ->
+                    if (activeProfileContact != null) setActiveProfileKey(null)
                     groupNodes = null
                     whoHearsOpen = false
                     pickedCoverageCellId = cell.id
@@ -542,7 +609,7 @@ fun NodesScreen(
                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                     spotMenu = pt
                 },
-                modifier = Modifier.fillMaxSize()
+                modifier = Modifier.fillMaxSize().clipToBounds()
             )
 
             // OSM attribution (top-left)
@@ -642,9 +709,9 @@ fun NodesScreen(
                     loading = locating,
                     onClick = {
                         if (PhoneLocationStore.hasPermission(context)) {
-                            locatePhone(totalHeightPx)
+                            locatePhone(totalWidthPx, totalHeightPx)
                         } else {
-                            pendingLocateViewH = totalHeightPx
+                            pendingLocateSize = totalWidthPx to totalHeightPx
                             locPermLauncher.launch(
                                 arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
                             )
@@ -654,15 +721,16 @@ fun NodesScreen(
             }
         }
 
-        // Bottom: GPU-translated 3-detent Pull-Sheet (ZERO relayouts during drag!)
+        // Bottom: GPU-translated 3-detent Pull-Sheet (slides down out of sight while Node Profile PullSheet is open!)
+        val listHiddenForProfile = activeProfileContact != null
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(fullSheetH)
                 .align(Alignment.BottomCenter)
                 .graphicsLayer {
-                    val visPx = sheetFracAnim.value * totalHeightPx
-                    translationY = (fullSheetHPx - visPx).coerceAtLeast(0f)
+                    val visPx = if (listHiddenForProfile) 0f else sheetFracAnim.value * totalHeightPx
+                    translationY = if (listHiddenForProfile) fullSheetHPx + 48f else (fullSheetHPx - visPx).coerceAtLeast(0f)
                 }
                 .shadow(12.dp, RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp))
                 .clip(RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp))
@@ -869,7 +937,7 @@ fun NodesScreen(
                         },
                         onSelectContact = { key ->
                             pickedCoverageCellId = null
-                            if (onOpenProfile != null) onOpenProfile(key)
+                            setActiveProfileKey(key)
                         },
                         onClose = { pickedCoverageCellId = null }
                     )
@@ -948,7 +1016,7 @@ fun NodesScreen(
                         },
                         onSelectContact = { key ->
                             whoHearsOpen = false
-                            if (onOpenProfile != null) onOpenProfile(key)
+                            setActiveProfileKey(key)
                         },
                         onClose = { whoHearsOpen = false }
                     )
@@ -990,7 +1058,7 @@ fun NodesScreen(
                                         if (pickedKeys.isEmpty()) picking = false
                                     } else {
                                         groupNodes = null
-                                        if (onOpenProfile != null) onOpenProfile(node.publicKey) else selectedNode = node
+                                        setActiveProfileKey(node.publicKey)
                                     }
                                 },
                                 onLongClick = {
@@ -1030,6 +1098,130 @@ fun NodesScreen(
                     ) {
                         Text("Удалить", color = c.danger, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
                     }
+                }
+            }
+        }
+
+        // Web-style Node Profile PullSheet (`PullSheet` in Workspace.tsx:307-318) over the live Mesh map!
+        val profileContact = activeProfileContact
+        if (profileContact != null) {
+            val profileNestedScroll = remember(totalHeightPx) {
+                object : NestedScrollConnection {
+                    override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                        val dy = available.y
+                        val cur = profileSheetFracAnim.value
+                        if (dy < 0f && cur < fullFrac - 0.005f) {
+                            val next = (cur - dy / totalHeightPx).coerceIn(0f, fullFrac)
+                            scope.launch { profileSheetFracAnim.snapTo(next) }
+                            return Offset(0f, dy)
+                        }
+                        if (dy > 0f && cur < fullFrac - 0.005f) {
+                            val next = (cur - dy / totalHeightPx).coerceIn(0f, fullFrac)
+                            scope.launch { profileSheetFracAnim.snapTo(next) }
+                            return Offset(0f, dy)
+                        }
+                        return Offset.Zero
+                    }
+
+                    override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+                        if (available.y > 0f) {
+                            val next = (profileSheetFracAnim.value - available.y / totalHeightPx).coerceIn(0f, fullFrac)
+                            scope.launch { profileSheetFracAnim.snapTo(next) }
+                            return Offset(0f, available.y)
+                        }
+                        return Offset.Zero
+                    }
+
+                    override suspend fun onPreFling(available: Velocity): Velocity {
+                        val cur = profileSheetFracAnim.value
+                        if (cur < fullFrac - 0.01f) {
+                            settleProfileSheet(available.y)
+                            return available
+                        }
+                        return Velocity.Zero
+                    }
+
+                    override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+                        val cur = profileSheetFracAnim.value
+                        if (cur < fullFrac - 0.01f) {
+                            settleProfileSheet(available.y)
+                        }
+                        return Velocity.Zero
+                    }
+                }
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(fullSheetH)
+                    .align(Alignment.BottomCenter)
+                    .graphicsLayer {
+                        val visPx = profileSheetFracAnim.value * totalHeightPx
+                        translationY = (fullSheetHPx - visPx).coerceAtLeast(0f)
+                    }
+                    .shadow(14.dp, RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp))
+                    .clip(RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp))
+                    .background(c.bg)
+            ) {
+                // Grab handle pill (tap toggles half <-> full; drag pulls up/down/dismisses!)
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .pointerInput(totalHeightPx) {
+                            var lastDy = 0f
+                            detectVerticalDragGestures(
+                                onVerticalDrag = { _, dragAmount ->
+                                    lastDy = dragAmount
+                                    val next = (profileSheetFracAnim.value - dragAmount / totalHeightPx).coerceIn(0f, fullFrac)
+                                    scope.launch { profileSheetFracAnim.snapTo(next) }
+                                },
+                                onDragEnd = { settleProfileSheet(lastDy * 60f) }
+                            )
+                        }
+                        .clickable {
+                            val next = if (profileSheetFracAnim.value < 0.72f) 0.92f else 0.56f
+                            scope.launch { profileSheetFracAnim.animateTo(next, tween(210, easing = FastOutSlowInEasing)) }
+                        }
+                        .padding(top = 10.dp, bottom = 8.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(width = 36.dp, height = 4.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(c.borderStrong)
+                    )
+                }
+
+                Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                    NodeProfileScreen(
+                        contact = profileContact,
+                        selfInfo = snapshot.selfInfo,
+                        login = snapshot.logins[profileContact.publicKey.lowercase()],
+                        online = snapshot.status == SessionStatus.READY,
+                        muted = profileContact.conversationId in mutedIds,
+                        sheetMode = true,
+                        mapBeside = true,
+                        scrollState = profileScrollState,
+                        scrollModifier = Modifier.nestedScroll(profileNestedScroll),
+                        onToggleMute = { onToggleMute(profileContact.conversationId) },
+                        onOpenChat = {
+                            val convId = profileContact.conversationId
+                            setActiveProfileKey(null)
+                            onOpenConversation(convId)
+                        },
+                        onShowOnMap = null,
+                        onSendLogin = { pwd -> onSendLogin(profileContact.publicKey, pwd) },
+                        onSendCli = { cmd -> onSendCli(profileContact.publicKey, cmd) },
+                        onOpenConsole = { onOpenConsole(profileContact.publicKey) },
+                        onResetPath = { onResetContactPath(profileContact.publicKey) },
+                        onRemoveContact = {
+                            onRemoveContact(profileContact.publicKey)
+                            setActiveProfileKey(null)
+                        },
+                        onBack = { dismissProfileSheet() }
+                    )
                 }
             }
         }
@@ -1547,16 +1739,16 @@ private data class MapCluster(
 private fun MeshMapCanvas(
     snapshot: SessionSnapshot,
     nodes: List<ContactRecord>,
+    selectedNodeKey: String?,
     showLinks: Boolean,
     highlightDirect: Boolean,
     communityCoverage: CommunityCoverage?,
     pickedCoverageCellId: String?,
     grouping: Boolean,
     phoneFix: LatLon?,
-    panX: Float,
-    panY: Float,
-    zoom: Float,
-    onTransform: (Float, Float, Float) -> Unit,
+    camera: MapCameraState,
+    scope: kotlinx.coroutines.CoroutineScope,
+    onTapEmpty: () -> Unit,
     onSelectNode: (ContactRecord) -> Unit,
     onSelectGroup: (List<ContactRecord>) -> Unit,
     onSelectCoverageCell: (CommunityCell) -> Unit,
@@ -1567,23 +1759,20 @@ private fun MeshMapCanvas(
     val context = LocalContext.current
     val density = LocalDensity.current.density
     val self = snapshot.selfInfo
-    val centerLat = if (self != null && hasValidPosition(self.lat, self.lon)) self.lat else 55.00
-    val centerLon = if (self != null && hasValidPosition(self.lat, self.lon)) self.lon else 73.37
+    val selfHasPos = self != null && hasValidPosition(self.lat, self.lon)
 
     val mapBg = if (c.isDark) Color(0xFF161A1E) else Color(0xFFE7ECEF)
     val diamondFill = if (c.isDark) Color(0xFFE6EDF3) else Color(0xFF242529)
     val diamondDot = if (c.isDark) Color(0xFF161A1E) else Color(0xFFFAFAFA)
 
     val placedNodes = remember(nodes) { nodes.filter { hasValidPosition(it.lat, it.lon) } }
-    var tileTick by remember { mutableIntStateOf(0) }
-    val tilePaint = remember(c.isDark) { OsmTileCache.tilePaint(c.isDark) }
+    val dstRect = remember { android.graphics.RectF() }
+    val srcRect = remember { android.graphics.Rect() }
 
     val currentNodes by rememberUpdatedState(placedNodes)
-    val currentPanX by rememberUpdatedState(panX)
-    val currentPanY by rememberUpdatedState(panY)
-    val currentZoom by rememberUpdatedState(zoom)
     val currentGrouping by rememberUpdatedState(grouping)
     val currentCoverage by rememberUpdatedState(communityCoverage)
+    val currentOnTapEmpty by rememberUpdatedState(onTapEmpty)
     val currentOnSelect by rememberUpdatedState(onSelectNode)
     val currentOnSelectGroup by rememberUpdatedState(onSelectGroup)
     val currentOnSelectCell by rememberUpdatedState(onSelectCoverageCell)
@@ -1617,12 +1806,12 @@ private fun MeshMapCanvas(
 
     val tileSizePx = 256f * density
 
-    fun buildClusters(w: Float, h: Float, pX: Float, pY: Float, z: Float, doGroup: Boolean, list: List<ContactRecord>): List<MapCluster> {
-        val cx = w * 0.48f + pX
-        val cy = h * 0.34f + pY
-        val mapZoom = (10.5 + ln(z.toDouble()) / ln(2.0)).coerceIn(3.0, 17.0)
-        val cTx = OsmTileCache.lonToTileX(centerLon, mapZoom)
-        val cTy = OsmTileCache.latToTileY(centerLat, mapZoom)
+    fun buildClusters(w: Float, h: Float, cLat: Double, cLon: Double, z: Double, doGroup: Boolean, list: List<ContactRecord>): List<MapCluster> {
+        val cx = w / 2f
+        val cy = h / 2f
+        val mapZoom = z.coerceIn(3.0, 18.5)
+        val cTx = OsmTileCache.lonToTileX(cLon, mapZoom)
+        val cTy = OsmTileCache.latToTileY(cLat, mapZoom)
         val threshold = if (doGroup) 44f * density else 10f * density
         val out = ArrayList<MutableList<Pair<Offset, ContactRecord>>>()
         for (n in list) {
@@ -1642,126 +1831,92 @@ private fun MeshMapCanvas(
 
     Canvas(
         modifier = modifier
-            .pointerInput(Unit) {
-                detectTransformGestures { _, pan, gestureZoom, _ ->
-                    onTransform(pan.x, pan.y, gestureZoom)
-                }
-            }
-            .pointerInput(centerLat, centerLon) {
-                detectTapGestures(
-                    onTap = { tapOffset ->
-                        val w = size.width.toFloat()
-                        val h = size.height.toFloat()
-                        val clusters = buildClusters(w, h, currentPanX, currentPanY, currentZoom, currentGrouping, currentNodes)
-                        val hitRadiusSq = (32f * density) * (32f * density)
-                        var best: MapCluster? = null
-                        var bestDistSq = hitRadiusSq
-                        for (cl in clusters) {
-                            val dx = tapOffset.x - cl.x
-                            val dy = tapOffset.y - cl.y
-                            val dSq = dx * dx + dy * dy
-                            if (dSq < bestDistSq) {
-                                bestDistSq = dSq
-                                best = cl
-                            }
+            .clipToBounds()
+            .mapGestures(
+                camera = camera,
+                density = density,
+                scope = scope,
+                onTap = { tapOffset, w, h ->
+                    val clusters = buildClusters(w, h, camera.lat, camera.lon, camera.zoom, currentGrouping, currentNodes)
+                    val hitRadiusSq = (32f * density) * (32f * density)
+                    var best: MapCluster? = null
+                    var bestDistSq = hitRadiusSq
+                    for (cl in clusters) {
+                        val dx = tapOffset.x - cl.x
+                        val dy = tapOffset.y - cl.y
+                        val dSq = dx * dx + dy * dy
+                        if (dSq < bestDistSq) {
+                            bestDistSq = dSq
+                            best = cl
                         }
-                        if (best != null) {
-                            if (best.members.size == 1) currentOnSelect(best.members[0])
-                            else currentOnSelectGroup(best.members)
-                        } else {
-                            // Hit-test community coverage hex cell if coverage layer is active
-                            val cov = currentCoverage
-                            if (cov != null) {
-                                val cx = w * 0.48f + currentPanX
-                                val cy = h * 0.34f + currentPanY
-                                val mapZoom = (10.5 + ln(currentZoom.toDouble()) / ln(2.0)).coerceIn(3.0, 17.0)
-                                val lvl = CommunityCoverageStore.pickLevel(cov, mapZoom, centerLat)
-                                if (lvl != null) {
-                                    val cTx = OsmTileCache.lonToTileX(centerLon, mapZoom)
-                                    val cTy = OsmTileCache.latToTileY(centerLat, mapZoom)
-                                    val metresPerPx = (156_543.033_92 * cos(centerLat * PI / 180.0)) / (2.0.pow(mapZoom) * density)
-                                    val cellRadiusPx = (lvl.cellM / 1.7320508 / metresPerPx).toFloat().coerceAtLeast(14f * density)
-                                    val hitCell = lvl.cells.minByOrNull { cell ->
-                                        val px = cx + ((OsmTileCache.lonToTileX(cell.lon, mapZoom) - cTx) * tileSizePx).toFloat()
-                                        val py = cy + ((OsmTileCache.latToTileY(cell.lat, mapZoom) - cTy) * tileSizePx).toFloat()
-                                        hypot(tapOffset.x - px, tapOffset.y - py)
-                                    }
-                                    if (hitCell != null) {
-                                        val px = cx + ((OsmTileCache.lonToTileX(hitCell.lon, mapZoom) - cTx) * tileSizePx).toFloat()
-                                        val py = cy + ((OsmTileCache.latToTileY(hitCell.lat, mapZoom) - cTy) * tileSizePx).toFloat()
-                                        if (hypot(tapOffset.x - px, tapOffset.y - py) <= cellRadiusPx) {
-                                            currentOnSelectCell(hitCell)
-                                        }
+                    }
+                    if (best != null) {
+                        if (best.members.size == 1) currentOnSelect(best.members[0])
+                        else currentOnSelectGroup(best.members)
+                    } else {
+                        var hitAnyCell = false
+                        val cov = currentCoverage
+                        if (cov != null) {
+                            val mapZoom = camera.zoom.coerceIn(3.0, 18.5)
+                            val lvl = CommunityCoverageStore.pickLevel(cov, mapZoom, camera.lat)
+                            if (lvl != null) {
+                                val metresPerPx = (156_543.033_92 * cos(camera.lat * PI / 180.0)) / (2.0.pow(mapZoom) * density)
+                                val cellRadiusPx = (lvl.cellM / 1.7320508 / metresPerPx).toFloat().coerceAtLeast(14f * density)
+                                val hitCell = lvl.cells.minByOrNull { cell ->
+                                    val p = camera.project(cell.lat, cell.lon, w, h, density)
+                                    hypot(tapOffset.x - p.x, tapOffset.y - p.y)
+                                }
+                                if (hitCell != null) {
+                                    val p = camera.project(hitCell.lat, hitCell.lon, w, h, density)
+                                    if (hypot(tapOffset.x - p.x, tapOffset.y - p.y) <= cellRadiusPx) {
+                                        hitAnyCell = true
+                                        currentOnSelectCell(hitCell)
                                     }
                                 }
                             }
                         }
-                    },
-                    onLongPress = { offset ->
-                        val w = size.width.toFloat()
-                        val h = size.height.toFloat()
-                        val cx = w * 0.48f + currentPanX
-                        val cy = h * 0.34f + currentPanY
-                        val mapZoom = (10.5 + ln(currentZoom.toDouble()) / ln(2.0)).coerceIn(3.0, 17.0)
-                        val cTx = OsmTileCache.lonToTileX(centerLon, mapZoom)
-                        val cTy = OsmTileCache.latToTileY(centerLat, mapZoom)
-                        val tx = cTx + (offset.x - cx) / tileSizePx
-                        val ty = cTy + (offset.y - cy) / tileSizePx
-                        val worldTiles = 2.0.pow(mapZoom)
-                        val lon = ((tx / worldTiles) * 360.0 - 180.0).coerceIn(-180.0, 180.0)
-                        val n = PI - 2.0 * PI * (ty / worldTiles).coerceIn(0.0, 1.0)
-                        val lat = (180.0 / PI * atan(sinh(n))).coerceIn(-85.0, 85.0)
-                        currentOnLongPress(LatLon(lat, lon))
+                        if (!hitAnyCell) {
+                            currentOnTapEmpty()
+                        }
                     }
-                )
-            }
+                },
+                onLongPress = { offset, w, h ->
+                    currentOnLongPress(camera.unproject(offset.x, offset.y, w, h, density))
+                }
+            )
     ) {
         @Suppress("UNUSED_VARIABLE")
-        val redrawVersion = tileTick
+        val redrawVersion = OsmTileCache.tileVersion.intValue
 
         val w = size.width
         val h = size.height
-        val cx = w * 0.48f + panX
-        val cy = h * 0.34f + panY
-        val mapZoom = (10.5 + ln(zoom.toDouble()) / ln(2.0)).coerceIn(3.0, 17.0)
-        val tileZ = mapZoom.toInt()
-        val scaleFactor = 2.0.pow(mapZoom - tileZ).toFloat()
-        val tileDrawSize = tileSizePx * scaleFactor
+        val camLat = camera.lat
+        val camLon = camera.lon
+        val mapZoom = camera.zoom.coerceIn(3.0, 18.5)
 
-        val cTxAtZ = OsmTileCache.lonToTileX(centerLon, tileZ.toDouble())
-        val cTyAtZ = OsmTileCache.latToTileY(centerLat, tileZ.toDouble())
-        val cTx = OsmTileCache.lonToTileX(centerLon, mapZoom)
-        val cTy = OsmTileCache.latToTileY(centerLat, mapZoom)
-
-        fun project(lat: Double, lon: Double): Offset {
-            val dx = ((OsmTileCache.lonToTileX(lon, mapZoom) - cTx) * tileSizePx).toFloat()
-            val dy = ((OsmTileCache.latToTileY(lat, mapZoom) - cTy) * tileSizePx).toFloat()
-            return Offset(cx + dx, cy + dy)
-        }
+        fun project(lat: Double, lon: Double): Offset = camera.project(lat, lon, w, h, density)
 
         drawRect(mapBg)
 
-        val minTx = OsmTileCache.tileIndex(cTxAtZ - cx / tileDrawSize) - 1
-        val maxTx = OsmTileCache.tileIndex(cTxAtZ + (w - cx) / tileDrawSize) + 1
-        val minTy = OsmTileCache.tileIndex(cTyAtZ - cy / tileDrawSize) - 1
-        val maxTy = OsmTileCache.tileIndex(cTyAtZ + (h - cy) / tileDrawSize) + 1
+        OsmTileCache.drawMapTiles(
+            nativeCanvas = drawContext.canvas.nativeCanvas,
+            context = context,
+            w = w,
+            h = h,
+            camLat = camLat,
+            camLon = camLon,
+            camZoom = mapZoom,
+            density = density,
+            isDark = c.isDark,
+            dst = dstRect,
+            src = srcRect
+        )
 
         val nativeCanvas = drawContext.canvas.nativeCanvas
-        for (ty in minTy..maxTy) {
-            for (tx in minTx..maxTx) {
-                val bmp = OsmTileCache.getOrFetch(context, tileZ, tx, ty) { tileTick += 1 }
-                if (bmp != null) {
-                    val left = cx + ((tx - cTxAtZ) * tileDrawSize).toFloat()
-                    val top = cy + ((ty - cTyAtZ) * tileDrawSize).toFloat()
-                    val dst = android.graphics.RectF(left, top, left + tileDrawSize + 1f, top + tileDrawSize + 1f)
-                    nativeCanvas.drawBitmap(bmp, null, dst, tilePaint)
-                }
-            }
-        }
 
         // Community coverage honeycomb hexagons (`nw.ommesh.ru/api/coverage`)
         if (communityCoverage != null) {
-            val lvl = CommunityCoverageStore.pickLevel(communityCoverage, mapZoom, centerLat)
+            val lvl = CommunityCoverageStore.pickLevel(communityCoverage, mapZoom, camLat)
             if (lvl != null) {
                 val padPx = 80f * density
                 for (cell in lvl.cells) {
@@ -1791,15 +1946,22 @@ private fun MeshMapCanvas(
             }
         }
 
-        if (showLinks) {
+        val selfPos = if (selfHasPos) project(self!!.lat, self.lon) else null
+
+        if (showLinks && selfPos != null) {
             for (n in placedNodes) {
-                if (highlightDirect && n.outPathLen != 0) continue
+                val isSelected = selectedNodeKey != null && n.publicKey.equals(selectedNodeKey, ignoreCase = true)
+                if (highlightDirect && n.outPathLen != 0 && !isSelected) continue
                 val p = project(n.lat, n.lon)
                 drawLine(
-                    color = if (highlightDirect) c.success.copy(alpha = 0.65f) else c.accent.copy(alpha = 0.28f),
-                    start = Offset(cx, cy),
+                    color = when {
+                        isSelected -> c.accent.copy(alpha = 0.85f)
+                        highlightDirect -> c.success.copy(alpha = 0.65f)
+                        else -> c.accent.copy(alpha = 0.28f)
+                    },
+                    start = selfPos,
                     end = p,
-                    strokeWidth = if (highlightDirect) 3f else 2f
+                    strokeWidth = if (isSelected) 4.5f else if (highlightDirect) 3f else 2f
                 )
             }
         }
@@ -1812,27 +1974,38 @@ private fun MeshMapCanvas(
             drawCircle(c.accent, radius = 6.dp.toPx(), center = mp)
         }
 
-        // Self radio beacon
-        drawCircle(c.accent.copy(alpha = 0.24f), radius = 52f, center = Offset(cx, cy))
-        drawCircle(c.accent.copy(alpha = 0.72f), radius = 32f, center = Offset(cx, cy))
-        drawCircle(c.bg, radius = 14f, center = Offset(cx, cy))
-        drawCircle(c.text, radius = 14f, center = Offset(cx, cy), style = Stroke(width = 4f))
+        // Self radio beacon (projected at its true geographic lat/lon!)
+        if (selfPos != null) {
+            drawCircle(c.accent.copy(alpha = 0.24f), radius = 52f, center = selfPos)
+            drawCircle(c.accent.copy(alpha = 0.72f), radius = 32f, center = selfPos)
+            drawCircle(c.bg, radius = 14f, center = selfPos)
+            drawCircle(c.text, radius = 14f, center = selfPos, style = Stroke(width = 4f))
 
-        val selfName = self?.name?.ifBlank { "Радио" } ?: "Радио"
-        nativeCanvas.drawText(selfName, cx + 22f, cy + 10f, labelPaint)
+            val selfName = self?.name?.ifBlank { "Радио" } ?: "Радио"
+            nativeCanvas.drawText(selfName, selfPos.x + 22f, selfPos.y + 10f, labelPaint)
+        }
 
         // Placed node markers or grouped cluster badges
-        val clusters = buildClusters(w, h, panX, panY, zoom, grouping, placedNodes)
+        val clusters = buildClusters(w, h, camLat, camLon, mapZoom, grouping, placedNodes)
         for (cl in clusters) {
             val p = Offset(cl.x, cl.y)
             if (cl.members.size > 1) {
+                val hasSelected = selectedNodeKey != null && cl.members.any { it.publicKey.equals(selectedNodeKey, ignoreCase = true) }
                 val r = 18.dp.toPx()
+                if (hasSelected) {
+                    drawCircle(c.accent.copy(alpha = 0.30f), radius = r + 7.dp.toPx(), center = p)
+                }
                 drawCircle(c.accent, radius = r, center = p)
                 drawCircle(c.bg, radius = r, center = p, style = Stroke(width = 2.dp.toPx()))
                 nativeCanvas.drawText("${cl.members.size}", p.x, p.y + 11f, clusterCountPaint)
             } else {
                 val n = cl.members[0]
-                val r = 18f
+                val isSelected = selectedNodeKey != null && n.publicKey.equals(selectedNodeKey, ignoreCase = true)
+                val r = if (isSelected) 21f else 18f
+                if (isSelected) {
+                    drawCircle(c.accent.copy(alpha = 0.26f), radius = 38f, center = p)
+                    drawCircle(c.accent, radius = 26f, center = p, style = Stroke(width = 3.5f))
+                }
                 val diamond = Path().apply {
                     moveTo(p.x, p.y - r)
                     lineTo(p.x + r, p.y)
@@ -1840,7 +2013,7 @@ private fun MeshMapCanvas(
                     lineTo(p.x - r, p.y)
                     close()
                 }
-                drawPath(diamond, color = diamondFill)
+                drawPath(diamond, color = if (isSelected) c.accent else diamondFill)
                 drawCircle(diamondDot, radius = 4.5f, center = p)
 
                 val nameStr = n.name.ifBlank { n.publicKey.take(6) }

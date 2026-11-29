@@ -55,6 +55,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
@@ -98,6 +99,9 @@ import dev.cm4ker.meshnet.app.location.ROUGH_M
 import dev.cm4ker.meshnet.app.model.ContactRecord
 import dev.cm4ker.meshnet.app.ui.theme.LocalOmmeshColors
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.PI
@@ -125,6 +129,7 @@ fun HoldRingButton(
     enabled: Boolean = true,
     background: Color = Color.Transparent,
     showHoldRing: Boolean = true,
+    buttonSize: Dp = 36.dp,
     content: @Composable (holding: Boolean) -> Unit
 ) {
     val c = LocalOmmeshColors.current
@@ -150,7 +155,7 @@ fun HoldRingButton(
 
     Box(
         modifier = modifier
-            .size(36.dp)
+            .size(buttonSize)
             .pointerInput(enabled) {
                 if (!enabled) return@pointerInput
                 val slopPx = 10.dp.toPx()
@@ -212,7 +217,7 @@ fun HoldRingButton(
         }
         Box(
             modifier = Modifier
-                .size(36.dp)
+                .size(buttonSize)
                 .clip(CircleShape)
                 .background(background),
             contentAlignment = Alignment.Center
@@ -246,7 +251,10 @@ fun PlaceThumbCanvas(
     place: PlaceDraft,
     height: Dp,
     phoneProblem: LocateProblem?,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    expectedWidth: Dp = 260.dp,
+    forceRough: Boolean? = null,
+    showCross: Boolean = true
 ) {
     val c = LocalOmmeshColors.current
     val context = LocalContext.current
@@ -277,49 +285,149 @@ fun PlaceThumbCanvas(
         return
     }
 
-    val rough = place.sendsRough()
-    val centre = if (rough) PlaceFormat.roughPoint(place.lat, place.lon) else LatLon(place.lat, place.lon)
-    val heightPx = with(density) { height.toPx() }
-    val zoom = if (rough) {
-        PlaceFormat.zoomToFit(centre.lat, ROUGH_M.toDouble(), (height.value * 0.4).toDouble())
-    } else {
-        if (height > 60.dp) 16 else 14
+    val rough = forceRough ?: place.sendsRough()
+    val centre = remember(place.lat, place.lon, rough, showCross) {
+        if (rough && showCross) PlaceFormat.roughPoint(place.lat, place.lon) else LatLon(place.lat, place.lon)
     }
-    val metresPerPx = PlaceFormat.tileMetresPerPixel(centre.lat, zoom)
+    val heightPx = with(density) { height.toPx() }
+    val zoom = remember(centre.lat, rough, height) {
+        if (rough) {
+            PlaceFormat.zoomToFit(centre.lat, ROUGH_M.toDouble(), (height.value * 0.4).toDouble())
+        } else {
+            if (height > 60.dp) 16 else 14
+        }
+    }
+    // Step up 1 OSM zoom level at 128dp/tile on HiDPI screens (2x sharper linear resolution, 4x pixels!)
+    val hiDpi = density.density >= 1.5f && zoom < 19
+    val tileZoom = if (hiDpi) zoom + 1 else zoom
+    val tilePx = (if (hiDpi) 128f else 256f) * density.density
+    // Bake thumbnails at exact 2x HiDPI pixel scale (matches 256px OSM tiles at 128dp 1:1 -> 4.5x less GPU memory/bandwidth!)
+    val bakeScale = if (hiDpi) 2f else density.density.coerceAtMost(2f)
+    val bakeWidthPx = (expectedWidth.value * bakeScale).roundToInt().coerceAtLeast(1)
+    val bakeHeightPx = (height.value * bakeScale).roundToInt().coerceAtLeast(1)
+    val bakeTilePx = (if (hiDpi) 128f else 256f) * bakeScale
+
+    val metresPerPx = remember(centre.lat, zoom) { PlaceFormat.tileMetresPerPixel(centre.lat, zoom) }
     val circleDp = (ROUGH_M / metresPerPx).toFloat()
     val dxDp = if (rough) (((place.lon - centre.lon) * 111_320.0 * cos(centre.lat * PI / 180.0)) / metresPerPx).toFloat() else 0f
     val dyDp = if (rough) ((-(place.lat - centre.lat) * 110_574.0) / metresPerPx).toFloat() else 0f
+    val cxTile = remember(centre.lon, tileZoom) { OsmTileCache.lonToTileX(centre.lon, tileZoom.toDouble()) }
+    val cyTile = remember(centre.lat, tileZoom) { OsmTileCache.latToTileY(centre.lat, tileZoom.toDouble()) }
+    val dstRect = remember { RectF() }
+    val thumbPaint = remember { OsmTileCache.tilePaint(isDark = false) }
+    val dashEffect = remember(density) {
+        with(density) { PathEffect.dashPathEffect(floatArrayOf(6.dp.toPx(), 4.dp.toPx())) }
+    }
 
+    val thumbKey = remember(centre.lat, centre.lon, tileZoom, bakeWidthPx, bakeHeightPx, c.isDark) {
+        val lat5 = (centre.lat * 100_000.0).roundToInt()
+        val lon5 = (centre.lon * 100_000.0).roundToInt()
+        "t2_${lat5}_${lon5}_z${tileZoom}_${bakeWidthPx}x${bakeHeightPx}_${if (c.isDark) "d" else "l"}"
+    }
+    var bakedThumb by remember(thumbKey) { mutableStateOf(OsmTileCache.peekThumb(thumbKey)) }
+
+    // 1) Instant RAM hit -> zero LaunchedEffect!
+    // 2) Instant persistent disk hit (`filesDir/place_thumbs`) -> ~1ms, zero network!
+    // 3) Parallel HiDPI tile load (disk immediate, network debounced 60ms) -> bake opaque RGB_565 once!
+    if (bakedThumb == null) {
+        LaunchedEffect(thumbKey) {
+            OsmTileCache.loadDiskThumb(context, thumbKey)?.let {
+                bakedThumb = it
+                return@LaunchedEffect
+            }
+            val minTx = floor(cxTile - (bakeWidthPx / 2f) / bakeTilePx).toInt()
+            val maxTx = floor(cxTile + (bakeWidthPx / 2f) / bakeTilePx).toInt()
+            val minTy = floor(cyTile - (bakeHeightPx / 2f) / bakeTilePx).toInt()
+            val maxTy = floor(cyTile + (bakeHeightPx / 2f) / bakeTilePx).toInt()
+
+            val coords = ArrayList<Pair<Int, Int>>(9)
+            for (ty in minTy..maxTy) {
+                for (tx in minTx..maxTx) {
+                    coords.add(tx to ty)
+                }
+            }
+
+            // Load any disk-cached tiles immediately in parallel (no delay!)
+            val missingNet = ArrayList<Pair<Int, Int>>()
+            var loadedDisk = false
+            coroutineScope {
+                val results = coords.map { (tx, ty) ->
+                    async {
+                        val hit = OsmTileCache.peek(tileZoom, tx, ty)
+                            ?: OsmTileCache.loadDiskTile(context, tileZoom, tx, ty)
+                        Triple(tx, ty, hit != null)
+                    }
+                }.awaitAll()
+                for ((tx, ty, ok) in results) {
+                    if (ok) loadedDisk = true else missingNet.add(tx to ty)
+                }
+            }
+            if (loadedDisk) tileTick += 1
+
+            if (missingNet.isNotEmpty()) {
+                // Short debounce only for network fetches so fast 120fps flings cancel before opening HTTP sockets
+                delay(60)
+                val fetchedAny = coroutineScope {
+                    missingNet.map { (tx, ty) ->
+                        async { OsmTileCache.fetchTile(context, tileZoom, tx, ty) != null }
+                    }.awaitAll().any { it }
+                }
+                if (fetchedAny) tileTick += 1
+            }
+
+            // Bake stitched HiDPI map into 1 cached opaque RGB_565 Bitmap + persistent JPEG
+            val allReady = coords.all { (tx, ty) -> OsmTileCache.peek(tileZoom, tx, ty) != null }
+            if (allReady) {
+                OsmTileCache.bakeAndCacheThumb(
+                    context = context,
+                    key = thumbKey,
+                    widthPx = bakeWidthPx,
+                    heightPx = bakeHeightPx,
+                    tileZoom = tileZoom,
+                    cxTile = cxTile,
+                    cyTile = cyTile,
+                    tilePx = bakeTilePx,
+                    minTx = minTx,
+                    maxTx = maxTx,
+                    minTy = minTy,
+                    maxTy = maxTy,
+                    isDark = c.isDark
+                )?.let { bakedThumb = it }
+            }
+        }
+    }
+
+    // Single lightweight Canvas draws the cached opaque RGB_565 map + pin/circle (no extra Box/Image nodes!)
     Canvas(
         modifier = modifier
             .fillMaxWidth()
             .height(height)
+            .clipToBounds()
             .background(c.panel)
     ) {
-        val tick = tileTick // subscribe to tile readiness
-        if (tick < 0) return@Canvas
         val w = size.width
         val h = size.height
-        val tilePx = 256f * density.density
-        val cxTile = OsmTileCache.lonToTileX(centre.lon, zoom.toDouble())
-        val cyTile = OsmTileCache.latToTileY(centre.lat, zoom.toDouble())
-        val halfTilesX = ceil((w / 2f) / tilePx).toInt() + 1
-        val halfTilesY = ceil((h / 2f) / tilePx).toInt() + 1
-        val baseX = floor(cxTile).toInt()
-        val baseY = floor(cyTile).toInt()
+        val readyThumb = bakedThumb
+        if (readyThumb != null) {
+            dstRect.set(0f, 0f, w, h)
+            drawContext.canvas.nativeCanvas.drawBitmap(readyThumb, null, dstRect, thumbPaint)
+        } else {
+            val tick = tileTick // subscribe to progressive tile readiness before bake finishes
+            if (tick < 0) return@Canvas
+            val minTx = floor(cxTile - (w / 2f) / tilePx).toInt()
+            val maxTx = floor(cxTile + (w / 2f) / tilePx).toInt()
+            val minTy = floor(cyTile - (h / 2f) / tilePx).toInt()
+            val maxTy = floor(cyTile + (h / 2f) / tilePx).toInt()
 
-        for (ty in (baseY - halfTilesY)..(baseY + halfTilesY)) {
-            for (tx in (baseX - halfTilesX)..(baseX + halfTilesX)) {
-                val bmp = OsmTileCache.getOrFetch(context, zoom, tx, ty) { tileTick += 1 }
-                if (bmp != null) {
-                    val left = w / 2f + ((tx - cxTile) * tilePx).toFloat()
-                    val top = h / 2f + ((ty - cyTile) * tilePx).toFloat()
-                    drawContext.canvas.nativeCanvas.drawBitmap(
-                        bmp,
-                        null,
-                        RectF(left, top, left + tilePx + 0.5f, top + tilePx + 0.5f),
-                        tilePaint
-                    )
+            for (ty in minTy..maxTy) {
+                for (tx in minTx..maxTx) {
+                    val bmp = OsmTileCache.peek(tileZoom, tx, ty)
+                    if (bmp != null) {
+                        val left = w / 2f + ((tx - cxTile) * tilePx).toFloat()
+                        val top = h / 2f + ((ty - cyTile) * tilePx).toFloat()
+                        dstRect.set(left, top, left + tilePx + 0.5f, top + tilePx + 0.5f)
+                        drawContext.canvas.nativeCanvas.drawBitmap(bmp, null, dstRect, tilePaint)
+                    }
                 }
             }
         }
@@ -339,10 +447,10 @@ fun PlaceThumbCanvas(
                 center = Offset(midX, midY),
                 style = Stroke(
                     width = 1.6.dp.toPx(),
-                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(6.dp.toPx(), 4.dp.toPx()))
+                    pathEffect = dashEffect
                 )
             )
-            if (heightPx > 60.dp.toPx()) {
+            if (showCross && heightPx > 60.dp.toPx()) {
                 val x = midX + dxDp * density.density
                 val y = midY + dyDp * density.density
                 val arm = 7.dp.toPx()
@@ -390,6 +498,7 @@ fun PlaceComposerPanel(
                 place = place,
                 height = 132.dp,
                 phoneProblem = phoneProblem,
+                expectedWidth = 340.dp,
                 modifier = Modifier.fillMaxSize()
             )
             Box(
@@ -464,7 +573,13 @@ fun PlaceComposerBar(
                 .size(40.dp)
                 .clip(RoundedCornerShape(9.dp))
         ) {
-            PlaceThumbCanvas(place = place, height = 40.dp, phoneProblem = phoneProblem, modifier = Modifier.fillMaxSize())
+            PlaceThumbCanvas(
+                place = place,
+                height = 40.dp,
+                phoneProblem = phoneProblem,
+                expectedWidth = 40.dp,
+                modifier = Modifier.fillMaxSize()
+            )
         }
         Column(modifier = Modifier.weight(1f)) {
             Text(
@@ -774,13 +889,11 @@ fun PlacePickerScreen(
     val focusManager = LocalFocusManager.current
     BackHandler(onBack = onBack)
 
-    var centerLat by remember { mutableDoubleStateOf(initialCenter.lat) }
-    var centerLon by remember { mutableDoubleStateOf(initialCenter.lon) }
-    var mapZoom by remember { mutableDoubleStateOf(initialZoom.coerceIn(2.0, 17.5)) }
+    val camera = rememberMapCameraState(initialCenter.lat, initialCenter.lon, initialZoom.coerceIn(3.0, 18.0))
     var typed by remember { mutableStateOf<String?>(null) }
-    var tileTick by remember { mutableIntStateOf(0) }
-    val tilePaint = remember(c.isDark) { OsmTileCache.tilePaint(c.isDark) }
     val scope = rememberCoroutineScope()
+    val dstRect = remember { RectF() }
+    val srcRect = remember { android.graphics.Rect() }
 
     val nodes = remember(contacts, initialCenter) {
         contacts.filter { hasValidPosition(it.lat, it.lon) }
@@ -813,7 +926,7 @@ fun PlacePickerScreen(
             OmmeshIconButton(onClick = onBack) {
                 OmmeshIcon(OmmeshIcons.Back, tint = c.textMuted, size = 20.dp)
             }
-            val displayText = typed ?: PlaceFormat.coordsText(centerLat, centerLon)
+            val displayText = typed ?: PlaceFormat.coordsText(camera.lat, camera.lon)
             Box(
                 modifier = Modifier
                     .weight(1f)
@@ -836,8 +949,9 @@ fun PlacePickerScreen(
                     onValueChange = { next ->
                         typed = next
                         PlaceFormat.pointFromText(next)?.let { pt ->
-                            centerLat = pt.lat
-                            centerLon = pt.lon
+                            camera.cancelAnimation()
+                            camera.lat = pt.lat
+                            camera.lon = pt.lon
                         }
                     },
                     singleLine = true,
@@ -856,7 +970,7 @@ fun PlacePickerScreen(
                         .fillMaxWidth()
                         .onFocusChanged { st ->
                             if (st.isFocused && typed == null) {
-                                typed = PlaceFormat.coordsText(centerLat, centerLon)
+                                typed = PlaceFormat.coordsText(camera.lat, camera.lon)
                             } else if (!st.isFocused) {
                                 typed = null
                             }
@@ -866,11 +980,12 @@ fun PlacePickerScreen(
         }
         HorizontalDivider(color = c.border, thickness = 1.dp)
 
-        // Interactive OSM Map
+        // Interactive OSM Map (clipped strictly to bounds, MapLibre-grade 120Hz pan/pinch/fling)
         Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
+                .clipToBounds()
                 .background(if (c.isDark) Color(0xFF14181C) else Color(0xFFE7ECEF))
         ) {
             val latestNodes by rememberUpdatedState(nodes)
@@ -892,126 +1007,79 @@ fun PlacePickerScreen(
             Canvas(
                 modifier = Modifier
                     .fillMaxSize()
-                    .pointerInput(Unit) {
-                        detectTransformGestures { _, pan, zoomChange, _ ->
+                    .clipToBounds()
+                    .mapGestures(
+                        camera = camera,
+                        density = density.density,
+                        scope = scope,
+                        onTap = { tap, w, h ->
                             focusManager.clearFocus()
-                            val tilePx = 256.0 * density.density
-                            if (zoomChange != 1f) {
-                                val nextZ = (mapZoom + kotlin.math.ln(zoomChange.toDouble()) / kotlin.math.ln(2.0)).coerceIn(2.0, 17.5)
-                                mapZoom = nextZ
-                            }
-                            val worldPx = tilePx * 2.0.pow(mapZoom)
-                            val cx = OsmTileCache.lonToTileX(centerLon, mapZoom) * tilePx - pan.x
-                            val cy = OsmTileCache.latToTileY(centerLat, mapZoom) * tilePx - pan.y
-                            val newLon = ((cx / worldPx) * 360.0 - 180.0).let { lon ->
-                                var v = lon
-                                while (v > 180.0) v -= 360.0
-                                while (v < -180.0) v += 360.0
-                                v
-                            }
-                            val n = PI - 2.0 * PI * (cy / worldPx).coerceIn(0.0, 1.0)
-                            val newLat = (180.0 / PI * atan(sinh(n))).coerceIn(-85.0, 85.0)
-                            centerLat = newLat
-                            centerLon = newLon
-                        }
-                    }
-                    .pointerInput(Unit) {
-                        detectTapGestures { tap ->
-                            focusManager.clearFocus()
-                            val w = size.width.toFloat()
-                            val h = size.height.toFloat()
-                            val tilePx = 256.0 * density.density
-                            val cxTile = OsmTileCache.lonToTileX(centerLon, mapZoom)
-                            val cyTile = OsmTileCache.latToTileY(centerLat, mapZoom)
-                            val snapPx = 22.dp.toPx()
+                            val snapPx = 22f * density.density
                             var target: LatLon? = null
                             var best = snapPx
                             for (node in latestNodes) {
-                                val nx = w / 2f + ((OsmTileCache.lonToTileX(node.lon, mapZoom) - cxTile) * tilePx).toFloat()
-                                val ny = h / 2f + ((OsmTileCache.latToTileY(node.lat, mapZoom) - cyTile) * tilePx).toFloat()
-                                val d = hypot(nx - tap.x, ny - tap.y)
+                                val np = camera.project(node.lat, node.lon, w, h, density.density)
+                                val d = hypot(np.x - tap.x, np.y - tap.y)
                                 if (d < best) {
                                     best = d
                                     target = LatLon(node.lat, node.lon)
                                 }
                             }
                             if (target == null) {
-                                val tx = cxTile + (tap.x - w / 2f) / tilePx
-                                val ty = cyTile + (tap.y - h / 2f) / tilePx
-                                val worldTiles = 2.0.pow(mapZoom)
-                                val lon = ((tx / worldTiles) * 360.0 - 180.0).coerceIn(-180.0, 180.0)
-                                val n = PI - 2.0 * PI * (ty / worldTiles).coerceIn(0.0, 1.0)
-                                val lat = (180.0 / PI * atan(sinh(n))).coerceIn(-85.0, 85.0)
-                                target = LatLon(lat, lon)
+                                target = camera.unproject(tap.x, tap.y, w, h, density.density)
                             }
-                            scope.launch {
-                                centerLat = target.lat
-                                centerLon = target.lon
-                            }
+                            camera.easeTo(target.lat, target.lon, camera.zoom, w, h, density.density, scope, durationMs = 220)
                         }
-                    }
+                    )
             ) {
-                val tick = tileTick
-                if (tick < 0) return@Canvas
+                @Suppress("UNUSED_VARIABLE")
+                val v = OsmTileCache.tileVersion.intValue
                 val w = size.width
                 val h = size.height
-                val zInt = floor(mapZoom).toInt().coerceIn(2, 17)
-                val scale = 2.0.pow(mapZoom - zInt)
-                val tilePx = (256.0 * density.density * scale).toFloat()
-                val cxTile = OsmTileCache.lonToTileX(centerLon, zInt.toDouble())
-                val cyTile = OsmTileCache.latToTileY(centerLat, zInt.toDouble())
-                val halfX = ceil((w / 2f) / tilePx).toInt() + 1
-                val halfY = ceil((h / 2f) / tilePx).toInt() + 1
-                val baseX = floor(cxTile).toInt()
-                val baseY = floor(cyTile).toInt()
 
-                for (ty in (baseY - halfY)..(baseY + halfY)) {
-                    for (tx in (baseX - halfX)..(baseX + halfX)) {
-                        val bmp = OsmTileCache.getOrFetch(context, zInt, tx, ty) { tileTick += 1 }
-                        if (bmp != null) {
-                            val left = w / 2f + ((tx - cxTile) * tilePx).toFloat()
-                            val top = h / 2f + ((ty - cyTile) * tilePx).toFloat()
-                            drawContext.canvas.nativeCanvas.drawBitmap(
-                                bmp,
-                                null,
-                                RectF(left, top, left + tilePx + 0.5f, top + tilePx + 0.5f),
-                                tilePaint
-                            )
-                        }
-                    }
-                }
+                OsmTileCache.drawMapTiles(
+                    nativeCanvas = drawContext.canvas.nativeCanvas,
+                    context = context,
+                    w = w,
+                    h = h,
+                    camLat = camera.lat,
+                    camLon = camera.lon,
+                    camZoom = camera.zoom,
+                    density = density.density,
+                    isDark = c.isDark,
+                    dst = dstRect,
+                    src = srcRect
+                )
 
                 // Draw mesh nodes
                 for (node in nodes) {
-                    val nx = w / 2f + ((OsmTileCache.lonToTileX(node.lon, zInt.toDouble()) - cxTile) * tilePx).toFloat()
-                    val ny = h / 2f + ((OsmTileCache.latToTileY(node.lat, zInt.toDouble()) - cyTile) * tilePx).toFloat()
-                    if (nx < -40f || nx > w + 40f || ny < -40f || ny > h + 40f) continue
+                    val np = camera.project(node.lat, node.lon, w, h, density.density)
+                    if (np.x < -40f || np.x > w + 40f || np.y < -40f || np.y > h + 40f) continue
                     val boxSize = 10.dp.toPx()
                     drawRoundRect(
                         color = c.bg,
-                        topLeft = Offset(nx - boxSize / 2f, ny - boxSize / 2f),
+                        topLeft = Offset(np.x - boxSize / 2f, np.y - boxSize / 2f),
                         size = Size(boxSize, boxSize),
                         cornerRadius = androidx.compose.ui.geometry.CornerRadius(3.dp.toPx(), 3.dp.toPx())
                     )
                     drawRoundRect(
                         color = c.accent,
-                        topLeft = Offset(nx - boxSize / 2f, ny - boxSize / 2f),
+                        topLeft = Offset(np.x - boxSize / 2f, np.y - boxSize / 2f),
                         size = Size(boxSize, boxSize),
                         cornerRadius = androidx.compose.ui.geometry.CornerRadius(3.dp.toPx(), 3.dp.toPx()),
                         style = Stroke(width = 2.dp.toPx())
                     )
                     val name = node.name.ifBlank { node.publicKey.take(6) }
-                    drawContext.canvas.nativeCanvas.drawText(name, nx + 9.dp.toPx(), ny + 4.dp.toPx(), haloPaint)
-                    drawContext.canvas.nativeCanvas.drawText(name, nx + 9.dp.toPx(), ny + 4.dp.toPx(), labelPaint)
+                    drawContext.canvas.nativeCanvas.drawText(name, np.x + 9.dp.toPx(), np.y + 4.dp.toPx(), haloPaint)
+                    drawContext.canvas.nativeCanvas.drawText(name, np.x + 9.dp.toPx(), np.y + 4.dp.toPx(), labelPaint)
                 }
 
                 // Draw "me" dot
                 if (me != null) {
-                    val mx = w / 2f + ((OsmTileCache.lonToTileX(me.lon, zInt.toDouble()) - cxTile) * tilePx).toFloat()
-                    val my = h / 2f + ((OsmTileCache.latToTileY(me.lat, zInt.toDouble()) - cyTile) * tilePx).toFloat()
-                    drawCircle(color = c.accent.copy(alpha = 0.22f), radius = 14.dp.toPx(), center = Offset(mx, my))
-                    drawCircle(color = c.bg, radius = 7.dp.toPx(), center = Offset(mx, my))
-                    drawCircle(color = c.accent, radius = 5.dp.toPx(), center = Offset(mx, my))
+                    val mp = camera.project(me.lat, me.lon, w, h, density.density)
+                    drawCircle(color = c.accent.copy(alpha = 0.22f), radius = 14.dp.toPx(), center = mp)
+                    drawCircle(color = c.bg, radius = 7.dp.toPx(), center = mp)
+                    drawCircle(color = c.accent, radius = 5.dp.toPx(), center = mp)
                 }
 
                 // Fixed center pin (`.place-centre`)
@@ -1030,16 +1098,17 @@ fun PlacePickerScreen(
         }
 
         // Bottom Done panel
+        val (cornerBottomPad, _) = dev.cm4ker.meshnet.app.ui.screens.rememberBottomCornerClearance()
         HorizontalDivider(color = c.border, thickness = 1.dp)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(c.bg)
                 .navigationBarsPadding()
-                .padding(12.dp)
+                .padding(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 12.dp + cornerBottomPad)
         ) {
             OmmeshButton(
-                onClick = { onDone(LatLon(centerLat, centerLon)) },
+                onClick = { onDone(LatLon(camera.lat, camera.lon)) },
                 modifier = Modifier.fillMaxWidth(),
                 variant = OmmeshButtonVariant.PRIMARY,
                 size = OmmeshButtonSize.LG
@@ -1070,14 +1139,16 @@ fun PlaceViewScreen(
     val c = LocalOmmeshColors.current
     val context = LocalContext.current
     val density = LocalDensity.current
-    val tilePaint = remember(c.isDark) { OsmTileCache.tilePaint(c.isDark) }
+    val scope = rememberCoroutineScope()
+    val dstRect = remember { RectF() }
+    val srcRect = remember { android.graphics.Rect() }
 
     BackHandler(onBack = onBack)
 
-    var centerLat by remember(lat, lon) { mutableDoubleStateOf(lat) }
-    var centerLon by remember(lat, lon) { mutableDoubleStateOf(lon) }
-    var zoom by remember(lat, lon, approx) { mutableDoubleStateOf(if (approx) 13.0 else 15.0) }
-    var tileTick by remember { mutableIntStateOf(0) }
+    val camera = remember(lat, lon, approx) {
+        MapCameraState(lat, lon, if (approx) 13.0 else 15.0)
+    }
+    var mapSize by remember { mutableStateOf(1080f to 1400f) }
     var copied by remember { mutableStateOf(false) }
 
     LaunchedEffect(copied) {
@@ -1109,18 +1180,18 @@ fun PlaceViewScreen(
 
     fun fitMeAndPlace() {
         val m = me ?: return
-        centerLat = (m.lat + lat) / 2.0
-        centerLon = (m.lon + lon) / 2.0
-        val km = distanceKm(m.lat, m.lon, lat, lon)
-        zoom = when {
-            km < 0.2 -> 16.0
-            km < 1.0 -> 14.0
-            km < 4.0 -> 12.0
-            km < 15.0 -> 10.0
-            km < 60.0 -> 8.0
-            km < 250.0 -> 6.0
-            else -> 4.0
-        }
+        camera.fitPoints(
+            pts = listOf(m, LatLon(lat, lon)),
+            fallbackLat = lat,
+            fallbackLon = lon,
+            viewW = mapSize.first,
+            viewH = mapSize.second,
+            density = density.density,
+            coverBottomFrac = 0f,
+            scope = scope,
+            minZoom = 4.0,
+            maxZoom = 16.0
+        )
     }
 
     Column(
@@ -1161,94 +1232,85 @@ fun PlaceViewScreen(
         }
         HorizontalDivider(color = c.border, thickness = 1.dp)
 
-        // Interactive OSM map
+        // Interactive OSM map (strictly clipped to bounds, MapLibre-grade 120Hz pan/pinch/fling!)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f)
-                .background(c.panel)
-                .pointerInput(Unit) {
-                    detectTransformGestures { _, pan, zoomChange, _ ->
-                        val nextZoom = (zoom + kotlin.math.ln(zoomChange.toDouble()) / kotlin.math.ln(2.0)).coerceIn(3.0, 18.0)
-                        zoom = nextZoom
-                        val tilePx = 256.0 * density.density
-                        val worldPx = tilePx * 2.0.pow(nextZoom)
-                        val cxTile = OsmTileCache.lonToTileX(centerLon, nextZoom) - pan.x / tilePx
-                        val cyTile = OsmTileCache.latToTileY(centerLat, nextZoom) - pan.y / tilePx
-                        val n = 2.0.pow(nextZoom)
-                        centerLon = ((cxTile / n) * 360.0 - 180.0).coerceIn(-180.0, 180.0)
-                        val latRad = atan(sinh(PI * (1.0 - 2.0 * cyTile / n)))
-                        centerLat = (latRad * 180.0 / PI).coerceIn(-85.0, 85.0)
-                        if (worldPx < 0) Unit
-                    }
-                }
+                .clipToBounds()
+                .background(if (c.isDark) Color(0xFF14181C) else Color(0xFFE7ECEF))
         ) {
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                val tick = tileTick
-                if (tick < 0) return@Canvas
+            val lineDash = remember(density) {
+                with(density) { PathEffect.dashPathEffect(floatArrayOf(7.dp.toPx(), 5.dp.toPx())) }
+            }
+            val circleDash = remember(density) {
+                with(density) { PathEffect.dashPathEffect(floatArrayOf(6.dp.toPx(), 4.dp.toPx())) }
+            }
+            Canvas(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clipToBounds()
+                    .mapGestures(
+                        camera = camera,
+                        density = density.density,
+                        scope = scope
+                    )
+            ) {
+                @Suppress("UNUSED_VARIABLE")
+                val v = OsmTileCache.tileVersion.intValue
                 val w = size.width
                 val h = size.height
-                val zInt = zoom.roundToInt().coerceIn(3, 18)
-                val scale = 2.0.pow(zoom - zInt).toFloat()
-                val tilePx = 256f * density.density * scale
-                val cxTile = OsmTileCache.lonToTileX(centerLon, zInt.toDouble())
-                val cyTile = OsmTileCache.latToTileY(centerLat, zInt.toDouble())
-                val halfTilesX = ceil((w / 2f) / tilePx).toInt() + 1
-                val halfTilesY = ceil((h / 2f) / tilePx).toInt() + 1
-                val baseX = floor(cxTile).toInt()
-                val baseY = floor(cyTile).toInt()
-
-                for (ty in (baseY - halfTilesY)..(baseY + halfTilesY)) {
-                    for (tx in (baseX - halfTilesX)..(baseX + halfTilesX)) {
-                        val bmp = OsmTileCache.getOrFetch(context, zInt, tx, ty) { tileTick += 1 }
-                        if (bmp != null) {
-                            val left = w / 2f + ((tx - cxTile) * tilePx).toFloat()
-                            val top = h / 2f + ((ty - cyTile) * tilePx).toFloat()
-                            drawContext.canvas.nativeCanvas.drawBitmap(
-                                bmp,
-                                null,
-                                RectF(left, top, left + tilePx + 0.5f, top + tilePx + 0.5f),
-                                tilePaint
-                            )
-                        }
-                    }
+                if (w > 1f && h > 1f && (mapSize.first != w || mapSize.second != h)) {
+                    mapSize = w to h
                 }
 
-                val px = w / 2f + ((OsmTileCache.lonToTileX(lon, zInt.toDouble()) - cxTile) * tilePx).toFloat()
-                val py = h / 2f + ((OsmTileCache.latToTileY(lat, zInt.toDouble()) - cyTile) * tilePx).toFloat()
+                OsmTileCache.drawMapTiles(
+                    nativeCanvas = drawContext.canvas.nativeCanvas,
+                    context = context,
+                    w = w,
+                    h = h,
+                    camLat = camera.lat,
+                    camLon = camera.lon,
+                    camZoom = camera.zoom,
+                    density = density.density,
+                    isDark = c.isDark,
+                    dst = dstRect,
+                    src = srcRect
+                )
+
+                val p = camera.project(lat, lon, w, h, density.density)
 
                 // Dashed line from me -> place
                 if (me != null) {
-                    val mx = w / 2f + ((OsmTileCache.lonToTileX(me.lon, zInt.toDouble()) - cxTile) * tilePx).toFloat()
-                    val my = h / 2f + ((OsmTileCache.latToTileY(me.lat, zInt.toDouble()) - cyTile) * tilePx).toFloat()
+                    val m = camera.project(me.lat, me.lon, w, h, density.density)
                     drawLine(
                         color = c.accent.copy(alpha = 0.7f),
-                        start = Offset(mx, my),
-                        end = Offset(px, py),
+                        start = m,
+                        end = p,
                         strokeWidth = 2.dp.toPx(),
-                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(7.dp.toPx(), 5.dp.toPx()))
+                        pathEffect = lineDash
                     )
-                    drawCircle(color = c.accent.copy(alpha = 0.22f), radius = 14.dp.toPx(), center = Offset(mx, my))
-                    drawCircle(color = c.bg, radius = 7.dp.toPx(), center = Offset(mx, my))
-                    drawCircle(color = c.accent, radius = 5.dp.toPx(), center = Offset(mx, my))
+                    drawCircle(color = c.accent.copy(alpha = 0.22f), radius = 14.dp.toPx(), center = m)
+                    drawCircle(color = c.bg, radius = 7.dp.toPx(), center = m)
+                    drawCircle(color = c.accent, radius = 5.dp.toPx(), center = m)
                 }
 
                 // Target marker (rough 1km circle or pin)
                 if (approx) {
-                    val metresPerPx = PlaceFormat.tileMetresPerPixel(lat, zInt) / scale
-                    val rPx = (ROUGH_M / metresPerPx).toFloat() * density.density
-                    drawCircle(color = c.accent.copy(alpha = 0.16f), radius = rPx, center = Offset(px, py))
+                    val metresPerDp = (156_543.033_92 * cos(lat * PI / 180.0)) / 2.0.pow(camera.zoom)
+                    val rPx = (ROUGH_M / metresPerDp).toFloat() * density.density
+                    drawCircle(color = c.accent.copy(alpha = 0.16f), radius = rPx, center = p)
                     drawCircle(
                         color = c.accent,
                         radius = rPx,
-                        center = Offset(px, py),
+                        center = p,
                         style = Stroke(
                             width = 2.dp.toPx(),
-                            pathEffect = PathEffect.dashPathEffect(floatArrayOf(6.dp.toPx(), 4.dp.toPx()))
+                            pathEffect = circleDash
                         )
                     )
                 } else {
-                    drawPlacePin(px, py, 28.dp.toPx(), 36.dp.toPx(), c.accent, c.bg)
+                    drawPlacePin(p.x, p.y, 28.dp.toPx(), 36.dp.toPx(), c.accent, c.bg)
                 }
             }
 
@@ -1263,13 +1325,14 @@ fun PlaceViewScreen(
         }
 
         // Bottom info & actions card
+        val (cornerBottomPad, _) = dev.cm4ker.meshnet.app.ui.screens.rememberBottomCornerClearance()
         HorizontalDivider(color = c.border, thickness = 1.dp)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(c.bg)
                 .navigationBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 12.dp),
+                .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 12.dp + cornerBottomPad),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             if (distLabel != null || approx) {

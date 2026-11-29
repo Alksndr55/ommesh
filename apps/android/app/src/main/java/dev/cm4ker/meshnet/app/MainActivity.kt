@@ -34,7 +34,13 @@ import dev.cm4ker.meshnet.app.ui.theme.OmmeshTheme
 import dev.cm4ker.meshnet.app.ui.theme.findOmmeshTheme
 import kotlinx.coroutines.flow.MutableStateFlow
 
-private data class ParityRequest(val seq: Int, val screen: String?, val theme: String?)
+private data class ParityRequest(
+    val seq: Int,
+    val screen: String?,
+    val theme: String?,
+    val stressBurst: Int = 0,
+    val consoleCmd: String? = null
+)
 
 class MainActivity : ComponentActivity() {
     private lateinit var controller: OmmeshController
@@ -60,9 +66,11 @@ class MainActivity : ComponentActivity() {
         if (!BuildConfig.DEBUG) return
         val screen = intent.getStringExtra("parity_screen")
         val theme = intent.getStringExtra("parity_theme")
-        if (screen != null || theme != null) {
+        val stressBurst = intent.getIntExtra("stress_burst", 0)
+        val consoleCmd = intent.getStringExtra("console_cmd")
+        if (screen != null || theme != null || stressBurst > 0 || consoleCmd != null) {
             paritySeq += 1
-            parityRequests.value = ParityRequest(paritySeq, screen, theme)
+            parityRequests.value = ParityRequest(paritySeq, screen, theme, stressBurst, consoleCmd)
         }
     }
 
@@ -188,27 +196,51 @@ class MainActivity : ComponentActivity() {
                 val connected = snapshot.status == SessionStatus.READY ||
                     (snapshot.status == SessionStatus.SYNCING && snapshot.selfInfo != null)
 
-                LaunchedEffect(parityReq?.seq, connected, snapshot.contacts.size) {
+                var handledBurstSeq by remember { mutableStateOf(0) }
+                LaunchedEffect(parityReq?.seq, connected, snapshot.status, snapshot.contacts.size) {
                     val req = parityReq ?: return@LaunchedEffect
                     if (req.theme != null && req.theme != themeId) {
                         themeId = req.theme
                         prefs.edit().putString("theme_id", req.theme).apply()
                     }
-                    if (chatBackdropEnabled) {
+                    if (req.screen != null && chatBackdropEnabled) {
                         chatBackdropEnabled = false
                         prefs.edit().putBoolean("chat_backdrop", false).apply()
                     }
-                    val screen = req.screen ?: return@LaunchedEffect
+                    val screen = req.screen
                     if (screen == "connect") {
                         if (connected || connecting) controller.disconnect(null)
                         parityRoute = null
                         return@LaunchedEffect
                     }
-                    if (!connected && !connecting) {
+                    if (!connected && !connecting &&
+                        snapshot.status != SessionStatus.CONNECTING &&
+                        snapshot.status != SessionStatus.SYNCING
+                    ) {
                         controller.connectDemo()
                         return@LaunchedEffect
                     }
                     if (!connected) return@LaunchedEffect
+                    if (req.stressBurst > 0 && handledBurstSeq != req.seq) {
+                        if (snapshot.status != SessionStatus.READY) return@LaunchedEffect
+                        if (!appSettings.linkPreviewsEnabled) {
+                            appSettings = appSettings.copy(linkPreviewsEnabled = true)
+                            prefs.edit().putBoolean("set_previews", true).apply()
+                        }
+                        handledBurstSeq = req.seq
+                        controller.injectStressBurst(req.stressBurst, channelIndex = 0)
+                    }
+                    if (!req.consoleCmd.isNullOrBlank() && handledBurstSeq != req.seq) {
+                        if (snapshot.status != SessionStatus.READY) return@LaunchedEffect
+                        handledBurstSeq = req.seq
+                        if (screen == "console_node") {
+                            val rep = snapshot.contacts.firstOrNull { it.type == 2 }
+                            if (rep != null) controller.sendCli(rep.publicKey, req.consoleCmd)
+                        } else {
+                            controller.runOwnCli(req.consoleCmd)
+                        }
+                    }
+                    if (screen == null) return@LaunchedEffect
                     parityRoute = when (screen) {
                         "chats" -> ParityRoute(req.seq, WorkspaceTab.CHATS)
                         "chat_public" -> ParityRoute(req.seq, WorkspaceTab.CHATS, conversation = "ch:0")
@@ -226,6 +258,11 @@ class MainActivity : ComponentActivity() {
                         "settings_messages" -> ParityRoute(req.seq, WorkspaceTab.SETTINGS, settingsSubPage = SettingsSubPage.MESSAGES)
                         "settings_log" -> ParityRoute(req.seq, WorkspaceTab.SETTINGS, settingsSubPage = SettingsSubPage.LOG)
                         "settings_about" -> ParityRoute(req.seq, WorkspaceTab.SETTINGS, settingsSubPage = SettingsSubPage.ABOUT)
+                        "console_radio" -> ParityRoute(req.seq, WorkspaceTab.SETTINGS, settingsSubPage = SettingsSubPage.CONSOLE)
+                        "console_node" -> {
+                            val rep = snapshot.contacts.firstOrNull { it.type == 2 }
+                            ParityRoute(req.seq, WorkspaceTab.MESH, consoleNodeKey = rep?.publicKey)
+                        }
                         else -> ParityRoute(req.seq, WorkspaceTab.CHATS)
                     }
                 }
@@ -385,6 +422,7 @@ class MainActivity : ComponentActivity() {
                         onDeleteConversation = { convId -> controller.deleteConversation(convId) },
                         onSendLogin = { key, pwd -> controller.sendLogin(key, pwd) },
                         onSendCli = { key, cmd -> controller.sendCli(key, cmd) },
+                        onRunOwnCli = { cmd -> controller.runOwnCli(cmd) },
                         onClearConsole = { key -> controller.clearConsole(key) },
                         onRebootRadio = { controller.rebootRadio() },
                         onDisconnect = {
@@ -438,6 +476,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        preferFastestRefresh()
+    }
+
     @Suppress("DEPRECATION")
     private fun preferFastestRefresh() {
         val display: Display = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -457,6 +500,7 @@ class MainActivity : ComponentActivity() {
         }
         val params = window.attributes
         params.preferredDisplayModeId = best.modeId
+        params.preferredRefreshRate = best.refreshRate
         window.attributes = params
     }
 }

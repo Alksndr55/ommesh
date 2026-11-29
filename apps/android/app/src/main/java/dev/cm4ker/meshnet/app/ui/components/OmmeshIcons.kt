@@ -368,6 +368,17 @@ object OmmeshIcons {
         )
     }
 
+    val Help: ImageVector by lazy {
+        strokeIcon(
+            "Help",
+            strokePaths = listOf(
+                circlePath(12f, 12f, 8.5f),
+                "M9.6 9.7a2.5 2.5 0 0 1 4.9.5c0 1.6-2.5 1.9-2.5 3.3",
+                "M12 17v.5"
+            )
+        )
+    }
+
     val Location: ImageVector by lazy {
         strokeIcon(
             "Location",

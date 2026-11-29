@@ -13,6 +13,6 @@ pub use client::{
 };
 pub use session::{
     channel_conversation, contact_conversation, prefix_conversation, BatteryInfo, ChannelRecord,
-    ContactRecord, MeshSession, MessageDirection, MessageRecord, MessageStatus, SelfInfoRecord,
-    SessionEffect, SessionSnapshot, SessionStatus,
+    ConsoleEntryRecord, ContactRecord, MeshSession, MessageDirection, MessageRecord,
+    MessageStatus, MetaSnapshot, SelfInfoRecord, SessionEffect, SessionSnapshot, SessionStatus,
 };

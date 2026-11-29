@@ -77,6 +77,10 @@ fun NodeProfileScreen(
     login: dev.cm4ker.meshnet.app.model.LoginRecord? = null,
     online: Boolean = true,
     muted: Boolean,
+    sheetMode: Boolean = false,
+    mapBeside: Boolean = false,
+    scrollState: androidx.compose.foundation.ScrollState = rememberScrollState(),
+    scrollModifier: Modifier = Modifier,
     onToggleMute: () -> Unit,
     onOpenChat: () -> Unit,
     onShowOnMap: (() -> Unit)? = null,
@@ -187,78 +191,147 @@ fun NodeProfileScreen(
             .fillMaxSize()
             .background(c.bg)
     ) {
-        OmmeshScreenHead(
-            title = "Профиль",
-            onBack = onBack,
-            actions = {
-                dev.cm4ker.meshnet.app.ui.components.OmmeshIconButton(
-                    onClick = {
-                        localFav = !localFav
-                        prefs.edit().putBoolean("fav_${contact.publicKey}", localFav).apply()
+        if (!sheetMode) {
+            OmmeshScreenHead(
+                title = "Профиль",
+                onBack = onBack,
+                actions = {
+                    dev.cm4ker.meshnet.app.ui.components.OmmeshIconButton(
+                        onClick = {
+                            localFav = !localFav
+                            prefs.edit().putBoolean("fav_${contact.publicKey}", localFav).apply()
+                        }
+                    ) {
+                        OmmeshIcon(
+                            if (localFav) OmmeshIcons.StarFilled else OmmeshIcons.Star,
+                            tint = if (localFav) c.warning else c.textMuted,
+                            size = 19.dp
+                        )
                     }
+                }
+            )
+        }
+
+        Column(
+            modifier = scrollModifier
+                .fillMaxSize()
+                .verticalScroll(scrollState)
+                .then(if (sheetMode) Modifier else Modifier.navigationBarsPadding())
+                .padding(top = if (sheetMode) 4.dp else 20.dp, bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            if (sheetMode) {
+                // Exact `.hero.side` in a PullSheet (Profile.tsx:373-383): 44dp avatar left, text stack middle, star right
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    OmmeshIcon(
-                        if (localFav) OmmeshIcons.StarFilled else OmmeshIcons.Star,
-                        tint = if (localFav) c.warning else c.textMuted,
-                        size = 19.dp
+                    OmmeshAvatar(name = displayName, size = 44.dp, nodeType = contact.type)
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(1.dp)
+                    ) {
+                        Text(
+                            text = if (nameCopied) "$displayName · скопировано" else displayName,
+                            color = c.text,
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(4.dp))
+                                .clickable {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    cm?.setPrimaryClip(ClipData.newPlainText("name", displayName))
+                                    nameCopied = true
+                                }
+                        )
+                        Text(
+                            text = buildString {
+                                append(nodeKindRu(contact.type))
+                                if (contact.lastAdvert > 0) {
+                                    append(" · ")
+                                    append(formatAgo(contact.lastAdvert))
+                                }
+                            },
+                            color = c.textMuted,
+                            fontSize = 12.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (whereLine.isNotEmpty()) {
+                            Text(
+                                text = whereLine,
+                                color = c.textFaint,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    dev.cm4ker.meshnet.app.ui.components.OmmeshIconButton(
+                        onClick = {
+                            localFav = !localFav
+                            prefs.edit().putBoolean("fav_${contact.publicKey}", localFav).apply()
+                        }
+                    ) {
+                        OmmeshIcon(
+                            if (localFav) OmmeshIcons.StarFilled else OmmeshIcons.Star,
+                            tint = if (localFav) c.warning else c.textMuted,
+                            size = 19.dp
+                        )
+                    }
+                }
+            } else {
+                // Centered 68dp Hero (matches Profile.tsx Hero)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    OmmeshAvatar(name = displayName, size = 68.dp, nodeType = contact.type)
+                    Text(
+                        text = if (nameCopied) "$displayName · скопировано" else displayName,
+                        color = c.text,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .padding(top = 4.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .clickable {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                cm?.setPrimaryClip(ClipData.newPlainText("name", displayName))
+                                nameCopied = true
+                            }
+                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                    Text(
+                        text = buildString {
+                            append(nodeKindRu(contact.type))
+                            if (contact.lastAdvert > 0) {
+                                append(" · ")
+                                append(formatAgo(contact.lastAdvert))
+                            }
+                        },
+                        color = c.textMuted,
+                        fontSize = 12.5.sp
+                    )
+                    Text(
+                        text = whereLine,
+                        color = c.textFaint,
+                        fontSize = 12.sp
                     )
                 }
             }
-        )
 
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .navigationBarsPadding()
-                .padding(vertical = 20.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
-        ) {
-            // Centered 68dp Hero (matches Profile.tsx Hero)
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                OmmeshAvatar(name = displayName, size = 68.dp, nodeType = contact.type)
-                Text(
-                    text = if (nameCopied) "$displayName · скопировано" else displayName,
-                    color = c.text,
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier
-                        .padding(top = 4.dp)
-                        .clip(RoundedCornerShape(4.dp))
-                        .clickable {
-                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                            cm?.setPrimaryClip(ClipData.newPlainText("name", displayName))
-                            nameCopied = true
-                        }
-                        .padding(horizontal = 6.dp, vertical = 2.dp)
-                )
-                Text(
-                    text = buildString {
-                        append(nodeKindRu(contact.type))
-                        if (contact.lastAdvert > 0) {
-                            append(" · ")
-                            append(formatAgo(contact.lastAdvert))
-                        }
-                    },
-                    color = c.textMuted,
-                    fontSize = 12.5.sp
-                )
-                Text(
-                    text = whereLine,
-                    color = c.textFaint,
-                    fontSize = 12.sp
-                )
-            }
-
-            // .hero-actions row (Write / On Map / More — exact Profile.tsx)
+            // .hero-actions row (Write / SignIn / On Map / More — exact Profile.tsx)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -283,7 +356,7 @@ fun NodeProfileScreen(
                         modifier = Modifier.weight(1f)
                     )
                 }
-                if (placed) {
+                if (placed && !mapBeside) {
                     HeroActionTile(
                         icon = OmmeshIcons.Location,
                         label = "На карте",

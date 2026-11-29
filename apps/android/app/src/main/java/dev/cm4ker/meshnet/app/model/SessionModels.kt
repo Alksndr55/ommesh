@@ -1,5 +1,7 @@
 package dev.cm4ker.meshnet.app.model
 
+import androidx.compose.runtime.Immutable
+import dev.cm4ker.meshnet.core.FfiMessage
 import org.json.JSONObject
 
 enum class SessionStatus {
@@ -18,6 +20,7 @@ enum class SessionStatus {
     }
 }
 
+@Immutable
 data class SelfInfo(
     val advType: Int,
     val txPower: Int,
@@ -32,6 +35,7 @@ data class SelfInfo(
     val name: String
 )
 
+@Immutable
 data class DeviceInfo(
     val firmwareVerCode: Int,
     val maxContacts: Int,
@@ -41,6 +45,7 @@ data class DeviceInfo(
     val firmwareVersion: String
 )
 
+@Immutable
 data class BatteryInfo(
     val batteryMv: Int,
     val storageUsedKb: Long,
@@ -50,6 +55,7 @@ data class BatteryInfo(
         get() = (((batteryMv - 3300).toFloat() / (4200 - 3300)) * 100f).toInt().coerceIn(0, 100)
 }
 
+@Immutable
 data class ContactRecord(
     val publicKey: String,
     val type: Int,
@@ -74,6 +80,7 @@ data class ContactRecord(
         }
 }
 
+@Immutable
 data class ChannelRecord(
     val index: Int,
     val name: String,
@@ -86,6 +93,7 @@ enum class MessageDirection { IN, OUT }
 
 enum class MessageStatus { SENDING, SENT, DELIVERED, FAILED }
 
+@Immutable
 data class MessageRecord(
     val id: String,
     val conversation: String,
@@ -100,22 +108,50 @@ data class MessageRecord(
     val ackTag: Long?,
     val roundTripMs: Long?,
     val error: String?
-)
+) {
+    companion object {
+        fun fromFfi(m: FfiMessage): MessageRecord = MessageRecord(
+            id = m.id,
+            conversation = m.conversation,
+            direction = if (m.isOut) MessageDirection.OUT else MessageDirection.IN,
+            text = m.text,
+            senderName = m.senderName,
+            timestamp = m.timestamp.toLong(),
+            receivedAt = m.receivedAt,
+            snr = m.snr,
+            hops = m.hops?.toInt(),
+            status = when (m.status.toInt()) {
+                0 -> MessageStatus.SENDING
+                1 -> MessageStatus.SENT
+                3 -> MessageStatus.FAILED
+                else -> MessageStatus.DELIVERED
+            },
+            ackTag = m.ackTag?.toLong(),
+            roundTripMs = m.roundTripMs?.toLong(),
+            error = m.error
+        )
+    }
+}
 
+@Immutable
 data class LoginRecord(
     val ok: Boolean,
     val role: Int?,
     val atMs: Long
 )
 
+@Immutable
 data class ConsoleEntryRecord(
     val id: String,
     val command: String,
+    val tag: String = "",
     val reply: String?,
     val status: String,
+    val error: String? = null,
     val atMs: Long
 )
 
+@Immutable
 data class SessionSnapshot(
     val status: SessionStatus = SessionStatus.DISCONNECTED,
     val selfInfo: SelfInfo? = null,
@@ -136,8 +172,63 @@ data class SessionSnapshot(
         private fun JSONObject.optNullableString(key: String): String? =
             if (isNull(key)) null else optString(key).ifEmpty { null }
 
+        fun fromMetaJson(
+            json: String,
+            messages: Map<String, List<MessageRecord>>
+        ): SessionSnapshot {
+            val root = runCatching { JSONObject(json) }.getOrNull()
+                ?: return SessionSnapshot(messages = messages)
+            return parseMeta(root, messages)
+        }
+
         fun fromJson(json: String): SessionSnapshot {
             val root = runCatching { JSONObject(json) }.getOrNull() ?: return SessionSnapshot()
+            val messages = mutableMapOf<String, List<MessageRecord>>()
+            root.optJSONObject("messages")?.let { mapObj ->
+                val keys = mapObj.keys()
+                while (keys.hasNext()) {
+                    val conv = keys.next()
+                    val arr = mapObj.optJSONArray(conv) ?: continue
+                    val list = ArrayList<MessageRecord>(arr.length())
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        list.add(
+                            MessageRecord(
+                                id = o.optString("id"),
+                                conversation = o.optString("conversation", conv),
+                                direction = if (o.optString("direction") == "out") {
+                                    MessageDirection.OUT
+                                } else {
+                                    MessageDirection.IN
+                                },
+                                text = o.optString("text"),
+                                senderName = o.optNullableString("senderName"),
+                                timestamp = o.optLong("timestamp"),
+                                receivedAt = o.optLong("receivedAt"),
+                                snr = if (o.isNull("snr")) null else o.optDouble("snr"),
+                                hops = if (o.isNull("hops")) null else o.optInt("hops"),
+                                status = when (o.optString("status")) {
+                                    "sending" -> MessageStatus.SENDING
+                                    "sent" -> MessageStatus.SENT
+                                    "failed" -> MessageStatus.FAILED
+                                    else -> MessageStatus.DELIVERED
+                                },
+                                ackTag = if (o.isNull("ackTag")) null else o.optLong("ackTag"),
+                                roundTripMs = if (o.isNull("roundTripMs")) null else o.optLong("roundTripMs"),
+                                error = o.optNullableString("error")
+                            )
+                        )
+                    }
+                    messages[conv] = ChunkedMessageList.fromList(list)
+                }
+            }
+            return parseMeta(root, messages)
+        }
+
+        private fun parseMeta(
+            root: JSONObject,
+            messages: Map<String, List<MessageRecord>>
+        ): SessionSnapshot {
             val selfInfo = root.optJSONObject("selfInfo")?.let { o ->
                 SelfInfo(
                     advType = o.optInt("advType"),
@@ -207,46 +298,6 @@ data class SessionSnapshot(
                     }
                 }
             }
-            val messages = mutableMapOf<String, List<MessageRecord>>()
-            root.optJSONObject("messages")?.let { mapObj ->
-                val keys = mapObj.keys()
-                while (keys.hasNext()) {
-                    val conv = keys.next()
-                    val arr = mapObj.optJSONArray(conv) ?: continue
-                    val list = buildList {
-                        for (i in 0 until arr.length()) {
-                            val o = arr.optJSONObject(i) ?: continue
-                            add(
-                                MessageRecord(
-                                    id = o.optString("id"),
-                                    conversation = o.optString("conversation", conv),
-                                    direction = if (o.optString("direction") == "out") {
-                                        MessageDirection.OUT
-                                    } else {
-                                        MessageDirection.IN
-                                    },
-                                    text = o.optString("text"),
-                                    senderName = o.optNullableString("senderName"),
-                                    timestamp = o.optLong("timestamp"),
-                                    receivedAt = o.optLong("receivedAt"),
-                                    snr = if (o.isNull("snr")) null else o.optDouble("snr"),
-                                    hops = if (o.isNull("hops")) null else o.optInt("hops"),
-                                    status = when (o.optString("status")) {
-                                        "sending" -> MessageStatus.SENDING
-                                        "sent" -> MessageStatus.SENT
-                                        "failed" -> MessageStatus.FAILED
-                                        else -> MessageStatus.DELIVERED
-                                    },
-                                    ackTag = if (o.isNull("ackTag")) null else o.optLong("ackTag"),
-                                    roundTripMs = if (o.isNull("roundTripMs")) null else o.optLong("roundTripMs"),
-                                    error = o.optNullableString("error")
-                                )
-                            )
-                        }
-                    }
-                    messages[conv] = list
-                }
-            }
             val unread = mutableMapOf<String, Int>()
             root.optJSONObject("unread")?.let { mapObj ->
                 val keys = mapObj.keys()
@@ -281,8 +332,10 @@ data class SessionSnapshot(
                                 ConsoleEntryRecord(
                                     id = o.optString("id"),
                                     command = o.optString("command"),
+                                    tag = o.optString("tag", ""),
                                     reply = o.optNullableString("reply"),
                                     status = o.optString("status", "done"),
+                                    error = o.optNullableString("error"),
                                     atMs = o.optLong("atMs", 0L)
                                 )
                             )

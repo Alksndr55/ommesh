@@ -27,7 +27,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
@@ -39,6 +38,7 @@ import dev.cm4ker.meshnet.app.text.LinkPreviewData
 import dev.cm4ker.meshnet.app.text.LinkPreviewKind
 import dev.cm4ker.meshnet.app.text.LinkPreviewStore
 import dev.cm4ker.meshnet.app.ui.theme.LocalOmmeshColors
+import kotlinx.coroutines.delay
 
 /**
  * 1-to-1 port of `apps/web/src/components/LinkPreview.tsx` (`LinkCards` / `LinkCard`).
@@ -57,29 +57,32 @@ fun LinkPreviewSection(
     if (urls.isEmpty()) return
     val c = LocalOmmeshColors.current
     val context = LocalContext.current
+    val initialCached = remember(urls) { urls.mapNotNull { LinkPreviewStore.peek(it) } }
+    val allCached = initialCached.size == urls.size
     var requested by remember(urls, autoLoad) {
-        mutableStateOf(autoLoad || urls.any { LinkPreviewStore.peek(it) != null })
+        mutableStateOf(autoLoad || initialCached.isNotEmpty())
     }
     var loading by remember(urls, requested) { mutableStateOf(false) }
-    var items by remember(urls) {
-        mutableStateOf(urls.mapNotNull { LinkPreviewStore.peek(it) })
-    }
+    var items by remember(urls) { mutableStateOf(initialCached) }
 
-    LaunchedEffect(urls, requested) {
-        if (!requested) return@LaunchedEffect
-        val already = urls.mapNotNull { LinkPreviewStore.peek(it) }
-        if (already.size == urls.size) {
-            items = already
-            return@LaunchedEffect
+    if (requested && !allCached) {
+        LaunchedEffect(urls, requested) {
+            val already = urls.mapNotNull { LinkPreviewStore.peek(it) }
+            if (already.size == urls.size) {
+                items = already
+                return@LaunchedEffect
+            }
+            // Debounce uncached network fetches so 120fps flings cancel before opening HTTP sockets
+            delay(120)
+            loading = true
+            val fetched = ArrayList<LinkPreviewData>(urls.size)
+            for (u in urls) {
+                val res = LinkPreviewStore.fetch(u)
+                if (res != null) fetched.add(res)
+            }
+            items = fetched
+            loading = false
         }
-        loading = true
-        val fetched = ArrayList<LinkPreviewData>(urls.size)
-        for (u in urls) {
-            val res = LinkPreviewStore.fetch(u)
-            if (res != null) fetched.add(res)
-        }
-        items = fetched
-        loading = false
     }
 
     fun openUrl(u: String) {
@@ -132,8 +135,8 @@ fun LinkPreviewSection(
         visible.forEach { card ->
             when (card.kind) {
                 LinkPreviewKind.PICTURE -> {
-                    val bmp = card.bitmap
-                    if (bmp != null) {
+                    val imgBmp = card.imageBitmap
+                    if (imgBmp != null) {
                         Box(
                             modifier = Modifier
                                 .widthIn(max = 256.dp)
@@ -144,7 +147,7 @@ fun LinkPreviewSection(
                                 .clickable { openUrl(card.url) }
                         ) {
                             Image(
-                                bitmap = bmp.asImageBitmap(),
+                                bitmap = imgBmp,
                                 contentDescription = card.title ?: card.host,
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier
@@ -211,7 +214,7 @@ fun LinkPreviewSection(
                     }
                 }
                 LinkPreviewKind.PAGE -> {
-                    val bmp = card.bitmap
+                    val imgBmp = card.imageBitmap
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -220,14 +223,14 @@ fun LinkPreviewSection(
                             .border(1.dp, c.text.copy(alpha = 0.12f), RoundedCornerShape(10.dp))
                             .clickable { openUrl(card.url) }
                     ) {
-                        if (bmp != null && card.large) {
+                        if (imgBmp != null && card.large) {
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .heightIn(max = 148.dp)
                             ) {
                                 Image(
-                                    bitmap = bmp.asImageBitmap(),
+                                    bitmap = imgBmp,
                                     contentDescription = card.title,
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier
@@ -293,9 +296,9 @@ fun LinkPreviewSection(
                                     )
                                 }
                             }
-                            if (bmp != null && !card.large) {
+                            if (imgBmp != null && !card.large) {
                                 Image(
-                                    bitmap = bmp.asImageBitmap(),
+                                    bitmap = imgBmp,
                                     contentDescription = card.title,
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier

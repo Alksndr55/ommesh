@@ -103,6 +103,7 @@ enum class SettingsSubPage(val title: String) {
     CONTACTS("Контакты"),
     PRIVACY("Приватность"),
     ADVANCED("Дополнительно"),
+    CONSOLE("Консоль радио"),
     NOTIFICATIONS("Уведомления"),
     QUIET("Не беспокоить"),
     MESSAGES("Сообщения и маршруты"),
@@ -148,6 +149,8 @@ fun RadioScreen(
     onSetTxPower: (Int) -> Unit = {},
     onSetPosition: (Double, Double) -> Unit = { _, _ -> },
     onRemoveContact: (String) -> Unit = {},
+    onRunOwnCli: (String) -> Unit = {},
+    onClearConsole: (String) -> Unit = {},
     onRebootRadio: () -> Unit = {},
     onDisconnect: () -> Unit,
     paritySubPage: SettingsSubPage? = null,
@@ -173,6 +176,21 @@ fun RadioScreen(
             }
         }
         BackHandler(onBack = goBack)
+        if (openPage == SettingsSubPage.CONSOLE) {
+            val selfKey = snapshot.selfInfo?.publicKey?.lowercase().orEmpty()
+            val fwVer = snapshot.deviceInfo?.firmwareVersion.orEmpty()
+            NodeConsoleScreen(
+                contact = null,
+                selfName = snapshot.selfInfo?.name.orEmpty(),
+                entries = if (selfKey.isNotEmpty()) snapshot.consoles[selfKey].orEmpty() else emptyList(),
+                online = snapshot.status == SessionStatus.READY,
+                isRs = fwVer.contains("-rs", ignoreCase = true) || fwVer.contains("-rust", ignoreCase = true),
+                onSendCommand = onRunOwnCli,
+                onClearHistory = { if (selfKey.isNotEmpty()) onClearConsole(selfKey) },
+                onBack = goBack
+            )
+            return
+        }
         SettingsSubPageView(
             page = openPage,
             snapshot = snapshot,
@@ -344,8 +362,10 @@ fun RadioScreen(
                     letterSpacing = (-0.2).sp
                 )
                 Spacer(Modifier.weight(1f))
-                OmmeshIconButton(onClick = { subPage = SettingsSubPage.LOG }) {
-                    OmmeshIcon(OmmeshIcons.Terminal, tint = c.textMuted, size = 18.dp)
+                if ((dev?.firmwareVerCode ?: 0) >= 14) {
+                    OmmeshIconButton(onClick = { subPage = SettingsSubPage.CONSOLE }) {
+                        OmmeshIcon(OmmeshIcons.Terminal, tint = c.textMuted, size = 18.dp)
+                    }
                 }
                 OmmeshIconButton(onClick = onRefreshBattery) {
                     OmmeshIcon(OmmeshIcons.Refresh, tint = c.textMuted, size = 17.dp)
@@ -1149,6 +1169,16 @@ private fun SettingsSubPageView(
 
                 SettingsSubPage.ADVANCED -> {
                     var copiedKey by remember { mutableStateOf(false) }
+                    if ((dev?.firmwareVerCode ?: 0) >= 14) {
+                        OmmeshGroup {
+                            OmmeshLinkRow(
+                                icon = OmmeshIcons.Terminal,
+                                label = "Консоль радио",
+                                hint = "Команды прямо этому радио",
+                                onClick = { onOpenSubPage(SettingsSubPage.CONSOLE) }
+                            )
+                        }
+                    }
                     OmmeshGroup(title = "УСТРОЙСТВО") {
                         if (dev != null) {
                             OmmeshLinkRow(label = "Железо", value = dev.manufacturer, showChevron = false)
@@ -2287,6 +2317,8 @@ private fun SettingsSubPageView(
                         )
                     }
                 }
+
+                SettingsSubPage.CONSOLE -> Unit
 
                 SettingsSubPage.ABOUT -> {
                     OmmeshGroup(title = "OMMESH NATIVE") {

@@ -13,8 +13,96 @@ import java.net.URL
 data class MentionQuery(val start: Int, val query: String)
 data class LongLink(val text: String, val href: String, val at: Int)
 
+data class ComposerCost(
+    val typed: Int,
+    val used: Int,
+    val prefix: Int,
+    val budget: Int,
+    val over: Int,
+    val plain: Int,
+    val blocks: Int,
+    val packet: Int,
+    val airMs: Double?
+)
+
 object ComposerEngine {
     const val PREVIEW_SERVER = "https://preview.ommesh.ru"
+    const val BLOCK = 16
+    const val STAMP = 5
+    const val CHANNEL_TEXT_LEN = 155
+    const val DIRECT_TEXT_LEN = 158
+    const val ROOM_TEXT_LEN = 151
+
+    /** Exact Semtech LoRa time-on-air in ms from `apps/web/src/lib/composer.ts`. */
+    fun airtimeMs(size: Int, spreadingFactor: Int, bandwidthHz: Long, codingRate: Int): Double? {
+        if (spreadingFactor !in 5..12 || bandwidthHz <= 0L || codingRate !in 5..8) return null
+        val symbol = ((1 shl spreadingFactor).toDouble() / bandwidthHz.toDouble()) * 1000.0
+        val lowRate = if (symbol >= 16.0) 1 else 0
+        val preamble = if (spreadingFactor <= 8) 32 else 16
+        val payload = 8.0 + kotlin.math.max(
+            kotlin.math.ceil((8.0 * size - 4.0 * spreadingFactor + 28.0 + 16.0) / (4.0 * (spreadingFactor - 2 * lowRate))) * codingRate,
+            0.0
+        )
+        return (preamble + 4.25 + payload) * symbol
+    }
+
+    fun pathBytes(outPathLen: Int): Int {
+        if (outPathLen == 0xff || outPathLen < 0) return 0
+        return (outPathLen and 63) * ((outPathLen shr 6) + 1)
+    }
+
+    fun headerBytes(isChannel: Boolean, pathBytes: Int = 0): Int =
+        if (isChannel) 1 + 1 + 1 + 2 else 1 + 1 + pathBytes + 1 + 1 + 2
+
+    fun ceilingOf(isChannel: Boolean, isRoom: Boolean): Int = when {
+        isChannel -> CHANNEL_TEXT_LEN
+        isRoom -> ROOM_TEXT_LEN
+        else -> DIRECT_TEXT_LEN
+    }
+
+    fun blockEdges(ceiling: Int): List<Int> {
+        val out = ArrayList<Int>(10)
+        var at = BLOCK - STAMP
+        while (at < ceiling) {
+            out.add(at)
+            at += BLOCK
+        }
+        return out
+    }
+
+    fun costOf(
+        typedText: String,
+        packedText: String,
+        prefixText: String,
+        ceiling: Int,
+        header: Int,
+        spreadingFactor: Int?,
+        bandwidthHz: Long?,
+        codingRate: Int?
+    ): ComposerCost {
+        val typed = utf8Bytes(typedText)
+        val used = utf8Bytes(packedText)
+        val prefix = utf8Bytes(prefixText)
+        val budget = (ceiling - prefix).coerceAtLeast(16)
+        val over = (used - budget).coerceAtLeast(0)
+        val plain = STAMP + prefix + used
+        val blocks = kotlin.math.ceil(plain.toDouble() / BLOCK.toDouble()).toInt().coerceAtLeast(1)
+        val packet = header + blocks * BLOCK
+        val airMs = if (spreadingFactor != null && bandwidthHz != null && codingRate != null) {
+            airtimeMs(packet, spreadingFactor, bandwidthHz, codingRate)
+        } else null
+        return ComposerCost(
+            typed = typed,
+            used = used,
+            prefix = prefix,
+            budget = budget,
+            over = over,
+            plain = plain,
+            blocks = blocks,
+            packet = packet,
+            airMs = airMs
+        )
+    }
 
     private val EXACT = mapOf(
         'а' to 'a', 'е' to 'e', 'о' to 'o', 'р' to 'p', 'с' to 'c', 'х' to 'x', 'і' to 'i',

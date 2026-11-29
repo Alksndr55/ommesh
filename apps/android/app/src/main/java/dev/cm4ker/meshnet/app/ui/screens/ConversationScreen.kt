@@ -41,6 +41,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
@@ -63,6 +64,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
@@ -72,6 +74,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -87,7 +90,8 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalFocusManager
@@ -109,6 +113,7 @@ import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.TextRange
@@ -117,6 +122,7 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
@@ -181,7 +187,36 @@ import java.util.Locale
 import java.util.TimeZone
 import kotlin.math.roundToInt
 
-private const val MAX_LORA_BYTES = 150
+private val BUBBLE_BODY_STYLE = TextStyle(
+    fontSize = 14.sp,
+    lineHeight = 19.sp,
+    platformStyle = PlatformTextStyle(includeFontPadding = false),
+    lineHeightStyle = LineHeightStyle(
+        alignment = LineHeightStyle.Alignment.Center,
+        trim = LineHeightStyle.Trim.None
+    )
+)
+private val BUBBLE_META_STYLE = TextStyle(
+    fontSize = 11.sp,
+    lineHeight = 13.sp,
+    platformStyle = PlatformTextStyle(includeFontPadding = false),
+    lineHeightStyle = LineHeightStyle(
+        alignment = LineHeightStyle.Alignment.Center,
+        trim = LineHeightStyle.Trim.None
+    )
+)
+private val COMPOSE_TAG_STYLE = TextStyle(
+    fontSize = 11.sp,
+    lineHeight = 15.sp,
+    fontFamily = FontFamily.Monospace,
+    fontWeight = FontWeight.Medium,
+    fontFeatureSettings = "tnum",
+    platformStyle = PlatformTextStyle(includeFontPadding = false),
+    lineHeightStyle = LineHeightStyle(
+        alignment = LineHeightStyle.Alignment.Center,
+        trim = LineHeightStyle.Trim.None
+    )
+)
 private val URL_REGEX = Regex("https?://\\S+")
 private val COORD_REGEX = Regex("(~?)\\s*(-?\\d{1,2}\\.\\d{2,6})\\s*,\\s*(-?\\d{1,3}\\.\\d{2,6})")
 private val QUICK_REACTIONS = listOf("👍", "💯", "👋", "😢", "🎉", "😈")
@@ -232,14 +267,21 @@ private val REPLY_QUOTE_ONLY = Regex("^>([^\\n]+)\\n([\\s\\S]*)$")
 private val REPLY_MENTION_ONLY = Regex("^@\\[([^\\]\\n]{1,32})\\]\\s+([\\s\\S]+)$")
 
 private fun parseReplyHead(text: String): ParsedReply? {
-    REPLY_MENTION_QUOTE.matchEntire(text)?.let { m ->
-        return ParsedReply(mention = m.groupValues[1], quote = m.groupValues[2].trim(), body = m.groupValues[3])
+    if (text.isEmpty()) return null
+    val first = text[0]
+    if (first != '@' && first != '>') return null
+    if (first == '@') {
+        if (text.length < 4 || text[1] != '[') return null
+        REPLY_MENTION_QUOTE.matchEntire(text)?.let { m ->
+            return ParsedReply(mention = m.groupValues[1], quote = m.groupValues[2].trim(), body = m.groupValues[3])
+        }
+        REPLY_MENTION_ONLY.matchEntire(text)?.let { m ->
+            return ParsedReply(mention = m.groupValues[1], quote = null, body = m.groupValues[2])
+        }
+        return null
     }
     REPLY_QUOTE_ONLY.matchEntire(text)?.let { m ->
         return ParsedReply(mention = null, quote = m.groupValues[1].trim(), body = m.groupValues[2])
-    }
-    REPLY_MENTION_ONLY.matchEntire(text)?.let { m ->
-        return ParsedReply(mention = m.groupValues[1], quote = null, body = m.groupValues[2])
     }
     return null
 }
@@ -294,7 +336,39 @@ private fun isSoloEmoji(text: String): Boolean {
 }
 
 private val BUBBLE_SHAPE = RoundedCornerShape(16.dp)
+private val RU_LOCALE: Locale = Locale.forLanguageTag("ru")
 
+private val HH_MM_TABLE: Array<String> = Array(1440) { minOfDay ->
+    val h = minOfDay / 60
+    val m = minOfDay % 60
+    val c = CharArray(5)
+    c[0] = ('0'.code + h / 10).toChar()
+    c[1] = ('0'.code + h % 10).toChar()
+    c[2] = ':'
+    c[3] = ('0'.code + m / 10).toChar()
+    c[4] = ('0'.code + m % 10).toChar()
+    String(c)
+}
+
+private fun fastFormatHhMm(tsSec: Long, tzOffsetSec: Long): String {
+    if (tsSec <= 0L) return ""
+    val localSec = tsSec + tzOffsetSec
+    val modDay = ((localSec % 86_400L) + 86_400L) % 86_400L
+    return HH_MM_TABLE[(modDay / 60L).toInt()]
+}
+
+@Immutable
+private data class ParsedBodyCacheEntry(
+    val replyHead: ParsedReply?,
+    val displayBody: String,
+    val isSoloEmojiText: Boolean,
+    val place: ParsedPlace?,
+    val hasLinks: Boolean,
+    val linkUrls: List<String>,
+    val timeStr: String
+)
+
+@Immutable
 private data class PreparedMessageRow(
     val msg: MessageRecord,
     val showDay: Boolean,
@@ -307,7 +381,8 @@ private data class PreparedMessageRow(
     val displayBody: String,
     val isSoloEmojiText: Boolean,
     val place: ParsedPlace?,
-    val hasLinks: Boolean
+    val hasLinks: Boolean,
+    val linkUrls: List<String>
 )
 
 private fun fastDayBucket(tsSec: Long, tzOffsetSec: Long): Long =
@@ -341,7 +416,9 @@ fun ConversationScreen(
         keyboardController?.hide()
     }
     val messages = snapshot.messages[conversationId].orEmpty()
-    val listState = rememberLazyListState()
+    val listState = rememberLazyListState(
+        initialFirstVisibleItemIndex = (messages.size - 1).coerceAtLeast(0)
+    )
     val scope = rememberCoroutineScope()
     var draft by remember(conversationId) {
         mutableStateOf(TextFieldValue(initialDraft, selection = TextRange(initialDraft.length)))
@@ -787,56 +864,84 @@ fun ConversationScreen(
     }
 
     val visibleMessages = messages
+    val prevCountRef = remember(conversationId) { intArrayOf(visibleMessages.size) }
 
     LaunchedEffect(visibleMessages.size) {
-        if (visibleMessages.isNotEmpty() && !searching) {
-            listState.scrollToItem(visibleMessages.lastIndex)
+        val prevCount = prevCountRef[0]
+        val nextCount = visibleMessages.size
+        prevCountRef[0] = nextCount
+        if (nextCount > 0 && !searching) {
+            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+            val wasAtBottom = prevCount == 0 || lastVisible < 0 || lastVisible >= prevCount - 4
+            if (wasAtBottom) {
+                listState.scrollToItem(nextCount - 1)
+            }
         }
     }
 
-    val preparedRows = remember(visibleMessages, isChannel) {
-        val tzOffsetSec = TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 1000L
-        val fmt = SimpleDateFormat("HH:mm", Locale.getDefault())
-        ArrayList<PreparedMessageRow>(visibleMessages.size).apply {
-            for (i in visibleMessages.indices) {
-                val msg = visibleMessages[i]
-                val prev = if (i > 0) visibleMessages[i - 1] else null
-                val next = if (i + 1 < visibleMessages.size) visibleMessages[i + 1] else null
-                val day = fastDayBucket(msg.timestamp, tzOffsetSec)
-                val prevDay = if (prev != null) fastDayBucket(prev.timestamp, tzOffsetSec) else -1L
-                val nextDay = if (next != null) fastDayBucket(next.timestamp, tzOffsetSec) else -1L
-                val showDay = msg.timestamp > 0L && (prev == null || day != prevDay)
-                val isIn = msg.direction == MessageDirection.IN
-                val samePrevSender = prev != null &&
-                    prev.direction == msg.direction &&
-                    prev.senderName == msg.senderName &&
-                    !showDay
-                val sameNextSender = next != null &&
-                    next.direction == msg.direction &&
-                    next.senderName == msg.senderName &&
-                    day == nextDay
-                val replyHead = parseReplyHead(msg.text)
-                val displayBody = replyHead?.body ?: msg.text
-                val hasLinks = TextFormat.hasFormattingOrTokens(displayBody)
-                val place = if (displayBody.contains(',') && displayBody.any { it.isDigit() }) parsePlaceCoords(displayBody) else null
-                add(
-                    PreparedMessageRow(
-                        msg = msg,
-                        showDay = showDay,
-                        dayLabel = if (showDay) formatDayLabel(msg.timestamp) else "",
-                        isLead = !samePrevSender && i > 0 && !showDay,
-                        showSenderHeader = isChannel && isIn && !samePrevSender && !msg.senderName.isNullOrBlank(),
-                        showChannelAvatar = isChannel && isIn && !sameNextSender,
-                        timeStr = if (msg.timestamp > 0L) fmt.format(Date(msg.timestamp * 1000L)) else "",
-                        replyHead = replyHead,
-                        displayBody = displayBody,
-                        isSoloEmojiText = replyHead == null && isSoloEmoji(displayBody),
-                        place = place,
-                        hasLinks = hasLinks
-                    )
-                )
+    val tzOffsetSec = remember { TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 1000L }
+    val bodyCache = remember(conversationId) { android.util.LruCache<String, ParsedBodyCacheEntry>(512) }
+    val dayLabelCache = remember { HashMap<Long, String>(32) }
+
+    fun prepareRowAt(index: Int): PreparedMessageRow {
+        val msg = visibleMessages[index]
+        val prev = if (index > 0) visibleMessages[index - 1] else null
+        val next = if (index + 1 < visibleMessages.size) visibleMessages[index + 1] else null
+        val day = fastDayBucket(msg.timestamp, tzOffsetSec)
+        val prevDay = if (prev != null) fastDayBucket(prev.timestamp, tzOffsetSec) else -1L
+        val nextDay = if (next != null) fastDayBucket(next.timestamp, tzOffsetSec) else -1L
+        val showDay = msg.timestamp > 0L && (prev == null || day != prevDay)
+        val isIn = msg.direction == MessageDirection.IN
+        val samePrevSender = prev != null &&
+            prev.direction == msg.direction &&
+            prev.senderName == msg.senderName &&
+            !showDay
+        val sameNextSender = next != null &&
+            next.direction == msg.direction &&
+            next.senderName == msg.senderName &&
+            day == nextDay
+
+        var parsed = bodyCache.get(msg.id)
+        if (parsed == null) {
+            val replyHead = parseReplyHead(msg.text)
+            val displayBody = replyHead?.body ?: msg.text
+            val hasLinks = TextFormat.hasFormattingOrTokens(displayBody)
+            val place = if (displayBody.contains(',') && displayBody.contains('.')) parsePlaceCoords(displayBody) else null
+            val linkUrls = if (place == null && hasLinks) {
+                dev.cm4ker.meshnet.app.text.LinkPreviewStore.extractUrls(displayBody)
+            } else {
+                emptyList()
             }
+            parsed = ParsedBodyCacheEntry(
+                replyHead = replyHead,
+                displayBody = displayBody,
+                isSoloEmojiText = replyHead == null && isSoloEmoji(displayBody),
+                place = place,
+                hasLinks = hasLinks,
+                linkUrls = linkUrls,
+                timeStr = fastFormatHhMm(msg.timestamp, tzOffsetSec)
+            )
+            bodyCache.put(msg.id, parsed)
         }
+        val dayLabel = if (showDay) {
+            dayLabelCache.getOrPut(day) { formatDayLabel(msg.timestamp) }
+        } else ""
+
+        return PreparedMessageRow(
+            msg = msg,
+            showDay = showDay,
+            dayLabel = dayLabel,
+            isLead = !samePrevSender && index > 0 && !showDay,
+            showSenderHeader = isChannel && isIn && !samePrevSender && !msg.senderName.isNullOrBlank(),
+            showChannelAvatar = isChannel && isIn && !sameNextSender,
+            timeStr = parsed.timeStr,
+            replyHead = parsed.replyHead,
+            displayBody = parsed.displayBody,
+            isSoloEmojiText = parsed.isSoloEmojiText,
+            place = parsed.place,
+            hasLinks = parsed.hasLinks,
+            linkUrls = parsed.linkUrls
+        )
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -1042,6 +1147,108 @@ fun ConversationScreen(
             HorizontalDivider(color = c.border, thickness = 1.dp)
         }
 
+        // Compute composer cost & LoRa airtime before the chat body so `.compose-tag` and `.compose-pop`
+        // float cleanly OVER the message list (`position: absolute; right: 10px; bottom: calc(100% + 6px)` in composer.css)
+        // with zero opaque bar and zero clipping of the last message.
+        val mentionPrefix = remember(replyTarget, isChannel, title, snapshot.selfInfo?.name) {
+            val rt = replyTarget ?: return@remember ""
+            val who = rt.senderName?.ifBlank { null }
+                ?: if (rt.direction == MessageDirection.OUT) snapshot.selfInfo?.name else title
+            if (isChannel && !who.isNullOrBlank()) "@[$who] " else ""
+        }
+        val mentionBytes = remember(mentionPrefix) { mentionPrefix.toByteArray(Charsets.UTF_8).size }
+        val userBodyAfterQuote = remember(draft.text, autoQuoteLine) {
+            if (autoQuoteLine.isNotEmpty() && draft.text.startsWith(autoQuoteLine)) {
+                draft.text.removePrefix(autoQuoteLine).trim()
+            } else {
+                draft.text.trim()
+            }
+        }
+        val emptyText = userBodyAfterQuote.isEmpty()
+        if (emptyText && cursiveOverride) cursiveOverride = false
+        val nothing = emptyText && place == null
+        val placeLine = remember(place) { place?.wireLine().orEmpty() }
+        val channelNamePrefix = if (isChannel) "${snapshot.selfInfo?.name.orEmpty()}: " else ""
+        val wirePrefix = remember(channelNamePrefix, mentionPrefix, placeLine) {
+            channelNamePrefix + mentionPrefix + if (placeLine.isNotEmpty()) "$placeLine " else ""
+        }
+        val ceiling = remember(isChannel, targetContact?.type) {
+            ComposerEngine.ceilingOf(isChannel = isChannel, isRoom = targetContact?.type == 3)
+        }
+        val headerBytes = remember(isChannel, targetContact?.outPathLen) {
+            ComposerEngine.headerBytes(
+                isChannel = isChannel,
+                pathBytes = if (isChannel) 0 else ComposerEngine.pathBytes(targetContact?.outPathLen ?: 0xff)
+            )
+        }
+        val bodyTrim = if (emptyText) "" else draft.text.trim()
+        val packedBody = remember(bodyTrim, homoglyphsEnabled, cursiveOverride) {
+            ComposerEngine.packLookalikes(
+                bodyTrim,
+                on = homoglyphsEnabled || cursiveOverride,
+                near = cursiveOverride,
+                cursive = cursiveOverride
+            )
+        }
+        val cost = remember(bodyTrim, packedBody, wirePrefix, ceiling, headerBytes, snapshot.selfInfo) {
+            ComposerEngine.costOf(
+                typedText = bodyTrim,
+                packedText = packedBody,
+                prefixText = wirePrefix,
+                ceiling = ceiling,
+                header = headerBytes,
+                spreadingFactor = snapshot.selfInfo?.spreadingFactor,
+                bandwidthHz = snapshot.selfInfo?.bandwidthHz,
+                codingRate = snapshot.selfInfo?.codingRate
+            )
+        }
+        val textBudget = cost.budget
+        val typedBodyBytes = cost.typed
+        val packedBodyBytes = cost.used
+        val savedBytes = (cost.typed - cost.used).coerceAtLeast(0)
+        val placeLineBytes = if (placeLine.isNotEmpty()) ComposerEngine.utf8Bytes(placeLine) + 1 else 0
+        val shownUsed = cost.used + if (placeLine.isNotEmpty()) (if (!emptyText) placeLineBytes else placeLineBytes - 1) else 0
+        val shownBudget = cost.budget + placeLineBytes
+        val overBytes = cost.over
+        val overLimit = overBytes > 0
+        val nearLimit = !overLimit && cost.used >= (cost.budget * 0.8)
+        val airtimeText = remember(cost.airMs) {
+            cost.airMs?.let { ms -> String.format(Locale.US, "%.2f с", ms / 1000.0) }
+        }
+        val online = snapshot.status == SessionStatus.READY
+        val uploading = staged?.phase == StagedPhase.UPLOADING
+
+        // Mention candidates (`@name`) in channels and rooms — computed ONLY when `@` is active, bounded to last 400 messages
+        val activeMention = remember(draft, isMany) {
+            if (!isMany || draft.selection.start != draft.selection.end) null
+            else ComposerEngine.mentionQuery(draft.text, draft.selection.start)
+        }
+        val mentionPeople = remember(activeMention != null, isMany, messages.size, snapshot.contacts, snapshot.selfInfo?.name) {
+            if (!isMany || activeMention == null) emptyList()
+            else {
+                val selfN = snapshot.selfInfo?.name.orEmpty()
+                val seen = LinkedHashSet<String>(64)
+                val startIdx = (messages.size - 400).coerceAtLeast(0)
+                for (i in messages.lastIndex downTo startIdx) {
+                    val s = messages[i].senderName
+                    if (!s.isNullOrBlank() && !s.equals(selfN, ignoreCase = true)) {
+                        seen.add(s)
+                        if (seen.size >= 64) break
+                    }
+                }
+                for (ct in snapshot.contacts) {
+                    if (ct.type == 1 && ct.name.isNotBlank() && !ct.name.equals(selfN, ignoreCase = true)) {
+                        seen.add(ct.name)
+                    }
+                }
+                seen.toList()
+            }
+        }
+        val mentionMatches = remember(activeMention, mentionPeople) {
+            if (activeMention == null) emptyList()
+            else ComposerEngine.findMentionMatches(mentionPeople, activeMention.query)
+        }
+
         // Chat body with seamless tiled doodles backdrop
         Box(
             modifier = Modifier
@@ -1079,17 +1286,22 @@ fun ConversationScreen(
                     contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 20.dp),
                     verticalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
-                    itemsIndexed(
-                        items = preparedRows,
-                        key = { _, row -> row.msg.id },
-                        contentType = { _, row ->
+                    items(
+                        count = visibleMessages.size,
+                        key = { idx -> visibleMessages[idx].id },
+                        contentType = { idx ->
+                            val r = prepareRowAt(idx)
                             when {
-                                row.showDay -> "day_msg"
-                                row.msg.direction == MessageDirection.OUT -> "out"
+                                r.showDay -> "day_msg"
+                                r.isSoloEmojiText -> "emoji"
+                                r.place != null -> "place"
+                                r.linkUrls.isNotEmpty() -> "link"
+                                r.msg.direction == MessageDirection.OUT -> "out"
                                 else -> "in"
                             }
                         }
-                    ) { index, row ->
+                    ) { index ->
+                        val row = prepareRowAt(index)
                         val msg = row.msg
 
                         if (row.showDay) {
@@ -1114,8 +1326,8 @@ fun ConversationScreen(
                             }
                         }
 
-                        val firstUnreadIndex = if (initialUnread in 1..preparedRows.size) {
-                            preparedRows.size - initialUnread
+                        val firstUnreadIndex = if (initialUnread in 1..visibleMessages.size) {
+                            visibleMessages.size - initialUnread
                         } else -1
                         if (index == firstUnreadIndex && !searching) {
                             Box(
@@ -1227,22 +1439,144 @@ fun ConversationScreen(
                 }
             }
 
+            val showComposeTag = !selecting && !nothing && mentionMatches.isEmpty()
+
             // `.chat-jump` isolated into its own composable so scrolling NEVER recomposes ConversationScreen!
             ChatJumpButtonOverlay(
                 listState = listState,
-                totalCount = preparedRows.size,
+                totalCount = visibleMessages.size,
                 initialUnread = initialUnread,
                 onJumpBottom = {
                     scope.launch {
-                        if (preparedRows.isNotEmpty()) {
-                            listState.animateScrollToItem(preparedRows.lastIndex)
+                        if (visibleMessages.isNotEmpty()) {
+                            val last = visibleMessages.lastIndex
+                            if (kotlin.math.abs(last - listState.firstVisibleItemIndex) > 40) {
+                                listState.scrollToItem(last)
+                            } else {
+                                listState.animateScrollToItem(last)
+                            }
                         }
                     }
                 },
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .padding(end = 12.dp, bottom = 14.dp)
+                    .padding(end = 12.dp, bottom = if (showComposeTag) 34.dp else 14.dp)
             )
+
+            // Exact floating `.compose-pop` mention autocomplete (Composer.tsx:658-676, composer.css)
+            if (!selecting && activeMention != null && mentionMatches.isNotEmpty()) {
+                Surface(
+                    color = c.elevated,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, c.borderStrong),
+                    shadowElevation = 6.dp,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp)
+                        .heightIn(max = 190.dp)
+                ) {
+                    LazyColumn(modifier = Modifier.padding(4.dp)) {
+                        itemsIndexed(mentionMatches) { _, who ->
+                            val tag = ComposerEngine.mentionOf(who)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable {
+                                        val start = activeMention.start
+                                        val end = draft.selection.start.coerceAtLeast(start)
+                                        val next = draft.text.substring(0, start) + tag + draft.text.substring(end)
+                                        val caret = start + tag.length
+                                        draft = TextFieldValue(next, selection = TextRange(caret))
+                                        onDraftChange(next)
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                OmmeshAvatar(name = who, size = 24.dp)
+                                Text(
+                                    text = who,
+                                    color = c.text,
+                                    fontSize = 13.5.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Text(
+                                    text = "${ComposerEngine.utf8Bytes(tag)} Б",
+                                    color = c.textFaint,
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Exact floating `.compose-tag` (Composer.tsx:678-692, composer.css:233-258):
+            // floats over the bottom-right of the chat list with transparent surroundings and shows LoRa airtime.
+            if (showComposeTag) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(end = 18.dp, bottom = 0.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(c.bg)
+                        .border(
+                            1.dp,
+                            when {
+                                overLimit -> c.danger.copy(alpha = 0.5f)
+                                nearLimit -> c.warning.copy(alpha = 0.5f)
+                                else -> c.border
+                            },
+                            RoundedCornerShape(4.dp)
+                        )
+                        .padding(horizontal = 7.dp, vertical = 2.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        when {
+                            overLimit -> {
+                                Text(
+                                    text = "$overBytes Б сверх",
+                                    color = c.danger,
+                                    style = COMPOSE_TAG_STYLE
+                                )
+                            }
+                            nearLimit -> {
+                                Text(
+                                    text = "$shownUsed / $shownBudget Б",
+                                    color = c.warning,
+                                    style = COMPOSE_TAG_STYLE
+                                )
+                            }
+                            else -> {
+                                Text(
+                                    text = "$shownUsed Б",
+                                    color = c.textMuted,
+                                    style = COMPOSE_TAG_STYLE
+                                )
+                                if (savedBytes > 0) {
+                                    Text(
+                                        text = " −$savedBytes",
+                                        color = c.success,
+                                        style = COMPOSE_TAG_STYLE
+                                    )
+                                }
+                                if (airtimeText != null) {
+                                    Text(
+                                        text = " · $airtimeText",
+                                        color = c.textMuted,
+                                        style = COMPOSE_TAG_STYLE
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
 
             // Floating toast feedback (supports detail + action button like web toast.ts)
             androidx.compose.animation.AnimatedVisibility(
@@ -1301,70 +1635,6 @@ fun ConversationScreen(
                     }
                 }
             }
-        }
-
-        // Exact Ommesh Composer (`.compose` / `.compose-box` + `.compose-bar` inside the box from Composer.tsx)
-        val mentionPrefix = remember(replyTarget, isChannel, title) {
-            val rt = replyTarget ?: return@remember ""
-            val who = rt.senderName?.ifBlank { null }
-                ?: if (rt.direction == MessageDirection.OUT) snapshot.selfInfo?.name else title
-            if (isChannel && !who.isNullOrBlank()) "@[$who] " else ""
-        }
-        val mentionBytes = remember(mentionPrefix) { mentionPrefix.toByteArray(Charsets.UTF_8).size }
-        val userBodyAfterQuote = remember(draft.text, autoQuoteLine) {
-            if (autoQuoteLine.isNotEmpty() && draft.text.startsWith(autoQuoteLine)) {
-                draft.text.removePrefix(autoQuoteLine).trim()
-            } else {
-                draft.text.trim()
-            }
-        }
-        val emptyText = userBodyAfterQuote.isEmpty()
-        if (emptyText && cursiveOverride) cursiveOverride = false
-        val nothing = emptyText && place == null
-        val placeLine = remember(place) { place?.wireLine().orEmpty() }
-        val placePrefix = if (placeLine.isNotEmpty()) {
-            if (emptyText) placeLine else "$placeLine "
-        } else ""
-        val prefixBytes = remember(mentionPrefix, placePrefix) {
-            ComposerEngine.utf8Bytes(mentionPrefix + placePrefix)
-        }
-        val textBudget = (MAX_LORA_BYTES - prefixBytes).coerceAtLeast(16)
-        val bodyTrim = if (emptyText) "" else draft.text.trim()
-        val typedBodyBytes = remember(bodyTrim) { ComposerEngine.utf8Bytes(bodyTrim) }
-        val packedBody = remember(bodyTrim, homoglyphsEnabled, cursiveOverride) {
-            ComposerEngine.packLookalikes(
-                bodyTrim,
-                on = homoglyphsEnabled || cursiveOverride,
-                near = cursiveOverride,
-                cursive = cursiveOverride
-            )
-        }
-        val packedBodyBytes = remember(packedBody) { ComposerEngine.utf8Bytes(packedBody) }
-        val savedBytes = (typedBodyBytes - packedBodyBytes).coerceAtLeast(0)
-        val byteLen = prefixBytes + packedBodyBytes
-        val overBytes = (packedBodyBytes - textBudget).coerceAtLeast(0)
-        val overLimit = overBytes > 0
-        val nearLimit = byteLen > (MAX_LORA_BYTES * 0.8f).toInt()
-        val online = snapshot.status == SessionStatus.READY
-        val uploading = staged?.phase == StagedPhase.UPLOADING
-
-        // Mention candidates (`@name`) in channels and rooms
-        val mentionPeople = remember(isMany, messages, snapshot.contacts, snapshot.selfInfo?.name) {
-            if (!isMany) emptyList()
-            else {
-                val selfN = snapshot.selfInfo?.name.orEmpty()
-                val fromMsgs = messages.asReversed().mapNotNull { it.senderName?.ifBlank { null } }
-                val fromContacts = snapshot.contacts.filter { it.type == 1 }.mapNotNull { it.name.ifBlank { null } }
-                (fromMsgs + fromContacts).distinct().filter { !it.equals(selfN, ignoreCase = true) }
-            }
-        }
-        val activeMention = remember(draft, isMany) {
-            if (!isMany || draft.selection.start != draft.selection.end) null
-            else ComposerEngine.mentionQuery(draft.text, draft.selection.start)
-        }
-        val mentionMatches = remember(activeMention, mentionPeople) {
-            if (activeMention == null) emptyList()
-            else ComposerEngine.findMentionMatches(mentionPeople, activeMention.query)
         }
 
         // Overflow recovery options (Composer.tsx:650-655)
@@ -1454,116 +1724,17 @@ fun ConversationScreen(
                 }
             }
         } else {
+            val (composerCornerBottom, _) = rememberBottomCornerClearance()
+            val imeVisible = androidx.compose.foundation.layout.WindowInsets.ime.getBottom(LocalDensity.current) > 0
+            val composerBottomPad = if (imeVisible) 8.dp else 8.dp + composerCornerBottom
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(c.bg)
                     .navigationBarsPadding()
-                    .padding(horizontal = 8.dp, vertical = 8.dp)
+                    .padding(start = 8.dp, end = 8.dp, top = 8.dp, bottom = composerBottomPad)
             ) {
                 Column(modifier = Modifier.fillMaxWidth()) {
-                    // Mention autocomplete popup (`.compose-pop` from Composer.tsx:658-676)
-                    if (activeMention != null && mentionMatches.isNotEmpty()) {
-                        Surface(
-                            color = c.elevated,
-                            shape = RoundedCornerShape(12.dp),
-                            border = BorderStroke(1.dp, c.borderStrong),
-                            shadowElevation = 6.dp,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(bottom = 6.dp)
-                                .heightIn(max = 190.dp)
-                        ) {
-                            LazyColumn(modifier = Modifier.padding(4.dp)) {
-                                itemsIndexed(mentionMatches) { _, who ->
-                                    val tag = ComposerEngine.mentionOf(who)
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(8.dp))
-                                            .clickable {
-                                                val start = activeMention.start
-                                                val end = draft.selection.start.coerceAtLeast(start)
-                                                val next = draft.text.substring(0, start) + tag + draft.text.substring(end)
-                                                val caret = start + tag.length
-                                                draft = TextFieldValue(next, selection = TextRange(caret))
-                                                onDraftChange(next)
-                                            }
-                                            .padding(horizontal = 8.dp, vertical = 6.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                    ) {
-                                        OmmeshAvatar(name = who, size = 24.dp)
-                                        Text(
-                                            text = who,
-                                            color = c.text,
-                                            fontSize = 13.5.sp,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                        Text(
-                                            text = "${ComposerEngine.utf8Bytes(tag)} Б",
-                                            color = c.textFaint,
-                                            fontSize = 11.sp,
-                                            fontFamily = FontFamily.Monospace
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if (!nothing && mentionMatches.isEmpty()) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(end = 10.dp, bottom = 4.dp),
-                            horizontalArrangement = Arrangement.End
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(4.dp))
-                                    .background(c.bg)
-                                    .border(
-                                        1.dp,
-                                        when {
-                                            overLimit -> c.danger.copy(alpha = 0.5f)
-                                            nearLimit -> c.warning.copy(alpha = 0.5f)
-                                            else -> c.border
-                                        },
-                                        RoundedCornerShape(4.dp)
-                                    )
-                                    .padding(horizontal = 7.dp, vertical = 2.dp)
-                            ) {
-                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    Text(
-                                        text = when {
-                                            overLimit -> "$overBytes Б сверх"
-                                            nearLimit -> "$byteLen / $MAX_LORA_BYTES Б"
-                                            else -> "$byteLen Б"
-                                        },
-                                        color = when {
-                                            overLimit -> c.danger
-                                            nearLimit -> c.warning
-                                            else -> c.textMuted
-                                        },
-                                        fontSize = 11.sp,
-                                        fontFamily = FontFamily.Monospace
-                                    )
-                                    if (!overLimit && !nearLimit && savedBytes > 0) {
-                                        Text(
-                                            text = "−$savedBytes",
-                                            color = c.success,
-                                            fontSize = 11.sp,
-                                            fontFamily = FontFamily.Monospace
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1904,13 +2075,14 @@ fun ConversationScreen(
 
                             // Exact `.compose-meter` with 16-byte cipher block ticks (composer.css:186-232)
                             if (draft.text.isNotEmpty() || replyTarget != null || place != null) {
-                                val fraction = (byteLen.toFloat() / MAX_LORA_BYTES).coerceIn(0.02f, 1f)
+                                val fraction = ((cost.prefix + cost.used).toFloat() / ceiling.toFloat()).coerceIn(0.02f, 1f)
                                 val barColor = when {
                                     overLimit -> c.danger
                                     nearLimit -> c.warning
                                     else -> c.accent
                                 }
                                 val tickColor = c.textFaint.copy(alpha = 0.45f)
+                                val blockEdges = remember(ceiling) { ComposerEngine.blockEdges(ceiling) }
                                 Canvas(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -1924,16 +2096,14 @@ fun ConversationScreen(
                                         size = androidx.compose.ui.geometry.Size(w * fraction, h),
                                         cornerRadius = androidx.compose.ui.geometry.CornerRadius(h, h)
                                     )
-                                    var edge = 16
-                                    while (edge < MAX_LORA_BYTES) {
-                                        val x = w * (edge.toFloat() / MAX_LORA_BYTES)
+                                    for (edge in blockEdges) {
+                                        val x = w * (edge.toFloat() / ceiling.toFloat())
                                         drawLine(
                                             color = tickColor,
                                             start = Offset(x, 0f),
                                             end = Offset(x, h),
                                             strokeWidth = 1.dp.toPx()
                                         )
-                                        edge += 16
                                     }
                                 }
                             }
@@ -2453,8 +2623,9 @@ fun ConversationScreen(
             if (isChannel && !who.isNullOrBlank()) "@[$who] " else ""
         }.orEmpty()
         val mBytes = mPrefix.toByteArray(Charsets.UTF_8).size
+        val cBytes = if (isChannel) ComposerEngine.utf8Bytes("${snapshot.selfInfo?.name.orEmpty()}: ") else 0
         val pBytes = if (place != null) ComposerEngine.utf8Bytes(place.wireLine()) + (if (rawBody.isEmpty()) 0 else 1) else 0
-        val budget = (MAX_LORA_BYTES - mBytes - pBytes).coerceAtLeast(0)
+        val budget = (ComposerEngine.ceilingOf(isChannel, targetContact?.type == 3) - cBytes - mBytes - pBytes).coerceAtLeast(0)
         val rawBytes = ComposerEngine.utf8Bytes(rawBody)
         val packedBytes = if (homoglyphsEnabled) {
             ComposerEngine.utf8Bytes(ComposerEngine.packLookalikes(rawBody, cursive = cursiveOverride))
@@ -2864,7 +3035,8 @@ private fun MessageRow(
     val soloEmoji = largeEmoji && !isFailed && row.isSoloEmojiText
     var dragOffsetPx by remember(msg.id) { mutableFloatStateOf(0f) }
     val hapticFired = remember(msg.id) { booleanArrayOf(false) }
-    val rowTopY = remember(msg.id) { floatArrayOf(300f) }
+    val rowCoords = remember { arrayOfNulls<LayoutCoordinates>(1) }
+    val currentOnReply by rememberUpdatedState(onReply)
     val density = LocalDensity.current
     val maxPullPx = with(density) { 48.dp.toPx() }
     val triggerPx = with(density) { 28.dp.toPx() }
@@ -2873,7 +3045,7 @@ private fun MessageRow(
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .onGloballyPositioned { coords -> rowTopY[0] = coords.positionInRoot().y }
+            .onPlaced { coords -> rowCoords[0] = coords }
             .padding(top = if (row.isLead) 8.dp else 1.dp, bottom = 1.dp)
             .let { mod -> if (selecting) mod.clickable(onClick = onClick) else mod }
     ) {
@@ -2921,7 +3093,7 @@ private fun MessageRow(
                 .fillMaxWidth()
                 .padding(start = if (selecting) 34.dp else 0.dp)
                 .graphicsLayer { translationX = dragOffsetPx }
-                .pointerInput(msg.id, selecting) {
+                .pointerInput(selecting) {
                     if (selecting) return@pointerInput
                     detectHorizontalDragGestures(
                         onDragStart = { hapticFired[0] = false },
@@ -2934,7 +3106,7 @@ private fun MessageRow(
                                     animate(start, 0f, animationSpec = tween(150)) { v, _ -> dragOffsetPx = v }
                                 }
                             }
-                            if (shouldReply) onReply()
+                            if (shouldReply) currentOnReply()
                         },
                         onDragCancel = {
                             hapticFired[0] = false
@@ -2992,7 +3164,8 @@ private fun MessageRow(
                             onLongClick = {
                                 if (!selecting) {
                                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    onLongClick(rowTopY[0])
+                                    val y = rowCoords[0]?.takeIf { it.isAttached }?.positionInRoot()?.y ?: 300f
+                                    onLongClick(y)
                                 }
                             }
                         )
@@ -3040,6 +3213,7 @@ private fun MessageRow(
                 preDisplayBody = row.displayBody,
                 prePlace = row.place,
                 preHasLinks = row.hasLinks,
+                preLinkUrls = row.linkUrls,
                 onToggleReaction = onToggleReaction,
                 onJumpToQuote = onJumpToQuote,
                 onOpenPlace = onOpenPlace,
@@ -3048,7 +3222,8 @@ private fun MessageRow(
                 onLongClick = {
                     if (!selecting) {
                         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                        onLongClick(rowTopY[0])
+                        val y = rowCoords[0]?.takeIf { it.isAttached }?.positionInRoot()?.y ?: 300f
+                        onLongClick(y)
                     }
                 }
             )
@@ -3073,6 +3248,7 @@ private fun MessageBubbleSurface(
     preDisplayBody: String? = null,
     prePlace: ParsedPlace? = null,
     preHasLinks: Boolean? = null,
+    preLinkUrls: List<String>? = null,
     onToggleReaction: (String) -> Unit,
     onJumpToQuote: (String?, String?) -> Unit,
     onOpenPlace: (ParsedPlace) -> Unit,
@@ -3099,7 +3275,7 @@ private fun MessageBubbleSurface(
     val displayBody = preDisplayBody ?: (replyHead?.body ?: msg.text)
     val place = if (preDisplayBody != null) prePlace else remember(displayBody) { parsePlaceCoords(displayBody) }
     val hasRich = preHasLinks ?: remember(displayBody) { TextFormat.hasFormattingOrTokens(displayBody) }
-    val linkUrls = remember(displayBody, place, hasRich) {
+    val linkUrls = preLinkUrls ?: remember(displayBody, place, hasRich) {
         if (place != null || !hasRich) emptyList()
         else dev.cm4ker.meshnet.app.text.LinkPreviewStore.extractUrls(displayBody)
     }
@@ -3160,9 +3336,13 @@ private fun MessageBubbleSurface(
     }
 
     // Lightweight Box instead of Material3 Surface (cuts 6 Compose nodes & CompositionLocalProviders per bubble!)
+    // Exact `.bubble.place-msg { width: 260px; overflow: hidden; }` from places.css:117-129
     Box(
         modifier = Modifier
-            .widthIn(min = 56.dp, max = 288.dp)
+            .then(
+                if (place != null) Modifier.width(260.dp)
+                else Modifier.widthIn(min = 56.dp, max = 288.dp)
+            )
             .clip(BUBBLE_SHAPE)
             .background(bubbleBg)
             .let { mod -> if (highlightMatch) mod.border(2.dp, c.accent, BUBBLE_SHAPE) else mod }
@@ -3172,8 +3352,20 @@ private fun MessageBubbleSurface(
             )
     ) {
         // Single-pass Column (NO IntrinsicSize.Max double-measure!)
-        Column {
+        Column(modifier = if (place != null) Modifier.fillMaxWidth() else Modifier) {
             if (place != null) {
+                if (showSender && !msg.senderName.isNullOrBlank()) {
+                    Text(
+                        text = msg.senderName,
+                        color = if (picked) c.accentContrast else senderNameColor(msg.senderName, c.bubbleIsDark),
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .padding(start = 11.dp, end = 11.dp, top = 7.dp, bottom = 4.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .clickable(onClick = onSenderClick)
+                    )
+                }
                 val placeDraft = remember(place.lat, place.lon, place.approx) {
                     PlaceDraft(
                         source = PlaceSource.POINT,
@@ -3188,15 +3380,19 @@ private fun MessageBubbleSurface(
                     place = placeDraft,
                     height = 118.dp,
                     phoneProblem = null,
+                    forceRough = place.approx,
+                    showCross = false,
                     modifier = Modifier
-                        .width(248.dp)
+                        .fillMaxWidth()
                         .clickable { onOpenPlace(place) }
                 )
             }
             Column(
-                modifier = Modifier.padding(start = 11.dp, end = 11.dp, top = 7.dp, bottom = 5.dp)
+                modifier = Modifier
+                    .then(if (place != null) Modifier.fillMaxWidth() else Modifier)
+                    .padding(start = 11.dp, end = 11.dp, top = 6.dp, bottom = 6.dp)
             ) {
-                if (showSender && !msg.senderName.isNullOrBlank()) {
+                if (place == null && showSender && !msg.senderName.isNullOrBlank()) {
                     Text(
                         text = msg.senderName,
                         color = if (picked) c.accentContrast else senderNameColor(msg.senderName, c.bubbleIsDark),
@@ -3209,21 +3405,23 @@ private fun MessageBubbleSurface(
                     )
                 }
                 if (place != null) {
-                    val distText = if (selfLat != null && selfLon != null &&
-                        dev.cm4ker.meshnet.app.ui.components.hasValidPosition(selfLat, selfLon)
-                    ) {
-                        val km = dev.cm4ker.meshnet.app.ui.components.distanceKm(selfLat, selfLon, place.lat, place.lon)
-                        when {
-                            !place.approx && km < 0.03 -> if (isOut) "Ваше место" else "Рядом с вами"
-                            else -> {
-                                val dir = dev.cm4ker.meshnet.app.ui.components.bearingCompassRu(selfLat, selfLon, place.lat, place.lon)
-                                val prefix = if (place.approx) "≈ " else ""
-                                if (km < 1.0) String.format(Locale.forLanguageTag("ru"), "%s%d м · %s", prefix, (km * 1000).toInt(), dir)
-                                else String.format(Locale.forLanguageTag("ru"), "%s%.1f км · %s", prefix, km, dir)
+                    val distText = remember(place, selfLat, selfLon, isOut) {
+                        if (selfLat != null && selfLon != null &&
+                            dev.cm4ker.meshnet.app.ui.components.hasValidPosition(selfLat, selfLon)
+                        ) {
+                            val km = dev.cm4ker.meshnet.app.ui.components.distanceKm(selfLat, selfLon, place.lat, place.lon)
+                            when {
+                                !place.approx && km < 0.03 -> if (isOut) "Ваше место" else "Рядом с вами"
+                                else -> {
+                                    val dir = dev.cm4ker.meshnet.app.ui.components.bearingCompassRu(selfLat, selfLon, place.lat, place.lon)
+                                    val prefix = if (place.approx) "≈ " else ""
+                                    if (km < 1.0) String.format(RU_LOCALE, "%s%d м · %s", prefix, (km * 1000).toInt(), dir)
+                                    else String.format(RU_LOCALE, "%s%.1f км · %s", prefix, km, dir)
+                                }
                             }
+                        } else {
+                            String.format(Locale.US, "%.4f, %.4f", place.lat, place.lon)
                         }
-                    } else {
-                        String.format(Locale.US, "%.4f, %.4f", place.lat, place.lon)
                     }
                     Text(text = distText, color = textColor, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
                     if (place.approx) {
@@ -3233,8 +3431,7 @@ private fun MessageBubbleSurface(
                         Text(
                             text = place.caption,
                             color = textColor,
-                            fontSize = 14.sp,
-                            lineHeight = 19.sp,
+                            style = BUBBLE_BODY_STYLE,
                             modifier = Modifier.padding(top = 3.dp)
                         )
                     }
@@ -3251,15 +3448,13 @@ private fun MessageBubbleSurface(
                             Text(
                                 text = fullAnnotatedText,
                                 color = textColor,
-                                fontSize = 14.sp,
-                                lineHeight = 19.sp
+                                style = BUBBLE_BODY_STYLE
                             )
                         } else {
                             Text(
                                 text = displayBody,
                                 color = textColor,
-                                fontSize = 14.sp,
-                                lineHeight = 19.sp
+                                style = BUBBLE_BODY_STYLE
                             )
                         }
                         Row(
@@ -3268,7 +3463,7 @@ private fun MessageBubbleSurface(
                             modifier = Modifier.padding(bottom = 1.dp)
                         ) {
                             if (timeStr.isNotEmpty()) {
-                                Text(text = timeStr, color = faintColor, fontSize = 11.sp)
+                                Text(text = timeStr, color = faintColor, style = BUBBLE_META_STYLE)
                             }
                             if (isOut) {
                                 val (icon, tint) = when (msg.status) {
@@ -3287,15 +3482,13 @@ private fun MessageBubbleSurface(
                             Text(
                                 text = fullAnnotatedText,
                                 color = textColor,
-                                fontSize = 14.sp,
-                                lineHeight = 19.sp
+                                style = BUBBLE_BODY_STYLE
                             )
                         } else {
                             Text(
                                 text = displayBody,
                                 color = textColor,
-                                fontSize = 14.sp,
-                                lineHeight = 19.sp
+                                style = BUBBLE_BODY_STYLE
                             )
                         }
                     }
@@ -3338,7 +3531,7 @@ private fun MessageBubbleSurface(
                             horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             if (timeStr.isNotEmpty()) {
-                                Text(text = timeStr, color = faintColor, fontSize = 11.sp)
+                                Text(text = timeStr, color = faintColor, style = BUBBLE_META_STYLE)
                             }
                             if (isOut) {
                                 val (icon, tint) = when (msg.status) {

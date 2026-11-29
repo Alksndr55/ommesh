@@ -41,8 +41,29 @@ object TextFormat {
     private val GUARDED = Regex("@\\[[^\\]\\n]{1,32}\\]|https?://\\S+|geo:-?\\d{1,3}(?:\\.\\d+)?,-?\\d{1,3}(?:\\.\\d+)?(?:;[A-Za-z-]+=[^;\\s]*)*", RegexOption.IGNORE_CASE)
     private val INLINE_TOKEN = Regex("(@\\[([^\\]\\n]{1,32})\\])|(https?://[^\\s<>\"'\\])]+)", RegexOption.IGNORE_CASE)
 
-    fun hasFormattingOrTokens(text: String): Boolean =
-        ANY_MARK.containsMatchIn(text) || text.contains("@[") || text.contains("http://") || text.contains("https://")
+    fun hasFormattingOrTokens(text: String): Boolean {
+        val n = text.length
+        var i = 0
+        while (i < n) {
+            when (val ch = text[i]) {
+                '`' -> return true
+                '*', '_', '~', '|', '$' -> {
+                    if (i + 1 < n && text[i + 1] == ch) return true
+                }
+                '@' -> {
+                    if (i + 1 < n && text[i + 1] == '[') return true
+                }
+                'h', 'H' -> {
+                    if (i + 6 < n &&
+                        (text.regionMatches(i, "http://", 0, 7, ignoreCase = true) ||
+                            text.regionMatches(i, "https://", 0, 8, ignoreCase = true))
+                    ) return true
+                }
+            }
+            i++
+        }
+        return false
+    }
 
     private fun protectedRanges(text: String): List<IntRange> =
         GUARDED.findAll(text).map { it.range }.toList()

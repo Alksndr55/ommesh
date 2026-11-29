@@ -173,9 +173,31 @@ pub struct LoginRecord {
 pub struct ConsoleEntryRecord {
     pub id: String,
     pub command: String,
+    #[serde(default)]
+    pub tag: String,
     pub reply: Option<String>,
     pub status: String,
+    #[serde(default)]
+    pub error: Option<String>,
     pub at_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MetaSnapshot {
+    pub status: SessionStatus,
+    pub self_info: Option<SelfInfoRecord>,
+    pub device_info: Option<DeviceInfo>,
+    pub battery: Option<BatteryInfo>,
+    pub contacts: Vec<ContactRecord>,
+    pub channels: Vec<ChannelRecord>,
+    pub unread: BTreeMap<String, u32>,
+    pub focused: Option<String>,
+    pub error: Option<String>,
+    #[serde(default)]
+    pub logins: BTreeMap<String, LoginRecord>,
+    #[serde(default)]
+    pub consoles: BTreeMap<String, Vec<ConsoleEntryRecord>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -216,14 +238,19 @@ impl Default for SessionSnapshot {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "effect", rename_all = "camelCase")]
 pub enum SessionEffect {
     SendFrame { write_id: u64, bytes: Vec<u8> },
     SetTimer { timer_id: u64, millis: u64 },
     CancelTimer { timer_id: u64 },
     StateChanged,
+    MetaChanged,
     PersistRequired,
+    MessageAdded { message: MessageRecord },
+    MessageUpdated { message: MessageRecord },
+    ConversationCleared { conversation: String },
+    UnreadChanged { conversation: String, count: u32 },
     Log { line: String },
 }
 
@@ -254,10 +281,12 @@ enum PendingOp {
     Reboot,
     SendLogin { key: String },
     SendCli { key: String, entry_id: String },
+    RunOwnCli { key: String, entry_id: String, tag: String },
 }
 
 const DEFAULT_APP_NAME: &str = "Ommesh";
 const DEFAULT_MAX_CHANNELS: u8 = 8;
+const CONSOLE_LIMIT: usize = 200;
 
 pub struct MeshSession {
     app_name: String,
@@ -275,10 +304,12 @@ pub struct MeshSession {
     focused: Option<String>,
     error: Option<String>,
     pending: HashMap<RequestId, PendingOp>,
+    pending_acks: HashMap<u32, (String, String)>,
     timers: HashMap<u64, (RequestId, u64)>,
     timer_by_req_gen: HashMap<(RequestId, u64), u64>,
     next_timer_id: u64,
     next_msg_seq: u64,
+    cli_tag: u8,
     draining_messages: bool,
     sync_channels_remaining: u8,
 }
@@ -301,13 +332,36 @@ impl MeshSession {
             focused: None,
             error: None,
             pending: HashMap::new(),
+            pending_acks: HashMap::new(),
             timers: HashMap::new(),
             timer_by_req_gen: HashMap::new(),
             next_timer_id: 1,
             next_msg_seq: 1,
+            cli_tag: 0x42,
             draining_messages: false,
             sync_channels_remaining: 0,
         }
+    }
+
+    pub fn restore_parts(
+        &mut self,
+        meta: MetaSnapshot,
+        messages: BTreeMap<String, Vec<MessageRecord>>,
+    ) {
+        self.restore(SessionSnapshot {
+            status: meta.status,
+            self_info: meta.self_info,
+            device_info: meta.device_info,
+            battery: meta.battery,
+            contacts: meta.contacts,
+            channels: meta.channels,
+            messages,
+            unread: meta.unread,
+            focused: meta.focused,
+            error: meta.error,
+            logins: meta.logins,
+            consoles: meta.consoles,
+        });
     }
 
     pub fn restore(&mut self, snapshot: SessionSnapshot) {
@@ -323,12 +377,17 @@ impl MeshSession {
             self.channels.insert(ch.index, ch);
         }
         self.messages = snapshot.messages;
-        for list in self.messages.values_mut() {
+        self.pending_acks.clear();
+        for (conv, list) in self.messages.iter_mut() {
             for msg in list.iter_mut() {
                 if msg.status == MessageStatus::Sending {
                     msg.status = MessageStatus::Failed;
                     if msg.error.is_none() {
                         msg.error = Some("Interrupted before send completed".into());
+                    }
+                } else if msg.direction == MessageDirection::Out && msg.status == MessageStatus::Sent {
+                    if let Some(tag) = msg.ack_tag {
+                        self.pending_acks.insert(tag, (conv.clone(), msg.id.clone()));
                     }
                 }
             }
@@ -336,6 +395,13 @@ impl MeshSession {
         self.unread = snapshot.unread;
         self.logins = snapshot.logins;
         self.consoles = snapshot.consoles;
+        for list in self.consoles.values_mut() {
+            for entry in list.iter_mut() {
+                if entry.status == "queued" || entry.status == "waiting" {
+                    entry.status = "timeout".into();
+                }
+            }
+        }
         // On restart no conversation is open yet until the UI explicitly focuses one.
         self.focused = None;
         self.next_msg_seq = self
@@ -346,23 +412,44 @@ impl MeshSession {
             + 1;
     }
 
-    pub fn snapshot(&self) -> SessionSnapshot {
+    pub fn meta_snapshot(&self) -> MetaSnapshot {
         let mut contacts: Vec<ContactRecord> = self.contacts.values().cloned().collect();
         contacts.sort_by(|a, b| b.last_advert.cmp(&a.last_advert).then_with(|| a.name.cmp(&b.name)));
         let channels: Vec<ChannelRecord> = self.channels.values().cloned().collect();
-        SessionSnapshot {
+        MetaSnapshot {
             status: self.status,
             self_info: self.self_info.clone(),
             device_info: self.device_info.clone(),
             battery: self.battery,
             contacts,
             channels,
-            messages: self.messages.clone(),
             unread: self.unread.clone(),
             focused: self.focused.clone(),
             error: self.error.clone(),
             logins: self.logins.clone(),
             consoles: self.consoles.clone(),
+        }
+    }
+
+    pub fn messages_map(&self) -> &BTreeMap<String, Vec<MessageRecord>> {
+        &self.messages
+    }
+
+    pub fn snapshot(&self) -> SessionSnapshot {
+        let meta = self.meta_snapshot();
+        SessionSnapshot {
+            status: meta.status,
+            self_info: meta.self_info,
+            device_info: meta.device_info,
+            battery: meta.battery,
+            contacts: meta.contacts,
+            channels: meta.channels,
+            messages: self.messages.clone(),
+            unread: meta.unread,
+            focused: meta.focused,
+            error: meta.error,
+            logins: meta.logins,
+            consoles: meta.consoles,
         }
     }
 
@@ -390,6 +477,7 @@ impl MeshSession {
         self.client = Some(client);
 
         self.translate_client_effects(client_effects, now_ms, &mut out);
+        out.push(SessionEffect::MetaChanged);
         out.push(SessionEffect::StateChanged);
         out
     }
@@ -408,6 +496,7 @@ impl MeshSession {
         if reason.is_some() {
             self.error = reason;
         }
+        out.push(SessionEffect::MetaChanged);
         out.push(SessionEffect::StateChanged);
         out
     }
@@ -419,6 +508,18 @@ impl MeshSession {
         };
         let client_effects = client.on_frame(bytes, now_ms);
         self.translate_client_effects(client_effects, now_ms, &mut out);
+        out
+    }
+
+    pub fn on_frames_batch(&mut self, frames: &[Vec<u8>], now_ms: i64) -> Vec<SessionEffect> {
+        let mut out = Vec::with_capacity(frames.len() * 2);
+        for frame in frames {
+            let Some(client) = self.client.as_mut() else {
+                break;
+            };
+            let client_effects = client.on_frame(frame, now_ms);
+            self.translate_client_effects(client_effects, now_ms, &mut out);
+        }
         out
     }
 
@@ -463,17 +564,22 @@ impl MeshSession {
         let mut out = Vec::new();
         let changed = self.focused != conversation;
         self.focused = conversation.clone();
-        let mut cleared = false;
+        let mut cleared_conv: Option<String> = None;
         if let Some(conv) = conversation {
             if self.unread.remove(&conv).is_some() {
-                cleared = true;
+                cleared_conv = Some(conv);
             }
         }
-        if changed || cleared {
+        if let Some(conv) = cleared_conv {
+            out.push(SessionEffect::UnreadChanged {
+                conversation: conv,
+                count: 0,
+            });
+            out.push(SessionEffect::MetaChanged);
             out.push(SessionEffect::StateChanged);
-        }
-        if cleared {
-            out.push(SessionEffect::PersistRequired);
+        } else if changed {
+            out.push(SessionEffect::MetaChanged);
+            out.push(SessionEffect::StateChanged);
         }
         out
     }
@@ -522,7 +628,7 @@ impl MeshSession {
         let conversation = contact_conversation(&key_hex);
         let msg_id = self.alloc_msg_id(now_ms);
         let sender_name = self.self_info.as_ref().map(|s| s.name.clone());
-        let record = MessageRecord {
+        let mut record = MessageRecord {
             id: msg_id.clone(),
             conversation: conversation.clone(),
             direction: MessageDirection::Out,
@@ -537,10 +643,16 @@ impl MeshSession {
             round_trip_ms: None,
             error: None,
         };
+        let has_client = self.client.is_some();
+        if !has_client {
+            record.status = MessageStatus::Failed;
+            record.error = Some("Radio disconnected".into());
+        }
         self.messages
             .entry(conversation.clone())
             .or_default()
-            .push(record);
+            .push(record.clone());
+        out.push(SessionEffect::MessageAdded { message: record });
 
         if let Some(client) = self.client.as_mut() {
             let (id, client_effects) = client.enqueue_send_text_message(cmd, now_ms);
@@ -552,11 +664,8 @@ impl MeshSession {
                 },
             );
             self.translate_client_effects(client_effects, now_ms, &mut out);
-        } else {
-            self.mark_message_failed(&conversation, &msg_id, "Radio disconnected".into());
         }
 
-        out.push(SessionEffect::PersistRequired);
         out.push(SessionEffect::StateChanged);
         out
     }
@@ -591,7 +700,7 @@ impl MeshSession {
 
         let conversation = channel_conversation(channel_index);
         let msg_id = self.alloc_msg_id(now_ms);
-        let record = MessageRecord {
+        let mut record = MessageRecord {
             id: msg_id.clone(),
             conversation: conversation.clone(),
             direction: MessageDirection::Out,
@@ -606,10 +715,16 @@ impl MeshSession {
             round_trip_ms: None,
             error: None,
         };
+        let has_client = self.client.is_some();
+        if !has_client {
+            record.status = MessageStatus::Failed;
+            record.error = Some("Radio disconnected".into());
+        }
         self.messages
             .entry(conversation.clone())
             .or_default()
-            .push(record);
+            .push(record.clone());
+        out.push(SessionEffect::MessageAdded { message: record });
 
         if let Some(client) = self.client.as_mut() {
             let (id, client_effects) = client.enqueue(RequestSpec::ok("sendChannelTextMessage", cmd));
@@ -621,11 +736,8 @@ impl MeshSession {
                 },
             );
             self.translate_client_effects(client_effects, now_ms, &mut out);
-        } else {
-            self.mark_message_failed(&conversation, &msg_id, "Radio disconnected".into());
         }
 
-        out.push(SessionEffect::PersistRequired);
         out.push(SessionEffect::StateChanged);
         out
     }
@@ -832,13 +944,26 @@ impl MeshSession {
     }
 
     pub fn delete_conversation(&mut self, conversation: &str) -> Vec<SessionEffect> {
+        let mut out = Vec::new();
         let removed_msgs = self.messages.remove(conversation).is_some();
         let removed_unread = self.unread.remove(conversation).is_some();
-        if removed_msgs || removed_unread {
-            vec![SessionEffect::PersistRequired, SessionEffect::StateChanged]
-        } else {
-            Vec::new()
+        if removed_msgs {
+            self.pending_acks.retain(|_, (conv, _)| conv != conversation);
+            out.push(SessionEffect::ConversationCleared {
+                conversation: conversation.to_string(),
+            });
         }
+        if removed_unread {
+            out.push(SessionEffect::UnreadChanged {
+                conversation: conversation.to_string(),
+                count: 0,
+            });
+            out.push(SessionEffect::MetaChanged);
+        }
+        if removed_msgs || removed_unread {
+            out.push(SessionEffect::StateChanged);
+        }
+        out
     }
 
     pub fn send_login(
@@ -871,8 +996,8 @@ impl MeshSession {
         now_ms: i64,
     ) -> Vec<SessionEffect> {
         let mut out = Vec::new();
-        let trimmed = command.trim();
-        if trimmed.is_empty() {
+        let prepared = prepare_cli_command(command);
+        if prepared.is_empty() {
             return out;
         }
         let key_hex = public_key_hex.to_ascii_lowercase();
@@ -882,16 +1007,26 @@ impl MeshSession {
         if key_bytes.len() < PUB_KEY_PREFIX_SIZE {
             return out;
         }
+        let tag = self.alloc_cli_tag();
+        let wire_cmd = format!("{tag}|{prepared}");
         let timestamp = (now_ms / 1000).max(0) as u32;
-        let Ok(cmd) = commands::send_cli_command(&key_bytes[..PUB_KEY_PREFIX_SIZE], trimmed, timestamp) else {
+        let Ok(cmd) = commands::send_cli_command(&key_bytes[..PUB_KEY_PREFIX_SIZE], &wire_cmd, timestamp) else {
             return out;
         };
         let entry_id = self.alloc_msg_id(now_ms);
-        self.consoles.entry(key_hex.clone()).or_default().push(ConsoleEntryRecord {
+        let display_cmd = mask_cli_command(&prepared);
+        let list = self.consoles.entry(key_hex.clone()).or_default();
+        if list.len() >= CONSOLE_LIMIT {
+            let drop_n = list.len() - CONSOLE_LIMIT + 1;
+            list.drain(0..drop_n);
+        }
+        list.push(ConsoleEntryRecord {
             id: entry_id.clone(),
-            command: trimmed.to_string(),
+            command: display_cmd,
+            tag: tag.clone(),
             reply: None,
-            status: "waiting".into(),
+            status: if self.client.is_some() { "waiting" } else { "failed" }.into(),
+            error: if self.client.is_some() { None } else { Some("Не подключено".into()) },
             at_ms: now_ms,
         });
         if let Some(client) = self.client.as_mut() {
@@ -900,6 +1035,61 @@ impl MeshSession {
             self.translate_client_effects(client_effects, now_ms, &mut out);
         }
         out.push(SessionEffect::PersistRequired);
+        out.push(SessionEffect::MetaChanged);
+        out.push(SessionEffect::StateChanged);
+        out
+    }
+
+    pub fn run_own_cli(
+        &mut self,
+        command: &str,
+        now_ms: i64,
+    ) -> Vec<SessionEffect> {
+        let mut out = Vec::new();
+        let prepared = prepare_cli_command(command);
+        if prepared.is_empty() {
+            return out;
+        }
+        let Some(self_key) = self.self_info.as_ref().map(|s| s.public_key.to_ascii_lowercase()) else {
+            return out;
+        };
+        let tag = self.alloc_cli_tag();
+        let wire_cmd = format!("{tag}|{prepared}");
+        let cmd_bytes = commands::run_cli_command(&wire_cmd);
+        let entry_id = self.alloc_msg_id(now_ms);
+        let display_cmd = mask_cli_command(&prepared);
+        let list = self.consoles.entry(self_key.clone()).or_default();
+        if list.len() >= CONSOLE_LIMIT {
+            let drop_n = list.len() - CONSOLE_LIMIT + 1;
+            list.drain(0..drop_n);
+        }
+        list.push(ConsoleEntryRecord {
+            id: entry_id.clone(),
+            command: display_cmd,
+            tag: tag.clone(),
+            reply: None,
+            status: if self.client.is_some() { "waiting" } else { "failed" }.into(),
+            error: if self.client.is_some() { None } else { Some("Не подключено".into()) },
+            at_ms: now_ms,
+        });
+        if let Some(client) = self.client.as_mut() {
+            let (id, client_effects) = client.enqueue(RequestSpec::one(
+                "runCliCommand",
+                cmd_bytes,
+                FrameKind::CliReply,
+            ));
+            self.pending.insert(
+                id,
+                PendingOp::RunOwnCli {
+                    key: self_key,
+                    entry_id,
+                    tag,
+                },
+            );
+            self.translate_client_effects(client_effects, now_ms, &mut out);
+        }
+        out.push(SessionEffect::PersistRequired);
+        out.push(SessionEffect::MetaChanged);
         out.push(SessionEffect::StateChanged);
         out
     }
@@ -907,7 +1097,11 @@ impl MeshSession {
     pub fn clear_console(&mut self, public_key_hex: &str) -> Vec<SessionEffect> {
         let key_hex = public_key_hex.to_ascii_lowercase();
         if self.consoles.remove(&key_hex).is_some() {
-            vec![SessionEffect::PersistRequired, SessionEffect::StateChanged]
+            vec![
+                SessionEffect::PersistRequired,
+                SessionEffect::MetaChanged,
+                SessionEffect::StateChanged,
+            ]
         } else {
             Vec::new()
         }
@@ -919,6 +1113,12 @@ impl MeshSession {
         let seq = self.next_msg_seq;
         self.next_msg_seq += 1;
         format!("m-{now_ms}-{seq}")
+    }
+
+    fn alloc_cli_tag(&mut self) -> String {
+        let t = self.cli_tag;
+        self.cli_tag = self.cli_tag.wrapping_add(1);
+        format!("{t:02x}")
     }
 
     fn cancel_all_timers(&mut self, out: &mut Vec<SessionEffect>) {
@@ -1003,6 +1203,7 @@ impl MeshSession {
             out.push(SessionEffect::PersistRequired);
         }
         if dirty {
+            out.push(SessionEffect::MetaChanged);
             out.push(SessionEffect::StateChanged);
         }
     }
@@ -1039,7 +1240,7 @@ impl MeshSession {
                 for frame in frames {
                     if let Frame::Contact { contact } = frame {
                         let rec = ContactRecord::from(&contact);
-                        self.upsert_contact(rec);
+                        self.upsert_contact(rec, out);
                         changed = true;
                     }
                 }
@@ -1100,11 +1301,14 @@ impl MeshSession {
                     } => {
                         if txt_type == meshcore_protocol::codes::TXT_TYPE_CLI_DATA {
                             self.ingest_cli_reply(sender_prefix, text, now_ms);
+                            self.enqueue_sync_next(now_ms, out);
+                            (true, true)
                         } else {
-                            self.ingest_contact_message(sender_prefix, text, timestamp, snr, path_len, now_ms);
+                            self.ingest_contact_message(sender_prefix, text, timestamp, snr, path_len, now_ms, out);
+                            self.enqueue_sync_next(now_ms, out);
+                            out.push(SessionEffect::StateChanged);
+                            (false, false)
                         }
-                        self.enqueue_sync_next(now_ms, out);
-                        (true, true)
                     }
                     Frame::ChannelMessage {
                         snr,
@@ -1114,9 +1318,10 @@ impl MeshSession {
                         text,
                         ..
                     } => {
-                        self.ingest_channel_message(channel_index, text, timestamp, snr, path_len, now_ms);
+                        self.ingest_channel_message(channel_index, text, timestamp, snr, path_len, now_ms, out);
                         self.enqueue_sync_next(now_ms, out);
-                        (true, true)
+                        out.push(SessionEffect::StateChanged);
+                        (false, false)
                     }
                     _ => {
                         self.enqueue_sync_next(now_ms, out);
@@ -1146,10 +1351,14 @@ impl MeshSession {
             } => {
                 if let Some(Frame::Sent { ack_tag, .. }) = frames.into_iter().next() {
                     if let Some(list) = self.messages.get_mut(&conversation) {
-                        if let Some(msg) = list.iter_mut().find(|m| m.id == message_id) {
+                        if let Some(msg) = list.iter_mut().rev().find(|m| m.id == message_id) {
                             msg.status = MessageStatus::Sent;
                             msg.ack_tag = Some(ack_tag);
-                            return (true, true);
+                            let updated = msg.clone();
+                            self.pending_acks.insert(ack_tag, (conversation, message_id));
+                            out.push(SessionEffect::MessageUpdated { message: updated });
+                            out.push(SessionEffect::StateChanged);
+                            return (false, false);
                         }
                     }
                 }
@@ -1160,9 +1369,12 @@ impl MeshSession {
                 conversation,
             } => {
                 if let Some(list) = self.messages.get_mut(&conversation) {
-                    if let Some(msg) = list.iter_mut().find(|m| m.id == message_id) {
+                    if let Some(msg) = list.iter_mut().rev().find(|m| m.id == message_id) {
                         msg.status = MessageStatus::Sent;
-                        return (true, true);
+                        let updated = msg.clone();
+                        out.push(SessionEffect::MessageUpdated { message: updated });
+                        out.push(SessionEffect::StateChanged);
+                        return (false, false);
                     }
                 }
                 (false, false)
@@ -1231,8 +1443,18 @@ impl MeshSession {
             PendingOp::RemoveContact(key) => {
                 self.contacts.remove(&key);
                 let conv = contact_conversation(&key);
-                self.messages.remove(&conv);
-                self.unread.remove(&conv);
+                if self.messages.remove(&conv).is_some() {
+                    self.pending_acks.retain(|_, (c, _)| c != &conv);
+                    out.push(SessionEffect::ConversationCleared {
+                        conversation: conv.clone(),
+                    });
+                }
+                if self.unread.remove(&conv).is_some() {
+                    out.push(SessionEffect::UnreadChanged {
+                        conversation: conv,
+                        count: 0,
+                    });
+                }
                 out.push(SessionEffect::Log {
                     line: format!("contact removed: {}", &key[..key.len().min(8)]),
                 });
@@ -1276,6 +1498,22 @@ impl MeshSession {
                 (false, false)
             }
             PendingOp::SendCli { .. } => (false, false),
+            PendingOp::RunOwnCli { key, entry_id, tag } => {
+                if let Some(Frame::CliReply { text }) = frames.into_iter().next() {
+                    let prefix = format!("{tag}|");
+                    let clean = text.strip_prefix(&prefix).unwrap_or(&text).to_string();
+                    if let Some(list) = self.consoles.get_mut(&key) {
+                        if let Some(entry) = list.iter_mut().rev().find(|e| e.id == entry_id) {
+                            let masked = entry.command.contains("••");
+                            entry.reply = Some(if masked { mask_cli_reply(&clean) } else { clean });
+                            entry.status = "done".into();
+                            entry.error = None;
+                            return (true, true);
+                        }
+                    }
+                }
+                (false, false)
+            }
         }
     }
 
@@ -1286,6 +1524,7 @@ impl MeshSession {
         now_ms: i64,
         out: &mut Vec<SessionEffect>,
     ) -> (bool, bool) {
+        let is_timeout = matches!(error, ClientError::Timeout { .. });
         let msg = error.to_string();
         match op {
             PendingOp::AppStart => {
@@ -1320,8 +1559,22 @@ impl MeshSession {
                 message_id,
                 conversation,
             } => {
-                self.mark_message_failed(&conversation, &message_id, msg);
-                (true, true)
+                if let Some(updated) = self.mark_message_failed(&conversation, &message_id, msg) {
+                    out.push(SessionEffect::MessageUpdated { message: updated });
+                    out.push(SessionEffect::StateChanged);
+                }
+                (false, false)
+            }
+            PendingOp::SendCli { key, entry_id, .. }
+            | PendingOp::RunOwnCli { key, entry_id, .. } => {
+                if let Some(list) = self.consoles.get_mut(&key) {
+                    if let Some(entry) = list.iter_mut().rev().find(|e| e.id == entry_id) {
+                        entry.status = if is_timeout { "timeout" } else { "failed" }.into();
+                        entry.error = if is_timeout { None } else { Some(msg) };
+                        return (true, true);
+                    }
+                }
+                (false, false)
             }
             _ => {
                 out.push(SessionEffect::Log {
@@ -1352,22 +1605,38 @@ impl MeshSession {
                 ack_tag,
                 round_trip_ms,
             } => {
+                if let Some((conv, msg_id)) = self.pending_acks.remove(&ack_tag) {
+                    if let Some(list) = self.messages.get_mut(&conv) {
+                        if let Some(msg) = list.iter_mut().rev().find(|m| m.id == msg_id) {
+                            msg.status = MessageStatus::Delivered;
+                            msg.round_trip_ms = Some(round_trip_ms);
+                            let updated = msg.clone();
+                            out.push(SessionEffect::MessageUpdated { message: updated });
+                            out.push(SessionEffect::StateChanged);
+                            return (false, false);
+                        }
+                    }
+                }
                 for list in self.messages.values_mut() {
                     if let Some(msg) = list
                         .iter_mut()
                         .rev()
+                        .take(64)
                         .find(|m| m.direction == MessageDirection::Out && m.ack_tag == Some(ack_tag))
                     {
                         msg.status = MessageStatus::Delivered;
                         msg.round_trip_ms = Some(round_trip_ms);
-                        return (true, true);
+                        let updated = msg.clone();
+                        out.push(SessionEffect::MessageUpdated { message: updated });
+                        out.push(SessionEffect::StateChanged);
+                        return (false, false);
                     }
                 }
                 (false, false)
             }
             Frame::NewAdvert { contact } => {
                 let rec = ContactRecord::from(&contact);
-                self.upsert_contact(rec);
+                self.upsert_contact(rec, out);
                 (true, true)
             }
             Frame::Advert { public_key } | Frame::PathUpdated { public_key } => {
@@ -1500,17 +1769,33 @@ impl MeshSession {
             .find(|k| k.starts_with(&prefix_hex))
             .cloned()
             .unwrap_or(prefix_hex);
+        let (reply_tag, body) = split_cli_tag(&text);
         let next_id = self.alloc_msg_id(now_ms);
         let list = self.consoles.entry(key).or_default();
-        if let Some(entry) = list.iter_mut().rev().find(|e| e.status == "waiting") {
-            entry.reply = Some(text);
-            entry.status = "done".into();
+        let matched = if let Some(ref rt) = reply_tag {
+            list.iter_mut()
+                .rev()
+                .find(|e| e.tag.eq_ignore_ascii_case(rt) && e.status != "done")
         } else {
+            list.iter_mut().rev().find(|e| e.status == "waiting")
+        };
+        if let Some(entry) = matched {
+            let masked = entry.command.contains("••");
+            entry.reply = Some(if masked { mask_cli_reply(body) } else { body.to_string() });
+            entry.status = "done".into();
+            entry.error = None;
+        } else {
+            if list.len() >= CONSOLE_LIMIT {
+                let drop_n = list.len() - CONSOLE_LIMIT + 1;
+                list.drain(0..drop_n);
+            }
             list.push(ConsoleEntryRecord {
                 id: next_id,
                 command: String::new(),
-                reply: Some(text),
+                tag: reply_tag.unwrap_or_default(),
+                reply: Some(body.to_string()),
                 status: "done".into(),
+                error: None,
                 at_ms: now_ms,
             });
         }
@@ -1524,6 +1809,7 @@ impl MeshSession {
         snr: Option<f64>,
         hops: Option<usize>,
         now_ms: i64,
+        out: &mut Vec<SessionEffect>,
     ) {
         let prefix_hex = to_hex(&sender_prefix);
         let matched = self
@@ -1536,26 +1822,33 @@ impl MeshSession {
             None => (prefix_conversation(&prefix_hex), Some(prefix_hex.clone())),
         };
         let id = self.alloc_msg_id(now_ms);
+        let record = MessageRecord {
+            id,
+            conversation: conversation.clone(),
+            direction: MessageDirection::In,
+            text,
+            sender_name,
+            timestamp,
+            received_at: now_ms,
+            snr,
+            hops,
+            status: MessageStatus::Delivered,
+            ack_tag: None,
+            round_trip_ms: None,
+            error: None,
+        };
         self.messages
             .entry(conversation.clone())
             .or_default()
-            .push(MessageRecord {
-                id,
-                conversation: conversation.clone(),
-                direction: MessageDirection::In,
-                text,
-                sender_name,
-                timestamp,
-                received_at: now_ms,
-                snr,
-                hops,
-                status: MessageStatus::Delivered,
-                ack_tag: None,
-                round_trip_ms: None,
-                error: None,
-            });
+            .push(record.clone());
+        out.push(SessionEffect::MessageAdded { message: record });
         if self.focused.as_deref() != Some(conversation.as_str()) {
-            *self.unread.entry(conversation).or_insert(0) += 1;
+            let count = {
+                let entry = self.unread.entry(conversation.clone()).or_insert(0);
+                *entry += 1;
+                *entry
+            };
+            out.push(SessionEffect::UnreadChanged { conversation, count });
         }
     }
 
@@ -1567,6 +1860,7 @@ impl MeshSession {
         snr: Option<f64>,
         hops: Option<usize>,
         now_ms: i64,
+        out: &mut Vec<SessionEffect>,
     ) {
         let conversation = channel_conversation(channel_index);
         let (sender_name, text) = match raw_text.split_once(": ") {
@@ -1576,37 +1870,49 @@ impl MeshSession {
             _ => (None, raw_text),
         };
         let id = self.alloc_msg_id(now_ms);
+        let record = MessageRecord {
+            id,
+            conversation: conversation.clone(),
+            direction: MessageDirection::In,
+            text,
+            sender_name,
+            timestamp,
+            received_at: now_ms,
+            snr,
+            hops,
+            status: MessageStatus::Delivered,
+            ack_tag: None,
+            round_trip_ms: None,
+            error: None,
+        };
         self.messages
             .entry(conversation.clone())
             .or_default()
-            .push(MessageRecord {
-                id,
-                conversation: conversation.clone(),
-                direction: MessageDirection::In,
-                text,
-                sender_name,
-                timestamp,
-                received_at: now_ms,
-                snr,
-                hops,
-                status: MessageStatus::Delivered,
-                ack_tag: None,
-                round_trip_ms: None,
-                error: None,
-            });
+            .push(record.clone());
+        out.push(SessionEffect::MessageAdded { message: record });
         if self.focused.as_deref() != Some(conversation.as_str()) {
-            *self.unread.entry(conversation).or_insert(0) += 1;
+            let count = {
+                let entry = self.unread.entry(conversation.clone()).or_insert(0);
+                *entry += 1;
+                *entry
+            };
+            out.push(SessionEffect::UnreadChanged { conversation, count });
         }
     }
 
-    fn upsert_contact(&mut self, rec: ContactRecord) {
+    fn upsert_contact(&mut self, rec: ContactRecord, out: &mut Vec<SessionEffect>) {
         let key = rec.public_key.to_ascii_lowercase();
         let name = rec.name.clone();
         self.contacts.insert(key.clone(), rec);
-        self.reconcile_prefix_conversation(&key, &name);
+        self.reconcile_prefix_conversation(&key, &name, out);
     }
 
-    fn reconcile_prefix_conversation(&mut self, full_key_hex: &str, name: &str) {
+    fn reconcile_prefix_conversation(
+        &mut self,
+        full_key_hex: &str,
+        name: &str,
+        out: &mut Vec<SessionEffect>,
+    ) {
         let prefix_len = PUB_KEY_PREFIX_SIZE * 2;
         if full_key_hex.len() < prefix_len {
             return;
@@ -1614,30 +1920,109 @@ impl MeshSession {
         let prefix_conv = prefix_conversation(&full_key_hex[..prefix_len]);
         let full_conv = contact_conversation(full_key_hex);
         if let Some(mut orphaned) = self.messages.remove(&prefix_conv) {
+            out.push(SessionEffect::ConversationCleared {
+                conversation: prefix_conv.clone(),
+            });
             for msg in &mut orphaned {
                 msg.conversation = full_conv.clone();
                 if msg.direction == MessageDirection::In && !name.is_empty() {
                     msg.sender_name = Some(name.to_string());
                 }
+                out.push(SessionEffect::MessageAdded {
+                    message: msg.clone(),
+                });
             }
             let target = self.messages.entry(full_conv.clone()).or_default();
             target.extend(orphaned);
             target.sort_by_key(|m| (m.received_at, m.timestamp));
         }
         if let Some(count) = self.unread.remove(&prefix_conv) {
-            *self.unread.entry(full_conv.clone()).or_insert(0) += count;
+            out.push(SessionEffect::UnreadChanged {
+                conversation: prefix_conv.clone(),
+                count: 0,
+            });
+            let next_count = {
+                let e = self.unread.entry(full_conv.clone()).or_insert(0);
+                *e += count;
+                *e
+            };
+            out.push(SessionEffect::UnreadChanged {
+                conversation: full_conv.clone(),
+                count: next_count,
+            });
         }
         if self.focused.as_deref() == Some(prefix_conv.as_str()) {
             self.focused = Some(full_conv);
         }
     }
 
-    fn mark_message_failed(&mut self, conversation: &str, message_id: &str, error: String) {
+    fn mark_message_failed(
+        &mut self,
+        conversation: &str,
+        message_id: &str,
+        error: String,
+    ) -> Option<MessageRecord> {
         if let Some(list) = self.messages.get_mut(conversation) {
-            if let Some(msg) = list.iter_mut().find(|m| m.id == message_id) {
+            if let Some(msg) = list.iter_mut().rev().find(|m| m.id == message_id) {
                 msg.status = MessageStatus::Failed;
                 msg.error = Some(error);
+                return Some(msg.clone());
             }
         }
+        None
+    }
+}
+
+fn prepare_cli_command(draft: &str) -> String {
+    let trimmed = draft.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "set guest.password"
+        || lower == "room set guest.password"
+        || lower == "set owner.info"
+        || lower == "room set owner.info"
+    {
+        format!("{trimmed} ")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn mask_cli_command(cmd: &str) -> String {
+    let lower = cmd.to_ascii_lowercase();
+    for prefix in ["password ", "set guest.password ", "set prv.key ", "set wifi.pwd "] {
+        if lower.starts_with(prefix) && cmd.len() > prefix.len() {
+            let arg = &cmd[prefix.len()..];
+            if !arg.trim().is_empty() {
+                return format!("{}••••••", &cmd[..prefix.len()]);
+            }
+        }
+    }
+    cmd.to_string()
+}
+
+fn mask_cli_reply(reply: &str) -> String {
+    let lower = reply.to_ascii_lowercase();
+    if let Some(pos) = lower.find("password now:") {
+        let head_end = pos + "password now:".len();
+        let rest = &reply[head_end..];
+        let ws_len = rest.len() - rest.trim_start().len();
+        return format!("{}••••••", &reply[..head_end + ws_len]);
+    }
+    reply.to_string()
+}
+
+fn split_cli_tag(text: &str) -> (Option<String>, &str) {
+    let bytes = text.as_bytes();
+    if bytes.len() >= 3
+        && bytes[2] == b'|'
+        && bytes[0].is_ascii_hexdigit()
+        && bytes[1].is_ascii_hexdigit()
+    {
+        (Some(text[..2].to_ascii_lowercase()), &text[3..])
+    } else {
+        (None, text)
     }
 }

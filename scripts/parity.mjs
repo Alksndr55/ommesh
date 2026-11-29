@@ -37,8 +37,10 @@ const SCREENS = flag(
 ).split(",");
 const SKIP_WEB = hasFlag("--skip-web");
 const SKIP_ANDROID = hasFlag("--skip-android");
+const DEVICE = flag("--device", "");
 const PORT = Number(flag("--port", "5189"));
 const CDP_PORT = Number(flag("--cdp-port", "9229"));
+const adbArgs = (...rest) => (DEVICE ? ["-s", DEVICE, ...rest] : rest);
 
 // RMX5111: 1080x2372 @ 480dpi (3x), statusBars = 110px, navBars = 0px
 const WIDTH = 1080;
@@ -187,8 +189,9 @@ async function captureWeb() {
       localStorage.setItem("meshnet.language", "ru");
     })()`);
     await cdp.send("Page.reload", { ignoreCache: true });
-    await waitForText("Ommesh");
-    await sleep(400);
+    await sleep(600);
+    await waitForText("Демо", 12_000);
+    await sleep(300);
 
     const clickText = async (selector, textSubstr) => {
       const ok = await cdp.eval(`(() => {
@@ -279,6 +282,43 @@ async function captureWeb() {
       console.log("[web] Captured ref_settings_appearance.png");
     }
 
+    if (SCREENS.includes("console_radio")) {
+      await goTab("Настройки");
+      await sleep(300);
+      await cdp.eval(`(() => {
+        const btn = document.querySelector('header.list-head button[aria-label*="Консоль"], header.list-head button[title*="Консоль"]');
+        if (btn) btn.click();
+      })()`);
+      await sleep(500);
+      await cdp.screenshot(path.join(OUT_DIR, "ref_console_radio.png"));
+      console.log("[web] Captured ref_console_radio.png");
+    }
+
+    if (SCREENS.includes("console_radio_filled")) {
+      await goTab("Настройки");
+      await sleep(300);
+      await cdp.eval(`(() => {
+        const btn = document.querySelector('header.list-head button[aria-label*="Консоль"], header.list-head button[title*="Консоль"]');
+        if (btn) btn.click();
+      })()`);
+      await sleep(400);
+      await cdp.eval(`(() => {
+        const inp = document.querySelector('.console-compose input');
+        if (!inp) return;
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        setter.call(inp, 'ver');
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`);
+      await sleep(150);
+      await cdp.eval(`(() => {
+        const btn = document.querySelector('.console-compose button[type="submit"]');
+        if (btn) btn.click();
+      })()`);
+      await sleep(600);
+      await cdp.screenshot(path.join(OUT_DIR, "ref_console_radio_filled.png"));
+      console.log("[web] Captured ref_console_radio_filled.png");
+    }
+
     cdp.close();
   } finally {
     chrome.kill();
@@ -293,23 +333,23 @@ async function captureWeb() {
 async function captureAndroid() {
   console.log("[android] Waking screen & capturing screens on connected ADB device...");
   try {
-    execFileSync("adb", ["shell", "input", "keyevent", "KEYCODE_WAKEUP"], { stdio: "ignore" });
-    execFileSync("adb", ["shell", "wm", "dismiss-keyguard"], { stdio: "ignore" });
+    execFileSync("adb", adbArgs("shell", "input", "keyevent", "KEYCODE_WAKEUP"), { stdio: "ignore" });
+    execFileSync("adb", adbArgs("shell", "wm", "dismiss-keyguard"), { stdio: "ignore" });
   } catch {}
   await sleep(1200);
   for (const screen of SCREENS) {
-    execFileSync(
-      "adb",
-      [
-        "shell", "am", "start",
-        "-n", "dev.cm4ker.meshnet.native/dev.cm4ker.meshnet.app.MainActivity",
-        "--es", "parity_screen", screen,
-        "--es", "parity_theme", THEME,
-      ],
-      { stdio: "ignore" },
-    );
-    await sleep(screen === "mesh" ? 2600 : screen === "connect" ? 1200 : 1000);
-    const raw = execFileSync("adb", ["exec-out", "screencap", "-p"], { maxBuffer: 20 * 1024 * 1024 });
+    const startArgs = [
+      "shell", "am", "start",
+      "-n", "dev.cm4ker.meshnet.native/dev.cm4ker.meshnet.app.MainActivity",
+      "--es", "parity_screen", screen === "console_radio_filled" ? "console_radio" : screen,
+      "--es", "parity_theme", THEME,
+    ];
+    if (screen === "console_radio_filled") {
+      startArgs.push("--es", "console_cmd", "ver");
+    }
+    execFileSync("adb", adbArgs(...startArgs), { stdio: "ignore" });
+    await sleep(screen === "mesh" ? 2600 : screen === "connect" ? 1200 : 1200);
+    const raw = execFileSync("adb", adbArgs("exec-out", "screencap", "-p"), { maxBuffer: 20 * 1024 * 1024 });
     const outPath = path.join(OUT_DIR, `nat_${screen}.png`);
     await sharp(raw)
       .extract({ left: 0, top: STATUS_BAR, width: WIDTH, height: HEIGHT })

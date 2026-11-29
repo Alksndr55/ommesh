@@ -11,6 +11,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
@@ -80,6 +81,7 @@ import dev.cm4ker.meshnet.app.ui.components.OmmeshIconButton
 import dev.cm4ker.meshnet.app.ui.components.OmmeshIcons
 import dev.cm4ker.meshnet.app.ui.components.OmmeshRadioTag
 import dev.cm4ker.meshnet.app.ui.components.OmmeshSearchField
+import dev.cm4ker.meshnet.app.ui.components.OmmeshSwitch
 import dev.cm4ker.meshnet.app.ui.components.OmmeshTextInput
 import dev.cm4ker.meshnet.app.ui.components.formatAgo
 import dev.cm4ker.meshnet.app.ui.components.nodeKindRu
@@ -91,8 +93,8 @@ import kotlin.math.roundToInt
 
 enum class ChatSortOrder(val shortLabel: String, val fullLabel: String) {
     RECENT("Недавние", "По последнему сообщению"),
-    UNREAD("Непрочитанные", "Сначала непрочитанные"),
-    NAME("По имени", "По алфавиту")
+    NAME("По имени", "По имени"),
+    UNREAD("Непрочитанные", "Сначала непрочитанные")
 }
 
 data class ChatListItem(
@@ -230,13 +232,16 @@ fun ChatsScreen(
         list
     }
 
-    val comparator = remember(sortOrder, channelsFirst) {
-        val base = when (sortOrder) {
-            ChatSortOrder.RECENT -> compareByDescending<ChatListItem> { it.lastTimestamp }.thenBy { it.title.lowercase() }
-            ChatSortOrder.UNREAD -> compareByDescending<ChatListItem> { it.unread > 0 }.thenByDescending { it.lastTimestamp }
-            ChatSortOrder.NAME -> compareBy<ChatListItem> { it.title.lowercase() }
+    val comparator = remember(sortOrder) {
+        when (sortOrder) {
+            ChatSortOrder.RECENT -> compareByDescending<ChatListItem> { it.lastTimestamp }
+                .thenBy { it.title.trimStart('#').lowercase() }
+            ChatSortOrder.NAME -> compareBy<ChatListItem> { it.title.trimStart('#').lowercase() }
+                .thenByDescending { it.lastTimestamp }
+            ChatSortOrder.UNREAD -> compareByDescending<ChatListItem> { it.unread > 0 }
+                .thenByDescending { it.lastTimestamp }
+                .thenBy { it.title.trimStart('#').lowercase() }
         }
-        if (channelsFirst) compareByDescending<ChatListItem> { it.isChannel }.then(base) else base
     }
 
     val q = query.trim().lowercase()
@@ -245,6 +250,12 @@ fun ChatsScreen(
     }
     val regularRows = remember(allItems, pinnedIds, comparator) {
         allItems.filter { it.conversationId !in pinnedIds }.sortedWith(comparator)
+    }
+    val regularChannels = remember(regularRows, channelsFirst) {
+        if (channelsFirst) regularRows.filter { it.isChannel } else emptyList()
+    }
+    val regularDirect = remember(regularRows, channelsFirst) {
+        if (channelsFirst) regularRows.filter { !it.isChannel } else emptyList()
     }
     val unreadChatsCount = remember(allItems) { allItems.count { it.unread > 0 } }
 
@@ -263,14 +274,22 @@ fun ChatsScreen(
         matchedMessages = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
             val byId = allItems.associateBy { it.conversationId }
             val hits = ArrayList<MessageSearchHit>(48)
+            var checked = 0
             for ((convId, msgs) in snapshot.messages) {
                 val chat = byId[convId] ?: continue
-                for (i in msgs.indices) {
+                var convHits = 0
+                for (i in msgs.lastIndex downTo 0) {
+                    if ((++checked and 1023) == 0) {
+                        kotlinx.coroutines.currentCoroutineContext().let { ctx ->
+                            if (ctx[kotlinx.coroutines.Job]?.isActive == false) return@withContext emptyList()
+                        }
+                    }
                     val m = msgs[i]
                     if (m.text.contains(q, ignoreCase = true) ||
                         (m.senderName?.contains(q, ignoreCase = true) == true)
                     ) {
                         hits.add(MessageSearchHit(m, chat))
+                        if (++convHits >= 40) break
                     }
                 }
             }
@@ -484,82 +503,48 @@ fun ChatsScreen(
                                 fontSize = 11.5.sp,
                                 modifier = Modifier.weight(1f)
                             )
-                            Box {
-                                val changed = sortOrder != ChatSortOrder.RECENT || channelsFirst
-                                Row(
-                                    modifier = Modifier
-                                        .height(28.dp)
-                                        .clip(RoundedCornerShape(4.dp))
-                                        .clickable { sortMenuOpen = true }
-                                        .padding(horizontal = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
-                                ) {
-                                    OmmeshIcon(
-                                        OmmeshIcons.Sort,
-                                        tint = if (changed) c.accent else c.textMuted,
-                                        size = 14.dp
-                                    )
-                                    Text(
-                                        text = sortOrder.shortLabel,
-                                        color = if (changed) c.accent else c.textMuted,
-                                        fontSize = 11.5.sp,
-                                        fontWeight = FontWeight.Medium
-                                    )
-                                    OmmeshIcon(
-                                        OmmeshIcons.ChevronDown,
-                                        tint = if (changed) c.accent else c.textMuted,
-                                        size = 12.dp
-                                    )
-                                }
-                                DropdownMenu(
-                                    expanded = sortMenuOpen,
-                                    onDismissRequest = { sortMenuOpen = false },
-                                    containerColor = c.elevated
-                                ) {
-                                    ChatSortOrder.entries.forEach { order ->
-                                        DropdownMenuItem(
-                                            text = {
-                                                Row(
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                                ) {
-                                                    Text(
-                                                        text = if (sortOrder == order) "✓ ${order.fullLabel}" else order.fullLabel,
-                                                        color = if (sortOrder == order) c.accent else c.text,
-                                                        fontSize = 13.sp
-                                                    )
-                                                }
-                                            },
-                                            onClick = {
-                                                sortOrder = order
-                                                prefs.edit().putString("chat_sort_order", order.name).apply()
-                                                sortMenuOpen = false
-                                            }
-                                        )
-                                    }
-                                    HorizontalDivider(color = c.border)
-                                    DropdownMenuItem(
-                                        text = {
-                                            Text(
-                                                text = if (channelsFirst) "✓ Сначала каналы" else "Сначала каналы",
-                                                color = if (channelsFirst) c.accent else c.text,
-                                                fontSize = 13.sp
-                                            )
-                                        },
-                                        onClick = {
-                                            channelsFirst = !channelsFirst
-                                            prefs.edit().putBoolean("chat_channels_first", channelsFirst).apply()
-                                            sortMenuOpen = false
-                                        }
-                                    )
-                                }
+                            val changed = sortOrder != ChatSortOrder.RECENT || channelsFirst
+                            Row(
+                                modifier = Modifier
+                                    .height(28.dp)
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .clickable { sortMenuOpen = true }
+                                    .padding(horizontal = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                OmmeshIcon(
+                                    OmmeshIcons.Sort,
+                                    tint = if (changed) c.accent else c.textMuted,
+                                    size = 14.dp
+                                )
+                                Text(
+                                    text = sortOrder.shortLabel,
+                                    color = if (changed) c.accent else c.textMuted,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                OmmeshIcon(
+                                    OmmeshIcons.ChevronDown,
+                                    tint = if (changed) c.accent else c.textMuted,
+                                    size = 12.dp
+                                )
                             }
                         }
                     }
 
+                    val nonEmptyChannelGroups = if (channelsFirst) {
+                        (if (pinnedRows.isNotEmpty()) 1 else 0) +
+                            (if (regularChannels.isNotEmpty()) 1 else 0) +
+                            (if (regularDirect.isNotEmpty()) 1 else 0)
+                    } else 0
+                    val showChannelGroupTitles = channelsFirst && nonEmptyChannelGroups > 1
+
                     // Pinned group
                     if (pinnedRows.isNotEmpty()) {
+                        if (showChannelGroupTitles) {
+                            item(key = "hdr-pinned") { ListGroupLabel("ЗАКРЕПЛЁННЫЕ") }
+                        }
                         items(pinnedRows, key = { it.conversationId }) { item ->
                             SwipeableChatRow(
                                 item = item,
@@ -571,24 +556,59 @@ fun ChatsScreen(
                                 onSwipeDelete = { deleteTarget = item }
                             )
                         }
-                        if (regularRows.isNotEmpty()) {
+                        if (regularRows.isNotEmpty() && !showChannelGroupTitles) {
                             item(key = "pinned-divider") {
                                 HorizontalDivider(color = c.borderStrong, thickness = 1.dp)
                             }
                         }
                     }
 
-                    // Regular chats
-                    items(regularRows, key = { it.conversationId }) { item ->
-                        SwipeableChatRow(
-                            item = item,
-                            pinned = false,
-                            muted = item.conversationId in mutedIds,
-                            draft = drafts[item.conversationId],
-                            onClick = { onOpenConversation(item.conversationId) },
-                            onLongClick = { menuTarget = item },
-                            onSwipeDelete = { deleteTarget = item }
-                        )
+                    if (channelsFirst) {
+                        if (regularChannels.isNotEmpty()) {
+                            if (showChannelGroupTitles) {
+                                item(key = "hdr-channels") { ListGroupLabel("КАНАЛЫ") }
+                            }
+                            items(regularChannels, key = { it.conversationId }) { item ->
+                                SwipeableChatRow(
+                                    item = item,
+                                    pinned = false,
+                                    muted = item.conversationId in mutedIds,
+                                    draft = drafts[item.conversationId],
+                                    onClick = { onOpenConversation(item.conversationId) },
+                                    onLongClick = { menuTarget = item },
+                                    onSwipeDelete = { deleteTarget = item }
+                                )
+                            }
+                        }
+                        if (regularDirect.isNotEmpty()) {
+                            if (showChannelGroupTitles) {
+                                item(key = "hdr-direct") { ListGroupLabel("ЛИЧНЫЕ") }
+                            }
+                            items(regularDirect, key = { it.conversationId }) { item ->
+                                SwipeableChatRow(
+                                    item = item,
+                                    pinned = false,
+                                    muted = item.conversationId in mutedIds,
+                                    draft = drafts[item.conversationId],
+                                    onClick = { onOpenConversation(item.conversationId) },
+                                    onLongClick = { menuTarget = item },
+                                    onSwipeDelete = { deleteTarget = item }
+                                )
+                            }
+                        }
+                    } else {
+                        // Regular chats (one unified list)
+                        items(regularRows, key = { it.conversationId }) { item ->
+                            SwipeableChatRow(
+                                item = item,
+                                pinned = false,
+                                muted = item.conversationId in mutedIds,
+                                draft = drafts[item.conversationId],
+                                onClick = { onOpenConversation(item.conversationId) },
+                                onLongClick = { menuTarget = item },
+                                onSwipeDelete = { deleteTarget = item }
+                            )
+                        }
                     }
                 }
             }
@@ -615,6 +635,124 @@ fun ChatsScreen(
                     fontSize = 13.sp,
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp)
                 )
+            }
+        }
+    }
+
+    // Exact web "Сортировка чатов" Bottom Sheet (`openSortMenu` in ChatList.tsx:290-313)
+    if (sortMenuOpen) {
+        val (cornerBottomPad, _) = rememberBottomCornerClearance()
+        ModalBottomSheet(
+            onDismissRequest = { sortMenuOpen = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = c.elevated,
+            shape = RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp),
+            dragHandle = {
+                Box(
+                    modifier = Modifier
+                        .padding(top = 10.dp, bottom = 6.dp)
+                        .width(38.dp)
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(c.borderStrong)
+                )
+            }
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 18.dp + cornerBottomPad),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = "Сортировка чатов",
+                    color = c.text,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
+                )
+
+                // Card 1: Order choices with accent checkmark
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(c.panel)
+                        .border(1.dp, c.border, RoundedCornerShape(12.dp))
+                ) {
+                    ChatSortOrder.entries.forEachIndexed { idx, order ->
+                        if (idx > 0) {
+                            HorizontalDivider(color = c.border, thickness = 1.dp)
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 52.dp)
+                                .clickable {
+                                    sortOrder = order
+                                    prefs.edit().putString("chat_sort_order", order.name).apply()
+                                    sortMenuOpen = false
+                                }
+                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = order.fullLabel,
+                                color = c.text,
+                                fontSize = 15.5.sp
+                            )
+                            if (sortOrder == order) {
+                                OmmeshIcon(OmmeshIcons.Check, tint = c.accent, size = 18.dp)
+                            }
+                        }
+                    }
+                }
+
+                // Card 2: "Каналы сверху" toggle card (stays open when flipped, just like web!)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(c.panel)
+                        .border(1.dp, c.border, RoundedCornerShape(12.dp))
+                        .clickable {
+                            channelsFirst = !channelsFirst
+                            prefs.edit().putBoolean("chat_channels_first", channelsFirst).apply()
+                        }
+                        .padding(horizontal = 16.dp, vertical = 13.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = "Каналы сверху",
+                            color = c.text,
+                            fontSize = 15.5.sp
+                        )
+                        Text(
+                            text = if (channelsFirst) {
+                                "Сначала каналы, потом личные чаты, в порядке выше"
+                            } else {
+                                "Один список, в порядке выше"
+                            },
+                            color = c.textMuted,
+                            fontSize = 12.5.sp,
+                            lineHeight = 16.sp
+                        )
+                    }
+                    OmmeshSwitch(
+                        checked = channelsFirst,
+                        onCheckedChange = { next ->
+                            channelsFirst = next
+                            prefs.edit().putBoolean("chat_channels_first", next).apply()
+                        }
+                    )
+                }
             }
         }
     }

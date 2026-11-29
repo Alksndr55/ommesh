@@ -1,5 +1,7 @@
 package dev.cm4ker.meshnet.app.ui.screens
 
+import android.os.Build
+import android.view.RoundedCorner
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -8,16 +10,19 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -30,6 +35,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.cm4ker.meshnet.app.model.SessionSnapshot
@@ -52,7 +60,8 @@ data class ParityRoute(
     val seq: Int,
     val tab: WorkspaceTab,
     val conversation: String? = null,
-    val settingsSubPage: SettingsSubPage? = null
+    val settingsSubPage: SettingsSubPage? = null,
+    val consoleNodeKey: String? = null
 )
 
 @Composable
@@ -87,6 +96,7 @@ fun WorkspaceScreen(
     onDeleteConversation: (String) -> Unit = {},
     onSendLogin: (String, String) -> Unit = { _, _ -> },
     onSendCli: (String, String) -> Unit = { _, _ -> },
+    onRunOwnCli: (String) -> Unit = {},
     onClearConsole: (String) -> Unit = {},
     onRebootRadio: () -> Unit = {},
     onDisconnect: () -> Unit,
@@ -109,6 +119,7 @@ fun WorkspaceScreen(
         if (parityRoute != null) {
             tab = parityRoute.tab
             activeConversation = parityRoute.conversation
+            openConsoleKey = parityRoute.consoleNodeKey
         }
     }
 
@@ -189,27 +200,9 @@ fun WorkspaceScreen(
         }
     }
 
-    val consoleKey = openConsoleKey
-    if (consoleKey != null) {
-        val contact = snapshot.contacts.find { it.publicKey.equals(consoleKey, ignoreCase = true) }
-        if (contact != null) {
-            BackHandler { openConsoleKey = null }
-            NodeConsoleScreen(
-                contact = contact,
-                entries = snapshot.consoles[contact.publicKey.lowercase()].orEmpty(),
-                online = snapshot.status == SessionStatus.READY,
-                onSendCommand = { cmd -> onSendCli(contact.publicKey, cmd) },
-                onClearHistory = { onClearConsole(contact.publicKey) },
-                onBack = { openConsoleKey = null }
-            )
-            return
-        } else {
-            openConsoleKey = null
-        }
-    }
-
     val profileKey = openProfileKey
-    if (profileKey != null) {
+    val profileOverMesh = tab == WorkspaceTab.MESH && activeConversation == null && openConsoleKey == null
+    if (profileKey != null && openConsoleKey == null && !profileOverMesh) {
         val contact = snapshot.contacts.find { it.publicKey.equals(profileKey, ignoreCase = true) }
         if (contact != null) {
             BackHandler { openProfileKey = null }
@@ -226,9 +219,9 @@ fun WorkspaceScreen(
                     activeConversation = conv
                 },
                 onShowOnMap = {
-                    openProfileKey = null
                     activeConversation = null
                     tab = WorkspaceTab.MESH
+                    // Keep openProfileKey set so it opens directly as a PullSheet over the live Mesh map!
                 },
                 onSendLogin = { pwd -> onSendLogin(contact.publicKey, pwd) },
                 onSendCli = { cmd -> onSendCli(contact.publicKey, cmd) },
@@ -300,7 +293,20 @@ fun WorkspaceScreen(
     ) {
         // Content — each section draws its own exact Ommesh header/layout
         Box(modifier = Modifier.weight(1f)) {
-            when (tab) {
+            val consoleContact = openConsoleKey?.let { key ->
+                snapshot.contacts.find { it.publicKey.equals(key, ignoreCase = true) }
+            }
+            if (consoleContact != null) {
+                BackHandler { openConsoleKey = null }
+                NodeConsoleScreen(
+                    contact = consoleContact,
+                    entries = snapshot.consoles[consoleContact.publicKey.lowercase()].orEmpty(),
+                    online = snapshot.status == SessionStatus.READY,
+                    onSendCommand = { cmd -> onSendCli(consoleContact.publicKey, cmd) },
+                    onClearHistory = { onClearConsole(consoleContact.publicKey) },
+                    onBack = { openConsoleKey = null }
+                )
+            } else when (tab) {
                 WorkspaceTab.CHATS -> ChatsScreen(
                     snapshot = snapshot,
                     pinnedIds = pinnedIds,
@@ -321,6 +327,13 @@ fun WorkspaceScreen(
                 )
                 WorkspaceTab.MESH -> NodesScreen(
                     snapshot = snapshot,
+                    selectedProfileKey = openProfileKey,
+                    onSelectProfile = { openProfileKey = it },
+                    mutedIds = mutedIds,
+                    onToggleMute = onToggleMute,
+                    onSendLogin = onSendLogin,
+                    onSendCli = onSendCli,
+                    onOpenConsole = { openConsoleKey = it },
                     onOpenConversation = { activeConversation = it },
                     onOpenProfile = { openProfileKey = it },
                     onResetContactPath = onResetContactPath,
@@ -350,6 +363,8 @@ fun WorkspaceScreen(
                     onSetTxPower = onSetTxPower,
                     onSetPosition = onSetPosition,
                     onRemoveContact = onRemoveContact,
+                    onRunOwnCli = onRunOwnCli,
+                    onClearConsole = onClearConsole,
                     onRebootRadio = onRebootRadio,
                     onDisconnect = onDisconnect,
                     paritySubPage = internalSubPageReq?.second ?: parityRoute?.settingsSubPage,
@@ -358,14 +373,17 @@ fun WorkspaceScreen(
             }
         }
 
-        // Exact Ommesh `.tabbar` (workspace.css: --chrome bg, 1px --border top, 52px height, no M3 pill)
+        // Exact Ommesh `.tabbar` (workspace.css: --chrome bg, 1px --border top, 52px border-box total)
+        // + rounded display corner clearance when OEM gesture bar is hidden (`navBottom == 0`, e.g. ColorOS/Realme)
+        val (cornerBottomPad, cornerHorizPad) = rememberBottomCornerClearance()
         HorizontalDivider(color = c.border, thickness = 1.dp)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(c.chrome)
                 .navigationBarsPadding()
-                .height(52.dp),
+                .padding(start = cornerHorizPad, end = cornerHorizPad, bottom = cornerBottomPad)
+                .height(51.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             TabBarItem(
@@ -373,7 +391,7 @@ fun WorkspaceScreen(
                 selected = tab == WorkspaceTab.CHATS,
                 badgeCount = snapshot.totalUnread,
                 showErrorDot = false,
-                onClick = { tab = WorkspaceTab.CHATS },
+                onClick = { openProfileKey = null; tab = WorkspaceTab.CHATS },
                 modifier = Modifier.weight(1f)
             ) { tint, selected ->
                 OmmeshChatTabIcon(
@@ -398,7 +416,7 @@ fun WorkspaceScreen(
                 selected = tab == WorkspaceTab.APPS,
                 badgeCount = 0,
                 showErrorDot = false,
-                onClick = { tab = WorkspaceTab.APPS },
+                onClick = { openProfileKey = null; tab = WorkspaceTab.APPS },
                 modifier = Modifier.weight(1f)
             ) { tint, _ ->
                 OmmeshIcon(OmmeshIcons.Coverage, tint = tint, size = 22.dp)
@@ -408,7 +426,7 @@ fun WorkspaceScreen(
                 selected = tab == WorkspaceTab.SETTINGS,
                 badgeCount = 0,
                 showErrorDot = snapshot.status != SessionStatus.READY,
-                onClick = { tab = WorkspaceTab.SETTINGS },
+                onClick = { openProfileKey = null; tab = WorkspaceTab.SETTINGS },
                 modifier = Modifier.weight(1f)
             ) { tint, _ ->
                 OmmeshIcon(OmmeshIcons.Settings, tint = tint, size = 22.dp)
@@ -576,5 +594,37 @@ private fun TabBarItem(
                 maxLines = 1
             )
         }
+    }
+}
+
+/**
+ * Computes extra `(bottom, horizontal)` safe clearance for physical rounded display corners.
+ * On devices with a 3-button bar (`navBottom >= 24dp`), `navigationBarsPadding()` already clears
+ * the curved glass corners. On gesture-nav devices with hidden guide bars (e.g. ColorOS/Realme
+ * where both `navigationBars.bottom` and `RoundedCorner.radius` are reported as 0 despite large
+ * curved OLED corners), keeps corner-edge labels like "Чаты" and "Настройки" clear of the bezel.
+ */
+@Composable
+internal fun rememberBottomCornerClearance(): Pair<Dp, Dp> {
+    val density = LocalDensity.current
+    val view = LocalView.current
+    val navBottomPx = WindowInsets.navigationBars.getBottom(density)
+    val navBottomDp = with(density) { navBottomPx.toDp() }
+    if (navBottomDp >= 24.dp) return 0.dp to 0.dp
+    val cornerRadiusPx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        val insets = view.rootWindowInsets
+        val bl = insets?.getRoundedCorner(RoundedCorner.POSITION_BOTTOM_LEFT)?.radius ?: 0
+        val br = insets?.getRoundedCorner(RoundedCorner.POSITION_BOTTOM_RIGHT)?.radius ?: 0
+        maxOf(bl, br)
+    } else 0
+    return if (cornerRadiusPx > 0) {
+        val chordDp = ((cornerRadiusPx * 0.30f) / density.density).dp
+        val extraBottom = (chordDp - navBottomDp).coerceAtLeast(8.dp)
+        val extraHoriz = (chordDp * 0.85f).coerceIn(8.dp, 16.dp)
+        extraBottom to extraHoriz
+    } else {
+        val extraBottom = (12.dp - navBottomDp).coerceAtLeast(0.dp)
+        val extraHoriz = if (navBottomPx == 0) 10.dp else 4.dp
+        extraBottom to extraHoriz
     }
 }
