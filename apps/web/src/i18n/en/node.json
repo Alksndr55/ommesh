@@ -398,5 +398,8 @@
   "cli.timeBeacon": "beacons per day; 0 is off",
   "cli.timeKey": "64-hex public key",
   "cli.sensorAdd": "sensor descriptor line",
-  "cli.sensorDel": "sensor name"
+  "cli.sensorDel": "sensor name",
+  "cli.seenSize": "160–512, or default (160)",
+  "cli.floodTtl": "0 (off) or 5–60 seconds",
+  "cli.gpsInterval": "1–48 whole hours (default 1)"
 }

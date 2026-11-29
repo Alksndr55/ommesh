@@ -162,6 +162,7 @@ pub const MCRS_SUB_INFO: u8 = 0x00;
 pub const MCRS_SUB_SEND_PEER_DATA: u8 = 0x01;
 pub const MCRS_SUB_SYNC_PEER_DATA: u8 = 0x02;
 pub const MCRS_SUB_PEER_DATA_WAITING: u8 = 0x03;
+pub const MCRS_SUB_ACL_PAGE: u8 = 0x04;
 
 /// Peer frame sub-opcodes (`PEER` = 0xf1).
 pub const PEER_HELLO: u8 = 0;

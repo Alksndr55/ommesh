@@ -472,5 +472,8 @@
   "cli.timeBeacon": "маяков в сутки; 0 — выключено",
   "cli.timeKey": "открытый ключ, 64 hex",
   "cli.sensorAdd": "строка описания датчика",
-  "cli.sensorDel": "имя датчика"
+  "cli.sensorDel": "имя датчика",
+  "cli.seenSize": "160–512 или default (160)",
+  "cli.floodTtl": "0 (off) или 5–60 секунд",
+  "cli.gpsInterval": "1–48 целых часов (по умолчанию 1)"
 }

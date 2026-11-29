@@ -92,7 +92,11 @@ Mini-apps **never** receive the user's full contact book. Access is granted per 
 ### `app.peers.list(): Promise<MiniAppPeer[]>`
 
 - **Permission:** none
-- **Returns:** Array of peers already granted to this mini-app (`{ keyPrefix, name, supportsPeerData }`).
+- **Returns:** Array of peers already granted to this mini-app (`{ keyPrefix, name, supportsPeerData, route? }`).
+
+### `app.peers.onChange(cb: (peers: MiniAppPeer[]) => void): () => void`
+
+Subscribes to updates of granted peers and their host-tracked `route?: MiniAppPeerRoute` state (`mode`, `hops`, `manual`, `healthy`, `floodCooldownRemainingMs`, `queuedCount`, `airtimeWaitMs`, `channelBusy`).
 
 ### `app.peers.pick(options?: PickPeerOptions): Promise<MiniAppPeer | null>`
 
@@ -113,20 +117,30 @@ if (!peer) return;
 
 ### `app.transport.send(peerPrefix, payload, options?): Promise<SendResult>`
 
-Sends an encrypted, ACK-confirmed binary datagram (`TXT_TYPE_PEER_DATA`) tagged with your manifest's `appId`.
+Sends an encrypted, ACK-confirmed binary datagram (`TXT_TYPE_PEER_DATA`) tagged with your manifest's `appId` through the host's airtime-guarded queue (with turnaround pacing, flood cooldown, and payload size guard).
 
 - **Permission:** `peerData` (and `manifest.appId !== 0`)
 - **Parameters:**
   - `peerPrefix: string` — 12-char hex public key prefix of a **granted** peer.
-  - `payload: Uint8Array` — 1..150 bytes (`MAX_PEER_DATA_LEN`).
-  - `options?: { retry?: boolean }` — default `true` (up to 4 attempts with direct→flood fallback on attempt 2).
-- **Returns:** `{ packetId: string; flood: boolean; estTimeoutMs: number }`
+  - `payload: Uint8Array` — 1..150 bytes (`MAX_PEER_DATA_LEN`; flood payloads are additionally capped by `radio.maxFloodPayloadBytes`).
+  - `options?: TransportSendOptions`:
+    - `retry?: boolean` — default `true` (direct→flood fallback when permitted).
+    - `replaceKey?: string` — replaces any queued (not yet transmitted) packet with the same key for this peer (coalescing state/sync packets).
+    - `directOnly?: boolean` — when `true`, refuses to fall back to flood if there is no direct route.
+- **Returns:** `{ packetId: string; flood: boolean; estTimeoutMs: number; queued?: boolean; coalesced?: boolean }`
 - **Errors:**
   - `"permission denied: peerData"`
   - `"peer not granted to this mini-app; call peers.pick() first"`
-  - `"LoRa rate limit exceeded; slow down"` *(burst 5, refills 1 token / 1500 ms)*
+  - `"LoRa rate limit exceeded; slow down"`
   - `"connected radio does not support MCRS v2 peer data"`
   - `"contact not found"`
+
+### `app.transport.routeStatus(peerPrefix: string): Promise<MiniAppPeerRoute | null>`
+
+Returns the current route, queue depth, flood cooldown, and airtime guard snapshot for a granted peer, or `null` if unknown.
+
+- **Permission:** `peerData`
+- **Returns:** `{ mode: "direct" | "flood", hops: number | null, manual: boolean, healthy: boolean, floodCooldownRemainingMs: number, queuedCount: number, airtimeWaitMs: number, channelBusy: boolean } | null`
 
 ### `app.transport.onPacket(cb): () => void`
 
@@ -152,10 +166,12 @@ Subscribes to delivery / ACK status transitions for packets sent via `transport.
 - **Callback payload (`DeliveryUpdate`):**
   - `packetId: string`
   - `peerPrefix: string`
-  - `status: "sent" | "retrying" | "delivered" | "unconfirmed" | "failed"`
+  - `status: "queued" | "deferred" | "sent" | "retrying" | "delivered" | "unconfirmed" | "failed" | "replaced"`
   - `attempt: number`
   - `flood?: boolean`
   - `rttMs?: number` *(round-trip time in ms when `status === "delivered"`)*
+  - `retryAfterMs?: number` *(backoff delay when `status === "deferred"`)*
+  - `reason?: string`
   - `error?: string`
 
 ---

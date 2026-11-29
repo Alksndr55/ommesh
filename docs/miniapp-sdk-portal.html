@@ -503,9 +503,21 @@ const DOCS = [
       en: "Returns peers already granted to this mini-app (picked via `peers.pick()` or received a packet from). The full contact list is never exposed."
     },
     params: [
-      { name: "returns", type: "MiniAppPeer[]", ru: "`{ keyPrefix, name, supportsPeerData }`", en: "`{ keyPrefix, name, supportsPeerData }`" }
+      { name: "returns", type: "MiniAppPeer[]", ru: "`{ keyPrefix, name, supportsPeerData, route? }`", en: "`{ keyPrefix, name, supportsPeerData, route? }`" }
     ],
     code: `const peers = await app.peers.list();\nconsole.log("Granted peers:", peers);`
+  },
+  {
+    id: "peers.onChange", group: "Peers", perm: null, preset: "p2p",
+    sig: "app.peers.onChange(cb: (peers: MiniAppPeer[]) => void): () => void",
+    desc: {
+      ru: "Подписка на обновление списка разрешённых контактов и их маршрутов (`route`: direct/flood, хопы, очередь, кулдаун flood, занятость канала).",
+      en: "Subscribes to updates of granted peers and their host-tracked `route` state (direct/flood mode, hops, queue depth, flood cooldown, channel busy)."
+    },
+    params: [
+      { name: "peers", type: "MiniAppPeer[]", ru: "Актуальный массив контактов с полем `route?: MiniAppPeerRoute`.", en: "Updated peer list including `route?: MiniAppPeerRoute`." }
+    ],
+    code: `app.peers.onChange((peers) => {\n  console.log("Peers updated:", peers.map((p) => [p.name, p.route?.mode]));\n});`
   },
   {
     id: "peers.pick", group: "Peers", perm: "peerData", preset: "p2p",
@@ -524,16 +536,31 @@ const DOCS = [
     id: "transport.send", group: "Transport", perm: "peerData", preset: "p2p",
     sig: "app.transport.send(peerPrefix, payload, options?): Promise<SendResult>",
     desc: {
-      ru: "Отправляет зашифрованную бинарную датаграмму MCRS v2 (`TXT_TYPE_PEER_DATA`) с автоматическим подтверждением LoRa ACK и повторами (direct → flood). Максимум **150 байт**, лимит частоты: **5 подряд, +1 / 1.5 с**.",
-      en: "Sends an encrypted MCRS v2 binary datagram (`TXT_TYPE_PEER_DATA`) with LoRa ACK and direct→flood retries. Max **150 bytes**, rate limit **burst 5, +1 / 1.5 s**."
+      ru: "Отправляет зашифрованную бинарную датаграмму MCRS v2 (`TXT_TYPE_PEER_DATA`) через безопасную очередь с контролем эфирного времени, turnaround-паузой, flood cooldown и повторами (direct → flood). Максимум **150 байт** (для flood действует `radio.maxFloodPayloadBytes`).",
+      en: "Sends an encrypted MCRS v2 binary datagram (`TXT_TYPE_PEER_DATA`) through the host's airtime-guarded queue with turnaround pacing, flood cooldown, and retries. Max **150 bytes** (flood payloads capped by `radio.maxFloodPayloadBytes`)."
     },
     params: [
       { name: "peerPrefix", type: "string", ru: "12-символьный hex-префикс разрешённого контакта.", en: "12-char hex prefix of a granted peer." },
       { name: "payload", type: "Uint8Array", ru: "1..150 байт (≤ 8 байт укладываются в 1 AES-блок на эфире!).", en: "1..150 bytes (≤ 8 bytes fit in a single 16-byte AES block on air!)." },
       { name: "options.retry", type: "boolean?", ru: "Повторять до получения ACK (по умолчанию `true`).", en: "Retry until ACKed (default `true`)." },
-      { name: "returns", type: "SendResult", ru: "`{ packetId, flood, estTimeoutMs }`", en: "`{ packetId, flood, estTimeoutMs }`" }
+      { name: "options.replaceKey", type: "string?", ru: "Заменяет ещё не отправленный пакет в очереди с тем же ключом (коалесценция состояния/синхронизации).", en: "Replaces any queued (not yet transmitted) packet with the same key for this peer." },
+      { name: "options.directOnly", type: "boolean?", ru: "Если `true` — не уходить во flood при отсутствии прямого маршрута.", en: "When `true`, refuses to flood if there is no direct route." },
+      { name: "returns", type: "SendResult", ru: "`{ packetId, flood, estTimeoutMs, queued?, coalesced? }`", en: "`{ packetId, flood, estTimeoutMs, queued?, coalesced? }`" }
     ],
-    code: `const bytes = new Uint8Array([0x01, 0x07, 0x00]);\nconst res = await app.transport.send(peer.keyPrefix, bytes, { retry: true });\nconsole.log("Queued packet:", res.packetId, res.flood ? "flood" : "direct");`
+    code: `const bytes = new Uint8Array([0x01, 0x07, 0x00]);\nconst res = await app.transport.send(peer.keyPrefix, bytes, {\n  retry: true,\n  replaceKey: "sync",\n  directOnly: false\n});\nconsole.log("Queued packet:", res.packetId, res.flood ? "flood" : "direct");`
+  },
+  {
+    id: "transport.routeStatus", group: "Transport", perm: "peerData", preset: "p2p",
+    sig: "app.transport.routeStatus(peerPrefix: string): Promise<MiniAppPeerRoute | null>",
+    desc: {
+      ru: "Возвращает текущее состояние маршрута, очереди и эфирных ограничений до выбранного контакта (`mode`, `hops`, `healthy`, `floodCooldownRemainingMs`, `queuedCount`, `airtimeWaitMs`, `channelBusy`).",
+      en: "Returns the host-tracked route, queue, and airtime guard state for a granted peer (`mode`, `hops`, `healthy`, `floodCooldownRemainingMs`, `queuedCount`, `airtimeWaitMs`, `channelBusy`)."
+    },
+    params: [
+      { name: "peerPrefix", type: "string", ru: "12-символьный hex-префикс разрешённого контакта.", en: "12-char hex prefix of a granted peer." },
+      { name: "returns", type: "MiniAppPeerRoute | null", ru: "Снимок маршрута и эфирного бюджета или `null`, если контакт неизвестен.", en: "Route & airtime guard snapshot, or `null` if unknown." }
+    ],
+    code: `const route = await app.transport.routeStatus(peer.keyPrefix);\nconsole.log("Route:", route);`
   },
   {
     id: "transport.onPacket", group: "Transport", perm: "peerData", preset: "p2p",
@@ -554,13 +581,13 @@ const DOCS = [
     id: "transport.onDelivery", group: "Transport", perm: "peerData", preset: "p2p",
     sig: "app.transport.onDelivery(cb: (update: DeliveryUpdate) => void): () => void",
     desc: {
-      ru: "Отслеживает жизненный цикл доставки пакетов, отправленных через `transport.send()`: `sent` → `retrying` → `delivered` (с `rttMs`) / `unconfirmed` / `failed`.",
-      en: "Tracks delivery lifecycle for outbound packets: `sent` → `retrying` → `delivered` (with `rttMs`) / `unconfirmed` / `failed`."
+      ru: "Отслеживает жизненный цикл доставки пакетов, отправленных через `transport.send()`: `queued` / `deferred` → `sent` → `retrying` → `delivered` (с `rttMs`) / `unconfirmed` / `failed` / `replaced`.",
+      en: "Tracks delivery lifecycle for outbound packets: `queued` / `deferred` → `sent` → `retrying` → `delivered` (with `rttMs`) / `unconfirmed` / `failed` / `replaced`."
     },
     params: [
       { name: "update.packetId", type: "string", ru: "Идентификатор из `SendResult.packetId`.", en: "Matches `SendResult.packetId`." },
-      { name: "update.status", type: "DeliveryStatus", ru: "`sent | retrying | delivered | unconfirmed | failed`", en: "`sent | retrying | delivered | unconfirmed | failed`" },
-      { name: "update.rttMs", type: "number?", ru: "Время до подтверждения ACK в миллисекундах.", en: "Round-trip ACK time in milliseconds." }
+      { name: "update.status", type: "DeliveryStatus", ru: "`queued | deferred | sent | retrying | delivered | unconfirmed | failed | replaced`", en: "`queued | deferred | sent | retrying | delivered | unconfirmed | failed | replaced`" },
+      { name: "update.rttMs / retryAfterMs / reason", type: "number? / number? / string?", ru: "RTT до ACK (мс), задержка перед повтором при `deferred` и причина.", en: "Round-trip ACK time (ms), backoff wait when `deferred`, and optional reason." }
     ],
     code: `app.transport.onDelivery((ev) => {\n  if (ev.status === "delivered") console.log("ACK in", ev.rttMs, "ms");\n});`
   },
@@ -693,7 +720,7 @@ const INLINE_BRIDGE = `
       if (!ev.data || ev.data.type !== "ommesh:init" || !ev.ports || !ev.ports[0]) return;
       window.removeEventListener("message", onInit);
       var port = ev.ports[0], ctx = ev.data.context, nextId = 1, pending = new Map();
-      var onPkt = new Set(), onDel = new Set(), onTheme = new Set(), onVp = new Set(), onAct = new Set();
+      var onPkt = new Set(), onDel = new Set(), onTheme = new Set(), onVp = new Set(), onAct = new Set(), onPeers = new Set();
       var pktQ = [], delQ = [], actQ = null;
       applyTheme(ctx.theme); applyVp(ctx.viewport);
       port.onmessage = function (e) {
@@ -705,15 +732,20 @@ const INLINE_BRIDGE = `
         else if (m.type === "event:theme") { ctx = Object.assign({}, ctx, { theme: m.theme }); applyTheme(m.theme); onTheme.forEach(function(fn){fn(m.theme);}); }
         else if (m.type === "event:viewport") { ctx = Object.assign({}, ctx, { viewport: m.viewport }); applyVp(m.viewport); if(m.viewport.keyboardOpen) setTimeout(scrollEl,80); onVp.forEach(function(fn){fn(m.viewport);}); }
         else if (m.type === "event:openActivity") { if(!onAct.size) actQ = m.activityId; else onAct.forEach(function(fn){fn(m.activityId);}); }
-        else if (m.type === "event:peers") { ctx = Object.assign({}, ctx, { grantedPeers: m.peers }); }
+        else if (m.type === "event:peers") { ctx = Object.assign({}, ctx, { grantedPeers: m.peers }); onPeers.forEach(function(fn){fn(m.peers);}); }
       };
       port.start();
       function call(req, xfer) { return new Promise(function (res, rej) { var id = nextId++; pending.set(id, { resolve: res, reject: rej }); port.postMessage(Object.assign({ id: id }, req), xfer || []); }); }
       var api = {
         get context() { return ctx; },
-        peers: { list: function () { return call({ method: "peers.list" }); }, pick: function (o) { return call({ method: "peers.pick", options: o }); } },
+        peers: {
+          list: function () { return call({ method: "peers.list" }); },
+          pick: function (o) { return call({ method: "peers.pick", options: o }); },
+          onChange: function (fn) { onPeers.add(fn); return function(){onPeers.delete(fn);}; }
+        },
         transport: {
-          send: function (peerPrefix, payload, o) { var c = payload instanceof Uint8Array ? payload.slice() : new Uint8Array(payload); return call({ method: "transport.send", peerPrefix: peerPrefix, payload: c, retry: o && o.retry }, [c.buffer]); },
+          send: function (peerPrefix, payload, o) { var c = payload instanceof Uint8Array ? payload.slice() : new Uint8Array(payload); var r = { method: "transport.send", peerPrefix: peerPrefix, payload: c }; if (o && o.retry !== undefined) r.retry = o.retry; if (o && o.replaceKey !== undefined) r.replaceKey = o.replaceKey; if (o && o.directOnly !== undefined) r.directOnly = o.directOnly; return call(r, [c.buffer]); },
+          routeStatus: function (peerPrefix) { return call({ method: "transport.routeStatus", peerPrefix: peerPrefix }); },
           onPacket: function (fn) { onPkt.add(fn); pktQ.splice(0).forEach(function(x){fn(x);}); return function(){onPkt.delete(fn);}; },
           onDelivery: function (fn) { onDel.add(fn); delQ.splice(0).forEach(function(x){fn(x);}); return function(){onDel.delete(fn);}; }
         },
@@ -746,7 +778,7 @@ let themeKey = "one-dark";
 let mobileMode = false;
 let kbOpen = false;
 let mockKv = {};
-let grantedPeers = [{ keyPrefix: "a1b2c3d4e5f6", name: "Alice", supportsPeerData: true }];
+let grantedPeers = [{ keyPrefix: "a1b2c3d4e5f6", name: "Alice", supportsPeerData: true, route: { mode: "direct", hops: 0, manual: false, healthy: true, floodCooldownRemainingMs: 0, queuedCount: 0, airtimeWaitMs: 0, channelBusy: false } }];
 let port = null;
 let pktSeq = 1;
 let currentHtml = PRESETS.p2p;
@@ -861,12 +893,16 @@ window.addEventListener("message", (ev) => {
         item.className = "log-row rpc";
         item.innerHTML = `<span class="tag">${packetId}</span><span>→ ${esc(req.peerPrefix)} (${bytes.length} B): ${hex}</span>`;
         sentList.prepend(item);
-        ok({ packetId, flood: false, estTimeoutMs: 1200 });
+        ok({ packetId, flood: false, estTimeoutMs: 1200, queued: false, coalesced: false });
         setTimeout(() => {
           port?.postMessage({ type: "event:delivery", update: { packetId, peerPrefix: req.peerPrefix, status: "delivered", attempt: 0, flood: false, rttMs: 420 } });
           addLog("ev", "ACK", `${packetId} delivered (420 ms)`);
         }, 420);
         return;
+      }
+      case "transport.routeStatus": {
+        const peer = grantedPeers.find(p => p.keyPrefix === String(req.peerPrefix || "").toLowerCase());
+        return ok(peer?.route ?? null);
       }
       case "storage.get": return ok(Object.prototype.hasOwnProperty.call(mockKv, req.key) ? mockKv[req.key] : null);
       case "storage.set": mockKv[req.key] = req.value; updateKvDump(); return ok(null);
@@ -886,7 +922,7 @@ window.addEventListener("message", (ev) => {
       locale: lang,
       theme: THEMES[themeKey],
       viewport: currentViewport(),
-      radio: { connected: true, maxPayloadBytes: 150, supportsPeerData: true, sf: 10, bwHz: 62500, cr: 5 },
+      radio: { connected: true, maxPayloadBytes: 150, maxFloodPayloadBytes: 64, supportsPeerData: true, sf: 10, bwHz: 62500, cr: 5 },
       initialActivityId: null,
       grantedPeers
     }

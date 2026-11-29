@@ -258,14 +258,85 @@ object CliCatalog {
         CliCommand("shutdown", "Выключение узла.", CliGroup.NODE)
     )
 
+    private val MCRS_SHARED_SETTINGS = listOf(
+        Setting("fw.auto", CliGroup.UPDATES, "Обновляется ли узел сам.", "Автообновление: off, download или install.", values = listOf("off", "download", "install")),
+        Setting("fw.channel", CliGroup.UPDATES, "Канал выпусков, за которым следит узел.", "Канал выпусков: stable или dev.", values = listOf("stable", "dev")),
+        Setting("fw.source", CliGroup.UPDATES, "Репитер, с которого брать обновления по LoRa.", "Имя репитера, начало ключа или auto.", "auto, имя репитера или начало ключа (8+ hex)", listOf("auto")),
+        Setting("fw.server", CliGroup.UPDATES, "Сервер выпусков для обновлений по Wi-Fi.", "Новый адрес сервера выпусков (хост или хост:порт).", "хост или хост:порт"),
+        Setting("fw.root", CliGroup.UPDATES, "Закреплённые корневые ключи подписи прошивки.", "Отпечатки корневых ключей (64 hex) или off.", "отпечаток(и) 64 hex или off"),
+        Setting("fw.owner", CliGroup.UPDATES, "Закреплённые ключи владельца в дополнение к корневому.", "Отпечатки ключей владельца (64 hex) или off.", "отпечаток(и) 64 hex или off"),
+        Setting("time.status", CliGroup.NODE, "Состояние часов и последний источник сетевого времени."),
+        Setting("time.sync", CliGroup.NODE, "Режим синхронизации времени по сети.", "Синхронизация времени: off, listen или auto.", values = listOf("off", "listen", "auto")),
+        Setting("screen", CliGroup.POWER, "Режим работы экрана.", "Режим экрана: auto, manual или off.", values = listOf("auto", "manual", "off")),
+        Setting("led", CliGroup.POWER, "Включён ли светодиод.", "Включает или выключает светодиод.", values = ONOFF)
+    )
+
+    private val MCRS_SHARED_PLAIN = listOf(
+        CliCommand("mcrs", "Версия протокола MCRS и возможности платы.", CliGroup.NODE),
+        CliCommand("fw", "Состояние обновлений прошивки, канал и доступный выпуск.", CliGroup.UPDATES),
+        CliCommand("fw check", "Проверяет новый выпуск без установки.", CliGroup.UPDATES),
+        CliCommand("fw update", "Скачивает и устанавливает последний выпуск.", CliGroup.UPDATES),
+        CliCommand("fw install", "Устанавливает скачанный выпуск и перезагружает.", CliGroup.UPDATES),
+        CliCommand("fw rollback", "Возвращает прошлую прошивку из соседнего слота и перезагружает.", CliGroup.UPDATES),
+        CliCommand("time sync", "Запрашивает подписанное время у шлюза.", CliGroup.NODE),
+        CliCommand("sensor scan", "Адреса на шине I2C, найденные при запуске.", CliGroup.SENSORS)
+    )
+
+    private val MCRS_NODE_SETTINGS = MCRS_SHARED_SETTINGS + listOf(
+        Setting("fw.serve", CliGroup.UPDATES, "Кеширует ли репитер обновления и раздаёт ли соседям.", "Включает или выключает раздачу обновлений соседям.", values = ONOFF),
+        Setting("time.serve", CliGroup.NODE, "Раздаёт ли этот репитер подписанное время в сеть.", "Включает или выключает шлюз сетевого времени.", values = ONOFF),
+        Setting("time.server", CliGroup.NODE, "Адрес сервера времени для шлюза.", "Новый адрес сервера времени.", "хост или URL"),
+        Setting("time.beacon", CliGroup.NODE, "Сколько раз в сутки слать маяк времени.", "Маяков в сутки; 0 — выключено.", "маяков в сутки; 0 — выключено"),
+        Setting("time.key", CliGroup.NODE, "Открытый ключ, которым подписывается сетевое время.", "Открытый ключ сервера времени (64 hex).", "открытый ключ, 64 hex"),
+        Setting("dyncr", CliGroup.RADIO, "Адаптивный coding rate по числу хопов.", "Включает или выключает динамический coding rate.", values = ONOFF),
+        Setting("seen.size", CliGroup.REPEAT, "Размер таблицы дедупликации пакетов.", "Размер таблицы дедупликации (160–512 или default).", "160–512 или default (160)", listOf("default")),
+        Setting("flood.ttl", CliGroup.REPEAT, "Срок жизни транзитных flood-пакетов в очереди передачи.", "Секунды до сброса устаревшего flood-пакета (5–60); 0 или off — выключено.", "0 (off) или 5–60 секунд", listOf("off")),
+        Setting("room", CliGroup.NODE, "Включён ли встроенный Room Server.", "Включает или выключает режим комнаты.", values = ONOFF),
+        Setting("buzzer", CliGroup.POWER, "Включён ли зуммер.", "Включает или выключает зуммер.", values = ONOFF),
+        Setting("mqtt.ommesh", CliGroup.NET, "Шлёт ли узел статистику в MQTT nw.ommesh.ru.", "Включает или выключает MQTT nw.ommesh.ru.", values = ONOFF)
+    )
+
+    private val MCRS_NODE_PLAIN = MCRS_SHARED_PLAIN + listOf(
+        CliCommand("fw ble", "Открывает окно Bluetooth на 15 минут для обновления прошивки.", CliGroup.UPDATES),
+        CliCommand("fw wifi", "Поднимает страницу по Wi-Fi для обновления прошивки.", CliGroup.UPDATES),
+        CliCommand("powersaving stats", "Статистика режимов сна и энергосбережения.", CliGroup.POWER),
+        CliCommand("sensor add ", "Добавляет I2C-датчик по текстовому описанию.", CliGroup.SENSORS, arg = "строка описания датчика"),
+        CliCommand("sensor del ", "Удаляет I2C-датчик по имени.", CliGroup.SENSORS, arg = "имя датчика"),
+        CliCommand("gps interval", "Пауза в часах между сеансами периодического GPS.", CliGroup.WHERE),
+        CliCommand("gps interval ", "Задаёт паузу между сеансами периодического GPS (1–48 ч).", CliGroup.WHERE, arg = "1–48 целых часов (по умолчанию 1)")
+    )
+
+    private val MCRS_RADIO_SETTINGS = MCRS_SHARED_SETTINGS + listOf(
+        Setting("rtpath", CliGroup.REPEAT, "Передавать ли обратный маршрут вместе с ручным путём.", "Включает или выключает отправку обратного маршрута.", values = ONOFF),
+        Setting("flood.guard", CliGroup.REPEAT, "Защита компаньона от флуд-штормов и перезаписи короткого пути.", "Включает или выключает защиту от флуд-штормов (flood.guard).", values = ONOFF),
+        Setting("ui.show_clock", CliGroup.POWER, "Показывать ли часы на экране.", "0 или 1.", values = listOf("0", "1")),
+        Setting("advert.interval", CliGroup.WHERE, "Как часто объявление идёт соседям.", "Минуты между объявлениями; 0 — выключено.", "минуты, 0 или 60–240"),
+        Setting("flood.advert.interval", CliGroup.WHERE, "Как часто объявление идёт по всей сети.", "Часы между объявлениями по сети; 0 — выключено.", "часы, 0 или 3–168"),
+        Setting("adc.multiplier", CliGroup.POWER, "Множитель АЦП для напряжения батареи.", "Новый множитель; 0 — собственный платы.", "например 1.0; 0 — собственный множитель платы")
+    )
+
+    private val MCRS_RADIO_PLAIN = MCRS_SHARED_PLAIN + listOf(
+        CliCommand("log", "Последние строки журнала запуска радио.", CliGroup.NODE),
+        CliCommand("gps", "Состояние GPS-приёмника.", CliGroup.WHERE),
+        CliCommand("gps ", "Включает приёмник, берёт время, ставит координаты из него.", CliGroup.WHERE, values = listOf("on", "off", "sync", "setloc", "advert", "diag")),
+        CliCommand("gps advert ", "Что узел объявляет о своём положении.", CliGroup.WHERE, values = listOf("none", "share", "prefs"))
+    )
+
     val NODE_COMMANDS: List<CliCommand> = commandsOf(NODE_PLAIN, NODE_SETTINGS)
     val RADIO_COMMANDS: List<CliCommand> = commandsOf(RADIO_PLAIN, RADIO_SETTINGS)
+    val MCRS_NODE_COMMANDS: List<CliCommand> = commandsOf(MCRS_NODE_PLAIN, MCRS_NODE_SETTINGS)
+    val MCRS_RADIO_COMMANDS: List<CliCommand> = commandsOf(MCRS_RADIO_PLAIN, MCRS_RADIO_SETTINGS)
 
     private val FIRST_NODE = listOf("ver", "clock", "neighbors", "get radio", "get dutycycle", "advert")
     private val FIRST_RADIO = listOf("ver", "get radio", "get tx", "get name", "board")
 
-    fun commandsFor(target: CliTarget): List<CliCommand> =
-        if (target == CliTarget.RADIO) RADIO_COMMANDS else NODE_COMMANDS
+    fun commandsFor(target: CliTarget, isRs: Boolean = false): List<CliCommand> {
+        val base = if (target == CliTarget.RADIO) RADIO_COMMANDS else NODE_COMMANDS
+        if (!isRs) return base
+        val extra = if (target == CliTarget.RADIO) MCRS_RADIO_COMMANDS else MCRS_NODE_COMMANDS
+        val existing = base.mapTo(HashSet()) { it.text }
+        return base + extra.filter { it.text !in existing }
+    }
 
     fun suggest(
         draft: String,
@@ -273,7 +344,7 @@ object CliCatalog {
         limit: Int = 12,
         isRs: Boolean = false
     ): CliSuggestions {
-        val list = commandsFor(target)
+        val list = commandsFor(target, isRs)
         val typed = draft.trimStart().replace(Regex("\\s+"), " ").lowercase()
         if (typed.trim().isEmpty()) {
             val baseStarters = if (target == CliTarget.RADIO) FIRST_RADIO else FIRST_NODE

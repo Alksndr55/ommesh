@@ -18,7 +18,7 @@ import { ByteReader, ByteWriter, pathHashCount, unixNow } from "./bytes.js";
 import { PUB_KEY_PREFIX_SIZE } from "./codes.js";
 
 /** Highest `MCRS` extension protocol version this client understands. */
-export const MCRS_VERSION = 2;
+export const MCRS_VERSION = 3;
 
 /** Vendor opcode shared by companion frames (`Cmd.Mcrs` / `Resp.Mcrs`) and LoRa binary requests (`ReqType.Mcrs`). */
 export const MCRS_OPCODE = 0x70;
@@ -39,6 +39,8 @@ export const McrsSub = {
   SyncPeerData: 0x02,
   /** Push subcode (under `0xE0`): at least one incoming binary P2P datagram is queued. */
   PeerDataWaiting: 0x03,
+  /** Remote repeater/room subcommand `0x04`: list an ACL page (admin only). */
+  AclPage: 0x04,
 } as const;
 
 /** Capability bits reported in `McrsInfo.caps` (matches `crates/meshcore/src/mcrs.rs`). */
@@ -61,6 +63,8 @@ export const McrsCap = {
   Mqtt: 1 << 15,
   /** Companion supports ACKed binary P2P datagrams (`SendPeerData` / `SyncPeerData`). */
   PeerData: 1 << 16,
+  /** Repeater or room supports paginated ACL queries (`McrsSub.AclPage`). */
+  AclPages: 1 << 17,
 } as const;
 
 /** Board identifiers from `meshcore-rs`'s `release::board`. */

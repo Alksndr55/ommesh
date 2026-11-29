@@ -76,8 +76,8 @@ if (peer) {
 | Namespace | Methods & Events | Permission |
 | :--- | :--- | :--- |
 | `app.context` | `appId`, `self`, `locale`, `theme`, `radio`, `viewport`, `initialActivityId`, `grantedPeers` | *(always)* |
-| `app.peers` | `list()`, `pick(options?)` | `peerData` *(for `pick`)* |
-| `app.transport` | `send(peerPrefix, payload, options?)`, `onPacket(cb)`, `onDelivery(cb)` | `peerData` |
+| `app.peers` | `list()`, `pick(options?)`, `onChange(cb)` | `peerData` *(for `pick`)* |
+| `app.transport` | `send(peerPrefix, payload, options?)`, `routeStatus(peerPrefix)`, `onPacket(cb)`, `onDelivery(cb)` | `peerData` |
 | `app.storage` | `get(key)`, `set(key, value)`, `delete(key)`, `list()` | `storage` |
 | `app.ui` | `setActivities(list)`, `notify(options)`, `onThemeChange(cb)`, `onViewportChange(cb)`, `onOpenActivity(cb)`, `close()` | `notifications` *(for `notify`)* |
 | Background Worker | `self.onPacket(input) => { storageSet, storageDelete, activities, notify, send }` | matches manifest |

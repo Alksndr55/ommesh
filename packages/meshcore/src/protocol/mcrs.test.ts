@@ -55,7 +55,8 @@ test("decodes MCRS info payloads and ignores trailing bytes from newer versions"
   assert.equal(mcrsRoleName(info.role), "companion");
   assert.equal(hasMcrsVersion(info, 1), true);
   assert.equal(hasMcrsVersion(info, 2), true);
-  assert.equal(hasMcrsVersion(info, 3), false);
+  assert.equal(hasMcrsVersion(info, 3), true);
+  assert.equal(hasMcrsVersion(info, MCRS_VERSION + 1), false);
   assert.equal(hasMcrsCap(info, McrsCap.Screen | McrsCap.Ota), true);
   assert.equal(hasMcrsCap(info, McrsCap.Gps), false);
 });

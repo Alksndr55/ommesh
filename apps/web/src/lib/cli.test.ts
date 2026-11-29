@@ -175,6 +175,7 @@ test("meshcore-rs commands stay hidden on upstream targets and filter by capabil
   assert.ok(radioSuggest("fw ").includes("fw rollback"));
   assert.deepEqual(radioSuggest("set screen "), ["auto", "manual", "off"]);
   assert.deepEqual(radioSuggest("set rtpath "), ["on", "off"]);
+  assert.deepEqual(radioSuggest("set flood.guard "), ["on", "off"]);
   assert.ok(radioSuggest("time").includes("time sync"));
   assert.ok(radioSuggest("ui.show_clock").includes("set ui.show_clock"));
   assert.equal(radioSuggest("set led").length, 0, "no LED cap -> hidden");
@@ -197,7 +198,14 @@ test("meshcore-rs commands stay hidden on upstream targets and filter by capabil
   assert.deepEqual(nodeSuggest("powersaving s"), ["stats"]);
   assert.ok(nodeSuggest("mqtt.ommesh").includes("set mqtt.ommesh"));
   assert.deepEqual(nodeSuggest("set dyncr "), ["on", "off"]);
+  assert.deepEqual(nodeSuggest("set seen.size "), ["default"]);
+  assert.deepEqual(nodeSuggest("set flood.ttl "), ["off"]);
   assert.deepEqual(nodeSuggest("set room "), ["on", "off"]);
+  assert.ok(!nodeSuggest("gps interval").includes("gps interval"), "no Gps cap -> gps interval hidden");
+  const gpsRepeaterSuggest = (draft: string) =>
+    suggest(draft, "node", 12, { mcrs: { ...repeaterMcrs, caps: repeaterMcrs.caps | McrsCap.Gps } }).chips.map((c) => c.label);
+  assert.ok(gpsRepeaterSuggest("gps ").includes("interval"));
+  assert.deepEqual(gpsRepeaterSuggest("gps int"), ["interval"]);
   assert.ok(nodeSuggest("time.serve").includes("set time.serve"));
   assert.ok(nodeSuggest("sensor ").includes("sensor scan"));
 

@@ -317,6 +317,8 @@ const MCRS_NODE_SETTINGS: Setting[] = [
   { key: "time.beacon", group: "node", read: "cli.about.time.beacon", write: "cli.about.time.beacon.set", arg: "node.cli.timeBeacon", mcrs: 1, cap: McrsCap.Wifi },
   { key: "time.key", group: "node", read: "cli.about.time.key", write: "cli.about.time.key.set", arg: "node.cli.timeKey", mcrs: 1 },
   { key: "dyncr", group: "radio", read: "cli.about.dyncr", write: "cli.about.dyncr.set", values: ONOFF, mcrs: 1 },
+  { key: "seen.size", group: "repeat", read: "cli.about.seen.size", write: "cli.about.seen.size.set", arg: "node.cli.seenSize", values: ["default"], mcrs: 1 },
+  { key: "flood.ttl", group: "repeat", read: "cli.about.flood.ttl", write: "cli.about.flood.ttl.set", arg: "node.cli.floodTtl", values: ["off"], mcrs: 1 },
   { key: "room", group: "node", read: "cli.about.room", write: "cli.about.room.set", values: ONOFF, mcrs: 1 },
   { key: "buzzer", group: "power", read: "cli.about.buzzer", write: "cli.about.buzzer.set", values: ONOFF, mcrs: 1, cap: McrsCap.Buzzer },
   { key: "mqtt.ommesh", group: "net", read: "cli.about.mqtt.ommesh", write: "cli.about.mqtt.ommesh.set", values: ONOFF, mcrs: 1, cap: McrsCap.Mqtt },
@@ -329,12 +331,15 @@ const MCRS_NODE_PLAIN: CliCommand[] = [
   { text: "powersaving stats", about: "cli.about.powersavingStats", group: "power", mcrs: 1, cap: McrsCap.Powersaving },
   { text: "sensor add ", about: "cli.about.sensorAdd", group: "sensors", arg: "node.cli.sensorAdd", mcrs: 1 },
   { text: "sensor del ", about: "cli.about.sensorDel", group: "sensors", arg: "node.cli.sensorDel", mcrs: 1 },
+  { text: "gps interval", about: "cli.about.gpsInterval", group: "where", mcrs: 1, cap: McrsCap.Gps },
+  { text: "gps interval ", about: "cli.about.gpsInterval.set", group: "where", arg: "node.cli.gpsInterval", mcrs: 1, cap: McrsCap.Gps },
 ];
 
 /** Extra `meshcore-rs` settings on a connected companion radio. */
 const MCRS_RADIO_SETTINGS: Setting[] = [
   ...MCRS_SHARED_SETTINGS,
   { key: "rtpath", group: "repeat", read: "cli.about.rtpath", write: "cli.about.rtpath.set", values: ONOFF, mcrs: 1 },
+  { key: "flood.guard", group: "repeat", read: "cli.about.flood.guard", write: "cli.about.flood.guard.set", values: ONOFF, mcrs: 1 },
   { key: "ui.show_clock", group: "power", read: "cli.about.ui.show_clock", write: "cli.about.ui.show_clock.set", values: ["0", "1"], mcrs: 1, cap: McrsCap.Screen },
   { key: "advert.interval", group: "where", read: "cli.about.advert.interval", write: "cli.about.advert.interval.set", arg: "node.cli.advertInterval", mcrs: 1 },
   { key: "flood.advert.interval", group: "where", read: "cli.about.flood.advert.interval", write: "cli.about.flood.advert.interval.set", arg: "node.cli.floodAdvertInterval", mcrs: 1 },

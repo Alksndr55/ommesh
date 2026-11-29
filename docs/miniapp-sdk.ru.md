@@ -90,7 +90,11 @@ interface MiniAppContext {
 ### `app.peers.list(): Promise<MiniAppPeer[]>`
 
 - **Разрешение:** не требуется.
-- **Возвращает:** список уже разрешённых контактов `{ keyPrefix, name, supportsPeerData }`.
+- **Возвращает:** список уже разрешённых контактов `{ keyPrefix, name, supportsPeerData, route? }`.
+
+### `app.peers.onChange(cb: (peers: MiniAppPeer[]) => void): () => void`
+
+Подписка на обновление списка разрешённых контактов и их маршрутов (`route?: MiniAppPeerRoute`: `mode`, `hops`, `manual`, `healthy`, `floodCooldownRemainingMs`, `queuedCount`, `airtimeWaitMs`, `channelBusy`).
 
 ### `app.peers.pick(options?: PickPeerOptions): Promise<MiniAppPeer | null>`
 
@@ -106,17 +110,25 @@ interface MiniAppContext {
 
 ### `app.transport.send(peerPrefix, payload, options?): Promise<SendResult>`
 
-Отправляет зашифрованную бинарную датаграмму (`TXT_TYPE_PEER_DATA`) с подтверждением доставки ACK и тегом вашего `appId`.
+Отправляет зашифрованную бинарную датаграмму (`TXT_TYPE_PEER_DATA`) с подтверждением доставки ACK и тегом вашего `appId` через безопасную очередь с контролем эфирного времени, turnaround-паузой и flood cooldown.
 
 - **Разрешение:** `peerData` (и `manifest.appId !== 0`)
 - **Параметры:**
   - `peerPrefix: string` — 12-символьный hex-префикс ключа **разрешённого** контакта.
-  - `payload: Uint8Array` — от 1 до 150 байт (`MAX_PEER_DATA_LEN`).
-  - `options?: { retry?: boolean }` — по умолчанию `true` (до 4 попыток, с переключением direct → flood).
-- **Возвращает:** `{ packetId: string; flood: boolean; estTimeoutMs: number }`
-- **Ограничения и ошибки:**
-  - Ограничитель эфирного времени (rate limit): **5 пакетов подряд**, восполнение **1 токен / 1500 мс**.
-  - Ошибки: `permission denied: peerData`, `peer not granted to this mini-app`, `LoRa rate limit exceeded`, `contact not found`.
+  - `payload: Uint8Array` — от 1 до 150 байт (`MAX_PEER_DATA_LEN`; при flood размер ограничен `radio.maxFloodPayloadBytes`).
+  - `options?: TransportSendOptions`:
+    - `retry?: boolean` — по умолчанию `true` (повторы с переключением direct → flood, если разрешено).
+    - `replaceKey?: string` — заменяет ещё не переданный пакет в очереди с тем же ключом (коалесценция состояния/синхронизации).
+    - `directOnly?: boolean` — если `true`, не отправлять через flood при отсутствии прямого маршрута.
+- **Возвращает:** `{ packetId: string; flood: boolean; estTimeoutMs: number; queued?: boolean; coalesced?: boolean }`
+- **Ошибки:** `permission denied: peerData`, `peer not granted to this mini-app`, `LoRa rate limit exceeded`, `contact not found`.
+
+### `app.transport.routeStatus(peerPrefix: string): Promise<MiniAppPeerRoute | null>`
+
+Возвращает текущее состояние маршрута, очереди, flood cooldown и эфирного бюджета до разрешённого контакта (`null`, если контакт неизвестен).
+
+- **Разрешение:** `peerData`
+- **Возвращает:** `{ mode: "direct" | "flood", hops: number | null, manual: boolean, healthy: boolean, floodCooldownRemainingMs: number, queuedCount: number, airtimeWaitMs: number, channelBusy: boolean } | null`
 
 ### `app.transport.onPacket(cb): () => void`
 
@@ -136,8 +148,8 @@ interface MiniAppContext {
 
 Подписка на статусы доставки (ACK) исходящих пакетов:
 
-- `status`: `"sent" | "retrying" | "delivered" | "unconfirmed" | "failed"`
-- `packetId`, `peerPrefix`, `attempt`, `flood?`, `rttMs?`, `error?`
+- `status`: `"queued" | "deferred" | "sent" | "retrying" | "delivered" | "unconfirmed" | "failed" | "replaced"`
+- `packetId`, `peerPrefix`, `attempt`, `flood?`, `rttMs?`, `retryAfterMs?`, `reason?`, `error?`
 
 ---
 

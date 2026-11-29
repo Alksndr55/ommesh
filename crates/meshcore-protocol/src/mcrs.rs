@@ -4,11 +4,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::bytes::{path_hash_count, ByteReader, ByteWriter, ProtocolError};
 use crate::codes::{
-    CMD_MCRS, MCRS_SUB_INFO, MCRS_SUB_PEER_DATA_WAITING, MCRS_SUB_SEND_PEER_DATA,
-    MCRS_SUB_SYNC_PEER_DATA, PUB_KEY_PREFIX_SIZE, PUSH_MCRS,
+    CMD_MCRS, MCRS_SUB_ACL_PAGE, MCRS_SUB_INFO, MCRS_SUB_PEER_DATA_WAITING,
+    MCRS_SUB_SEND_PEER_DATA, MCRS_SUB_SYNC_PEER_DATA, PUB_KEY_PREFIX_SIZE, PUSH_MCRS,
 };
 
-pub const MCRS_VERSION: u8 = 2;
+pub const MCRS_VERSION: u8 = 3;
 pub const MCRS_OPCODE: u8 = CMD_MCRS;
 pub const MCRS_PUSH_OPCODE: u8 = PUSH_MCRS;
 pub const MAX_PEER_DATA_LEN: usize = 150;
@@ -17,6 +17,7 @@ pub const SUB_INFO: u8 = MCRS_SUB_INFO;
 pub const SUB_SEND_PEER_DATA: u8 = MCRS_SUB_SEND_PEER_DATA;
 pub const SUB_SYNC_PEER_DATA: u8 = MCRS_SUB_SYNC_PEER_DATA;
 pub const SUB_PEER_DATA_WAITING: u8 = MCRS_SUB_PEER_DATA_WAITING;
+pub const SUB_ACL_PAGE: u8 = MCRS_SUB_ACL_PAGE;
 
 // Capability bits.
 pub const CAP_SCREEN: u32 = 1 << 0;
@@ -36,6 +37,7 @@ pub const CAP_WIFI_OTA: u32 = 1 << 13;
 pub const CAP_POWERSAVING: u32 = 1 << 14;
 pub const CAP_MQTT: u32 = 1 << 15;
 pub const CAP_PEER_DATA: u32 = 1 << 16;
+pub const CAP_ACL_PAGES: u32 = 1 << 17;
 
 // Board identifiers.
 pub const BOARD_HELTEC_V4: u8 = 1;
