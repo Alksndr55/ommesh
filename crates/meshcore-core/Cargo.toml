@@ -11,6 +11,8 @@ name = "meshcore_core"
 crate-type = ["lib", "cdylib", "staticlib"]
 
 [dependencies]
+meshcore-protocol = { path = "../meshcore-protocol" }
+meshcore-session = { path = "../meshcore-session" }
 # The inboxes on disk (`store.rs`). SQLite is built in: Android has no SQLite for native code to link.
 rusqlite = { version = "0.41", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
@@ -25,9 +27,3 @@ bindgen = ["uniffi/cli"]
 name = "uniffi-bindgen"
 path = "uniffi-bindgen.rs"
 required-features = ["bindgen"]
-
-[profile.release]
-# The phone carries it: small over fast. Not stripped: the bindings are read from its symbols, and Android strips it when it packs it.
-opt-level = "s"
-lto = true
-codegen-units = 1

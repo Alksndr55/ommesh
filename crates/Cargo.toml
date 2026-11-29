@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = [
+    "meshcore-protocol",
+    "meshcore-session",
+    "meshcore-core",
+    "meshcore-wasm",
+]
+
+[profile.release]
+# The phone carries it: small over fast. Not stripped: the bindings are read from its symbols, and Android strips it when it packs it.
+opt-level = "s"
+lto = true
+codegen-units = 1

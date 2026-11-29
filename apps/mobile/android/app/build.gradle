@@ -87,13 +87,16 @@ kotlin {
 // ABIs with cargo-ndk, which finds the NDK under ANDROID_HOME; its Kotlin bindings are read off the
 // built library. Needs cargo, the Android targets (rustup target add aarch64-linux-android
 // armv7-linux-androideabi x86_64-linux-android) and cargo-ndk (cargo install cargo-ndk).
-def rustCore = rootProject.file('../../../crates/meshcore-core')
+def rustWorkspace = rootProject.file('../../../crates')
+def rustCore = new File(rustWorkspace, 'meshcore-core')
 
 tasks.register('buildRustCore', Exec) {
     description = 'Builds the radio core for the phone.'
     workingDir rustCore
     inputs.dir(new File(rustCore, 'src'))
-    inputs.files(new File(rustCore, 'Cargo.toml'), new File(rustCore, 'Cargo.lock'))
+    inputs.dir(new File(rustWorkspace, 'meshcore-protocol/src'))
+    inputs.dir(new File(rustWorkspace, 'meshcore-session/src'))
+    inputs.files(new File(rustCore, 'Cargo.toml'), new File(rustWorkspace, 'Cargo.toml'), new File(rustWorkspace, 'Cargo.lock'))
     outputs.dir(new File(rustOut, 'jniLibs'))
     commandLine 'cargo', 'ndk', '-t', 'arm64-v8a', '-t', 'armeabi-v7a', '-t', 'x86_64', '--platform', '24',
         '-o', new File(rustOut, 'jniLibs').path, 'build', '--release', '--locked'
