@@ -61,12 +61,25 @@ export interface MiniAppPackage {
   signature?: string;
 }
 
+export interface MiniAppPeerRoute {
+  mode: "direct" | "flood";
+  hops: number | null;
+  manual: boolean;
+  healthy: boolean;
+  floodCooldownRemainingMs: number;
+  queuedCount: number;
+  airtimeWaitMs: number;
+  channelBusy: boolean;
+}
+
 export interface MiniAppPeer {
   /** 12-char hex prefix of the peer's public key. */
   keyPrefix: string;
   name: string;
   /** Whether the peer is known to support MCRS v2 `PEER_DATA`, or null if unknown. */
   supportsPeerData: boolean | null;
+  /** Current host-tracked route, queue and flood-cooldown state for this peer. */
+  route?: MiniAppPeerRoute;
 }
 
 export interface MiniAppTheme {
@@ -82,6 +95,8 @@ export interface MiniAppTheme {
 export interface MiniAppRadioInfo {
   connected: boolean;
   maxPayloadBytes: number;
+  /** Maximum payload bytes the host permits over a flood route; larger payloads require direct routing. */
+  maxFloodPayloadBytes?: number;
   supportsPeerData: boolean;
   sf?: number;
   bwHz?: number;
@@ -142,7 +157,15 @@ export interface IncomingPacket {
   mirrored?: boolean;
 }
 
-export type DeliveryStatus = "sent" | "retrying" | "delivered" | "unconfirmed" | "failed";
+export type DeliveryStatus =
+  | "queued"
+  | "deferred"
+  | "sent"
+  | "retrying"
+  | "delivered"
+  | "unconfirmed"
+  | "failed"
+  | "replaced";
 
 export interface DeliveryUpdate {
   packetId: string;
@@ -151,13 +174,25 @@ export interface DeliveryUpdate {
   attempt: number;
   flood?: boolean;
   rttMs?: number;
+  retryAfterMs?: number;
+  reason?: string;
   error?: string;
+}
+
+export interface TransportSendOptions {
+  retry?: boolean;
+  /** Replaces any queued (not yet transmitted) packet with the same key for this peer. */
+  replaceKey?: string;
+  /** When true, refuses to flood if there is no direct route to the peer. */
+  directOnly?: boolean;
 }
 
 export interface SendResult {
   packetId: string;
   flood: boolean;
   estTimeoutMs: number;
+  queued?: boolean;
+  coalesced?: boolean;
 }
 
 export interface NotifyOptions {
@@ -178,9 +213,11 @@ export interface OmmeshApp {
   peers: {
     list(): Promise<MiniAppPeer[]>;
     pick(options?: PickPeerOptions): Promise<MiniAppPeer | null>;
+    onChange?(cb: (peers: MiniAppPeer[]) => void): () => void;
   };
   transport: {
-    send(peerPrefix: string, payload: Uint8Array, options?: { retry?: boolean }): Promise<SendResult>;
+    send(peerPrefix: string, payload: Uint8Array, options?: TransportSendOptions): Promise<SendResult>;
+    routeStatus?(peerPrefix: string): Promise<MiniAppPeerRoute | null>;
     onPacket(cb: (packet: IncomingPacket) => void): () => void;
     onDelivery(cb: (update: DeliveryUpdate) => void): () => void;
   };
@@ -204,7 +241,16 @@ export interface OmmeshApp {
 export type AppRpcRequest =
   | { id: number; method: "peers.list" }
   | { id: number; method: "peers.pick"; options?: PickPeerOptions }
-  | { id: number; method: "transport.send"; peerPrefix: string; payload: Uint8Array; retry?: boolean }
+  | {
+      id: number;
+      method: "transport.send";
+      peerPrefix: string;
+      payload: Uint8Array;
+      retry?: boolean;
+      replaceKey?: string;
+      directOnly?: boolean;
+    }
+  | { id: number; method: "transport.routeStatus"; peerPrefix: string }
   | { id: number; method: "storage.get"; key: string }
   | { id: number; method: "storage.set"; key: string; value: unknown }
   | { id: number; method: "storage.delete"; key: string }
@@ -238,5 +284,5 @@ export interface WorkerOutput {
   storageDelete?: string[];
   activities?: MiniAppActivity[];
   notify?: NotifyOptions | null;
-  send?: { peerPrefix: string; payload: number[]; retry?: boolean }[];
+  send?: { peerPrefix: string; payload: number[]; retry?: boolean; replaceKey?: string; directOnly?: boolean }[];
 }

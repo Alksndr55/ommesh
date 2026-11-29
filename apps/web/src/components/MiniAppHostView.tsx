@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { AdvType, isFavourite, MAX_PEER_DATA_LEN, McrsCap } from "@meshnet/meshcore";
+import { AdvType, DEFAULT_PEER_DATA_POLICY, isFavourite, MAX_PEER_DATA_LEN, McrsCap } from "@meshnet/meshcore";
 import {
   pickText,
   type MiniAppPeer,
+  type MiniAppPeerRoute,
   type MiniAppPermission,
   type MiniAppTheme,
   type MiniAppViewport,
@@ -140,16 +141,37 @@ export function MiniAppHostView({
     if (!entry || !iframe) return;
     const { manifest } = entry.pkg;
 
+    const routeForPrefix = (prefix: string): MiniAppPeerRoute | null => {
+      const found = Object.values(session.getState().contacts).find(
+        (c) => c.prefix.toLowerCase() === prefix.toLowerCase(),
+      );
+      if (!found) return null;
+      const status = session.peerDataRouteStatus(found.key);
+      if (!status) return null;
+      return {
+        mode: status.mode,
+        hops: status.hops,
+        manual: status.manual,
+        healthy: status.healthy,
+        floodCooldownRemainingMs: status.floodCooldownRemainingMs,
+        queuedCount: status.queuedCount,
+        airtimeWaitMs: status.airtimeWaitMs,
+        channelBusy: status.channelBusy,
+      };
+    };
+
     const listGrantedPeers = (): MiniAppPeer[] => {
       const granted = new Set(getMiniAppsState().grants[manifest.id] ?? []);
       const contacts = Object.values(session.getState().contacts);
       const out: MiniAppPeer[] = [];
       for (const prefix of granted) {
         const found = contacts.find((c) => c.prefix.toLowerCase() === prefix);
+        const route = found ? routeForPrefix(prefix) : null;
         out.push({
           keyPrefix: prefix,
           name: found?.name || prefix.slice(0, 8),
           supportsPeerData: null,
+          ...(route ? { route } : {}),
         });
       }
       return out;
@@ -171,6 +193,7 @@ export function MiniAppHostView({
           radio: {
             connected: s.status === "ready",
             maxPayloadBytes: MAX_PEER_DATA_LEN,
+            maxFloodPayloadBytes: DEFAULT_PEER_DATA_POLICY.maxFloodPayloadBytes,
             supportsPeerData,
             ...(self ? { sf: self.spreadingFactor, bwHz: self.bandwidthHz, cr: self.codingRate } : {}),
           },
@@ -188,14 +211,25 @@ export function MiniAppHostView({
             return { options, resolve };
           });
         }),
-      sendPeerData: async (peerPrefix, payload, retry) => {
+      sendPeerData: async (peerPrefix, payload, options) => {
         const contact = Object.values(session.getState().contacts).find(
           (c) => c.prefix.toLowerCase() === peerPrefix.toLowerCase(),
         );
         if (!contact) throw new Error("contact not found");
-        const handle = await session.sendPeerData(contact.key, manifest.appId, payload, { retry: retry ?? true });
-        return { packetId: handle.packetId, flood: handle.flood, estTimeoutMs: handle.estTimeoutMs };
+        const handle = await session.sendPeerData(contact.key, manifest.appId, payload, {
+          retry: options?.retry ?? true,
+          ...(options?.replaceKey ? { replaceKey: options.replaceKey } : {}),
+          ...(options?.directOnly ? { directOnly: true } : {}),
+        });
+        return {
+          packetId: handle.packetId,
+          flood: handle.flood,
+          estTimeoutMs: handle.estTimeoutMs,
+          ...(handle.queued !== undefined ? { queued: handle.queued } : {}),
+          ...(handle.coalesced !== undefined ? { coalesced: handle.coalesced } : {}),
+        };
       },
+      routeStatus: (peerPrefix) => routeForPrefix(peerPrefix),
       notify: (options) => {
         showMiniAppNotice(manifest.appId, pickText(manifest.name, language() === "ru" ? "ru" : "en"), options);
       },
@@ -211,6 +245,17 @@ export function MiniAppHostView({
     const unregister = registerActiveMiniApp(manifest.id, manifest.appId, bridge);
     const stopTheme = subscribeTheme(() => bridge.sendTheme(currentMiniAppTheme()));
     const stopText = subscribeTextSize(() => bridge.sendTheme(currentMiniAppTheme()));
+
+    let lastRouteSig = "";
+    const stopRoutes = session.subscribe(() => {
+      const peers = listGrantedPeers();
+      const sig = peers
+        .map((p) => `${p.keyPrefix}:${p.route ? `${p.route.mode}/${p.route.hops}/${p.route.manual}` : "-"}`)
+        .join("|");
+      if (sig === lastRouteSig) return;
+      lastRouteSig = sig;
+      bridge.sendPeers(peers);
+    });
 
     let lastVp: MiniAppViewport | null = null;
     const pushViewport = () => {
@@ -233,6 +278,7 @@ export function MiniAppHostView({
       window.removeEventListener("resize", pushViewport);
       stopWide();
       stopKeyboard();
+      stopRoutes();
       stopText();
       stopTheme();
       unregister();

@@ -30,3 +30,15 @@ test("buildSandboxDoc injects mobile keyboard viewport meta, anti-zoom rule and 
   assert.match(html, /data-mobile="1"/);
   assert.match(html, /font-size:\s*max\(16px/);
 });
+
+test("buildSandboxDoc injects inline SDK bridge with routeStatus, replaceKey, directOnly and peer change hooks", () => {
+  const html = buildSandboxDoc(chessPackage, {
+    id: "one-dark",
+    appearance: "dark",
+    tokens: { bg: "#282c33", text: "#abb2bf" },
+  });
+  assert.match(html, /method:\s*"transport\.routeStatus"/);
+  assert.match(html, /req\.replaceKey\s*=\s*options\.replaceKey/);
+  assert.match(html, /req\.directOnly\s*=\s*options\.directOnly/);
+  assert.match(html, /onChange:\s*function/);
+});

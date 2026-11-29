@@ -16,4 +16,5 @@ export * from "./protocol/airtime.js";
 export * from "./framing.js";
 export * from "./transport.js";
 export * from "./client.js";
+export * from "./peerDataGuard.js";
 export * from "./session.js";

@@ -148,7 +148,13 @@ async function processPacketInWorker(s: MeshSession, pkg: MiniAppPackage, packet
         (c) => c.prefix.toLowerCase() === item.peerPrefix.toLowerCase(),
       );
       if (contact) {
-        void s.sendPeerData(contact.key, pkg.manifest.appId, new Uint8Array(item.payload), { retry: item.retry ?? true }).catch(() => undefined);
+        void s
+          .sendPeerData(contact.key, pkg.manifest.appId, new Uint8Array(item.payload), {
+            retry: item.retry ?? true,
+            ...(item.replaceKey ? { replaceKey: item.replaceKey } : {}),
+            ...(item.directOnly ? { directOnly: true } : {}),
+          })
+          .catch(() => undefined);
       }
     }
   }
@@ -164,6 +170,8 @@ function handleDelivery(s: MeshSession, ev: PeerDataDelivery): void {
     attempt: ev.attempt,
     ...(ev.flood !== undefined ? { flood: ev.flood } : {}),
     ...(ev.rttMs !== undefined ? { rttMs: ev.rttMs } : {}),
+    ...(ev.retryAfterMs !== undefined ? { retryAfterMs: ev.retryAfterMs } : {}),
+    ...(ev.reason !== undefined ? { reason: ev.reason } : {}),
     ...(ev.error !== undefined ? { error: ev.error } : {}),
   };
   activeHost.bridge.sendDelivery(update);

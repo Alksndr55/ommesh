@@ -18,11 +18,13 @@ import {
   type MiniAppContext,
   type MiniAppPackage,
   type MiniAppPeer,
+  type MiniAppPeerRoute,
   type MiniAppTheme,
   type MiniAppViewport,
   type NotifyOptions,
   type PickPeerOptions,
   type SendResult,
+  type TransportSendOptions,
 } from "@ommesh/miniapp-sdk";
 import {
   deleteAppKv,
@@ -134,7 +136,8 @@ export interface HostBridgeDeps {
   getContext: () => MiniAppContext;
   listGrantedPeers: () => MiniAppPeer[];
   pickPeer: (options?: PickPeerOptions) => Promise<MiniAppPeer | null>;
-  sendPeerData: (peerPrefix: string, payload: Uint8Array, retry?: boolean) => Promise<SendResult>;
+  sendPeerData: (peerPrefix: string, payload: Uint8Array, options?: TransportSendOptions) => Promise<SendResult>;
+  routeStatus?: (peerPrefix: string) => MiniAppPeerRoute | null;
   notify: (options: NotifyOptions) => void;
   onTypingChange?: (typing: boolean) => void;
   onClose: () => void;
@@ -152,14 +155,23 @@ export interface HostBridge {
 }
 
 /**
- * Token-bucket guard preventing a buggy or malicious mini-app from saturating
- * the LoRa duty cycle (burst 5, refills 1 token per 1500 ms).
+ * Host-side IPC token bucket preventing a buggy or malicious mini-app from
+ * spamming RPC sends into the transport queue (burst 4, clamped to ≤10/min).
+ * Real LoRa airtime, serialization, RX→TX turnaround and flood cooldowns are
+ * enforced deeper inside `MeshSession` for both UI and background workers.
  */
 class RateLimiter {
-  private tokens = 5;
+  private tokens: number;
   private last = Date.now();
-  private readonly max = 5;
-  private readonly refillMs = 1500;
+  private readonly max: number;
+  private readonly refillMs: number;
+
+  constructor(maxPacketsPerMin?: number) {
+    const ratePerMin = Math.max(1, Math.min(10, Math.floor(maxPacketsPerMin ?? 10)));
+    this.max = Math.min(4, ratePerMin);
+    this.tokens = this.max;
+    this.refillMs = Math.ceil(60_000 / ratePerMin);
+  }
 
   take(): boolean {
     const now = Date.now();
@@ -177,7 +189,7 @@ class RateLimiter {
 export function createHostBridge(deps: HostBridgeDeps): HostBridge {
   const { manifest } = deps.pkg;
   const perms = new Set(manifest.permissions);
-  const limiter = new RateLimiter();
+  const limiter = new RateLimiter(manifest.limits?.maxPacketsPerMin);
   let port: MessagePort | null = null;
   let destroyed = false;
   // Queue events that arrive after the host view mounts but before the iframe finishes loading and sends `ommesh:ready`.
@@ -217,7 +229,22 @@ export function createHostBridge(deps: HostBridgeDeps): HostBridge {
           throw new Error("LoRa rate limit exceeded; slow down");
         }
         const bytes = req.payload instanceof Uint8Array ? req.payload : new Uint8Array(req.payload);
-        return deps.sendPeerData(prefix, bytes, req.retry);
+        return deps.sendPeerData(prefix, bytes, {
+          ...(req.retry !== undefined ? { retry: req.retry } : {}),
+          ...(req.replaceKey !== undefined ? { replaceKey: String(req.replaceKey) } : {}),
+          ...(req.directOnly !== undefined ? { directOnly: Boolean(req.directOnly) } : {}),
+        });
+      }
+
+      case "transport.routeStatus": {
+        if (!perms.has("peerData") || manifest.appId === 0) {
+          throw new Error("permission denied: peerData");
+        }
+        const prefix = String(req.peerPrefix ?? "").toLowerCase();
+        if (!hasPeerGrant(manifest.id, prefix)) {
+          throw new Error("peer not granted to this mini-app; call peers.pick() first");
+        }
+        return deps.routeStatus ? deps.routeStatus(prefix) : null;
       }
 
       case "storage.get": {

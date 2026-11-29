@@ -11,7 +11,15 @@
 
 import { MeshCoreClient, MeshCoreError, noRoom, TimeoutError, type TextSendResult } from "./client.js";
 import { ByteReader, bytesEqual, fromHex, pathByteLength, toHex, unixNow } from "./protocol/bytes.js";
-import { neighbourSearchMs, replyBudgetMs, sealedBytes, traceBudgetMs, type ReplySize } from "./protocol/airtime.js";
+import { neighbourSearchMs, replyBudgetMs, sealedBytes, traceBudgetMs, type AirtimeRadio, type ReplySize } from "./protocol/airtime.js";
+import {
+  FALLBACK_AIRTIME_RADIO,
+  PeerDataGuard,
+  peerDataAirtimeMs,
+  type PeerDataDeferReason,
+  type PeerDataPolicy,
+  type PeerDataRouteStatus,
+} from "./peerDataGuard.js";
 import { CHANNEL_TEXT_LEN, groupDataPayload, groupTextPayload, heardGroupTextPayload, relaysAudible } from "./protocol/group.js";
 import { publicKeyOf } from "./protocol/identity.js";
 import { REACTION_DATA_TYPE, decodeReaction, directReactionText, encodeReaction, messageHash, parseDirectReaction, parseTextReaction } from "./protocol/reaction.js";
@@ -406,7 +414,15 @@ export interface IncomingPeerData {
   mirrored?: boolean;
 }
 
-export type PeerDataDeliveryStatus = "sent" | "retrying" | "delivered" | "unconfirmed" | "failed";
+export type PeerDataDeliveryStatus =
+  | "queued"
+  | "deferred"
+  | "sent"
+  | "retrying"
+  | "delivered"
+  | "unconfirmed"
+  | "failed"
+  | "replaced";
 
 /** Delivery lifecycle update for an outbound MCRS v2 binary P2P datagram. */
 export interface PeerDataDelivery {
@@ -417,7 +433,18 @@ export interface PeerDataDelivery {
   attempt: number;
   flood?: boolean;
   rttMs?: number;
+  retryAfterMs?: number;
+  reason?: PeerDataDeferReason;
   error?: string;
+}
+
+export interface PeerDataSendOptions {
+  retry?: boolean;
+  maxAttempts?: number;
+  /** Replaces any queued (not yet transmitted) packet for the same `(contactKey, appId, replaceKey)`. */
+  replaceKey?: string;
+  /** When true, refuses to flood (never resets route and rejects if contact has no route). */
+  directOnly?: boolean;
 }
 
 export interface PeerDataSendHandle {
@@ -425,6 +452,8 @@ export interface PeerDataSendHandle {
   flood: boolean;
   ackTag: number;
   estTimeoutMs: number;
+  queued?: boolean;
+  coalesced?: boolean;
 }
 
 interface OutboundPeerData {
@@ -433,10 +462,18 @@ interface OutboundPeerData {
   contactKey: string;
   recipientPrefix: Uint8Array;
   payload: Uint8Array;
+  payloadHex: string;
+  replaceKey?: string;
+  directOnly: boolean;
   timestamp: number;
   attempt: number;
   maxAttempts: number;
   ackTags: Set<number>;
+  lastFlood: boolean;
+  lastAckTag: number;
+  lastEstTimeoutMs: number;
+  lastDeferReason?: PeerDataDeferReason;
+  deferCount: number;
   timer: ReturnType<typeof setTimeout> | null;
   done: boolean;
 }
@@ -614,6 +651,8 @@ export interface SessionOptions {
   zoneOffsetMin?: () => number;
   /** The pause between writes to the radio's flash while a copy is written back (`restoreRadio`); for tests. */
   writeGapMs?: number;
+  /** Overrides for the MCRS v2 `peerData` queue, backoff, flood-cooldown and airtime guard. */
+  peerData?: Partial<PeerDataPolicy>;
 }
 
 /** The radio's own settings as a copy of it carries them; each one left out stays as the radio has it. */
@@ -1585,8 +1624,14 @@ export class MeshSession {
   private heardListeners = new Set<(packet: HeardPacket) => void>();
   private peerDataListeners = new Set<(packet: IncomingPeerData) => void>();
   private peerDataDeliveryListeners = new Set<(event: PeerDataDelivery) => void>();
-  /** Outbound MCRS v2 peer datagrams awaiting ACK or scheduled for retry. */
-  private outboundPeerData = new Map<string, OutboundPeerData>();
+  /** Airtime budget, flood cooldown, RX→TX turnaround and channel-busy guard for `peerData`. */
+  private readonly peerDataGuard: PeerDataGuard;
+  /** At most one active in-flight MCRS v2 peer datagram per contact (`in-flight = 1`). */
+  private peerDataInFlight = new Map<string, OutboundPeerData>();
+  /** Per-contact FIFO queue of pending peer datagrams waiting their turn. */
+  private peerDataQueues = new Map<string, OutboundPeerData[]>();
+  /** Deferred wake-up timers for contacts waiting on turnaround, budget, busyness or flood cooldown. */
+  private peerDataPumpTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /** Recent incoming peer datagram keys for duplicate suppression across retries. */
   private seenPeerData = new Set<string>();
   private syncingPeerData = false;
@@ -1607,6 +1652,7 @@ export class MeshSession {
     this.writeGap = options.writeGapMs ?? WRITE_GAP_MS;
     this.zoneOffsetMin = options.zoneOffsetMin ?? (() => -new Date().getTimezoneOffset());
     this.trace = options.trace;
+    this.peerDataGuard = new PeerDataGuard(options.peerData);
   }
 
   // ---- the store ----
@@ -1887,6 +1933,7 @@ export class MeshSession {
       this.retryTimer = null;
       this.holdRetryPlans();
       this.dropRemoteJobs(reason ? `link dropped: ${reason.message}` : "disconnected");
+      this.dropPeerDataQueues(reason ? `link dropped: ${reason.message}` : "disconnected");
       // The marks still to go are told again, all of them, when the radio is shared once more.
       for (const timer of this.markTimers.values()) clearTimeout(timer);
       this.markTimers.clear();
@@ -3015,53 +3062,518 @@ export class MeshSession {
     return () => this.peerDataDeliveryListeners.delete(listener);
   }
 
+  private peerDataRadio(): AirtimeRadio {
+    const self = this.state.self;
+    if (self && self.bandwidthHz > 0 && self.spreadingFactor > 0 && self.codingRate > 0) {
+      return self;
+    }
+    return FALLBACK_AIRTIME_RADIO;
+  }
+
+  private peerDataHashSize(contact: ContactRecord | undefined): number {
+    if (!contact || contact.outPathLen === 0xff) return 2;
+    return (contact.outPathLen >> 6) + 1;
+  }
+
+  private peerDataHops(contact: ContactRecord | undefined): number | null {
+    if (!contact || contact.outPathLen === 0xff) return null;
+    return contact.outPathLen & 63;
+  }
+
+  private estimatePeerDataAirtime(contact: ContactRecord | undefined, payloadLen: number): number {
+    const hops = this.peerDataHops(contact) ?? 0;
+    return peerDataAirtimeMs(payloadLen, hops, this.peerDataHashSize(contact), this.peerDataRadio());
+  }
+
+  private estimatePeerDataTimeout(contact: ContactRecord | undefined, payloadLen: number): number {
+    const hops = this.peerDataHops(contact);
+    const airtime = this.estimatePeerDataAirtime(contact, payloadLen);
+    if (hops === null) {
+      return this.peerDataGuard.ackTimeoutMs(500 + 16 * airtime, true);
+    }
+    return this.peerDataGuard.ackTimeoutMs(500 + (hops + 1) * 6 * airtime, false);
+  }
+
+  /** Returns the current route, queue, flood-cooldown and airtime status for a peer. */
+  peerDataRouteStatus(contactKey: string): PeerDataRouteStatus | null {
+    const contact = this.state.contacts[contactKey];
+    if (!contact) return null;
+    const now = this.now();
+    const hops = this.peerDataHops(contact);
+    const manual = this.routeSetByHand(contactKey);
+    const mode: "direct" | "flood" = hops === null ? "flood" : "direct";
+    const healthy = mode === "direct" && (manual || (hops ?? 0) <= this.peerDataGuard.policy.maxDirectHops);
+    const queuedCount =
+      (this.peerDataInFlight.has(contactKey) ? 1 : 0) + (this.peerDataQueues.get(contactKey)?.length ?? 0);
+    const sampleAirtime = this.estimatePeerDataAirtime(contact, 24);
+    const channelBusy = this.peerDataGuard.isChannelBusy(now);
+    const airtimeWaitMs = Math.max(
+      this.peerDataGuard.airtimeWaitMs(sampleAirtime, now),
+      channelBusy ? this.peerDataGuard.policy.rxBusyDeferMs : 0,
+    );
+    return {
+      contactKey,
+      peerPrefix: contact.prefix.toLowerCase(),
+      mode,
+      hops,
+      manual,
+      healthy,
+      floodCooldownRemainingMs: this.peerDataGuard.floodCooldownRemainingMs(contactKey, now),
+      queuedCount,
+      airtimeWaitMs,
+      channelBusy,
+    };
+  }
+
+  /** Cancels queued (not yet transmitted) peerData packets for `(contactKey, appId)`, optionally filtered by `replaceKey`. */
+  cancelPeerData(contactKey: string, appId: number, replaceKey?: string): number {
+    const queue = this.peerDataQueues.get(contactKey);
+    if (!queue || queue.length === 0) return 0;
+    const kept: OutboundPeerData[] = [];
+    let removed = 0;
+    for (const item of queue) {
+      if (item.appId === appId && (replaceKey === undefined || item.replaceKey === replaceKey)) {
+        item.done = true;
+        removed += 1;
+        this.emitPeerDataDelivery({
+          packetId: item.packetId,
+          appId: item.appId,
+          contactKey: item.contactKey,
+          status: "replaced",
+          attempt: item.attempt,
+        });
+      } else {
+        kept.push(item);
+      }
+    }
+    if (kept.length === 0) {
+      this.peerDataQueues.delete(contactKey);
+      this.clearPeerDataPumpTimer(contactKey);
+    } else {
+      this.peerDataQueues.set(contactKey, kept);
+    }
+    return removed;
+  }
+
   /**
    * Sends an encrypted, ACK-confirmed binary P2P datagram to a contact over MCRS v2.
-   * When `retry` is true (default), retries with incrementing `attempt` bytes (and falls
-   * back to flood after direct tries fail) until the radio confirms the ACK.
+   *
+   * Enforces per-peer FIFO serialization (`in-flight = 1`), automatic RX→TX
+   * turnaround pauses, global airtime/rate budgeting, channel-busy deferral,
+   * flood-size limits, manual-route preservation, and per-peer flood cooldowns
+   * so no caller (UI mini-app or background worker) can saturate the mesh.
    */
   async sendPeerData(
     contactKey: string,
     appId: number,
     payload: Uint8Array,
-    options: { retry?: boolean; maxAttempts?: number } = {},
+    options: PeerDataSendOptions = {},
   ): Promise<PeerDataSendHandle> {
-    const client = this.need();
+    this.need();
     if (!hasMcrsCap(this.state.mcrs, McrsCap.PeerData)) {
       throw new Error("connected radio does not support MCRS v2 peer data");
     }
     const contact = this.state.contacts[contactKey];
     if (!contact) throw new Error("contact not found");
+    const policy = this.peerDataGuard.policy;
+    const isFloodRoute = contact.outPathLen === 0xff;
+    const directOnly = options.directOnly === true;
+    if (isFloodRoute && directOnly) {
+      throw new Error("direct route required; no path to peer");
+    }
+    if (isFloodRoute && payload.length > policy.maxFloodPayloadBytes) {
+      throw new Error(
+        `payload too large for flood (${payload.length} B > ${policy.maxFloodPayloadBytes} B); direct route required`,
+      );
+    }
+
+    const payloadCopy = payload.slice();
+    const payloadHex = toHex(payloadCopy);
+
+    // Coalesce identical payload already in-flight or queued for this peer.
+    const inFlight = this.peerDataInFlight.get(contactKey);
+    if (inFlight && !inFlight.done && inFlight.appId === appId && inFlight.payloadHex === payloadHex) {
+      return {
+        packetId: inFlight.packetId,
+        flood: inFlight.lastFlood,
+        ackTag: inFlight.lastAckTag,
+        estTimeoutMs: inFlight.lastEstTimeoutMs,
+        queued: false,
+        coalesced: true,
+      };
+    }
+
+    const queue = this.peerDataQueues.get(contactKey) ?? [];
+    const dupQueued = queue.find((item) => item.appId === appId && item.payloadHex === payloadHex);
+    if (dupQueued) {
+      return {
+        packetId: dupQueued.packetId,
+        flood: isFloodRoute,
+        ackTag: 0,
+        estTimeoutMs: this.estimatePeerDataTimeout(contact, payloadCopy.length),
+        queued: true,
+        coalesced: true,
+      };
+    }
+
     const prefix = fromHex(contact.prefix);
     const timestamp = unixNow();
     const packetId = `pd:${newId(this.now())}`;
-    const maxAttempts = options.retry === false ? 1 : Math.max(1, Math.min(6, options.maxAttempts ?? 4));
+    const maxAttempts =
+      options.retry === false ? 1 : Math.max(1, Math.min(policy.maxAttempts, options.maxAttempts ?? policy.maxAttempts));
+
+    // Replace queued packet sharing the same replaceKey (e.g. repeated sync requests).
+    if (options.replaceKey) {
+      const idx = queue.findIndex((item) => item.appId === appId && item.replaceKey === options.replaceKey);
+      if (idx !== -1) {
+        const prev = queue[idx]!;
+        prev.done = true;
+        this.emitPeerDataDelivery({
+          packetId: prev.packetId,
+          appId: prev.appId,
+          contactKey: prev.contactKey,
+          status: "replaced",
+          attempt: prev.attempt,
+        });
+        const replacement: OutboundPeerData = {
+          packetId,
+          appId,
+          contactKey,
+          recipientPrefix: prefix,
+          payload: payloadCopy,
+          payloadHex,
+          replaceKey: options.replaceKey,
+          directOnly,
+          timestamp,
+          attempt: 0,
+          maxAttempts,
+          ackTags: new Set(),
+          lastFlood: isFloodRoute,
+          lastAckTag: 0,
+          lastEstTimeoutMs: this.estimatePeerDataTimeout(contact, payloadCopy.length),
+          deferCount: 0,
+          timer: null,
+          done: false,
+        };
+        queue[idx] = replacement;
+        this.emitPeerDataDelivery({
+          packetId,
+          appId,
+          contactKey,
+          status: "queued",
+          attempt: 0,
+          flood: isFloodRoute,
+        });
+        return {
+          packetId,
+          flood: isFloodRoute,
+          ackTag: 0,
+          estTimeoutMs: replacement.lastEstTimeoutMs,
+          queued: true,
+        };
+      }
+    }
+
+    if (queue.length >= policy.maxQueuePerPeer) {
+      throw new Error("peer data queue full; wait for pending packets");
+    }
+
     const entry: OutboundPeerData = {
       packetId,
       appId,
       contactKey,
       recipientPrefix: prefix,
-      payload: payload.slice(),
+      payload: payloadCopy,
+      payloadHex,
+      ...(options.replaceKey ? { replaceKey: options.replaceKey } : {}),
+      directOnly,
       timestamp,
       attempt: 0,
       maxAttempts,
       ackTags: new Set(),
+      lastFlood: isFloodRoute,
+      lastAckTag: 0,
+      lastEstTimeoutMs: this.estimatePeerDataTimeout(contact, payloadCopy.length),
+      deferCount: 0,
       timer: null,
       done: false,
     };
-    this.outboundPeerData.set(packetId, entry);
-    try {
-      const sent = await client.sendPeerData(prefix, appId, entry.payload, { attempt: 0, timestamp });
-      entry.ackTags.add(sent.ackTag);
-      this.emitPeerDataDelivery({ packetId, appId, contactKey, status: "sent", attempt: 0, flood: sent.flood });
-      this.armPeerDataRetry(entry, sent.estTimeoutMs, sent.flood);
-      return { packetId, ...sent };
-    } catch (error) {
-      entry.done = true;
-      this.outboundPeerData.delete(packetId);
-      this.emitPeerDataDelivery({ packetId, appId, contactKey, status: "failed", attempt: 0, error: (error as Error).message });
-      throw error;
+
+    const now = this.now();
+    const airtimeMs = this.estimatePeerDataAirtime(contact, payloadCopy.length);
+    const delay = this.peerDataGuard.checkTransmitDelay(contactKey, airtimeMs, isFloodRoute, now);
+
+    // Fast path: nothing in flight, nothing queued, and guard permits immediate TX.
+    if (!this.peerDataInFlight.has(contactKey) && queue.length === 0 && delay.delayMs === 0) {
+      this.peerDataInFlight.set(contactKey, entry);
+      try {
+        const sent = await this.transmitPeerDataInitial(entry);
+        return { packetId, ...sent, queued: false };
+      } catch (error) {
+        entry.done = true;
+        if (this.peerDataInFlight.get(contactKey) === entry) {
+          this.peerDataInFlight.delete(contactKey);
+        }
+        this.emitPeerDataDelivery({
+          packetId,
+          appId,
+          contactKey,
+          status: "failed",
+          attempt: 0,
+          error: (error as Error).message,
+        });
+        void this.pumpPeerDataQueue(contactKey);
+        throw error;
+      }
     }
+
+    // Serialized or deferred path: enqueue FIFO and wake when ready.
+    queue.push(entry);
+    this.peerDataQueues.set(contactKey, queue);
+    if (!this.peerDataInFlight.has(contactKey) && queue.length === 1 && delay.delayMs > 0 && delay.reason) {
+      entry.lastDeferReason = delay.reason;
+      this.emitPeerDataDelivery({
+        packetId,
+        appId,
+        contactKey,
+        status: "deferred",
+        attempt: 0,
+        flood: isFloodRoute,
+        retryAfterMs: delay.delayMs,
+        reason: delay.reason,
+      });
+      this.schedulePeerDataPump(contactKey, delay.delayMs);
+    } else {
+      this.emitPeerDataDelivery({
+        packetId,
+        appId,
+        contactKey,
+        status: "queued",
+        attempt: 0,
+        flood: isFloodRoute,
+      });
+      if (!this.peerDataInFlight.has(contactKey)) {
+        this.schedulePeerDataPump(contactKey, Math.max(1, delay.delayMs));
+      }
+    }
+    return {
+      packetId,
+      flood: isFloodRoute,
+      ackTag: 0,
+      estTimeoutMs: entry.lastEstTimeoutMs,
+      queued: true,
+    };
+  }
+
+  private async transmitPeerDataInitial(
+    entry: OutboundPeerData,
+  ): Promise<{ flood: boolean; ackTag: number; estTimeoutMs: number }> {
+    const client = this.need();
+    const sent = await client.sendPeerData(entry.recipientPrefix, entry.appId, entry.payload, {
+      attempt: 0,
+      timestamp: entry.timestamp,
+    });
+    const now = this.now();
+    const contact = this.state.contacts[entry.contactKey];
+    const airtimeMs = this.estimatePeerDataAirtime(sent.flood ? undefined : contact, entry.payload.length);
+    this.peerDataGuard.recordTx(entry.contactKey, airtimeMs, sent.flood, now);
+    entry.ackTags.add(sent.ackTag);
+    entry.lastFlood = sent.flood;
+    entry.lastAckTag = sent.ackTag;
+    entry.lastEstTimeoutMs = sent.estTimeoutMs;
+    if (!entry.done) {
+      this.emitPeerDataDelivery({
+        packetId: entry.packetId,
+        appId: entry.appId,
+        contactKey: entry.contactKey,
+        status: "sent",
+        attempt: 0,
+        flood: sent.flood,
+      });
+      this.armPeerDataRetry(entry, sent.estTimeoutMs, sent.flood);
+    }
+    return sent;
+  }
+
+  private clearPeerDataPumpTimer(contactKey: string): void {
+    const timer = this.peerDataPumpTimers.get(contactKey);
+    if (timer) {
+      clearTimeout(timer);
+      this.peerDataPumpTimers.delete(contactKey);
+    }
+  }
+
+  private schedulePeerDataPump(contactKey: string, delayMs: number): void {
+    this.clearPeerDataPumpTimer(contactKey);
+    const wait = Math.max(1, Math.ceil(delayMs));
+    const timer = setTimeout(() => {
+      this.peerDataPumpTimers.delete(contactKey);
+      void this.pumpPeerDataQueue(contactKey);
+    }, wait);
+    (timer as { unref?: () => void }).unref?.();
+    this.peerDataPumpTimers.set(contactKey, timer);
+  }
+
+  /** Re-evaluates a deferred queue immediately (e.g. when a direct route arrives during flood cooldown). */
+  private wakePeerDataQueue(contactKey: string): void {
+    if (this.peerDataInFlight.has(contactKey)) return;
+    const queue = this.peerDataQueues.get(contactKey);
+    if (!queue || queue.length === 0) return;
+    this.clearPeerDataPumpTimer(contactKey);
+    void this.pumpPeerDataQueue(contactKey);
+  }
+
+  private async pumpPeerDataQueue(contactKey: string): Promise<void> {
+    if (!this.client || this.peerDataInFlight.has(contactKey)) return;
+    const queue = this.peerDataQueues.get(contactKey);
+    if (!queue || queue.length === 0) return;
+
+    while (queue.length > 0 && !this.peerDataInFlight.has(contactKey) && this.client) {
+      const next = queue[0]!;
+      if (next.done) {
+        queue.shift();
+        continue;
+      }
+      const contact = this.state.contacts[contactKey];
+      if (!contact) {
+        queue.shift();
+        next.done = true;
+        this.emitPeerDataDelivery({
+          packetId: next.packetId,
+          appId: next.appId,
+          contactKey,
+          status: "failed",
+          attempt: 0,
+          error: "contact not found",
+        });
+        continue;
+      }
+      const isFloodRoute = contact.outPathLen === 0xff;
+      if (isFloodRoute && next.directOnly) {
+        queue.shift();
+        next.done = true;
+        this.emitPeerDataDelivery({
+          packetId: next.packetId,
+          appId: next.appId,
+          contactKey,
+          status: "failed",
+          attempt: 0,
+          error: "direct route required; no path to peer",
+        });
+        continue;
+      }
+      if (isFloodRoute && next.payload.length > this.peerDataGuard.policy.maxFloodPayloadBytes) {
+        queue.shift();
+        next.done = true;
+        this.emitPeerDataDelivery({
+          packetId: next.packetId,
+          appId: next.appId,
+          contactKey,
+          status: "failed",
+          attempt: 0,
+          error: `payload too large for flood (${next.payload.length} B > ${this.peerDataGuard.policy.maxFloodPayloadBytes} B); direct route required`,
+        });
+        continue;
+      }
+
+      const now = this.now();
+      const airtimeMs = this.estimatePeerDataAirtime(contact, next.payload.length);
+      const delay = this.peerDataGuard.checkTransmitDelay(contactKey, airtimeMs, isFloodRoute, now);
+      if (delay.delayMs > 0) {
+        if (delay.reason && next.lastDeferReason !== delay.reason) {
+          next.lastDeferReason = delay.reason;
+          this.emitPeerDataDelivery({
+            packetId: next.packetId,
+            appId: next.appId,
+            contactKey,
+            status: "deferred",
+            attempt: 0,
+            flood: isFloodRoute,
+            retryAfterMs: delay.delayMs,
+            reason: delay.reason,
+          });
+        }
+        this.schedulePeerDataPump(contactKey, delay.delayMs);
+        break;
+      }
+
+      queue.shift();
+      if (queue.length === 0) this.peerDataQueues.delete(contactKey);
+      next.timestamp = unixNow();
+      this.peerDataInFlight.set(contactKey, next);
+      try {
+        await this.transmitPeerDataInitial(next);
+      } catch (error) {
+        next.done = true;
+        if (this.peerDataInFlight.get(contactKey) === next) {
+          this.peerDataInFlight.delete(contactKey);
+        }
+        this.emitPeerDataDelivery({
+          packetId: next.packetId,
+          appId: next.appId,
+          contactKey,
+          status: "failed",
+          attempt: 0,
+          error: (error as Error).message,
+        });
+        continue;
+      }
+      break;
+    }
+
+    if ((this.peerDataQueues.get(contactKey)?.length ?? 0) === 0) {
+      this.peerDataQueues.delete(contactKey);
+    }
+  }
+
+  private finishPeerDataInFlight(entry: OutboundPeerData): void {
+    if (entry.timer) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+    entry.done = true;
+    if (this.peerDataInFlight.get(entry.contactKey) === entry) {
+      this.peerDataInFlight.delete(entry.contactKey);
+    }
+    void this.pumpPeerDataQueue(entry.contactKey);
+  }
+
+  private dropPeerDataQueues(reason: string): void {
+    for (const timer of this.peerDataPumpTimers.values()) clearTimeout(timer);
+    this.peerDataPumpTimers.clear();
+    for (const entry of this.peerDataInFlight.values()) {
+      if (entry.timer) clearTimeout(entry.timer);
+      entry.timer = null;
+      if (!entry.done) {
+        entry.done = true;
+        this.emitPeerDataDelivery({
+          packetId: entry.packetId,
+          appId: entry.appId,
+          contactKey: entry.contactKey,
+          status: "failed",
+          attempt: entry.attempt,
+          error: reason,
+        });
+      }
+    }
+    this.peerDataInFlight.clear();
+    for (const queue of this.peerDataQueues.values()) {
+      for (const entry of queue) {
+        if (!entry.done) {
+          entry.done = true;
+          this.emitPeerDataDelivery({
+            packetId: entry.packetId,
+            appId: entry.appId,
+            contactKey: entry.contactKey,
+            status: "failed",
+            attempt: entry.attempt,
+            error: reason,
+          });
+        }
+      }
+    }
+    this.peerDataQueues.clear();
+    this.peerDataGuard.resetChannelState();
   }
 
   /** Drains the companion's MCRS v2 `peer_data_queue` until empty. */
@@ -3092,12 +3604,17 @@ export class MeshSession {
 
   private armPeerDataRetry(entry: OutboundPeerData, estTimeoutMs: number, lastFlood: boolean): void {
     if (entry.timer) clearTimeout(entry.timer);
-    const waitMs = Math.max(3500, Math.min(25_000, estTimeoutMs + 1500));
+    // After a flood attempt, never fire a second back-to-back flood: wait the full flood ACK
+    // window, then only retry if a direct route arrived meanwhile; otherwise stop unconfirmed.
+    const canAttemptMore = entry.attempt + 1 < entry.maxAttempts;
+    const waitMs = this.peerDataGuard.nextWaitMs(entry.attempt, canAttemptMore && !lastFlood, estTimeoutMs, lastFlood);
     entry.timer = setTimeout(() => {
       entry.timer = null;
       if (entry.done) return;
-      if (entry.attempt + 1 >= entry.maxAttempts) {
-        entry.done = true;
+      const contact = this.state.contacts[entry.contactKey];
+      const stillFlood = !contact || contact.outPathLen === 0xff;
+      if (entry.attempt + 1 >= entry.maxAttempts || (lastFlood && stillFlood)) {
+        this.finishPeerDataInFlight(entry);
         this.emitPeerDataDelivery({
           packetId: entry.packetId,
           appId: entry.appId,
@@ -3115,29 +3632,118 @@ export class MeshSession {
 
   private async retryPeerData(entry: OutboundPeerData, lastFlood: boolean): Promise<void> {
     if (entry.done || !this.client) return;
-    entry.attempt += 1;
+    const client = this.client;
+    const policy = this.peerDataGuard.policy;
+    const now = this.now();
+    const contact = this.state.contacts[entry.contactKey];
+    const currentlyFlood = !contact || contact.outPathLen === 0xff;
+    const nextAttempt = entry.attempt + 1;
+
+    // Decide whether this retry should perform a rate-limited path discovery (resetPath + 1 flood).
+    const wantPathDiscovery =
+      !lastFlood &&
+      !currentlyFlood &&
+      nextAttempt === policy.directTriesBeforeBackoff &&
+      !entry.directOnly &&
+      !this.routeSetByHand(entry.contactKey) &&
+      entry.payload.length <= policy.maxFloodPayloadBytes &&
+      this.peerDataGuard.floodCooldownRemainingMs(entry.contactKey, now) === 0;
+
+    const willFlood = currentlyFlood || wantPathDiscovery;
+
+    // Never flood oversized payloads or violate directOnly even if the route was cleared mid-flight.
+    if (willFlood && (entry.directOnly || entry.payload.length > policy.maxFloodPayloadBytes)) {
+      this.finishPeerDataInFlight(entry);
+      this.emitPeerDataDelivery({
+        packetId: entry.packetId,
+        appId: entry.appId,
+        contactKey: entry.contactKey,
+        status: "unconfirmed",
+        attempt: entry.attempt,
+        flood: lastFlood,
+      });
+      return;
+    }
+
+    // If the route disappeared externally while flood cooldown is active, stop rather than flooding.
+    if (currentlyFlood && this.peerDataGuard.floodCooldownRemainingMs(entry.contactKey, now) > 0) {
+      this.finishPeerDataInFlight(entry);
+      this.emitPeerDataDelivery({
+        packetId: entry.packetId,
+        appId: entry.appId,
+        contactKey: entry.contactKey,
+        status: "unconfirmed",
+        attempt: entry.attempt,
+        flood: lastFlood,
+      });
+      return;
+    }
+
+    const airtimeMs = this.estimatePeerDataAirtime(willFlood ? undefined : contact, entry.payload.length);
+    const delay = this.peerDataGuard.checkTransmitDelay(entry.contactKey, airtimeMs, willFlood, now);
+    if (delay.delayMs > 0) {
+      entry.deferCount += 1;
+      if (entry.deferCount > 6) {
+        this.finishPeerDataInFlight(entry);
+        this.emitPeerDataDelivery({
+          packetId: entry.packetId,
+          appId: entry.appId,
+          contactKey: entry.contactKey,
+          status: "unconfirmed",
+          attempt: entry.attempt,
+          flood: lastFlood,
+        });
+        return;
+      }
+      this.emitPeerDataDelivery({
+        packetId: entry.packetId,
+        appId: entry.appId,
+        contactKey: entry.contactKey,
+        status: "deferred",
+        attempt: entry.attempt,
+        flood: willFlood,
+        retryAfterMs: delay.delayMs,
+        ...(delay.reason ? { reason: delay.reason } : {}),
+      });
+      entry.timer = setTimeout(() => {
+        entry.timer = null;
+        if (!entry.done) void this.retryPeerData(entry, lastFlood);
+      }, delay.delayMs);
+      (entry.timer as { unref?: () => void }).unref?.();
+      return;
+    }
+
+    entry.attempt = nextAttempt;
     this.emitPeerDataDelivery({
       packetId: entry.packetId,
       appId: entry.appId,
       contactKey: entry.contactKey,
       status: "retrying",
       attempt: entry.attempt,
+      flood: willFlood,
     });
     try {
-      // On the second failed direct try, clear the stale route so the retry floods.
-      if (!lastFlood && entry.attempt === 2) {
-        await this.client.resetPath(fromHex(entry.contactKey)).catch(() => undefined);
+      if (wantPathDiscovery) {
+        await this.dropRoute(client, entry.contactKey, "peer data path discovery").catch(() => undefined);
       }
-      const sent = await this.client.sendPeerData(entry.recipientPrefix, entry.appId, entry.payload, {
+      if (entry.done || this.client !== client) return;
+      const sent = await client.sendPeerData(entry.recipientPrefix, entry.appId, entry.payload, {
         attempt: entry.attempt,
         timestamp: entry.timestamp,
       });
+      const txNow = this.now();
+      const txContact = this.state.contacts[entry.contactKey];
+      const txAirtime = this.estimatePeerDataAirtime(sent.flood ? undefined : txContact, entry.payload.length);
+      this.peerDataGuard.recordTx(entry.contactKey, txAirtime, sent.flood, txNow);
       if (entry.done) return;
       entry.ackTags.add(sent.ackTag);
+      entry.lastFlood = sent.flood;
+      entry.lastAckTag = sent.ackTag;
+      entry.lastEstTimeoutMs = sent.estTimeoutMs;
       this.armPeerDataRetry(entry, sent.estTimeoutMs, sent.flood);
     } catch (error) {
       if (entry.done) return;
-      entry.done = true;
+      this.finishPeerDataInFlight(entry);
       this.emitPeerDataDelivery({
         packetId: entry.packetId,
         appId: entry.appId,
@@ -3150,13 +3756,10 @@ export class MeshSession {
   }
 
   private confirmPeerDataAck(ackTag: number, roundTripMs: number): boolean {
-    for (const entry of this.outboundPeerData.values()) {
+    for (const entry of this.peerDataInFlight.values()) {
       if (!entry.ackTags.has(ackTag)) continue;
-      if (entry.timer) clearTimeout(entry.timer);
-      entry.timer = null;
       const wasDone = entry.done;
-      entry.done = true;
-      this.outboundPeerData.delete(entry.packetId);
+      this.finishPeerDataInFlight(entry);
       if (!wasDone) {
         this.heardFrom(entry.contactKey, this.now());
         this.emitPeerDataDelivery({
@@ -3183,7 +3786,12 @@ export class MeshSession {
       if (oldest !== undefined) this.seenPeerData.delete(oldest);
     }
     const contact = this.contactByPrefix(peerPrefix);
-    if (contact && !mirrored) this.heardFrom(contact.key, Math.min(frame.timestamp * 1000, this.now()));
+    if (contact && !mirrored) {
+      const now = this.now();
+      this.heardFrom(contact.key, Math.min(frame.timestamp * 1000, now));
+      // Enforce RX→TX turnaround so synchronous app/worker auto-replies never collide with firmware ACK/PATH+ACK.
+      this.peerDataGuard.recordPeerRx(contact.key, now);
+    }
     const packet: IncomingPeerData = {
       appId: frame.appId,
       peerPrefix,
@@ -4237,6 +4845,7 @@ export class MeshSession {
    * repeater or another copy of one that came in.
    */
   private noteHeard(snr: number, raw: Uint8Array): void {
+    this.peerDataGuard.recordChannelRx(raw.length, this.now(), this.peerDataRadio());
     const packet = parseRawPacket(raw);
     // An advert names its sender by the whole key. The radio drops one stamped no later than the last it kept, as a
     // repeater restarted without its clock stamps them for a while, yet the node was heard, by our clock (#101).
@@ -6383,6 +6992,9 @@ export class MeshSession {
             this.writeContact({ ...r, ...manual })
               .then(() => this.log("path", `${r.name || key.slice(0, 12)}: route set by hand put back over ${pathHashes(r.outPathLen, r.outPath).join(" ") || "direct"}`))
               .catch((e: Error) => this.log("error", e.message));
+          }
+          if (r && r.outPathLen !== 0xff && this.client === client) {
+            this.wakePeerDataQueue(key);
           }
         });
         this.log("path", `route to ${this.state.contacts[key]?.name ?? key.slice(0, 12)} updated`);

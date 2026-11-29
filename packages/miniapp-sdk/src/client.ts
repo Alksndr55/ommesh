@@ -6,12 +6,14 @@ import type {
   MiniAppActivity,
   MiniAppContext,
   MiniAppPeer,
+  MiniAppPeerRoute,
   MiniAppTheme,
   MiniAppViewport,
   NotifyOptions,
   OmmeshApp,
   PickPeerOptions,
   SendResult,
+  TransportSendOptions,
 } from "./types.js";
 
 const MAX_BUFFERED_EVENTS = 64;
@@ -80,6 +82,7 @@ function attachPort(initialContext: MiniAppContext, port: MessagePort): OmmeshAp
   const themeListeners = new Set<(t: MiniAppTheme) => void>();
   const viewportListeners = new Set<(v: MiniAppViewport) => void>();
   const activityListeners = new Set<(id: string) => void>();
+  const peerListeners = new Set<(peers: MiniAppPeer[]) => void>();
   // Events that arrive before the mini-app finishes async startup (e.g. awaiting storage.get)
   // are queued here so no LoRa packet or delivery ACK is lost during initialization.
   const bufferedPackets: IncomingPacket[] = [];
@@ -187,6 +190,7 @@ function attachPort(initialContext: MiniAppContext, port: MessagePort): OmmeshAp
         return;
       case "event:peers":
         context = { ...context, grantedPeers: msg.peers };
+        for (const cb of peerListeners) cb(msg.peers);
         return;
     }
   };
@@ -209,16 +213,28 @@ function attachPort(initialContext: MiniAppContext, port: MessagePort): OmmeshAp
     peers: {
       list: () => call<MiniAppPeer[]>({ method: "peers.list" }),
       pick: (options?: PickPeerOptions) => call<MiniAppPeer | null>(options ? { method: "peers.pick", options } : { method: "peers.pick" }),
+      onChange(cb) {
+        peerListeners.add(cb);
+        return () => peerListeners.delete(cb);
+      },
     },
     transport: {
-      send(peerPrefix: string, payload: Uint8Array, options?: { retry?: boolean }): Promise<SendResult> {
+      send(peerPrefix: string, payload: Uint8Array, options?: TransportSendOptions): Promise<SendResult> {
         const copy = payload.slice();
         return call<SendResult>(
-          options?.retry !== undefined
-            ? { method: "transport.send", peerPrefix, payload: copy, retry: options.retry }
-            : { method: "transport.send", peerPrefix, payload: copy },
+          {
+            method: "transport.send",
+            peerPrefix,
+            payload: copy,
+            ...(options?.retry !== undefined ? { retry: options.retry } : {}),
+            ...(options?.replaceKey !== undefined ? { replaceKey: options.replaceKey } : {}),
+            ...(options?.directOnly !== undefined ? { directOnly: options.directOnly } : {}),
+          },
           [copy.buffer],
         );
+      },
+      routeStatus(peerPrefix: string): Promise<MiniAppPeerRoute | null> {
+        return call<MiniAppPeerRoute | null>({ method: "transport.routeStatus", peerPrefix });
       },
       onPacket(cb) {
         packetListeners.add(cb);
@@ -359,7 +375,7 @@ export const INLINE_SDK_BRIDGE = `
       var ctx = ev.data.context;
       var nextId = 1;
       var pending = new Map();
-      var onPkt = new Set(), onDel = new Set(), onTheme = new Set(), onVp = new Set(), onAct = new Set();
+      var onPkt = new Set(), onDel = new Set(), onTheme = new Set(), onVp = new Set(), onAct = new Set(), onPeers = new Set();
       var pktQueue = [], delQueue = [], actQueue = null;
       applyTheme(ctx.theme);
       applyViewport(ctx.viewport);
@@ -390,7 +406,7 @@ export const INLINE_SDK_BRIDGE = `
           if (onAct.size === 0) actQueue = m.activityId;
           else onAct.forEach(function (fn) { fn(m.activityId); });
         }
-        else if (m.type === "event:peers") { ctx = Object.assign({}, ctx, { grantedPeers: m.peers }); }
+        else if (m.type === "event:peers") { ctx = Object.assign({}, ctx, { grantedPeers: m.peers }); onPeers.forEach(function (fn) { fn(m.peers); }); }
       };
       port.start();
       function call(req, xfer) {
@@ -404,12 +420,20 @@ export const INLINE_SDK_BRIDGE = `
         get context() { return ctx; },
         peers: {
           list: function () { return call({ method: "peers.list" }); },
-          pick: function (options) { return call({ method: "peers.pick", options: options }); }
+          pick: function (options) { return call({ method: "peers.pick", options: options }); },
+          onChange: function (fn) { onPeers.add(fn); return function () { onPeers.delete(fn); }; }
         },
         transport: {
           send: function (peerPrefix, payload, options) {
             var copy = payload instanceof Uint8Array ? payload.slice() : new Uint8Array(payload);
-            return call({ method: "transport.send", peerPrefix: peerPrefix, payload: copy, retry: options && options.retry }, [copy.buffer]);
+            var req = { method: "transport.send", peerPrefix: peerPrefix, payload: copy };
+            if (options && options.retry !== undefined) req.retry = options.retry;
+            if (options && options.replaceKey !== undefined) req.replaceKey = options.replaceKey;
+            if (options && options.directOnly !== undefined) req.directOnly = options.directOnly;
+            return call(req, [copy.buffer]);
+          },
+          routeStatus: function (peerPrefix) {
+            return call({ method: "transport.routeStatus", peerPrefix: peerPrefix });
           },
           onPacket: function (fn) {
             onPkt.add(fn);
