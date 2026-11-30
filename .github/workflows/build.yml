@@ -37,14 +37,33 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates
+          key: check-wasm
+      - name: Install wasm-bindgen-cli
+        run: |
+          if ! command -v wasm-bindgen >/dev/null 2>&1 || [ "$(wasm-bindgen --version | awk '{print $2}')" != "0.2.130" ]; then
+            cargo install --locked wasm-bindgen-cli --version 0.2.130 --no-default-features --bin wasm-bindgen
+          fi
       - run: pnpm install --frozen-lockfile
       - id: version
         run: node scripts/release.mjs prepare
+      - name: Build meshcore-wasm
+        run: pnpm run wasm
       - run: pnpm typecheck
       - run: pnpm test
       - name: Radio core checks
         run: cargo test --manifest-path crates/Cargo.toml --workspace
       - run: pnpm --filter @meshnet/web build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: meshcore-wasm-pkg
+          path: packages/meshcore-wasm/pkg
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
           name: meshnet-web
@@ -131,10 +150,15 @@ jobs:
           workspaces: apps/desktop/src-tauri
           key: ${{ matrix.target }}
       - run: pnpm install --frozen-lockfile
+      - uses: actions/download-artifact@v4
+        with:
+          name: meshcore-wasm-pkg
+          path: packages/meshcore-wasm/pkg
       - run: node scripts/release.mjs prepare
       # PR/local packages do not need the private key. Publishing fails closed if it is missing.
       - name: Build NSIS and updater signatures
         env:
+          MESHCORE_WASM_PREBUILT: "1"
           TAURI_SIGNING_PRIVATE_KEY: ${{ needs.check.outputs.publish == 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ needs.check.outputs.publish == 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
         run: pnpm --filter @meshnet/desktop exec tauri build --config src-tauri/tauri.release.json --target ${{ matrix.target }} --bundles nsis
@@ -180,9 +204,14 @@ jobs:
           workspaces: apps/desktop/src-tauri
           key: universal-apple-darwin
       - run: pnpm install --frozen-lockfile
+      - uses: actions/download-artifact@v4
+        with:
+          name: meshcore-wasm-pkg
+          path: packages/meshcore-wasm/pkg
       - run: node scripts/release.mjs prepare
       - name: Build the app, its disk image and updater signature
         env:
+          MESHCORE_WASM_PREBUILT: "1"
           TAURI_SIGNING_PRIVATE_KEY: ${{ needs.check.outputs.publish == 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ needs.check.outputs.publish == 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
           DEVELOPER_ID_CERTIFICATE: ${{ needs.check.outputs.publish == 'true' && secrets.APPLE_CERTIFICATE || '' }}
@@ -265,9 +294,14 @@ jobs:
           workspaces: apps/desktop/src-tauri
           key: linux-${{ matrix.arch }}
       - run: pnpm install --frozen-lockfile
+      - uses: actions/download-artifact@v4
+        with:
+          name: meshcore-wasm-pkg
+          path: packages/meshcore-wasm/pkg
       - run: node scripts/release.mjs prepare
       - name: Build AppImage, .deb and updater signatures
         env:
+          MESHCORE_WASM_PREBUILT: "1"
           TAURI_SIGNING_PRIVATE_KEY: ${{ needs.check.outputs.publish == 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ needs.check.outputs.publish == 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
         run: |
@@ -308,12 +342,17 @@ jobs:
         with:
           workspaces: crates
       - run: pnpm install --frozen-lockfile
+      - uses: actions/download-artifact@v4
+        with:
+          name: meshcore-wasm-pkg
+          path: packages/meshcore-wasm/pkg
       - run: node scripts/release.mjs prepare
       # A fixed debug key lets each APK install over the previous one. PRs from forks
       # have no secrets and fall back to a throwaway key. The run number grows with
       # every build, so Android takes a newer APK as an update of the older one.
       - name: Build APK
         env:
+          MESHCORE_WASM_PREBUILT: "1"
           ANDROID_DEBUG_KEYSTORE_BASE64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_BASE64 }}
           ANDROID_VERSION_CODE: ${{ github.run_number }}
         run: |

@@ -52,9 +52,26 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates
+          key: play-wasm
+      - name: Install wasm-bindgen-cli
+        run: |
+          if ! command -v wasm-bindgen >/dev/null 2>&1 || [ "$(wasm-bindgen --version | awk '{print $2}')" != "0.2.130" ]; then
+            cargo install --locked wasm-bindgen-cli --version 0.2.130 --no-default-features --bin wasm-bindgen
+          fi
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
       - run: pnpm test
+      - uses: actions/upload-artifact@v4
+        with:
+          name: meshcore-wasm-pkg
+          path: packages/meshcore-wasm/pkg
+          if-no-files-found: error
 
   verify-android:
     name: Verify Android release without publishing
@@ -86,9 +103,14 @@ jobs:
         with:
           workspaces: crates
       - run: pnpm install --frozen-lockfile
+      - uses: actions/download-artifact@v4
+        with:
+          name: meshcore-wasm-pkg
+          path: packages/meshcore-wasm/pkg
       - name: Validate release build using a disposable key
         shell: bash
         env:
+          MESHCORE_WASM_PREBUILT: "1"
           ANDROID_VERSION_CODE: '1'
           ANDROID_KEYSTORE_PASSWORD: validation-only
           ANDROID_KEY_PASSWORD: validation-only
@@ -143,8 +165,13 @@ jobs:
         with:
           workspaces: crates
       - run: pnpm install --frozen-lockfile
+      - uses: actions/download-artifact@v4
+        with:
+          name: meshcore-wasm-pkg
+          path: packages/meshcore-wasm/pkg
       - name: Build and verify signed bundle
         env:
+          MESHCORE_WASM_PREBUILT: "1"
           ANDROID_VERSION_CODE: ${{ inputs.version_code }}
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}

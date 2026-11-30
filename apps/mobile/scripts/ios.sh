@@ -23,13 +23,18 @@ derived=$cache/DerivedData
 
 say() { printf '\n== %s\n' "$*"; }
 
+# Ensure Homebrew and Rust toolchains are on PATH in non-login SSH sessions.
+export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.cargo/bin:$PATH"
+[ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
+
 say "install the packages"
 cd "$repo"
 pnpm install --frozen-lockfile >/dev/null
 
-# The shell carries the built client, so the protocol package and the client
-# are built before `cap sync` copies `apps/web/dist` into the project.
+# The shell carries the built client, so the WASM core, protocol package and
+# client are built before `cap sync` copies `apps/web/dist` into the project.
 say "build the client"
+pnpm run wasm
 pnpm --filter @meshnet/meshcore build
 pnpm --filter @ommesh/miniapp-sdk build
 pnpm --filter @meshnet/web build

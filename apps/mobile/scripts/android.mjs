@@ -28,6 +28,7 @@ function run(command, args, cwd) {
 }
 
 const gradle = process.platform === 'win32' ? '.\\gradlew.bat' : './gradlew';
+run('pnpm', ['run', 'wasm'], root);
 run('pnpm', ['--filter', '@meshnet/meshcore', 'build'], root);
 run('pnpm', ['--filter', '@ommesh/miniapp-sdk', 'build'], root);
 run('pnpm', ['--filter', '@meshnet/web', 'build'], root);
