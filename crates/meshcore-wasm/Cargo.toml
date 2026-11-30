@@ -9,8 +9,10 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+meshcore-domain = { path = "../meshcore-domain" }
 meshcore-protocol = { path = "../meshcore-protocol" }
 meshcore-session = { path = "../meshcore-session" }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 serde-wasm-bindgen = "0.6"
 wasm-bindgen = "0.2"

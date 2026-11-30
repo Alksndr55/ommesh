@@ -5,8 +5,8 @@ use meshcore_protocol::{
     frames::Frame,
 };
 use meshcore_session::{
-    no_room, text_tag, ClientConfig, ClientEffect, ClientError, FrameKind, MeshCoreClient,
-    RequestSpec,
+    no_room, text_tag, AcceptRule, ClientConfig, ClientEffect, ClientError, FrameKind,
+    MeshCoreClient, RequestSpec,
 };
 
 fn key() -> Vec<u8> {
@@ -302,4 +302,253 @@ fn answerless_tell_completes_on_write_and_drop_closes_queue() {
         after_fx.as_slice(),
         [ClientEffect::Failed { id, error: ClientError::TransportClosed { .. } }] if *id == after_id
     ));
+}
+
+#[test]
+fn serde_round_trip_for_request_spec_accept_rule_effect_and_error() {
+    // Minimal JS-style RequestSpec with omitted optional fields deserializes cleanly.
+    let minimal_json = r#"{"name":"getDeviceTime","bytes":[5],"expect":["currTime"]}"#;
+    let minimal: RequestSpec = serde_json::from_str(minimal_json).unwrap();
+    assert_eq!(minimal.name, "getDeviceTime");
+    assert_eq!(minimal.bytes, vec![5]);
+    assert_eq!(minimal.expect, Some(vec![FrameKind::CurrTime]));
+    assert_eq!(minimal.accepts, AcceptRule::Any);
+    assert_eq!(minimal.cut_by, None);
+    assert_eq!(minimal.stream_until, None);
+    assert_eq!(minimal.timeout_ms, None);
+    assert!(!minimal.fire_and_forget);
+    assert!(!minimal.answerless);
+
+    // Every AcceptRule variant uses camelCase tag/content.
+    let rules = vec![
+        (AcceptRule::Any, r#"{"kind":"any"}"#),
+        (AcceptRule::ContactsStream, r#"{"kind":"contactsStream"}"#),
+        (AcceptRule::SentAckTag(0x1234_5678), r#"{"kind":"sentAckTag","value":305419896}"#),
+        (AcceptRule::ContactKey(vec![1, 2, 3]), r#"{"kind":"contactKey","value":[1,2,3]}"#),
+        (AcceptRule::ChannelIndex(2), r#"{"kind":"channelIndex","value":2}"#),
+        (AcceptRule::McrsSub(0x01), r#"{"kind":"mcrsSub","value":1}"#),
+    ];
+    for (rule, expected_json) in rules {
+        let json = serde_json::to_string(&rule).unwrap();
+        assert_eq!(json, expected_json);
+        let parsed: AcceptRule = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, rule);
+    }
+
+    // Full streaming RequestSpec round-trips with camelCase fields.
+    let full = RequestSpec {
+        name: "getContacts".into(),
+        bytes: commands::get_contacts(None),
+        expect: Some(vec![
+            FrameKind::ContactsStart,
+            FrameKind::Contact,
+            FrameKind::EndOfContacts,
+        ]),
+        accepts: AcceptRule::ContactsStream,
+        cut_by: Some(vec![FrameKind::SelfInfo]),
+        stream_until: Some(FrameKind::EndOfContacts),
+        timeout_ms: Some(20_000),
+        fire_and_forget: false,
+        answerless: false,
+    };
+    let full_json = serde_json::to_string(&full).unwrap();
+    assert!(full_json.contains(r#""cutBy":["selfInfo"]"#));
+    assert!(full_json.contains(r#""streamUntil":"endOfContacts""#));
+    assert!(full_json.contains(r#""timeoutMs":20000"#));
+    assert!(full_json.contains(r#""fireAndForget":false"#));
+    let parsed_full: RequestSpec = serde_json::from_str(&full_json).unwrap();
+    assert_eq!(parsed_full, full);
+
+    // ClientEffect & ClientError serialize with camelCase tags.
+    let err = ClientError::Overlap {
+        command: "getContacts".into(),
+    };
+    let err_json = serde_json::to_string(&err).unwrap();
+    assert!(err_json.contains(r#""kind":"overlap""#));
+    assert_eq!(serde_json::from_str::<ClientError>(&err_json).unwrap(), err);
+}
+
+#[test]
+fn enqueue_raw_handles_sent_ack_tag_shared_window_and_relayed_flag() {
+    let mut client = MeshCoreClient::new(0, ClientConfig::default());
+    assert!(!client.is_shared(100));
+    assert!(!client.is_relayed());
+    assert_eq!(client.in_flight_count(), 0);
+
+    let make_sent_spec = |tag: u32| RequestSpec {
+        name: "sendTextMessage".into(),
+        bytes: vec![CMD_SEND_TXT_MSG, 0, 0, 1, 2, 3, 4],
+        expect: Some(vec![FrameKind::Sent]),
+        accepts: AcceptRule::SentAckTag(tag),
+        cut_by: None,
+        stream_until: None,
+        timeout_ms: None,
+        fire_and_forget: false,
+        answerless: false,
+    };
+
+    // 1. Not shared yet -> enqueue_raw degrades SentAckTag to Any (alone on radio).
+    let (id1, _) = client.enqueue_raw(make_sent_spec(0x1111_2222), 100);
+    assert_eq!(client.in_flight_count(), 1);
+    client.on_write_done(id1);
+    let fx = client.on_frame(&sent_frame(0x9999_8888), 110);
+    assert!(fx.iter().any(|e| matches!(e, ClientEffect::Completed { id, .. } if *id == id1)));
+    assert_eq!(client.in_flight_count(), 0);
+
+    // 2. Stray frame marks radio as shared within SHARED_MS -> SentAckTag filters mismatched tag.
+    client.on_frame(&curr_time(1), 200);
+    assert!(client.is_shared(250));
+    let (id2, _) = client.enqueue_raw(make_sent_spec(0x1111_2222), 250);
+    client.on_write_done(id2);
+    let stray = client.on_frame(&sent_frame(0x9999_8888), 260);
+    assert!(stray.iter().any(|e| matches!(e, ClientEffect::Stray { .. })));
+    assert_eq!(client.in_flight_count(), 1);
+    let ok = client.on_frame(&sent_frame(0x1111_2222), 270);
+    assert!(ok.iter().any(|e| matches!(e, ClientEffect::Completed { id, .. } if *id == id2)));
+    assert_eq!(client.in_flight_count(), 0);
+
+    // 3. Direct enqueue with SentAckTag + mark_relayed() / set_relayed(true) accepts any Sent.
+    client.mark_relayed();
+    assert!(client.is_relayed());
+    let (id3, _) = client.enqueue(make_sent_spec(0x1111_2222));
+    client.on_write_done(id3);
+    let ok3 = client.on_frame(&sent_frame(0xdead_beef), 280);
+    assert!(ok3.iter().any(|e| matches!(e, ClientEffect::Completed { id, .. } if *id == id3)));
+
+    // Resetting relayed re-enables strict SentAckTag enforcement.
+    client.set_relayed(false);
+    assert!(!client.is_relayed());
+    let (id4, _) = client.enqueue(make_sent_spec(0x1111_2222));
+    client.on_write_done(id4);
+    let stray4 = client.on_frame(&sent_frame(0xdead_beef), 290);
+    assert!(stray4.iter().any(|e| matches!(e, ClientEffect::Stray { .. })));
+    let ok4 = client.on_frame(&sent_frame(0x1111_2222), 295);
+    assert!(ok4.iter().any(|e| matches!(e, ClientEffect::Completed { id, .. } if *id == id4)));
+}
+
+#[test]
+fn enqueue_mcrs_sub_contact_key_and_fire_and_forget_close_behavior() {
+    let mut client = MeshCoreClient::new(0, ClientConfig::default());
+
+    // 1. McrsSub filters wrong sub as stray and accepts matching sub.
+    let (mcrs_id, _) = client.enqueue(RequestSpec {
+        name: "mcrs".into(),
+        bytes: commands::mcrs_command(MCRS_SUB_INFO, None),
+        expect: Some(vec![FrameKind::Mcrs]),
+        accepts: AcceptRule::McrsSub(MCRS_SUB_INFO),
+        cut_by: None,
+        stream_until: None,
+        timeout_ms: None,
+        fire_and_forget: false,
+        answerless: false,
+    });
+    let (ck_id, _) = client.enqueue(RequestSpec {
+        name: "getContactByKey".into(),
+        bytes: commands::get_contact_by_key(&key()).unwrap(),
+        expect: Some(vec![FrameKind::Contact]),
+        accepts: AcceptRule::ContactKey(key()),
+        cut_by: None,
+        stream_until: None,
+        timeout_ms: None,
+        fire_and_forget: false,
+        answerless: false,
+    });
+    assert_eq!(client.in_flight_count(), 2);
+    assert_eq!(client.queued_count(), 1);
+
+    client.on_write_done(mcrs_id);
+    let wrong_sub = client.on_frame(&[RESP_MCRS, MCRS_SUB_SYNC_PEER_DATA, 0x00], 10);
+    assert!(wrong_sub.iter().any(|e| matches!(e, ClientEffect::Stray { .. })));
+    let right_sub = client.on_frame(&[RESP_MCRS, MCRS_SUB_INFO, 0x02], 20);
+    assert!(right_sub.iter().any(|e| matches!(
+        e,
+        ClientEffect::Completed { id, frames }
+            if *id == mcrs_id && matches!(&frames[0], Frame::Mcrs { sub, .. } if *sub == MCRS_SUB_INFO)
+    )));
+    assert!(right_sub.iter().any(|e| matches!(e, ClientEffect::SendFrame { id, .. } if *id == ck_id)));
+    assert_eq!(client.in_flight_count(), 1);
+
+    // 2. ContactKey rejects different contact's key as stray and accepts matching key.
+    client.on_write_done(ck_id);
+    let mut other_contact = ByteWriter::new();
+    other_contact
+        .u8(RESP_CONTACT)
+        .bytes(&[0xEEu8; 32])
+        .u8(1)
+        .u8(0)
+        .u8(0xff)
+        .zeros(64)
+        .fixed_string("Other", 32)
+        .u32(0)
+        .i32(0)
+        .i32(0)
+        .u32(1);
+    let wrong_ck = client.on_frame(&other_contact.into_bytes(), 30);
+    assert!(wrong_ck.iter().any(|e| matches!(e, ClientEffect::Stray { .. })));
+    let right_ck = client.on_frame(&contact_frame("Match"), 40);
+    assert!(right_ck.iter().any(|e| matches!(e, ClientEffect::Completed { id, .. } if *id == ck_id)));
+    assert_eq!(client.in_flight_count(), 0);
+
+    // 3. Answerless spec does not consume incoming response while writing, resolves on write_done.
+    let (tell_id, _) = client.enqueue(RequestSpec::answerless("tell", vec![PEER, PEER_KEEP]));
+    let stray = client.on_frame(&curr_time(99), 50);
+    assert!(stray.iter().any(|e| matches!(e, ClientEffect::Stray { .. })));
+    let done_tell = client.on_write_done(tell_id);
+    assert!(done_tell.iter().any(|e| matches!(e, ClientEffect::Completed { id, frames } if *id == tell_id && frames.is_empty())));
+
+    // 4. Fire-and-forget resolves cleanly (instead of failing) when transport closes (e.g. radio rebooted).
+    let (reboot_id, _) = client.enqueue(RequestSpec::fire_and_forget(
+        "reboot",
+        commands::reboot(),
+        1500,
+    ));
+    client.on_write_done(reboot_id);
+    let close_fx = client.on_close(Some("usb detached on reboot".into()));
+    assert!(close_fx.iter().any(|e| matches!(e, ClientEffect::Completed { id, .. } if *id == reboot_id)));
+    assert!(close_fx.iter().any(|e| matches!(e, ClientEffect::Closed { .. })));
+}
+
+#[test]
+fn raw_contacts_stream_spec_handles_overlap_and_cut_by() {
+    let mut client = MeshCoreClient::new(0, ClientConfig::default());
+    let spec = RequestSpec {
+        name: "getContacts".into(),
+        bytes: commands::get_contacts(None),
+        expect: Some(vec![
+            FrameKind::ContactsStart,
+            FrameKind::Contact,
+            FrameKind::EndOfContacts,
+        ]),
+        accepts: AcceptRule::ContactsStream,
+        cut_by: Some(vec![FrameKind::SelfInfo]),
+        stream_until: Some(FrameKind::EndOfContacts),
+        timeout_ms: Some(20_000),
+        fire_and_forget: false,
+        answerless: false,
+    };
+
+    // Contested stream via mid-stream Err -> Overlap on EndOfContacts.
+    let (id1, _) = client.enqueue_raw(spec.clone(), 100);
+    client.on_write_done(id1);
+    client.on_frame(&contacts_start(1), 110);
+    client.on_frame(&contact_frame("A"), 115);
+    let err_fx = client.on_frame(&[RESP_ERR, ERR_BAD_STATE], 120);
+    assert!(err_fx.iter().any(|e| matches!(e, ClientEffect::Stray { .. })));
+    let end_fx = client.on_frame(&end_of_contacts(10), 125);
+    assert!(end_fx.iter().any(|e| matches!(
+        e,
+        ClientEffect::Failed { id, error: ClientError::Overlap { command } }
+            if *id == id1 && command == "getContacts"
+    )));
+
+    // Cut by another app's SelfInfo mid-stream -> immediate Overlap.
+    let (id2, _) = client.enqueue_raw(spec, 200);
+    client.on_write_done(id2);
+    client.on_frame(&contacts_start(2), 210);
+    let cut_fx = client.on_frame(&self_info_frame(&key()), 220);
+    assert!(cut_fx.iter().any(|e| matches!(
+        e,
+        ClientEffect::Failed { id, error: ClientError::Overlap { command } }
+            if *id == id2 && command == "getContacts"
+    )));
 }

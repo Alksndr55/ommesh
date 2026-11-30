@@ -523,6 +523,7 @@ dependencies = [
  "meshcore-protocol",
  "serde",
  "serde_json",
+ "sha2",
  "unicode-segmentation",
 ]
 
@@ -542,8 +543,10 @@ dependencies = [
 name = "meshcore-session"
 version = "0.1.0"
 dependencies = [
+ "meshcore-domain",
  "meshcore-protocol",
  "serde",
+ "serde_json",
  "sha2",
 ]
 
@@ -551,10 +554,12 @@ dependencies = [
 name = "meshcore-wasm"
 version = "0.1.0"
 dependencies = [
+ "meshcore-domain",
  "meshcore-protocol",
  "meshcore-session",
  "serde",
  "serde-wasm-bindgen",
+ "serde_json",
  "wasm-bindgen",
 ]
 

@@ -1,26 +1,48 @@
-//! WebAssembly bindings exposing `meshcore-protocol` to JavaScript/TypeScript.
+//! WebAssembly bindings exposing `meshcore-protocol`, `meshcore-domain`, and `meshcore-session`
+//! to JavaScript/TypeScript (Web, Desktop, Capacitor, and Node tests).
+
+mod domain;
+mod protocol_cmds;
+mod session;
+
+pub use domain::*;
+pub use protocol_cmds::*;
+pub use session::*;
 
 use meshcore_protocol::{
     airtime::{self, AirtimeRadio, ReplySize, ReplyWay},
-    bytes, commands, frames, framing, group, identity, lpp, mcrs, packet, peer, push, reaction,
+    bytes, codes, frames, framing, group, identity, lpp, mcrs, packet, peer, push, reaction,
     region,
 };
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
 
-fn to_js<T: Serialize>(value: &T) -> Result<JsValue, JsError> {
-    let serializer = serde_wasm_bindgen::Serializer::new().serialize_bytes_as_arrays(false);
+pub(crate) fn to_js<T: Serialize>(value: &T) -> Result<JsValue, JsError> {
+    let serializer = serde_wasm_bindgen::Serializer::new()
+        .serialize_bytes_as_arrays(false)
+        .serialize_maps_as_objects(true)
+        .serialize_missing_as_null(true);
     value
         .serialize(&serializer)
         .map_err(|e| JsError::new(&e.to_string()))
 }
 
-fn from_js<T: serde::de::DeserializeOwned>(value: JsValue) -> Result<T, JsError> {
+pub(crate) fn from_js<T: serde::de::DeserializeOwned>(value: JsValue) -> Result<T, JsError> {
     serde_wasm_bindgen::from_value(value).map_err(|e| JsError::new(&e.to_string()))
 }
 
-fn err(e: bytes::ProtocolError) -> JsError {
+pub(crate) fn err(e: bytes::ProtocolError) -> JsError {
     JsError::new(&e.0)
+}
+
+#[wasm_bindgen(js_name = errorName)]
+pub fn error_name(code: u8) -> String {
+    codes::error_name(code)
+}
+
+#[wasm_bindgen(js_name = isPushCode)]
+pub fn is_push_code(code: u8) -> bool {
+    codes::is_push_code(code)
 }
 
 #[wasm_bindgen(js_name = decodeFrame)]
@@ -95,6 +117,11 @@ pub fn trace_budget_ms(hops: usize, hash_size: usize, radio: JsValue) -> Result<
     Ok(airtime::trace_budget_ms(hops, hash_size, radio))
 }
 
+#[wasm_bindgen(js_name = sealedBytes)]
+pub fn sealed_bytes(plain: usize) -> usize {
+    airtime::sealed_bytes(plain)
+}
+
 #[wasm_bindgen(js_name = replyBudgetMs)]
 pub fn reply_budget_ms(way: JsValue, size: JsValue, radio: JsValue) -> Result<f64, JsError> {
     let way: ReplyWay = from_js(way)?;
@@ -136,6 +163,16 @@ pub fn channel_hash(secret: &[u8]) -> u8 {
     group::channel_hash(secret)
 }
 
+#[wasm_bindgen(js_name = hashtagSecret)]
+pub fn hashtag_secret(name: &str) -> Vec<u8> {
+    group::hashtag_secret(name).to_vec()
+}
+
+#[wasm_bindgen(js_name = groupPayload)]
+pub fn group_payload(secret: &[u8], plain: &[u8]) -> Vec<u8> {
+    group::group_payload(secret, plain)
+}
+
 #[wasm_bindgen(js_name = groupTextPayload)]
 pub fn group_text_payload(secret: &[u8], timestamp: u32, sender_name: &str, text: &str) -> Vec<u8> {
     group::group_text_payload(secret, timestamp, sender_name, text)
@@ -151,6 +188,11 @@ pub fn heard_group_text_payload(secret: &[u8], timestamp: u32, txt_type: u8, tex
     group::heard_group_text_payload(secret, timestamp, txt_type, text)
 }
 
+#[wasm_bindgen(js_name = relaysAudible)]
+pub fn relays_audible(sender_name: &str, text: &str) -> bool {
+    group::relays_audible(sender_name, text)
+}
+
 #[wasm_bindgen(js_name = regionKey)]
 pub fn region_key(name: &str) -> Vec<u8> {
     region::region_key(name).to_vec()
@@ -159,6 +201,11 @@ pub fn region_key(name: &str) -> Vec<u8> {
 #[wasm_bindgen(js_name = regionName)]
 pub fn region_name(text: &str) -> Option<String> {
     region::region_name(text)
+}
+
+#[wasm_bindgen(js_name = regionsRequest)]
+pub fn regions_request() -> Vec<u8> {
+    region::regions_request()
 }
 
 #[wasm_bindgen(js_name = readRegionList)]
@@ -171,6 +218,12 @@ pub fn message_hash(text: &str, timestamp: u32) -> Vec<u8> {
     reaction::message_hash(text, timestamp).to_vec()
 }
 
+#[wasm_bindgen(js_name = encodeReaction)]
+pub fn encode_reaction(value: JsValue) -> Result<Vec<u8>, JsError> {
+    let r: reaction::Reaction = from_js(value)?;
+    reaction::encode_reaction(&r).map_err(err)
+}
+
 #[wasm_bindgen(js_name = decodeReaction)]
 pub fn decode_reaction(data: &[u8]) -> Result<JsValue, JsError> {
     match reaction::decode_reaction(data) {
@@ -179,12 +232,27 @@ pub fn decode_reaction(data: &[u8]) -> Result<JsValue, JsError> {
     }
 }
 
+#[wasm_bindgen(js_name = crockford)]
+pub fn crockford(bytes: &[u8]) -> String {
+    reaction::crockford(bytes)
+}
+
+#[wasm_bindgen(js_name = fromCrockford)]
+pub fn from_crockford(text: &str) -> Option<Vec<u8>> {
+    reaction::from_crockford(text).map(|a| a.to_vec())
+}
+
 #[wasm_bindgen(js_name = parseTextReaction)]
 pub fn parse_text_reaction(text: &str) -> Result<JsValue, JsError> {
     match reaction::parse_text_reaction(text) {
         Some(r) => to_js(&r),
         None => Ok(JsValue::NULL),
     }
+}
+
+#[wasm_bindgen(js_name = directReactionText)]
+pub fn direct_reaction_text(emoji: &str, target: &[u8]) -> String {
+    reaction::direct_reaction_text(emoji, target)
 }
 
 #[wasm_bindgen(js_name = parseDirectReaction)]
@@ -200,9 +268,72 @@ pub fn looks_like_emoji(text: &str) -> bool {
     reaction::looks_like_emoji(text)
 }
 
+#[wasm_bindgen(js_name = peerKeep)]
+pub fn peer_keep() -> Vec<u8> {
+    peer::peer_keep()
+}
+
+#[wasm_bindgen(js_name = peerSaved)]
+pub fn peer_saved(n: u32, m: u32) -> Vec<u8> {
+    peer::peer_saved(n, m)
+}
+
+#[wasm_bindgen(js_name = peerEntry)]
+pub fn peer_entry(key: &str, value: &[u8]) -> Result<Vec<u8>, JsError> {
+    peer::peer_entry(key, value).map_err(err)
+}
+
+#[wasm_bindgen(js_name = readMarkValue)]
+pub fn read_mark_value(timestamp: u32, hash: u32) -> Vec<u8> {
+    peer::read_mark_value(peer::ReadMark { timestamp, hash }).to_vec()
+}
+
+#[wasm_bindgen(js_name = readMarkOf)]
+pub fn read_mark_of(value: &[u8]) -> Result<JsValue, JsError> {
+    match peer::read_mark_of(value) {
+        Some(m) => to_js(&m),
+        None => Ok(JsValue::NULL),
+    }
+}
+
 #[wasm_bindgen(js_name = textHash)]
 pub fn text_hash(text: &str) -> u32 {
     peer::text_hash(text)
+}
+
+#[wasm_bindgen(js_name = isMeshcoreRsVersion)]
+pub fn is_meshcore_rs_version(firmware_version: Option<String>) -> bool {
+    mcrs::is_meshcore_rs_version(firmware_version.as_deref())
+}
+
+#[wasm_bindgen(js_name = hasMcrsVersion)]
+pub fn has_mcrs_version(info: JsValue, min_version: u8) -> Result<bool, JsError> {
+    let info: Option<mcrs::McrsInfo> = if info.is_null() || info.is_undefined() {
+        None
+    } else {
+        Some(from_js(info)?)
+    };
+    Ok(mcrs::has_mcrs_version(info.as_ref(), min_version))
+}
+
+#[wasm_bindgen(js_name = hasMcrsCap)]
+pub fn has_mcrs_cap(info: JsValue, mask: u32) -> Result<bool, JsError> {
+    let info: Option<mcrs::McrsInfo> = if info.is_null() || info.is_undefined() {
+        None
+    } else {
+        Some(from_js(info)?)
+    };
+    Ok(mcrs::has_mcrs_cap(info.as_ref(), mask))
+}
+
+#[wasm_bindgen(js_name = mcrsBoardName)]
+pub fn mcrs_board_name(board: u8) -> Option<String> {
+    mcrs::mcrs_board_name(board).map(str::to_string)
+}
+
+#[wasm_bindgen(js_name = mcrsRoleName)]
+pub fn mcrs_role_name(role: u8) -> Option<String> {
+    mcrs::mcrs_role_name(role).map(str::to_string)
 }
 
 #[wasm_bindgen(js_name = readMcrsInfo)]
@@ -213,12 +344,46 @@ pub fn read_mcrs_info(data: &[u8]) -> Result<JsValue, JsError> {
     }
 }
 
+#[wasm_bindgen(js_name = encodeSendPeerDataBody)]
+pub fn encode_send_peer_data_body(
+    recipient_prefix: &[u8],
+    app_id: u16,
+    payload: &[u8],
+    attempt: u8,
+    timestamp: u32,
+) -> Result<Vec<u8>, JsError> {
+    mcrs::encode_send_peer_data_body(recipient_prefix, app_id, payload, attempt, timestamp)
+        .map_err(err)
+}
+
+#[wasm_bindgen(js_name = readPeerDataSent)]
+pub fn read_peer_data_sent(data: &[u8]) -> Result<JsValue, JsError> {
+    match mcrs::read_peer_data_sent(data) {
+        Some(sent) => to_js(&sent),
+        None => Ok(JsValue::NULL),
+    }
+}
+
+#[wasm_bindgen(js_name = readPeerDataFrame)]
+pub fn read_peer_data_frame(data: &[u8]) -> Result<JsValue, JsError> {
+    match mcrs::read_peer_data_frame(data) {
+        Some(frame) => to_js(&frame),
+        None => Ok(JsValue::NULL),
+    }
+}
+
 #[wasm_bindgen(js_name = readNodeStats)]
 pub fn read_node_stats(data: &[u8], is_room: bool) -> Result<JsValue, JsError> {
     match frames::read_node_stats(data, is_room) {
         Some(stats) => to_js(&stats),
         None => Ok(JsValue::NULL),
     }
+}
+
+#[wasm_bindgen(js_name = readNeighbours)]
+pub fn read_neighbours(data: &[u8], prefix_length: usize) -> Result<JsValue, JsError> {
+    let page = frames::read_neighbours(data, prefix_length).map_err(err)?;
+    to_js(&page)
 }
 
 #[wasm_bindgen(js_name = readOwnerInfo)]
@@ -237,6 +402,37 @@ pub fn read_avg_min_max(data: &[u8]) -> Result<JsValue, JsError> {
     to_js(&summary)
 }
 
+#[wasm_bindgen(js_name = readingValue)]
+pub fn reading_value(reading: JsValue) -> Result<Option<f64>, JsError> {
+    let r: lpp::LppReading = from_js(reading)?;
+    Ok(push::reading_value(&r))
+}
+
+#[wasm_bindgen(js_name = encodeThresholds)]
+pub fn encode_thresholds(thresholds: JsValue) -> Result<Vec<u8>, JsError> {
+    let t: Vec<push::PushThreshold> = from_js(thresholds)?;
+    push::encode_thresholds(&t).map_err(err)
+}
+
+#[wasm_bindgen(js_name = subscribeRequest)]
+pub fn subscribe_request(
+    tag: u32,
+    timeout_secs: f64,
+    thresholds: JsValue,
+) -> Result<Vec<u8>, JsError> {
+    let t: Vec<push::PushThreshold> = if thresholds.is_null() || thresholds.is_undefined() {
+        Vec::new()
+    } else {
+        from_js(thresholds)?
+    };
+    push::subscribe_request(tag, timeout_secs, &t).map_err(err)
+}
+
+#[wasm_bindgen(js_name = unsubscribeRequest)]
+pub fn unsubscribe_request() -> Vec<u8> {
+    push::unsubscribe_request()
+}
+
 #[wasm_bindgen(js_name = readSubscribeAnswer)]
 pub fn read_subscribe_answer(data: &[u8]) -> Result<JsValue, JsError> {
     to_js(&push::read_subscribe_answer(data))
@@ -246,75 +442,4 @@ pub fn read_subscribe_answer(data: &[u8]) -> Result<JsValue, JsError> {
 pub fn read_pushed(data: &[u8]) -> Result<JsValue, JsError> {
     let pushed = push::read_pushed(data).map_err(err)?;
     to_js(&pushed)
-}
-
-#[wasm_bindgen(js_name = cmdDeviceQuery)]
-pub fn cmd_device_query(app_version: u8) -> Vec<u8> {
-    commands::device_query(app_version)
-}
-
-#[wasm_bindgen(js_name = cmdAppStart)]
-pub fn cmd_app_start(app_name: &str) -> Vec<u8> {
-    commands::app_start(app_name)
-}
-
-#[wasm_bindgen]
-pub struct WasmClient {
-    inner: meshcore_session::MeshCoreClient,
-}
-
-#[wasm_bindgen]
-impl WasmClient {
-    #[wasm_bindgen(constructor)]
-    pub fn new(opened_at_ms: f64, timeout_ms: Option<u32>, saving_timeout_ms: Option<u32>) -> Self {
-        let defaults = meshcore_session::ClientConfig::default();
-        let config = meshcore_session::ClientConfig {
-            timeout_ms: timeout_ms.map(|v| v as u64).unwrap_or(defaults.timeout_ms),
-            saving_timeout_ms: saving_timeout_ms
-                .map(|v| v as u64)
-                .unwrap_or(defaults.saving_timeout_ms),
-        };
-        Self {
-            inner: meshcore_session::MeshCoreClient::new(opened_at_ms as i64, config),
-        }
-    }
-
-    #[wasm_bindgen(getter, js_name = isClosed)]
-    pub fn is_closed(&self) -> bool {
-        self.inner.is_closed()
-    }
-
-    #[wasm_bindgen(getter, js_name = isBusy)]
-    pub fn is_busy(&self) -> bool {
-        self.inner.is_busy()
-    }
-
-    #[wasm_bindgen(js_name = onWriteDone)]
-    pub fn on_write_done(&mut self, id: u64) -> Result<JsValue, JsError> {
-        to_js(&self.inner.on_write_done(meshcore_session::RequestId(id)))
-    }
-
-    #[wasm_bindgen(js_name = onWriteError)]
-    pub fn on_write_error(&mut self, id: u64, message: String) -> Result<JsValue, JsError> {
-        to_js(&self.inner.on_write_error(meshcore_session::RequestId(id), message))
-    }
-
-    #[wasm_bindgen(js_name = onFrame)]
-    pub fn on_frame(&mut self, bytes: &[u8], now_ms: f64) -> Result<JsValue, JsError> {
-        to_js(&self.inner.on_frame(bytes, now_ms as i64))
-    }
-
-    #[wasm_bindgen(js_name = onTimeout)]
-    pub fn on_timeout(&mut self, id: u64, generation: u64, now_ms: f64) -> Result<JsValue, JsError> {
-        to_js(&self.inner.on_timeout(
-            meshcore_session::RequestId(id),
-            generation,
-            now_ms as i64,
-        ))
-    }
-
-    #[wasm_bindgen(js_name = onClose)]
-    pub fn on_close(&mut self, reason: Option<String>) -> Result<JsValue, JsError> {
-        to_js(&self.inner.on_close(reason))
-    }
 }

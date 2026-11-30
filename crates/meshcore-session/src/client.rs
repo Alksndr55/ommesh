@@ -22,6 +22,7 @@ use sha2::{Digest, Sha256};
 pub const DEFAULT_TIMEOUT_MS: u64 = 8_000;
 pub const SAVING_TIMEOUT_MS: u64 = 30_000;
 pub const CONTACTS_TIMEOUT_MS: u64 = 20_000;
+pub const CONTACT_READS: usize = 4;
 pub const LATE_ANSWER_MS: i64 = 60_000;
 pub const OPENING_MS: i64 = 5_000;
 pub const SHARED_MS: i64 = 5 * 60_000;
@@ -154,8 +155,10 @@ pub fn no_room(error: &ClientError) -> bool {
     )
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "camelCase")]
 pub enum AcceptRule {
+    #[default]
     Any,
     ContactsStream,
     SentAckTag(u32),
@@ -165,14 +168,14 @@ pub enum AcceptRule {
 }
 
 impl AcceptRule {
-    fn matches(&self, frame: &Frame, collected_len: usize) -> bool {
+    fn matches(&self, frame: &Frame, collected_len: usize, relayed: bool) -> bool {
         match self {
             AcceptRule::Any => true,
             AcceptRule::ContactsStream => {
                 collected_len > 0 || matches!(frame, Frame::ContactsStart { .. })
             }
             AcceptRule::SentAckTag(tag) => {
-                matches!(frame, Frame::Sent { ack_tag, .. } if ack_tag == tag)
+                matches!(frame, Frame::Sent { ack_tag, .. } if relayed || ack_tag == tag)
             }
             AcceptRule::ContactKey(key) => {
                 matches!(frame, Frame::Contact { contact } if contact.public_key == *key)
@@ -187,17 +190,25 @@ impl AcceptRule {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RequestSpec {
     pub name: String,
     pub bytes: Vec<u8>,
+    #[serde(default)]
     pub expect: Option<Vec<FrameKind>>,
+    #[serde(default)]
     pub accepts: AcceptRule,
+    #[serde(default)]
     pub cut_by: Option<Vec<FrameKind>>,
     /// If set, stream continues until this kind arrives (e.g. `EndOfContacts`).
+    #[serde(default)]
     pub stream_until: Option<FrameKind>,
+    #[serde(default)]
     pub timeout_ms: Option<u64>,
+    #[serde(default)]
     pub fire_and_forget: bool,
+    #[serde(default)]
     pub answerless: bool,
 }
 
@@ -263,7 +274,8 @@ pub enum ClientEffect {
     Closed { reason: Option<String> },
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ClientConfig {
     pub timeout_ms: u64,
     pub saving_timeout_ms: u64,
@@ -352,12 +364,60 @@ impl MeshCoreClient {
         self.in_flight.is_some() || !self.queue.is_empty()
     }
 
+    /// Total number of unfinished requests (active in-flight plus queued).
+    pub fn in_flight_count(&self) -> usize {
+        usize::from(self.in_flight.is_some()) + self.queue.len()
+    }
+
+    /// Number of requests waiting in the queue behind the currently active request.
+    pub fn queued_count(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// Whether another app's stray answer was heard within `SHARED_MS`.
+    pub fn is_shared(&self, now_ms: i64) -> bool {
+        self.stray_at
+            .map(|at| now_ms - at < SHARED_MS)
+            .unwrap_or(false)
+    }
+
     pub fn is_relayed(&self) -> bool {
         self.relayed
     }
 
+    pub fn set_relayed(&mut self, relayed: bool) {
+        self.relayed = relayed;
+    }
+
+    pub fn mark_relayed(&mut self) {
+        self.relayed = true;
+    }
+
     pub fn self_key(&self) -> Option<&[u8]> {
         self.self_key.as_deref()
+    }
+
+    pub fn set_self_key(&mut self, key: Option<Vec<u8>>) {
+        self.self_key = key;
+    }
+
+    pub fn timeout_ms(&self) -> u64 {
+        self.config.timeout_ms
+    }
+
+    pub fn saving_timeout_ms(&self) -> u64 {
+        self.config.saving_timeout_ms
+    }
+
+    /// Enqueues a raw `RequestSpec`, applying the `SHARED_MS` / `relayed` rule to `AcceptRule::SentAckTag`
+    /// so an app alone on the radio or behind a phone relay does not over-filter `Sent` frames.
+    pub fn enqueue_raw(&mut self, mut spec: RequestSpec, now_ms: i64) -> (RequestId, Vec<ClientEffect>) {
+        if matches!(spec.accepts, AcceptRule::SentAckTag(_))
+            && (self.relayed || !self.is_shared(now_ms))
+        {
+            spec.accepts = AcceptRule::Any;
+        }
+        self.enqueue(spec)
     }
 
     pub fn enqueue(&mut self, spec: RequestSpec) -> (RequestId, Vec<ClientEffect>) {
@@ -476,7 +536,11 @@ impl MeshCoreClient {
                         .as_ref()
                         .map(|list| list.contains(&kind))
                         .unwrap_or(true);
-                    let accepts_ok = pending.spec.accepts.matches(&frame, pending.collected.len());
+                    let accepts_ok = pending.spec.accepts.matches(
+                        &frame,
+                        pending.collected.len(),
+                        self.relayed,
+                    );
                     !(expect_ok && accepts_ok)
                 }
             }
@@ -650,12 +714,8 @@ impl MeshCoreClient {
         tag: Option<u32>,
         now_ms: i64,
     ) -> (RequestId, Vec<ClientEffect>) {
-        let shared = self
-            .stray_at
-            .map(|at| now_ms - at < SHARED_MS)
-            .unwrap_or(false);
         let accepts = match tag {
-            Some(t) if !self.relayed && shared => AcceptRule::SentAckTag(t),
+            Some(t) if !self.relayed && self.is_shared(now_ms) => AcceptRule::SentAckTag(t),
             _ => AcceptRule::Any,
         };
         self.enqueue(RequestSpec {

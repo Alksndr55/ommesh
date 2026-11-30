@@ -71,11 +71,19 @@ pub enum PastedKey {
 /// Swaps Cyrillic letters that visually match Latin twins to save UTF-8 bytes on the air,
 /// preserving `@[Mentions]` and `$$math$$` blocks.
 pub fn pack_lookalikes(text: &str, level: LookalikeLevel) -> String {
-    if level == LookalikeLevel::Off {
+    match level {
+        LookalikeLevel::Off => text.to_string(),
+        LookalikeLevel::Exact => pack_lookalikes_flags(text, true, false, false),
+        LookalikeLevel::Near => pack_lookalikes_flags(text, true, true, false),
+        LookalikeLevel::Cursive => pack_lookalikes_flags(text, true, true, true),
+    }
+}
+
+/// Lookalike packing with independent `on`, `near`, and `cursive` toggles matching Web's `LookalikePrefs`.
+pub fn pack_lookalikes_flags(text: &str, on: bool, near: bool, cursive: bool) -> String {
+    if !on {
         return text.to_string();
     }
-    let near = matches!(level, LookalikeLevel::Near | LookalikeLevel::Cursive);
-    let cursive = level == LookalikeLevel::Cursive;
     map_outside_protected(text, |chunk| {
         let mut out = String::with_capacity(chunk.len());
         for c in chunk.chars() {
@@ -116,66 +124,521 @@ pub fn pack_lookalikes(text: &str, level: LookalikeLevel) -> String {
     })
 }
 
-/// Reverses lookalike packing word-by-word when a word already contains Cyrillic characters
-/// ("Read in Cyrillic" setting from `apps/web/src/lib/lookalikes.ts`).
-pub fn decode_lookalikes(text: &str) -> String {
-    map_outside_protected(text, |chunk| {
-        let mut out = String::with_capacity(chunk.len());
-        let mut word_start = 0;
-        let bytes = chunk.as_bytes();
-        let mut i = 0;
-        while i < chunk.len() {
-            let ch = chunk[i..].chars().next().unwrap();
-            let clen = ch.len_utf8();
-            if ch.is_alphanumeric() {
-                i += clen;
-            } else {
-                if i > word_start {
-                    decode_word(&chunk[word_start..i], &mut out);
+/// Whether a letter belongs to the NEAR or CURSIVE lookalike sets (looks visibly different when packed).
+pub fn looks_different(ch: char) -> bool {
+    matches!(ch, 'у' | 'У' | 'ё' | 'Ё' | 'З' | 'Ь' | 'т' | 'п' | 'и')
+}
+
+/// Parsed reply head at the start of a MeshCore message (`apps/web/src/lib/replySource.ts`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplyHead {
+    pub name: Option<String>,
+    pub gap: String,
+    pub quote: Option<String>,
+    pub body: String,
+}
+
+/// Parses `@[Name] >quote\nbody`, `@[Name]\n>quote\nbody`, `@[Name]: body`, `@[Name] body`,
+/// or DM `>quote\nbody`.
+pub fn parse_reply_head(text: &str) -> Option<ReplyHead> {
+    if text.is_empty() {
+        return None;
+    }
+    if let Some(after_at) = text.strip_prefix("@[") {
+        let close = after_at.find(']')?;
+        let name = &after_at[..close];
+        let name_chars = name.chars().count();
+        if !(1..=32).contains(&name_chars) || name.contains('\n') {
+            return None;
+        }
+        let rest = &after_at[close + 1..];
+        // Quoted form: `@[Name] >quote\nbody` or `@[Name]\n>quote\nbody`
+        if let Some(first) = rest.chars().next() {
+            if first == ' ' || first == '\n' {
+                let after_gap = &rest[first.len_utf8()..];
+                if let Some(after_gt) = after_gap.strip_prefix('>') {
+                    if let Some(nl) = after_gt.find('\n') {
+                        let quote = &after_gt[..nl];
+                        if !quote.is_empty() {
+                            return Some(ReplyHead {
+                                name: Some(name.to_string()),
+                                gap: first.to_string(),
+                                quote: Some(quote.to_string()),
+                                body: after_gt[nl + 1..].to_string(),
+                            });
+                        }
+                    }
                 }
-                out.push(ch);
-                i += clen;
-                word_start = i;
             }
         }
-        if word_start < bytes.len() {
-            decode_word(&chunk[word_start..], &mut out);
+        // Mention-only form: `@[Name]: body`, `@[Name] body`, `@[Name]body` (followed by non-whitespace)
+        let (gap, body) = if let Some(b) = rest.strip_prefix(": ") {
+            (": ", b)
+        } else if let Some(b) = rest.strip_prefix(':') {
+            (":", b)
+        } else if let Some(b) = rest.strip_prefix(' ') {
+            (" ", b)
+        } else {
+            ("", rest)
+        };
+        if body.chars().next().is_some_and(|c| !c.is_whitespace()) {
+            return Some(ReplyHead {
+                name: Some(name.to_string()),
+                gap: gap.to_string(),
+                quote: None,
+                body: body.to_string(),
+            });
         }
-        out
+        return None;
+    }
+    // DM quote-only form: `>quote\nbody`
+    if let Some(after_gt) = text.strip_prefix('>') {
+        let nl = after_gt.find('\n')?;
+        let quote = &after_gt[..nl];
+        if !quote.is_empty() {
+            return Some(ReplyHead {
+                name: None,
+                gap: String::new(),
+                quote: Some(quote.to_string()),
+                body: after_gt[nl + 1..].to_string(),
+            });
+        }
+    }
+    None
+}
+
+/// Reverses lookalike packing back into Cyrillic, 1-to-1 with `asCyrillic()` in
+/// `apps/web/src/lib/lookalikes.ts`.
+///
+/// Decodes all three sets (`EXACT`, `NEAR` including `3→З` / `b→Ь`, and `CURSIVE`
+/// `m→т`, `n→п`, `u→и`), handles runs of Latin-only twin words next to Cyrillic words
+/// (e.g. `"чepeз mpu дня"` -> `"через три дня"`, `"ну u лaдушкu"` -> `"ну и ладушки"`),
+/// and preserves `@[Mentions]`, URLs (`https://...`, `www....`), `$$math$$`, and English words.
+pub fn decode_lookalikes(text: &str) -> String {
+    let mut has_cyr = false;
+    let mut has_twin = false;
+    for ch in text.chars() {
+        if is_ascii_latin(ch) || ch == '3' {
+            has_twin = true;
+        } else if is_cyrillic_extended(ch) {
+            has_cyr = true;
+        }
+        if has_cyr && has_twin {
+            break;
+        }
+    }
+    if !has_cyr || !has_twin {
+        return text.to_string();
+    }
+
+    struct Word {
+        start: usize,
+        end: usize,
+        back: Option<String>,
+        cyrillic: bool,
+    }
+
+    let keep_ranges = find_keep_ranges(text);
+    let mut words: Vec<Option<Word>> = Vec::new();
+    let mut at = 0usize;
+
+    let push_chunk = |chunk_start: usize, chunk_end: usize, words: &mut Vec<Option<Word>>| {
+        let slice = &text[chunk_start..chunk_end];
+        let mut word_start: Option<usize> = None;
+        for (idx, ch) in slice.char_indices() {
+            if ch.is_alphanumeric() {
+                if word_start.is_none() {
+                    word_start = Some(idx);
+                }
+            } else if let Some(ws) = word_start.take() {
+                let s = chunk_start + ws;
+                let e = chunk_start + idx;
+                let w = &text[s..e];
+                let cyr = is_russian_word(w);
+                let has_w_twin = w.chars().any(|c| is_ascii_latin(c) || c == '3');
+                let back = if has_w_twin {
+                    read_back_word(w, cyr, is_opening_pos(text, s))
+                } else {
+                    Some(w.to_string())
+                };
+                words.push(Some(Word {
+                    start: s,
+                    end: e,
+                    back,
+                    cyrillic: cyr,
+                }));
+            }
+        }
+        if let Some(ws) = word_start {
+            let s = chunk_start + ws;
+            let e = chunk_end;
+            let w = &text[s..e];
+            let cyr = is_russian_word(w);
+            let has_w_twin = w.chars().any(|c| is_ascii_latin(c) || c == '3');
+            let back = if has_w_twin {
+                read_back_word(w, cyr, is_opening_pos(text, s))
+            } else {
+                Some(w.to_string())
+            };
+            words.push(Some(Word {
+                start: s,
+                end: e,
+                back,
+                cyrillic: cyr,
+            }));
+        }
+    };
+
+    for (ks, ke) in keep_ranges {
+        if ks > at {
+            push_chunk(at, ks, &mut words);
+        }
+        words.push(None);
+        at = ke;
+    }
+    if at < text.len() {
+        push_chunk(at, text.len(), &mut words);
+    }
+
+    let is_latin_only = |slot: Option<&Option<Word>>| -> bool {
+        match slot {
+            Some(Some(w)) => {
+                !w.cyrillic
+                    && w.back
+                        .as_deref()
+                        .is_some_and(|b| b != &text[w.start..w.end])
+            }
+            _ => false,
+        }
+    };
+
+    let mut apply_indices: Vec<usize> = Vec::new();
+    let mut i = 0usize;
+    while i < words.len() {
+        let Some(w) = &words[i] else {
+            i += 1;
+            continue;
+        };
+        let Some(b) = w.back.as_deref() else {
+            i += 1;
+            continue;
+        };
+        if b == &text[w.start..w.end] {
+            i += 1;
+            continue;
+        }
+        if w.cyrillic {
+            apply_indices.push(i);
+            i += 1;
+            continue;
+        }
+        let mut end = i;
+        while is_latin_only(words.get(end + 1)) {
+            end += 1;
+        }
+        let prev_cyr = i > 0 && words[i - 1].as_ref().is_some_and(|p| p.cyrillic);
+        let next_cyr = words
+            .get(end + 1)
+            .and_then(|n| n.as_ref())
+            .is_some_and(|n| n.cyrillic);
+        if prev_cyr || next_cyr {
+            for k in i..=end {
+                apply_indices.push(k);
+            }
+        }
+        i = end + 1;
+    }
+
+    if apply_indices.is_empty() {
+        return text.to_string();
+    }
+
+    let mut out = String::with_capacity(text.len() + apply_indices.len() * 4);
+    let mut from = 0usize;
+    for idx in apply_indices {
+        if let Some(w) = &words[idx] {
+            if let Some(b) = &w.back {
+                out.push_str(&text[from..w.start]);
+                out.push_str(b);
+                from = w.end;
+            }
+        }
+    }
+    out.push_str(&text[from..]);
+    out
+}
+
+fn find_keep_ranges(text: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        // @[Mention] (1..=32 non-']' non-'\n' chars)
+        if bytes[i] == b'@' && i + 1 < len && bytes[i + 1] == b'[' {
+            if let Some(rel) = text[i + 2..].find(']') {
+                let inner = &text[i + 2..i + 2 + rel];
+                let count = inner.chars().count();
+                if (1..=32).contains(&count) && !inner.contains('\n') {
+                    let end = i + 2 + rel + 1;
+                    ranges.push((i, end));
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        // $$math$$ (not $$$)
+        if bytes[i] == b'$'
+            && i + 1 < len
+            && bytes[i + 1] == b'$'
+            && !(i + 2 < len && bytes[i + 2] == b'$')
+        {
+            if let Some(rel) = text[i + 2..].find("$$") {
+                if rel > 0 {
+                    let end = i + 2 + rel + 2;
+                    ranges.push((i, end));
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        // http://, https://, www.
+        if bytes[i] == b'h' || bytes[i] == b'H' || bytes[i] == b'w' || bytes[i] == b'W' {
+            let rest = &text[i..];
+            let rb = rest.as_bytes();
+            let is_url = (rb.len() > 7 && rb[..7].eq_ignore_ascii_case(b"http://"))
+                || (rb.len() > 8 && rb[..8].eq_ignore_ascii_case(b"https://"))
+                || (rb.len() > 4 && rb[..4].eq_ignore_ascii_case(b"www."));
+            if is_url {
+                let end = rest
+                    .find(|c: char| c.is_whitespace())
+                    .map(|off| i + off)
+                    .unwrap_or(len);
+                ranges.push((i, end));
+                i = end;
+                continue;
+            }
+        }
+        let ch = text[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+    ranges
+}
+
+fn is_ascii_latin(c: char) -> bool {
+    c.is_ascii_alphabetic()
+}
+
+fn is_cyrillic_extended(c: char) -> bool {
+    let code = c as u32;
+    (0x0400..=0x052F).contains(&code)
+        || (0x1C80..=0x1C8F).contains(&code)
+        || (0x2DE0..=0x2DFF).contains(&code)
+        || (0xA640..=0xA69F).contains(&code)
+}
+
+fn is_exact_cyrillic(c: char) -> bool {
+    matches!(
+        c,
+        'а' | 'е'
+            | 'о'
+            | 'р'
+            | 'с'
+            | 'х'
+            | 'і'
+            | 'А'
+            | 'В'
+            | 'Е'
+            | 'К'
+            | 'М'
+            | 'Н'
+            | 'О'
+            | 'Р'
+            | 'С'
+            | 'Т'
+            | 'Х'
+            | 'І'
+    )
+}
+
+fn is_russian_word(word: &str) -> bool {
+    word.chars()
+        .any(|c| is_cyrillic_extended(c) && !is_exact_cyrillic(c))
+}
+
+fn is_opening_pos(text: &str, start: usize) -> bool {
+    for ch in text[..start].chars().rev() {
+        if ch == ' ' || ch == '\t' {
+            continue;
+        }
+        return matches!(ch, '.' | '!' | '?' | '…' | '\n' | '>' | '«' | '"' | '(');
+    }
+    true
+}
+
+fn is_vowel_any(c: char) -> bool {
+    matches!(
+        c,
+        'а' | 'е'
+            | 'ё'
+            | 'и'
+            | 'о'
+            | 'у'
+            | 'ы'
+            | 'э'
+            | 'ю'
+            | 'я'
+            | 'і'
+            | 'a'
+            | 'e'
+            | 'i'
+            | 'o'
+            | 'u'
+            | 'y'
+            | 'А'
+            | 'Е'
+            | 'Ё'
+            | 'И'
+            | 'О'
+            | 'У'
+            | 'Ы'
+            | 'Э'
+            | 'Ю'
+            | 'Я'
+            | 'І'
+            | 'A'
+            | 'E'
+            | 'I'
+            | 'O'
+            | 'U'
+            | 'Y'
+    )
+}
+
+fn back_latin_to_cyr(c: char) -> Option<char> {
+    Some(match c {
+        'a' => 'а',
+        'e' => 'е',
+        'o' => 'о',
+        'p' => 'р',
+        'c' => 'с',
+        'x' => 'х',
+        'i' => 'і',
+        'A' => 'А',
+        'B' => 'В',
+        'E' => 'Е',
+        'K' => 'К',
+        'M' => 'М',
+        'H' => 'Н',
+        'O' => 'О',
+        'P' => 'Р',
+        'C' => 'С',
+        'T' => 'Т',
+        'X' => 'Х',
+        'I' => 'І',
+        'y' => 'у',
+        'Y' => 'У',
+        'b' => 'Ь',
+        'm' => 'т',
+        'n' => 'п',
+        'u' => 'и',
+        _ => return None,
     })
 }
 
-fn decode_word(word: &str, out: &mut String) {
-    let has_cyr = word.chars().any(is_cyrillic);
-    if !has_cyr {
-        out.push_str(word);
-        return;
+fn three_is_ze(chars: &[char], at: usize, capitals: bool, opening: bool) -> bool {
+    if chars.iter().any(|&c| c.is_ascii_digit() && c != '3') {
+        return false;
     }
-    for c in word.chars() {
-        let mapped = match c {
-            'a' => 'а',
-            'e' => 'е',
-            'o' => 'о',
-            'p' => 'р',
-            'c' => 'с',
-            'x' => 'х',
-            'y' => 'у',
-            'A' => 'А',
-            'B' => 'В',
-            'E' => 'Е',
-            'K' => 'К',
-            'M' => 'М',
-            'H' => 'Н',
-            'O' => 'О',
-            'P' => 'Р',
-            'C' => 'С',
-            'T' => 'Т',
-            'X' => 'Х',
-            'Y' => 'У',
-            _ => c,
-        };
-        out.push(mapped);
+    let rest_count = chars.iter().filter(|&&c| c != '3').count();
+    let has_vowel = chars.iter().any(|&c| c != '3' && is_vowel_any(c));
+    if !has_vowel {
+        return false;
     }
+    if capitals {
+        return rest_count >= 3;
+    }
+    let Some(&next) = chars.get(at + 1) else {
+        return false;
+    };
+    let next_is_lower = next.is_lowercase();
+    at == 0 && next_is_lower && (is_vowel_any(next) || opening)
+}
+
+fn read_back_word(word: &str, cyrillic: bool, opening: bool) -> Option<String> {
+    let chars: Vec<char> = word.chars().collect();
+    let mut has_digit = false;
+    let mut has_three = false;
+    let mut has_b = false;
+    let mut has_i = false;
+    let mut has_mnu = false;
+    let mut has_non_b_letter = false;
+    let mut all_capitals = true;
+    let mut letter_count = 0usize;
+
+    for &c in &chars {
+        if c.is_ascii_digit() {
+            has_digit = true;
+            if c == '3' {
+                has_three = true;
+            }
+            continue;
+        }
+        letter_count += 1;
+        if c == 'b' {
+            has_b = true;
+        } else {
+            has_non_b_letter = true;
+            if all_capitals && !c.is_uppercase() {
+                all_capitals = false;
+            }
+            if c == 'i' {
+                has_i = true;
+            } else if matches!(c, 'm' | 'n' | 'u') {
+                has_mnu = true;
+            }
+        }
+    }
+
+    let capitals = has_non_b_letter && all_capitals;
+    if !cyrillic {
+        if letter_count == 0 {
+            return None;
+        }
+        if has_digit {
+            for (i, &c) in chars.iter().enumerate() {
+                if c.is_ascii_digit()
+                    && (i > 0 || !has_three || !three_is_ze(&chars, 0, capitals, opening))
+                {
+                    return None;
+                }
+            }
+        }
+        if has_i && has_mnu {
+            return None;
+        }
+    }
+
+    let mut out = String::with_capacity(word.len() * 2);
+    for (i, &c) in chars.iter().enumerate() {
+        if c == '3' {
+            out.push(if three_is_ze(&chars, i, capitals, opening) {
+                'З'
+            } else {
+                '3'
+            });
+        } else if !is_ascii_latin(c) {
+            out.push(c);
+        } else {
+            if has_b && c == 'b' && !capitals {
+                return None;
+            }
+            let mapped = back_latin_to_cyr(c)?;
+            out.push(mapped);
+        }
+    }
+    Some(out)
 }
 
 pub fn has_cyrillic(text: &str) -> bool {
@@ -992,5 +1455,111 @@ mod tests {
                 kind: None,
             })
         );
+    }
+
+    #[test]
+    fn decode_lookalikes_matches_web_as_cyrillic_suite() {
+        assert_eq!(
+            decode_lookalikes("3uмa блuзкo, нa nepeвaлe мuнyc дecяmь"),
+            "Зима близко, на перевале минус десять"
+        );
+        let text = "Пробовал антенну на крыше, слышу три ретранслятора, четвёртый пропал после дождя. Завтра поставлю повыше";
+        assert_eq!(
+            decode_lookalikes(&pack_lookalikes(text, LookalikeLevel::Cursive)),
+            text.replace('ё', "е")
+        );
+        assert_eq!(
+            decode_lookalikes(&pack_lookalikes(
+                "ВСЕМ ПРИВЕТ, ДРУЗЬЯ! ЗВЕЗДА и мы",
+                LookalikeLevel::Cursive
+            )),
+            "ВСЕМ ПРИВЕТ, ДРУЗЬЯ! ЗВЕЗДА и мы"
+        );
+        // Latin-only twin words next to Cyrillic words
+        assert_eq!(decode_lookalikes("чepeз mpu дня"), "через три дня");
+        assert_eq!(decode_lookalikes("мы u no cemu"), "мы и по сети");
+        assert_eq!(decode_lookalikes("mpu cemu"), "mpu cemu");
+        assert_eq!(decode_lookalikes("Tesla, nRF и OK"), "Tesla, nRF и ОК");
+        assert_eq!(decode_lookalikes("прошивка companion"), "прошивка companion");
+
+        // Digit 3 -> З rules
+        assert_eq!(decode_lookalikes("3дecь xoлoднo"), "Здесь холодно");
+        assert_eq!(decode_lookalikes("Ждите, 3aвmpa"), "Ждите, Завтра");
+        assert_eq!(
+            decode_lookalikes("дo нeгo 3км, чepeз 3чaca"),
+            "до него 3км, через 3часа"
+        );
+        assert_eq!(decode_lookalikes("3км дo нeгo"), "3км до него");
+        assert_eq!(decode_lookalikes("ток 3A, a 3ГБ"), "ток 3A, а 3ГБ");
+        assert_eq!(decode_lookalikes("3BE3ДA"), "ЗВЕЗДА");
+
+        // Mentions, URLs, formulas stay untouched
+        assert_eq!(
+            decode_lookalikes("@[Kocтя] cмompu https://example.com/nomom"),
+            "@[Kocтя] смотри https://example.com/nomom"
+        );
+        assert_eq!(
+            decode_lookalikes("Энергия $$E=mc^2$$ и $$x_{1,2}$$"),
+            "Энергия $$E=mc^2$$ и $$x_{1,2}$$"
+        );
+
+        // Real-world MeshCore messages
+        assert_eq!(decode_lookalikes("peбуmнул"), "ребутнул");
+        assert_eq!(decode_lookalikes("menepь будem вaфля )"), "теперь будет вафля )");
+        assert_eq!(decode_lookalikes("ну u лaдушкu."), "ну и ладушки.");
+        assert_eq!(
+            decode_lookalikes("noшёл nopaбomaю кponaль.\nдa нaдo будem cкopo uз дoму выдвuгamьcя."),
+            "пошёл поработаю кропаль.\nда надо будет скоро из дому выдвигаться."
+        );
+        assert_eq!(
+            decode_lookalikes("@[SNK🔋] >noшёл nopaбomaю...\nMaвp cдeлaл дeлo, Maвp мoжeт уxoдить"),
+            "@[SNK🔋] >пошёл поработаю...\nМавр сделал дело, Мавр может уходить"
+        );
+        // UTF-8 boundary safety when 'h'/'H'/'w'/'W' is followed by multi-byte Cyrillic!
+        assert_eq!(decode_lookalikes("Hовый тест wпривет"), "Новый тест wпривет");
+        assert_eq!(decode_lookalikes("Hннннн Hовый"), "Нннннн Новый");
+        assert_eq!(decode_lookalikes("Wннн тест"), "Wннн тест");
+    }
+
+    #[test]
+    fn parse_reply_head_handles_all_client_forms() {
+        assert_eq!(
+            parse_reply_head("@[Bob (bike)] >Поднял антенну...\nКакая высота?"),
+            Some(ReplyHead {
+                name: Some("Bob (bike)".into()),
+                gap: " ".into(),
+                quote: Some("Поднял антенну...".into()),
+                body: "Какая высота?".into(),
+            })
+        );
+        assert_eq!(
+            parse_reply_head("@[Bob]\n>Поднял ант..\nКакая высота?"),
+            Some(ReplyHead {
+                name: Some("Bob".into()),
+                gap: "\n".into(),
+                quote: Some("Поднял ант..".into()),
+                body: "Какая высота?".into(),
+            })
+        );
+        assert_eq!(
+            parse_reply_head("@[Bob]: ok"),
+            Some(ReplyHead {
+                name: Some("Bob".into()),
+                gap: ": ".into(),
+                quote: None,
+                body: "ok".into(),
+            })
+        );
+        assert_eq!(
+            parse_reply_head(">цитата\nответ"),
+            Some(ReplyHead {
+                name: None,
+                gap: String::new(),
+                quote: Some("цитата".into()),
+                body: "ответ".into(),
+            })
+        );
+        assert_eq!(parse_reply_head("Привет @[Bob]"), None);
+        assert_eq!(parse_reply_head("@[Bob]"), None);
     }
 }
