@@ -1,12 +1,13 @@
 /**
- * A command/response client over a transport.
+ * A command/response client over a transport — state machine backed by Rust
+ * `meshcore-session::client` (`WasmClient`) via WASM.
  *
  * The firmware handles one command at a time and answers in order, and it
  * interleaves pushes (codes 0x80 and up) whenever it likes. So: commands are
  * queued and sent one at a time; every response frame belongs to the command
  * in flight; every push goes to the push listeners. Some commands answer with
  * several frames (`getContacts` streams them), so a request carries a
- * predicate that says when its answer is complete.
+ * streaming end marker and accept rule.
  *
  * A radio with Bluetooth and Wi-Fi at once (MeshCore 1.18) writes every answer
  * to every link, so another app on the other link sees ours and we see its. A
@@ -14,12 +15,11 @@
  * they go to the stray listeners with the answers nobody here asked for.
  */
 
-import { bytesEqual, concat } from "./protocol/bytes.js";
-import { ErrCode, errorName, TxtType } from "./protocol/codes.js";
+import * as wasm from "@meshnet/meshcore-wasm";
+import { ErrCode, errorName } from "./protocol/codes.js";
 import * as cmd from "./protocol/commands.js";
 import {
   decodeFrame,
-  isPushFrame,
   type Contact,
   type DeviceInfo,
   type Frame,
@@ -27,6 +27,7 @@ import {
   type ResponseFrame,
   type SelfInfo,
 } from "./protocol/frames.js";
+import { normalizeLppReadings } from "./protocol/lpp.js";
 import {
   McrsSub,
   encodeSendPeerDataBody,
@@ -84,40 +85,6 @@ export class OverlapError extends Error {
   }
 }
 
-/** Answers `"more"` while a response is still arriving, `"done"` on its last frame. */
-type Completion = (frame: ResponseFrame, collected: ResponseFrame[]) => "more" | "done";
-
-interface Pending {
-  name: string;
-  bytes: Uint8Array;
-  complete: Completion;
-  /** The kinds of answer this command takes besides an error; null takes any. */
-  expect: ReadonlySet<ResponseFrame["kind"]> | null;
-  /**
-   * Of those, the one that is its own, where the answer names what was asked:
-   * a radio open in two apps writes every answer to both, and another app's
-   * read of slot 3 must not pass for this one's read of slot 1.
-   */
-  accepts: ((frame: ResponseFrame, collected: ResponseFrame[]) => boolean) | null;
-  /** Stray answers after which nothing more of a stream comes. */
-  cutBy: ReadonlySet<ResponseFrame["kind"]> | null;
-  /**
-   * Set when an error comes after the first frame. The firmware answers a
-   * command once, or opens a stream with its first frame, so the error is
-   * another app's command refused, and the stream may be that app's.
-   */
-  contested: boolean;
-  timeoutMs: number;
-  /** Set when the firmware answers nothing at all, as on reboot. */
-  fireAndForget: boolean;
-  /** Set for a frame nothing ever answers, which is done once it is written. */
-  answerless: boolean;
-  collected: ResponseFrame[];
-  resolve: (frames: ResponseFrame[]) => void;
-  reject: (error: Error) => void;
-  timer: ReturnType<typeof setTimeout> | null;
-}
-
 export interface ClientOptions {
   /** How long a command may go unanswered. Streaming answers restart it per frame. */
   timeoutMs?: number;
@@ -130,16 +97,6 @@ export interface ClientOptions {
   /** The longest pause before a contact list read another app got in the way of is asked again. */
   retryPauseMs?: number;
 }
-
-const single: Completion = () => "done";
-
-/**
- * An answer that comes this long after one of ours went unanswered, or after
- * the link opened, is more likely that late answer, or one from before this
- * client, than another app's.
- */
-const LATE_ANSWER_MS = 60_000;
-const OPENING_MS = 5_000;
 
 /** The answers that carry a message from the radio's queue, and the one that says it is empty. */
 const SYNC_ANSWERS: ResponseFrame["kind"][] = ["contactMessage", "channelMessage", "channelData", "noMoreMessages"];
@@ -156,9 +113,6 @@ const SAVING_TIMEOUT_MS = 30_000;
 /** How many times the contact list is asked for while another app keeps reading it too. */
 const CONTACT_READS = 4;
 
-/** How long after another app's last answer this one is taken to share the radio still. */
-const SHARED_MS = 5 * 60_000;
-
 export interface TextSendResult {
   /** Whether the packet went out as a flood (no known route) or direct. */
   flood: boolean;
@@ -170,52 +124,186 @@ export interface TextSendResult {
 
 export type MessageFrame = Extract<ResponseFrame, { kind: "contactMessage" | "channelMessage" | "channelData" }>;
 
+export type AcceptRule =
+  | { kind: "any" }
+  | { kind: "contactsStream" }
+  | { kind: "sentAckTag"; value: number }
+  | { kind: "contactKey"; value: Uint8Array }
+  | { kind: "channelIndex"; value: number }
+  | { kind: "mcrsSub"; value: number };
+
+interface WasmRequestSpec {
+  name: string;
+  bytes: Uint8Array;
+  expect?: ResponseFrame["kind"][];
+  accepts?: AcceptRule;
+  cutBy?: ResponseFrame["kind"][];
+  streamUntil?: ResponseFrame["kind"];
+  timeoutMs?: number;
+  fireAndForget?: boolean;
+  answerless?: boolean;
+}
+
+type WasmClientError =
+  | { kind: "meshCore"; code: number; command: string; message: string }
+  | { kind: "timeout"; command: string; millis: number }
+  | { kind: "transportClosed"; reason: string | null }
+  | { kind: "overlap"; command: string }
+  | { kind: "protocol"; message: string };
+
+type WasmClientEffect =
+  | { effect: "sendFrame"; id: number; bytes: number[] | Uint8Array }
+  | { effect: "setTimer"; id: number; generation: number; millis: number }
+  | { effect: "cancelTimer"; id: number; generation: number }
+  | { effect: "push"; frame: PushFrame }
+  | { effect: "stray"; frame: ResponseFrame; late: boolean }
+  | { effect: "refused"; command: string; code: number }
+  | { effect: "completed"; id: number; frames: ResponseFrame[] }
+  | { effect: "failed"; id: number; error: WasmClientError }
+  | { effect: "closed"; reason: string | null };
+
+interface WasmEnqueueOut {
+  id: number;
+  effects: WasmClientEffect[];
+}
+
+interface PendingPromise {
+  resolve: (frames: ResponseFrame[]) => void;
+  reject: (error: Error) => void;
+  writeError?: Error;
+}
+
+function u8(v: unknown): Uint8Array {
+  return v instanceof Uint8Array ? v : new Uint8Array(v as number[]);
+}
+
+function u8Opt(v: unknown): Uint8Array | null {
+  return v == null ? null : u8(v);
+}
+
+function normContact(c: Contact): Contact {
+  c.publicKey = u8(c.publicKey);
+  c.outPath = u8(c.outPath);
+  return c;
+}
+
+function normalizeFrame<T extends Frame>(f: T): T {
+  switch (f.kind) {
+    case "contact":
+    case "newAdvert":
+      normContact(f.contact);
+      break;
+    case "selfInfo":
+      f.info.publicKey = u8(f.info.publicKey);
+      break;
+    case "contactMessage":
+      f.senderPrefix = u8(f.senderPrefix);
+      f.signerPrefix = u8Opt(f.signerPrefix);
+      break;
+    case "channelData":
+      f.data = u8(f.data);
+      break;
+    case "exportContact":
+      f.advert = u8(f.advert);
+      break;
+    case "privateKey":
+      f.key = u8(f.key);
+      break;
+    case "channelInfo":
+      f.secret = u8(f.secret);
+      break;
+    case "signature":
+      f.signature = u8(f.signature);
+      break;
+    case "advertPath":
+      f.path = u8(f.path);
+      break;
+    case "defaultFloodScope":
+      f.key = u8Opt(f.key);
+      break;
+    case "mcrs":
+    case "mcrsPush":
+    case "rawData":
+    case "controlData":
+      f.payload = u8(f.payload);
+      break;
+    case "advert":
+    case "pathUpdated":
+    case "contactDeleted":
+      f.publicKey = u8(f.publicKey);
+      break;
+    case "loginSuccess":
+    case "loginFail":
+      f.prefix = u8(f.prefix);
+      break;
+    case "statusResponse":
+      f.prefix = u8(f.prefix);
+      f.raw = u8(f.raw);
+      break;
+    case "logRxData":
+    case "unknown":
+      f.raw = u8(f.raw);
+      break;
+    case "traceData":
+      f.hashes = u8(f.hashes);
+      break;
+    case "telemetryResponse":
+      f.prefix = u8(f.prefix);
+      f.raw = u8(f.raw);
+      f.readings = normalizeLppReadings(f.readings);
+      break;
+    case "binaryResponse":
+      f.data = u8(f.data);
+      break;
+    case "pathDiscoveryResponse":
+      f.prefix = u8(f.prefix);
+      f.outPath = u8(f.outPath);
+      f.inPath = u8(f.inPath);
+      break;
+    case "mirror":
+      f.command = u8(f.command);
+      f.answer = u8(f.answer);
+      break;
+    case "peerEntry":
+      f.value = u8(f.value);
+      break;
+  }
+  return f;
+}
+
 export class MeshCoreClient {
-  private queue: Pending[] = [];
-  private inFlight: Pending | null = null;
+  private wasm: wasm.WasmClient | null;
+  private pending = new Map<number, PendingPromise>();
+  private timers = new Map<number, { generation: number; handle: ReturnType<typeof setTimeout> }>();
   private pushListeners = new Set<(frame: PushFrame) => void>();
   private strayListeners = new Set<(frame: ResponseFrame, late: boolean) => void>();
   private closeListeners = new Set<(reason: Error | null) => void>();
   private refusedListeners = new Set<(error: MeshCoreError) => void>();
   private closedWith: Error | null | undefined;
-  private readonly timeoutMs: number;
   private readonly savingTimeoutMs: number;
   private readonly trace: ClientOptions["trace"];
   private readonly now: () => number;
   private readonly retryPauseMs: number;
-  private readonly openedAt: number;
-  private timedOutAt = -Infinity;
-  /** When an answer nothing here asked for last came, which is mostly another app's. */
-  private strayAt = -Infinity;
-  /** The radio's own key, from its answer to `appStart`: a direct text's tag is worked out with it. */
-  private selfKey: Uint8Array | null = null;
-  /**
-   * Set once a phone's relay says this app reaches the radio through it. The
-   * relay hands each answer to one app by its kind and cannot work out a
-   * text's tag, so a `sent` it hands here is taken as it is: waiting for
-   * another would only wait out the timeout.
-   */
-  private relayed = false;
   private readonly unsubscribe: (() => void)[] = [];
 
   constructor(readonly transport: Transport, options: ClientOptions = {}) {
-    this.timeoutMs = options.timeoutMs ?? 8000;
-    this.savingTimeoutMs = options.savingTimeoutMs ?? Math.max(SAVING_TIMEOUT_MS, this.timeoutMs);
+    const timeoutMs = options.timeoutMs ?? 8000;
+    this.savingTimeoutMs = options.savingTimeoutMs ?? Math.max(SAVING_TIMEOUT_MS, timeoutMs);
     this.trace = options.trace;
     this.now = options.now ?? Date.now;
     this.retryPauseMs = options.retryPauseMs ?? 1000;
-    this.openedAt = this.now();
+    this.wasm = new wasm.WasmClient(this.now(), timeoutMs, this.savingTimeoutMs);
     this.unsubscribe.push(transport.onFrame((bytes) => this.onBytes(bytes)));
     this.unsubscribe.push(transport.onClose((reason) => this.onClosed(reason)));
   }
 
   get isClosed(): boolean {
-    return this.closedWith !== undefined;
+    return this.closedWith !== undefined || !this.wasm || this.wasm.isClosed;
   }
 
   /** Includes local radio commands as well as requests waiting in the command queue. */
   get isBusy(): boolean {
-    return this.inFlight !== null || this.queue.length > 0;
+    return this.wasm ? this.wasm.isBusy : false;
   }
 
   onPush(listener: (frame: PushFrame) => void): () => void {
@@ -250,64 +338,12 @@ export class MeshCoreClient {
   // ---- the request machinery ----
 
   private onBytes(bytes: Uint8Array): void {
-    const frame = decodeFrame(bytes);
-    this.trace?.("in", bytes, frame);
-    if (frame.kind === "unknown") {
-      if (frame.code >= 0x80) return; // a push this client does not know
-      // An unknown response still belongs to whatever is in flight; an
-      // unknown answer is an answer, and holding the queue for it helps nothing.
-      this.finish(new Error(`unrecognised response 0x${frame.code.toString(16)} to ${this.inFlight?.name ?? "nothing"}`));
-      return;
+    if (this.trace) {
+      this.trace("in", bytes, decodeFrame(bytes));
     }
-    if (isPushFrame(frame)) {
-      if (frame.kind === "peerHello") this.relayed = true;
-      for (const listener of this.pushListeners) {
-        try {
-          listener(frame);
-        } catch (error) {
-          console.error("push listener threw", error);
-        }
-      }
-      return;
-    }
-    const pending = this.inFlight;
-    if (pending && frame.kind === "err" && pending.collected.length > 0) {
-      pending.contested = true;
-      this.stray(frame);
-      return;
-    }
-    // Nothing waits for it, or what waits takes another kind: the firmware
-    // finishing an answer to a command that timed out, a frame from before
-    // this client attached, or another app's answer. A frame nothing answers
-    // waits for none.
-    if (
-      !pending ||
-      pending.answerless ||
-      (frame.kind !== "err" &&
-        ((pending.expect && !pending.expect.has(frame.kind)) || (pending.accepts && !pending.accepts(frame, pending.collected))))
-    ) {
-      this.stray(frame);
-      if (pending && pending.collected.length > 0 && pending.cutBy?.has(frame.kind)) this.finish(new OverlapError(pending.name));
-      return;
-    }
-    if (frame.kind === "err") {
-      const error = new MeshCoreError(frame.code, pending.name);
-      for (const listener of this.refusedListeners) {
-        try {
-          listener(error);
-        } catch (failure) {
-          console.error("refused listener threw", failure);
-        }
-      }
-      this.finish(error);
-      return;
-    }
-    pending.collected.push(frame);
-    if (pending.complete(frame, pending.collected) === "done") {
-      this.finish(null);
-    } else {
-      this.armTimer(pending);
-    }
+    if (!this.wasm) return;
+    const effects = this.wasm.onFrame(bytes, this.now()) as WasmClientEffect[];
+    this.applyEffects(effects);
   }
 
   /** Resolves when a stray answer of this kind comes, or after `ms`. */
@@ -325,84 +361,166 @@ export class MeshCoreClient {
     });
   }
 
-  private stray(frame: ResponseFrame): void {
-    const now = this.now();
-    this.strayAt = now;
-    const late = now - this.timedOutAt < LATE_ANSWER_MS || now - this.openedAt < OPENING_MS;
-    for (const listener of this.strayListeners) {
-      try {
-        listener(frame, late);
-      } catch (error) {
-        console.error("stray listener threw", error);
-      }
-    }
+  private clearAllTimers(): void {
+    for (const { handle } of this.timers.values()) clearTimeout(handle);
+    this.timers.clear();
   }
 
   private onClosed(reason: Error | null): void {
+    if (this.closedWith !== undefined) return;
     this.closedWith = reason;
-    const error = new TransportClosedError(reason);
-    const pending = this.inFlight;
-    this.inFlight = null;
-    if (pending) {
-      if (pending.timer) clearTimeout(pending.timer);
-      if (pending.fireAndForget) pending.resolve(pending.collected);
-      else pending.reject(error);
-    }
-    for (const queued of this.queue) queued.reject(error);
-    this.queue = [];
-    for (const listener of this.closeListeners) {
-      try {
-        listener(reason);
-      } catch (error) {
-        console.error("close listener threw", error);
-      }
-    }
     for (const off of this.unsubscribe) off();
+    this.unsubscribe.length = 0;
+    this.clearAllTimers();
+    const wasmClient = this.wasm;
+    this.wasm = null;
+    if (!wasmClient) return;
+    let effects: WasmClientEffect[];
+    try {
+      effects = wasmClient.onClose(reason ? reason.message : null) as WasmClientEffect[];
+    } finally {
+      wasmClient.free();
+    }
+    this.applyEffects(effects);
   }
 
-  private armTimer(pending: Pending): void {
-    if (pending.timer) clearTimeout(pending.timer);
-    pending.timer = setTimeout(() => {
-      if (this.inFlight === pending) {
-        if (pending.fireAndForget) {
-          this.finish(null);
-        } else {
-          this.timedOutAt = this.now();
-          this.finish(new TimeoutError(pending.name, pending.timeoutMs));
+  private toError(error: WasmClientError, writeError?: Error): Error {
+    switch (error.kind) {
+      case "meshCore":
+        return new MeshCoreError(error.code, error.command);
+      case "timeout":
+        return new TimeoutError(error.command, error.millis);
+      case "transportClosed":
+        return new TransportClosedError(
+          this.closedWith !== undefined ? this.closedWith : error.reason ? new Error(error.reason) : null,
+        );
+      case "overlap":
+        return new OverlapError(error.command);
+      case "protocol":
+        return writeError ?? new Error(error.message);
+    }
+  }
+
+  private applyEffects(effects: WasmClientEffect[]): void {
+    for (const effect of effects) {
+      switch (effect.effect) {
+        case "sendFrame": {
+          if (this.closedWith !== undefined || !this.wasm) break;
+          const frameBytes = u8(effect.bytes);
+          const id = effect.id;
+          this.trace?.("out", frameBytes);
+          this.transport.send(frameBytes).then(
+            () => {
+              if (!this.wasm) return;
+              const next = this.wasm.onWriteDone(id) as WasmClientEffect[];
+              this.applyEffects(next);
+            },
+            (error: unknown) => {
+              if (!this.wasm) return;
+              const err = error instanceof Error ? error : new Error(String(error));
+              const pending = this.pending.get(id);
+              if (pending) pending.writeError = err;
+              const next = this.wasm.onWriteError(id, err.message) as WasmClientEffect[];
+              this.applyEffects(next);
+            },
+          );
+          break;
+        }
+        case "setTimer": {
+          if (this.closedWith !== undefined || !this.wasm) break;
+          const existing = this.timers.get(effect.id);
+          if (existing) clearTimeout(existing.handle);
+          const { id, generation, millis } = effect;
+          const handle = setTimeout(() => {
+            const current = this.timers.get(id);
+            if (!current || current.generation !== generation) return;
+            this.timers.delete(id);
+            if (!this.wasm) return;
+            const next = this.wasm.onTimeout(id, generation, this.now()) as WasmClientEffect[];
+            this.applyEffects(next);
+          }, millis);
+          this.timers.set(id, { generation, handle });
+          break;
+        }
+        case "cancelTimer": {
+          const existing = this.timers.get(effect.id);
+          if (existing && existing.generation === effect.generation) {
+            clearTimeout(existing.handle);
+            this.timers.delete(effect.id);
+          }
+          break;
+        }
+        case "push": {
+          const frame = normalizeFrame(effect.frame);
+          for (const listener of this.pushListeners) {
+            try {
+              listener(frame);
+            } catch (error) {
+              console.error("push listener threw", error);
+            }
+          }
+          break;
+        }
+        case "stray": {
+          const frame = normalizeFrame(effect.frame);
+          for (const listener of this.strayListeners) {
+            try {
+              listener(frame, effect.late);
+            } catch (error) {
+              console.error("stray listener threw", error);
+            }
+          }
+          break;
+        }
+        case "refused": {
+          const error = new MeshCoreError(effect.code, effect.command);
+          for (const listener of this.refusedListeners) {
+            try {
+              listener(error);
+            } catch (failure) {
+              console.error("refused listener threw", failure);
+            }
+          }
+          break;
+        }
+        case "completed": {
+          const pending = this.pending.get(effect.id);
+          if (!pending) break;
+          this.pending.delete(effect.id);
+          pending.resolve(effect.frames.map((frame) => normalizeFrame(frame)));
+          break;
+        }
+        case "failed": {
+          const pending = this.pending.get(effect.id);
+          if (!pending) break;
+          this.pending.delete(effect.id);
+          pending.reject(this.toError(effect.error, pending.writeError));
+          break;
+        }
+        case "closed": {
+          const reason = this.closedWith !== undefined ? this.closedWith : effect.reason ? new Error(effect.reason) : null;
+          for (const listener of this.closeListeners) {
+            try {
+              listener(reason);
+            } catch (error) {
+              console.error("close listener threw", error);
+            }
+          }
+          break;
         }
       }
-    }, pending.timeoutMs);
+    }
   }
 
-  private finish(error: Error | null): void {
-    const pending = this.inFlight;
-    if (!pending) return;
-    this.inFlight = null;
-    if (pending.timer) clearTimeout(pending.timer);
-    if (!error && pending.contested) error = new OverlapError(pending.name);
-    if (error) pending.reject(error);
-    else pending.resolve(pending.collected);
-    this.pump();
-  }
-
-  private pump(): void {
-    if (this.inFlight || this.closedWith !== undefined) return;
-    const next = this.queue.shift();
-    if (!next) return;
-    this.inFlight = next;
-    this.trace?.("out", next.bytes);
-    this.transport.send(next.bytes).then(
-      () => {
-        if (this.inFlight !== next) return;
-        if (next.answerless) this.finish(null);
-        else this.armTimer(next);
-      },
-      (error: unknown) => {
-        if (this.inFlight === next) {
-          this.finish(error instanceof Error ? error : new Error(String(error)));
-        }
-      },
-    );
+  private enqueueSpec(spec: WasmRequestSpec): Promise<ResponseFrame[]> {
+    if (this.closedWith !== undefined || !this.wasm) {
+      return Promise.reject(new TransportClosedError(this.closedWith ?? null));
+    }
+    return new Promise((resolve, reject) => {
+      const { id, effects } = this.wasm!.enqueue(spec, this.now()) as WasmEnqueueOut;
+      this.pending.set(id, { resolve, reject });
+      this.applyEffects(effects);
+    });
   }
 
   /** Sends a command and resolves with every response frame it produced. */
@@ -410,36 +528,32 @@ export class MeshCoreClient {
     name: string,
     bytes: Uint8Array,
     options: {
-      complete?: Completion;
       expect?: ResponseFrame["kind"][];
-      accepts?: (frame: ResponseFrame, collected: ResponseFrame[]) => boolean;
+      accepts?: AcceptRule;
       cutBy?: ResponseFrame["kind"][];
+      streamUntil?: ResponseFrame["kind"];
       timeoutMs?: number;
       fireAndForget?: boolean;
       answerless?: boolean;
     } = {},
   ): Promise<ResponseFrame[]> {
-    if (this.closedWith !== undefined) {
-      return Promise.reject(new TransportClosedError(this.closedWith));
+    const raw = options as { complete?: unknown; accepts?: unknown };
+    if (typeof raw.complete === "function") {
+      return Promise.reject(new TypeError("request: callback option 'complete' is not supported; use 'streamUntil'"));
     }
-    return new Promise((resolve, reject) => {
-      this.queue.push({
-        name,
-        bytes,
-        complete: options.complete ?? single,
-        expect: options.expect ? new Set(options.expect) : null,
-        accepts: options.accepts ?? null,
-        cutBy: options.cutBy ? new Set(options.cutBy) : null,
-        contested: false,
-        timeoutMs: options.timeoutMs ?? this.timeoutMs,
-        fireAndForget: options.fireAndForget ?? false,
-        answerless: options.answerless ?? false,
-        collected: [],
-        resolve,
-        reject,
-        timer: null,
-      });
-      this.pump();
+    if (typeof raw.accepts === "function") {
+      return Promise.reject(new TypeError("request: callback option 'accepts' is not supported; pass an AcceptRule"));
+    }
+    return this.enqueueSpec({
+      name,
+      bytes,
+      ...(options.expect ? { expect: options.expect } : {}),
+      ...(options.accepts ? { accepts: options.accepts } : {}),
+      ...(options.cutBy ? { cutBy: options.cutBy } : {}),
+      ...(options.streamUntil ? { streamUntil: options.streamUntil } : {}),
+      ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+      ...(options.fireAndForget !== undefined ? { fireAndForget: options.fireAndForget } : {}),
+      ...(options.answerless !== undefined ? { answerless: options.answerless } : {}),
     });
   }
 
@@ -449,7 +563,12 @@ export class MeshCoreClient {
     kind: K,
     timeoutMs?: number,
   ): Promise<Extract<ResponseFrame, { kind: K }>> {
-    const frames = await this.request(name, bytes, timeoutMs === undefined ? { expect: [kind] } : { expect: [kind], timeoutMs });
+    const frames = await this.enqueueSpec({
+      name,
+      bytes,
+      expect: [kind],
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    });
     const frame = frames[0];
     if (!frame || frame.kind !== kind) {
       throw new Error(`${name}: expected ${kind}, got ${frame?.kind ?? "nothing"}`);
@@ -469,7 +588,7 @@ export class MeshCoreClient {
    * the commands before it all the same, since a link writes one frame at a time.
    */
   async tell(bytes: Uint8Array): Promise<void> {
-    await this.request("tell", bytes, { answerless: true });
+    await this.enqueueSpec({ name: "tell", bytes, answerless: true });
   }
 
   deviceQuery(): Promise<DeviceInfo> {
@@ -478,7 +597,6 @@ export class MeshCoreClient {
 
   async appStart(appName: string): Promise<SelfInfo> {
     const { info } = await this.one("appStart", cmd.appStart(appName), "selfInfo");
-    this.selfKey = info.publicKey;
     return info;
   }
 
@@ -507,13 +625,15 @@ export class MeshCoreClient {
   }
 
   private async readContacts(since?: number): Promise<{ total: number; contacts: Contact[]; mostRecentLastMod: number }> {
-    const frames = await this.request("getContacts", cmd.getContacts(since), {
-      complete: (frame) => (frame.kind === "endOfContacts" ? "done" : "more"),
+    const frames = await this.enqueueSpec({
+      name: "getContacts",
+      bytes: cmd.getContacts(since),
       expect: ["contactsStart", "contact", "endOfContacts"],
       // The end of another app's list, read just before, is not this one's.
-      accepts: (frame, collected) => collected.length > 0 || frame.kind === "contactsStart",
+      accepts: { kind: "contactsStream" },
       // Another app starting on the radio stops the list it is reading out.
       cutBy: ["selfInfo"],
+      streamUntil: "endOfContacts",
       // A hundred contacts over BLE, paced by the firmware's write-busy check.
       timeoutMs: 20000,
     });
@@ -534,7 +654,8 @@ export class MeshCoreClient {
     options: Parameters<typeof cmd.sendTextMessage>[2] = {},
   ): Promise<TextSendResult> {
     const bytes = cmd.sendTextMessage(recipientPrefix, text, options);
-    return this.sent("sendTextMessage", bytes, await this.textTag(bytes));
+    const tag = this.wasm ? (this.wasm.textTag(bytes) ?? null) : null;
+    return this.sent("sendTextMessage", bytes, tag);
   }
 
   /** Its `ackTag` is always zero: the answer is a `CliData` message, not an ack. */
@@ -545,37 +666,18 @@ export class MeshCoreClient {
   /**
    * A send whose `sent` answer carries the tag given, when this side can work
    * it out, so that another app's send at the same moment is not taken for it.
-   * The tag is checked only while another app's answers are heard: an app
-   * alone on the radio has no other `sent` to mix it up with.
+   * `WasmClient` applies the tag check only while another app's answers are
+   * heard and not behind a phone relay.
    */
   private async sent(name: string, bytes: Uint8Array, tag: number | null): Promise<TextSendResult> {
-    const check = tag !== null && !this.relayed && this.now() - this.strayAt < SHARED_MS;
-    const [f] = await this.request(name, bytes, {
+    const [f] = await this.enqueueSpec({
+      name,
+      bytes,
       expect: ["sent"],
-      ...(check ? { accepts: (frame) => frame.kind === "sent" && frame.ackTag === tag } : {}),
+      ...(tag !== null ? { accepts: { kind: "sentAckTag", value: tag >>> 0 } } : {}),
     });
     if (f?.kind !== "sent") throw new Error(`${name}: expected sent, got ${f?.kind ?? "nothing"}`);
     return { flood: f.flood, ackTag: f.ackTag, estTimeoutMs: f.estTimeoutMs };
-  }
-
-  /**
-   * The tag the radio gives a direct text and its ack brings back
-   * (`composeMsgPacket` in BaseChatMesh.cpp): the first four bytes of SHA-256
-   * over the timestamp, the attempt's low two bits and the text up to any zero
-   * byte, then the radio's own key. A console line has none.
-   */
-  private async textTag(bytes: Uint8Array): Promise<number | null> {
-    const txtType = bytes[1];
-    if (txtType === TxtType.CliData || txtType === TxtType.CliCommand) return 0;
-    const subtle = globalThis.crypto?.subtle;
-    if (txtType !== TxtType.Plain || !this.selfKey || !subtle) return null;
-    const text = bytes.subarray(13);
-    const end = text.indexOf(0);
-    const digest = await subtle.digest(
-      "SHA-256",
-      new Uint8Array(concat(bytes.subarray(3, 7), Uint8Array.of(bytes[2]! & 3), end < 0 ? text : text.subarray(0, end), this.selfKey)),
-    );
-    return new DataView(digest).getUint32(0, true);
   }
 
   sendChannelTextMessage(
@@ -588,7 +690,7 @@ export class MeshCoreClient {
 
   /** The next queued message, or null when the radio's queue is empty. */
   async syncNextMessage(): Promise<MessageFrame | null> {
-    const frames = await this.request("syncNextMessage", cmd.syncNextMessage(), { expect: SYNC_ANSWERS });
+    const frames = await this.enqueueSpec({ name: "syncNextMessage", bytes: cmd.syncNextMessage(), expect: SYNC_ANSWERS });
     const frame = frames[0];
     if (!frame || frame.kind === "noMoreMessages") return null;
     if (frame.kind === "contactMessage" || frame.kind === "channelMessage" || frame.kind === "channelData") {
@@ -634,9 +736,11 @@ export class MeshCoreClient {
   }
 
   async getContactByKey(publicKey: Uint8Array): Promise<Contact> {
-    const [frame] = await this.request("getContactByKey", cmd.getContactByKey(publicKey), {
+    const [frame] = await this.enqueueSpec({
+      name: "getContactByKey",
+      bytes: cmd.getContactByKey(publicKey),
       expect: ["contact"],
-      accepts: (f) => f.kind === "contact" && bytesEqual(f.contact.publicKey, publicKey),
+      accepts: { kind: "contactKey", value: publicKey },
     });
     if (frame?.kind !== "contact") throw new Error(`getContactByKey: expected contact, got ${frame?.kind ?? "nothing"}`);
     return frame.contact;
@@ -652,11 +756,11 @@ export class MeshCoreClient {
 
   /** Resolves once the command is written; the radio reboots without answering. */
   reboot(): Promise<void> {
-    return this.request("reboot", cmd.reboot(), { fireAndForget: true, timeoutMs: 1500 }).then(() => undefined);
+    return this.enqueueSpec({ name: "reboot", bytes: cmd.reboot(), fireAndForget: true, timeoutMs: 1500 }).then(() => undefined);
   }
 
   factoryReset(): Promise<void> {
-    return this.request("factoryReset", cmd.factoryReset(), { fireAndForget: true, timeoutMs: 3000 }).then(
+    return this.enqueueSpec({ name: "factoryReset", bytes: cmd.factoryReset(), fireAndForget: true, timeoutMs: 3000 }).then(
       () => undefined,
     );
   }
@@ -690,9 +794,11 @@ export class MeshCoreClient {
   }
 
   async getChannel(index: number): Promise<{ index: number; name: string; secret: Uint8Array }> {
-    const [frame] = await this.request("getChannel", cmd.getChannel(index), {
+    const [frame] = await this.enqueueSpec({
+      name: "getChannel",
+      bytes: cmd.getChannel(index),
       expect: ["channelInfo"],
-      accepts: (f) => f.kind === "channelInfo" && f.index === index,
+      accepts: { kind: "channelIndex", value: index },
     });
     if (frame?.kind !== "channelInfo") throw new Error(`getChannel: expected channelInfo, got ${frame?.kind ?? "nothing"}`);
     return frame;
@@ -729,7 +835,7 @@ export class MeshCoreClient {
   /** For a contact, answered with `sent` then a `telemetryResponse` push; for self, only the push. */
   async sendTelemetryReq(publicKey?: Uint8Array): Promise<TextSendResult | null> {
     if (!publicKey) {
-      await this.request("sendTelemetryReq", cmd.sendTelemetryReq(), { fireAndForget: true, timeoutMs: 300 });
+      await this.enqueueSpec({ name: "sendTelemetryReq", bytes: cmd.sendTelemetryReq(), fireAndForget: true, timeoutMs: 300 });
       return null;
     }
     return this.one("sendTelemetryReq", cmd.sendTelemetryReq(publicKey), "sent");
@@ -773,7 +879,11 @@ export class MeshCoreClient {
 
   async getStats(type: number): Promise<Extract<ResponseFrame, { kind: "statsCore" | "statsRadio" | "statsPackets" }>> {
     const kind = (["statsCore", "statsRadio", "statsPackets"] as const)[type];
-    const frames = await this.request("getStats", cmd.getStats(type), { expect: kind ? [kind] : ["statsCore", "statsRadio", "statsPackets"] });
+    const frames = await this.enqueueSpec({
+      name: "getStats",
+      bytes: cmd.getStats(type),
+      expect: kind ? [kind] : ["statsCore", "statsRadio", "statsPackets"],
+    });
     const frame = frames[0];
     if (frame && (frame.kind === "statsCore" || frame.kind === "statsRadio" || frame.kind === "statsPackets")) {
       return frame;
@@ -799,7 +909,11 @@ export class MeshCoreClient {
 
   /** The radio's private key, 64 bytes; null when its firmware was built not to give it (`ENABLE_PRIVATE_KEY_EXPORT`). */
   async exportPrivateKey(): Promise<Uint8Array | null> {
-    const [frame] = await this.request("exportPrivateKey", cmd.exportPrivateKey(), { expect: ["disabled", "privateKey"] });
+    const [frame] = await this.enqueueSpec({
+      name: "exportPrivateKey",
+      bytes: cmd.exportPrivateKey(),
+      expect: ["disabled", "privateKey"],
+    });
     if (frame?.kind === "disabled") return null;
     if (frame?.kind !== "privateKey") throw new Error(`exportPrivateKey: expected privateKey, got ${frame?.kind ?? "nothing"}`);
     return frame.key;
@@ -811,7 +925,11 @@ export class MeshCoreClient {
    * is refused as an illegal argument.
    */
   async importPrivateKey(privateKey: Uint8Array): Promise<boolean> {
-    const [frame] = await this.request("importPrivateKey", cmd.importPrivateKey(privateKey), { expect: ["disabled", "ok"] });
+    const [frame] = await this.enqueueSpec({
+      name: "importPrivateKey",
+      bytes: cmd.importPrivateKey(privateKey),
+      expect: ["disabled", "ok"],
+    });
     if (frame?.kind === "disabled") return false;
     if (frame?.kind !== "ok") throw new Error(`importPrivateKey: expected ok, got ${frame?.kind ?? "nothing"}`);
     return true;
@@ -838,14 +956,16 @@ export class MeshCoreClient {
 
   /** A console line the radio does not answer, as it reboots or turns off at once (`poweroff`). */
   async runCliCommandUnanswered(text: string): Promise<void> {
-    await this.request("runCliCommand", cmd.runCliCommand(text), { fireAndForget: true, timeoutMs: 1500 });
+    await this.enqueueSpec({ name: "runCliCommand", bytes: cmd.runCliCommand(text), fireAndForget: true, timeoutMs: 1500 });
   }
 
   /** A `meshcore-rs` extension command (`0x70`); returns the `[sub, ...body]` payload. */
   async mcrs(sub: number, payload?: Uint8Array): Promise<Uint8Array> {
-    const [frame] = await this.request("mcrs", cmd.mcrsCommand(sub, payload), {
+    const [frame] = await this.enqueueSpec({
+      name: "mcrs",
+      bytes: cmd.mcrsCommand(sub, payload),
       expect: ["mcrs"],
-      accepts: (f) => f.kind === "mcrs" && f.sub === sub,
+      accepts: { kind: "mcrsSub", value: sub },
     });
     if (frame?.kind !== "mcrs") throw new Error(`mcrs: expected mcrs, got ${frame?.kind ?? "nothing"}`);
     return frame.payload;

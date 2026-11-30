@@ -87,6 +87,9 @@ importers:
       '@meshnet/meshcore':
         specifier: workspace:*
         version: link:../../packages/meshcore
+      '@meshnet/meshcore-wasm':
+        specifier: workspace:*
+        version: link:../../packages/meshcore-wasm
       '@mnlphlp/plugin-blec':
         specifier: ^0.12.0
         version: 0.12.0
@@ -144,6 +147,10 @@ importers:
         version: 8.3.0(@types/node@22.20.4)(esbuild@0.28.2)(tsx@4.23.15)
 
   packages/meshcore:
+    dependencies:
+      '@meshnet/meshcore-wasm':
+        specifier: workspace:*
+        version: link:../meshcore-wasm
     devDependencies:
       '@types/node':
         specifier: ^22.10.2
@@ -154,6 +161,8 @@ importers:
       typescript:
         specifier: ^5.9.2
         version: 5.9.3
+
+  packages/meshcore-wasm: {}
 
   packages/miniapp-sdk:
     devDependencies:

@@ -1,5 +1,6 @@
 /** Small formatters shared by the views. */
 
+import * as wasm from "@meshnet/meshcore-wasm";
 import { lppTypeName, type BatterySample, type LppReading, type SeriesSummary, type SessionState, type StatusSample } from "@meshnet/meshcore";
 import { locale, t } from "../i18n/index.js";
 
@@ -130,13 +131,7 @@ function isEmoji(segment: string): boolean {
  * letter, a digit or a fourth emoji in it. Spaces between them do not count.
  */
 export function emojiOnly(text: string): number {
-  if (!graphemes) return 0;
-  let count = 0;
-  for (const { segment } of graphemes.segment(text)) {
-    if (/^\s+$/u.test(segment)) continue;
-    if (!isEmoji(segment) || ++count > 3) return 0;
-  }
-  return count;
+  return wasm.emojiOnlyCount(text) ?? 0;
 }
 
 /** A stable hue from a name, for the swatch behind its initials. */
@@ -159,39 +154,9 @@ export type Chemistry = "liion" | "linear" | "lifepo4" | "naion" | "lto2s";
  */
 export type BatteryType = Chemistry | "none";
 
-/**
- * A cell's resting voltage, mV, at 100%, 90% … 0%. Charge is not linear in
- * voltage: LiFePO4 sits near 3.3 V for most of its charge, so a straight line
- * from empty to full reads a full one as nearly empty.
- */
-const BATTERY_CURVES: Record<Exclude<Chemistry, "linear">, readonly number[]> = {
-  liion: [4190, 4050, 3990, 3890, 3800, 3720, 3650, 3580, 3530, 3420, 3100],
-  lifepo4: [3400, 3350, 3320, 3290, 3270, 3260, 3250, 3230, 3200, 3120, 3000],
-  // A sodium cell's resting voltage slopes nearly straight from 4.0 V to 1.8 V, with no flat
-  // middle: halfway between Faradion's slow charge and discharge (3rd International Meeting on
-  // Sodium Batteries, 2016, slide 17). Frost pulls a cell's voltage down only under a heavy load,
-  // and a node draws too little for that, so one curve serves summer and winter.
-  naion: [3950, 3830, 3670, 3530, 3380, 3220, 3020, 2780, 2510, 2200, 1800],
-  // Two titanate cells in series, each charged to 2.8 V and resting near 2.35 V for most of its charge.
-  lto2s: [5400, 5120, 5000, 4920, 4840, 4780, 4720, 4660, 4580, 4440, 3600],
-};
-
-/** A cell's charge from its voltage, straight between the curve's points; rough, and honest about it. */
+/** A cell's charge from its voltage — backed by Rust `meshcore-domain::battery` via WASM. */
 export function batteryPercent(mv: number, type: Chemistry = "liion"): number {
-  // A Li-ion cell counted straight from 3.0 V empty to 4.2 V full, each mV alike, the way the radio's
-  // own screen counts it (#81), and cut down to a whole percent as the radio's integer arithmetic does.
-  // It reads the bottom of the charge higher than the curve: 3.6 V is half on the line, a third on the curve.
-  if (type === "linear") return Math.min(100, Math.max(0, Math.trunc(((mv - 3000) * 100) / 1200)));
-  const curve = BATTERY_CURVES[type];
-  const step = 100 / (curve.length - 1);
-  if (mv >= curve[0]!) return 100;
-  for (let i = 1; i < curve.length; i++) {
-    const low = curve[i]!;
-    if (mv < low) continue;
-    const high = curve[i - 1]!;
-    return Math.round(100 - i * step + ((mv - low) / (high - low)) * step);
-  }
-  return 0;
+  return wasm.batteryPercent(Math.max(0, Math.min(65535, Math.round(mv))), type) ?? 0;
 }
 
 /** How far back a battery's readings count toward its charge; a cell's voltage hardly moves in that time. */

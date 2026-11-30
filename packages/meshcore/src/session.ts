@@ -1796,7 +1796,8 @@ export class MeshSession {
       "readingHistory" in patch ||
       "routing" in patch ||
       "consoles" in patch ||
-      "channelRegions" in patch
+      "channelRegions" in patch ||
+      "pushes" in patch
     ) {
       this.scheduleSave();
     }

@@ -7,6 +7,7 @@
  * surface that knows hills, not houses or trees.
  */
 
+import * as wasm from "@meshnet/meshcore-wasm";
 import { t } from "../i18n/index.js";
 import type { Profile } from "./los.js";
 import { tileBlob } from "./tiles.js";
@@ -34,7 +35,7 @@ async function heights(blob: Blob): Promise<Float32Array> {
   image.close();
   const { data } = context.getImageData(0, 0, SIZE, SIZE);
   const out = new Float32Array(SIZE * SIZE);
-  for (let i = 0; i < out.length; i++) out[i] = data[i * 4]! * 256 + data[i * 4 + 1]! + data[i * 4 + 2]! / 256 - 32768;
+  for (let i = 0; i < out.length; i++) out[i] = wasm.terrariumElevationM(data[i * 4]!, data[i * 4 + 1]!, data[i * 4 + 2]!);
   return out;
 }
 
@@ -53,11 +54,9 @@ function tile(x: number, y: number): Promise<Float32Array> {
   return found;
 }
 
-/** The point in tile pixels at `ZOOM`, Web Mercator. */
 function pixel(lat: number, lon: number): { x: number; y: number } {
-  const n = 2 ** ZOOM * SIZE;
-  const r = (lat * Math.PI) / 180;
-  return { x: ((lon + 180) / 360) * n, y: ((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2) * n };
+  const [x, y] = wasm.terrariumMercatorPixel(lat, lon);
+  return { x: x!, y: y! };
 }
 
 async function at(px: number, py: number): Promise<number> {
@@ -73,21 +72,9 @@ async function at(px: number, py: number): Promise<number> {
   return (a * (1 - fx) + b * fx) * (1 - fy) + (c * (1 - fx) + d * fx) * fy;
 }
 
-const EARTH_M = 6_371_008.8;
-
-function distanceM(a: { lat: number; lon: number }, b: { lat: number; lon: number }): number {
-  const r = Math.PI / 180;
-  const h = Math.sin(((b.lat - a.lat) * r) / 2) ** 2 + Math.cos(a.lat * r) * Math.cos(b.lat * r) * Math.sin(((b.lon - a.lon) * r) / 2) ** 2;
-  return 2 * EARTH_M * Math.asin(Math.min(1, Math.sqrt(h)));
-}
-
-/**
- * The ground from `a` to `b`, sampled every 60 m or so and never fewer than
- * 64 times. Rejects when a tile is neither on the device nor reachable.
- */
 export async function profileBetween(a: { lat: number; lon: number }, b: { lat: number; lon: number }): Promise<Profile> {
-  const d = distanceM(a, b);
-  const samples = Math.max(64, Math.min(400, Math.ceil(d / 60) + 1));
+  const d = wasm.distanceM(a.lat, a.lon, b.lat, b.lon);
+  const samples = wasm.profileSampleCount(d);
   const from = pixel(a.lat, a.lon);
   const to = pixel(b.lat, b.lon);
   // Straight in Mercator pixels: at these distances the difference from a great circle is under a pixel.

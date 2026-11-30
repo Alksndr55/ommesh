@@ -7,13 +7,17 @@
  * only the parts that changed, which is mostly the last one.
  *
  * Pure, so it is testable without a database: `storage.ts` turns the plan into
- * records.
+ * records. Chunk hashing and differential planning run in `@meshnet/meshcore-wasm`.
  */
 
 import type { MessageRecord, PersistedState } from "@meshnet/meshcore";
+import { assemblePartIndices, computePartHashes, hashBytes64, historyPartSize, planChunkedSave } from "@meshnet/meshcore-wasm";
 
 /** Messages per part: some 100 KB of them. */
-export const PART = 200;
+export const PART = historyPartSize();
+
+/** Hash of an empty chunk in `computePartHashes`'s length-prefixed FNV-1a domain (`0u64` LE). */
+const EMPTY_PART_HASH = hashBytes64(new Uint8Array(8));
 
 export type Head = Omit<PersistedState, "messages"> & { parts: number };
 
@@ -21,6 +25,8 @@ export type Head = Omit<PersistedState, "messages"> & { parts: number };
 export interface Layout {
   head: Head;
   parts: MessageRecord[][];
+  headJson: string;
+  partHashes: string[];
 }
 
 export interface SavePlan {
@@ -34,6 +40,14 @@ export interface SavePlan {
   layout: Layout;
 }
 
+interface WasmChunkedSavePlan {
+  headChanged: boolean;
+  partsCount: number;
+  putParts: number[];
+  dropAll: boolean;
+  dropParts: number[];
+}
+
 function headOf(history: PersistedState, parts: number): Head {
   const { messages: _omit, ...rest } = history;
   return { ...rest, parts };
@@ -44,7 +58,10 @@ function sameRecord(a: object, b: object): boolean {
   if (a === b) return true;
   const ak = Object.keys(a);
   if (ak.length !== Object.keys(b).length) return false;
-  for (const key of ak) if ((a as Record<string, unknown>)[key] !== (b as Record<string, unknown>)[key]) return false;
+  for (const key of ak) {
+    if (!Object.prototype.hasOwnProperty.call(b, key)) return false;
+    if ((a as Record<string, unknown>)[key] !== (b as Record<string, unknown>)[key]) return false;
+  }
   return true;
 }
 
@@ -54,26 +71,65 @@ function samePart(a: MessageRecord[] | undefined, b: MessageRecord[]): boolean {
   return true;
 }
 
+/** Computes one WASM chunk hash for a single stored or newly-sliced part. */
+function hashPart(part: MessageRecord[]): string {
+  if (part.length === 0) return EMPTY_PART_HASH;
+  const hashes = computePartHashes(
+    part.map((m) => JSON.stringify(m)),
+    Math.max(part.length, PART),
+  ) as string[];
+  return hashes[0]!;
+}
+
 /** `layout`: what was written last, or null when that is not known and everything is written afresh. */
 export function planSave(layout: Layout | null, history: PersistedState): SavePlan {
   const parts: MessageRecord[][] = [];
   for (let i = 0; i < history.messages.length; i += PART) parts.push(history.messages.slice(i, i + PART));
   const head = headOf(history, parts.length);
-  const put = new Map<number, MessageRecord[]>();
-  parts.forEach((part, i) => {
-    if (!layout || !samePart(layout.parts[i], part)) put.set(i, part);
-  });
-  let drop: number[] | "all" = "all";
-  if (layout) {
-    drop = [];
-    for (let i = parts.length; i < layout.parts.length; i++) drop.push(i);
+  const headJson = layout && sameRecord(layout.head, head) ? layout.headJson : JSON.stringify(head);
+
+  let partHashes: string[];
+  if (layout === null) {
+    partHashes = computePartHashes(
+      history.messages.map((m) => JSON.stringify(m)),
+      PART,
+    ) as string[];
+  } else {
+    partHashes = new Array<string>(parts.length);
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i]!;
+      if (i < layout.parts.length && i < layout.partHashes.length && samePart(layout.parts[i], part)) {
+        partHashes[i] = layout.partHashes[i]!;
+      } else {
+        partHashes[i] = hashPart(part);
+      }
+    }
   }
-  return { head: layout && sameRecord(layout.head, head) ? null : head, parts: put, drop, layout: { head, parts } };
+
+  const plan = planChunkedSave(layout?.headJson ?? null, headJson, layout?.partHashes ?? null, partHashes) as WasmChunkedSavePlan;
+
+  const put = new Map<number, MessageRecord[]>();
+  for (const i of plan.putParts) {
+    const part = parts[i];
+    if (part !== undefined) put.set(i, part);
+  }
+  const drop: number[] | "all" = plan.dropAll ? "all" : plan.dropParts;
+  return {
+    head: plan.headChanged ? head : null,
+    parts: put,
+    drop,
+    layout: { head, parts, headJson, partHashes },
+  };
 }
 
 /** A history from its head and its parts as read; parts past the head's count, left by a failed write, are not taken. */
 export function assemble(head: Head, parts: MessageRecord[][]): { history: PersistedState; layout: Layout } {
-  const taken = parts.slice(0, head.parts);
+  const count = assemblePartIndices(head.parts, parts.length);
+  const taken = parts.slice(0, count);
+  const messages = taken.flat();
   const { parts: _count, ...rest } = head;
-  return { history: { ...rest, messages: taken.flat() }, layout: { head, parts: taken } };
+  const assembledHead: Head = taken.length === head.parts ? head : { ...rest, parts: taken.length };
+  const headJson = JSON.stringify(assembledHead);
+  const partHashes = taken.map(hashPart);
+  return { history: { ...rest, messages }, layout: { head: assembledHead, parts: taken, headJson, partHashes } };
 }

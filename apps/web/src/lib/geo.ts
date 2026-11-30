@@ -1,3 +1,4 @@
+import * as wasm from "@meshnet/meshcore-wasm";
 import { AdvType } from "@meshnet/meshcore";
 import { t } from "../i18n/index.js";
 
@@ -37,19 +38,14 @@ export function formatLatLon(lat: number, lon: number): string {
 const EARTH_KM = 6371.0088;
 const rad = (deg: number) => (deg * Math.PI) / 180;
 
-/** Great-circle distance, km. */
+/** Great-circle distance, km — backed by Rust `meshcore-domain::los` via WASM. */
 export function distanceKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
-  const dLat = rad(lat2 - lat1);
-  const dLon = rad(lon2 - lon1);
-  const a = Math.sin(dLat / 2) ** 2 + Math.cos(rad(lat1)) * Math.cos(rad(lat2)) * Math.sin(dLon / 2) ** 2;
-  return 2 * EARTH_KM * Math.asin(Math.min(1, Math.sqrt(a)));
+  return wasm.distanceM(lat1, lon1, lat2, lon2) / 1000;
 }
 
 /** Initial bearing from the first point to the second, degrees clockwise from north. */
 export function bearingDeg(lat1: number, lon1: number, lat2: number, lon2: number): number {
-  const y = Math.sin(rad(lon2 - lon1)) * Math.cos(rad(lat2));
-  const x = Math.cos(rad(lat1)) * Math.sin(rad(lat2)) - Math.sin(rad(lat1)) * Math.cos(rad(lat2)) * Math.cos(rad(lon2 - lon1));
-  return ((Math.atan2(y, x) * 180) / Math.PI + 360) % 360;
+  return wasm.bearingDeg(lat1, lon1, lat2, lon2);
 }
 
 /** The point `km` away from a place along a bearing, degrees clockwise from north. */

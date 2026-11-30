@@ -1,15 +1,6 @@
-import {
-  pathOf,
-  PUB_KEY_PREFIX_SIZE,
-  TxtType,
-  UNSAVED_KEEP_MS,
-  type ChannelRecord,
-  type ContactRecord,
-  type ImportedHistory,
-  type MessageRecord,
-  type MessageStatus,
-} from "@meshnet/meshcore";
-import { conversationOf, HistoryFileError, KIND_TYPES, readHistory, type HistoryBody, type HistoryContact, type HistoryMessage } from "./format.js";
+import type { ChannelRecord, ContactRecord, ImportedHistory, MessageRecord, MessageStatus } from "@meshnet/meshcore";
+import { planHistoryImport, readHistoryOrBackup as wasmReadHistoryOrBackup } from "@meshnet/meshcore-wasm";
+import { HistoryFileError, type HistoryBody, type HistoryContact, type HistoryFile } from "./format.js";
 import { readMeshCoreApp } from "./meshcoreApp.js";
 
 /** A history picked to bring in, whichever app wrote it, before it is matched to the radio. */
@@ -24,6 +15,48 @@ export interface HistorySource {
 
 const SQLITE = "SQLite format 3\u0000";
 
+type HistoryEnvelope =
+  | { ok: true; value: HistoryFile }
+  | { ok: false; error: { kind: "notHistory" | "newer" | "field"; path: string; message: string } };
+
+interface WasmImportedMessage {
+  id: string;
+  conversation: string;
+  direction: "in" | "out";
+  text: string;
+  sender: string | null;
+  senderPrefix: string | null;
+  timestamp: number;
+  receivedAt: number;
+  snr: number | null;
+  hops: number | null;
+  txtType: number;
+  status: MessageStatus | null;
+  roundTripMs: number | null;
+  attempt: number;
+  error: string | null;
+  echoes: { path: string[]; snr: number }[];
+  route: string[] | null;
+}
+
+interface WasmImportPlan {
+  kind: HistorySource["kind"];
+  history: {
+    messages: WasmImportedMessage[];
+    contacts: ContactRecord[];
+    removed: ImportedHistory["removed"];
+    heard: ContactRecord[];
+  };
+  chats: number;
+  from: number | null;
+  to: number | null;
+  left: ImportPlan["left"];
+}
+
+type PlanImportEnvelope =
+  | { ok: true; value: WasmImportPlan }
+  | { ok: false; error: { kind: "otherRadio"; radioKey: string; message: string } };
+
 /** A picked file read as a history: the MeshCore app's database by its first bytes, anything else as a history file. */
 export function readHistorySource(bytes: Uint8Array): HistorySource {
   if (bytes.length >= 16 && String.fromCharCode(...bytes.subarray(0, 16)) === SQLITE) {
@@ -36,15 +69,9 @@ export function readHistorySource(bytes: Uint8Array): HistorySource {
   } catch {
     throw new HistoryFileError("notHistory");
   }
-  let json: unknown;
-  try {
-    json = JSON.parse(text);
-  } catch {
-    throw new HistoryFileError("notHistory");
-  }
-  // A copy of the whole radio carries a history file of its own.
-  const inner = typeof json === "object" && json !== null && (json as { format?: unknown }).format === "ommesh-backup" ? (json as { history?: unknown }).history : json;
-  const file = readHistory(inner);
+  const res = wasmReadHistoryOrBackup(text) as HistoryEnvelope;
+  if (!res.ok) throw new HistoryFileError(res.error.kind, res.error.path);
+  const file = res.value;
   return { kind: "ommesh", radioKey: file.radio.key, body: file, console: 0 };
 }
 
@@ -82,132 +109,105 @@ export class OtherRadioError extends Error {
   }
 }
 
-/** The history matched to the radio: channels to its slots, messages to its records, contacts sorted by where they go. */
-export function planImport(source: HistorySource, target: ImportTarget): ImportPlan {
-  if (source.radioKey !== null && source.radioKey !== target.self.key) throw new OtherRadioError(source.radioKey);
-  const { now, self } = target;
-
-  const contacts: ContactRecord[] = [];
-  const removed: ImportedHistory["removed"] = [];
-  const heard: ContactRecord[] = [];
-  let quietNodes = 0;
-  for (const c of source.body.contacts) {
-    const record = contactRecord(c, now);
-    if (c.on === "removed") removed.push({ contact: record, at: now, by: c.removedBy ?? "radio" });
-    else if (c.on !== "heard") contacts.push(record);
-    // A node heard but not kept stays as long as one heard here would.
-    else if (record.lastHeardAt !== null && record.lastHeardAt >= now - UNSAVED_KEEP_MS) heard.push({ ...record, unsaved: true });
-    else quietNodes++;
-  }
-
-  const everyone = [...Object.values(target.contacts), ...contacts, ...removed.map((r) => r.contact), ...heard];
-  const nameOf = (keyStart: string): string | null => {
-    if (self.key.startsWith(keyStart)) return self.name;
-    return everyone.find((c) => c.key.startsWith(keyStart))?.name ?? null;
-  };
-
-  const slots = new Map(target.channels.map((c) => [c.secret.toLowerCase(), c.index]));
-  const channelNames = new Map(source.body.channels.map((c) => [c.secret, c.name]));
-  const skipped = new Map<string, number>();
-  const messages: MessageRecord[] = [];
-  for (const m of source.body.messages) {
-    const conversation = conversationOf(m.chat, slots);
-    if (conversation === null) {
-      const secret = "channel" in m.chat ? m.chat.channel : "";
-      const name = channelNames.get(secret) || secret.slice(0, 8);
-      skipped.set(name, (skipped.get(name) ?? 0) + 1);
-      continue;
-    }
-    messages.push(messageRecord(m, conversation, messages.length, self, nameOf));
-  }
-
-  let from: number | null = null;
-  let to: number | null = null;
-  for (const m of messages) {
-    if (from === null || m.receivedAt < from) from = m.receivedAt;
-    if (to === null || m.receivedAt > to) to = m.receivedAt;
-  }
+function contactInputOf(c: ContactRecord) {
   return {
-    kind: source.kind,
-    history: { messages, contacts, removed, heard },
-    chats: new Set(messages.map((m) => m.conversation)).size,
-    from,
-    to,
-    left: { channels: [...skipped].map(([name, count]) => ({ name, messages: count })), console: source.console, quietNodes },
+    key: c.key,
+    prefix: c.prefix,
+    type: c.type,
+    flags: c.flags,
+    outPathLen: c.outPathLen,
+    outPath: c.outPath,
+    name: c.name,
+    lastAdvert: c.lastAdvert,
+    lat: c.lat,
+    lon: c.lon,
+    lastMod: c.lastMod,
+    lastHeardAt: c.lastHeardAt ?? null,
+    pathSince: c.pathSince ?? null,
+    unsaved: Boolean(c.unsaved),
   };
 }
 
-/**
- * Our message as it was left: one still waiting to go was written elsewhere
- * and never went from here, so it is not sent now; one that was going is not
- * waited for.
- */
-const STATUS_HERE: Partial<Record<MessageStatus, MessageStatus>> = { queued: "failed", sending: "unconfirmed" };
-
-function messageRecord(m: HistoryMessage, conversation: string, n: number, self: ImportTarget["self"], nameOf: (keyStart: string) => string | null): MessageRecord {
-  const sentMs = Date.parse(m.sentAt);
-  const receivedAt = m.receivedAt === undefined ? sentMs : Date.parse(m.receivedAt);
-  const out = m.direction === "out";
-  const channel = conversation.startsWith("ch:");
-  let sender: string | null;
-  let senderPrefix: string | null;
-  if (out) {
-    sender = self.name;
-    senderPrefix = self.prefix;
-  } else if (channel) {
-    sender = m.from?.name ?? null;
-    senderPrefix = m.from?.key ?? null;
-  } else {
-    // A direct message is from its chat's node; a room post from the author it names.
-    const peer = conversation.startsWith("c:") ? conversation.slice(2, 2 + PUB_KEY_PREFIX_SIZE * 2) : conversation.slice(2);
-    senderPrefix = m.from?.key ?? peer;
-    sender = m.from?.name ?? nameOf(senderPrefix);
-  }
-  const echoes = m.echoes ?? [];
-  const status: MessageStatus | null = out ? (m.status ? (STATUS_HERE[m.status] ?? m.status) : channel ? "sent" : "unconfirmed") : null;
+function toMessageRecord(m: WasmImportedMessage): MessageRecord {
   return {
-    // A file from another program need not name its messages; the text and stamp then tell them apart.
-    id: m.id ?? `import:${n}:${sentMs}`,
-    conversation,
+    id: m.id,
+    conversation: m.conversation,
     direction: m.direction,
     text: m.text,
-    sender,
-    senderPrefix,
-    timestamp: Math.floor(sentMs / 1000),
-    receivedAt,
-    snr: m.snr ?? null,
-    hops: m.hops ?? null,
-    txtType: m.roomPost ? TxtType.SignedPlain : TxtType.Plain,
-    status,
+    sender: m.sender,
+    senderPrefix: m.senderPrefix,
+    timestamp: m.timestamp,
+    receivedAt: m.receivedAt,
+    snr: m.snr,
+    hops: m.hops,
+    txtType: m.txtType,
+    status: m.status,
     ackTag: null,
-    roundTripMs: m.roundTripMs ?? null,
+    roundTripMs: m.roundTripMs,
     flood: null,
-    attempt: 0,
-    error: m.error ?? null,
-    echoes: echoes.map((e) => ({ path: e.path, snr: e.snr })),
-    route: m.route ?? null,
+    attempt: m.attempt,
+    error: m.error,
+    echoes: m.echoes,
+    route: m.route,
     retryPlan: null,
   };
 }
 
-export function contactRecord(c: HistoryContact, now: number): ContactRecord {
-  const route = c.route ?? null;
-  const { outPathLen, outPath } = route ? pathOf(route) : { outPathLen: 0xff, outPath: "".padEnd(128, "0") };
-  const lastAdvert = c.lastAdvert === undefined ? 0 : Math.floor(Date.parse(c.lastAdvert) / 1000);
+/** The history matched to the radio: channels to its slots, messages to its records, contacts sorted by where they go. */
+export function planImport(source: HistorySource, target: ImportTarget): ImportPlan {
+  const res = planHistoryImport(
+    {
+      kind: source.kind,
+      radioKey: source.radioKey,
+      body: {
+        channels: source.body.channels,
+        contacts: source.body.contacts,
+        messages: source.body.messages,
+      },
+      console: source.console,
+    },
+    {
+      self: { key: target.self.key, name: target.self.name, prefix: target.self.prefix },
+      channels: target.channels.map((c) => ({ index: c.index, name: c.name, secret: c.secret })),
+      contacts: Object.values(target.contacts).map(contactInputOf),
+      now: target.now,
+    },
+    target.now,
+  ) as PlanImportEnvelope;
+  if (!res.ok) throw new OtherRadioError(res.error.radioKey);
+  const plan = res.value;
   return {
-    key: c.key,
-    prefix: c.key.slice(0, PUB_KEY_PREFIX_SIZE * 2),
-    type: KIND_TYPES[c.kind ?? "chat"],
-    flags: c.flags ?? 0,
-    outPathLen,
-    outPath,
-    name: c.name ?? "",
-    lastAdvert,
-    lat: c.lat ?? 0,
-    lon: c.lon ?? 0,
-    lastMod: lastAdvert,
-    // Clocks run fast on some nodes: nothing was heard later than now.
-    lastHeardAt: c.lastHeard === undefined ? null : Math.min(Date.parse(c.lastHeard), now),
-    pathSince: route ? Math.min(lastAdvert * 1000, now) : null,
+    kind: plan.kind,
+    history: {
+      messages: plan.history.messages.map(toMessageRecord),
+      contacts: plan.history.contacts,
+      removed: plan.history.removed,
+      heard: plan.history.heard,
+    },
+    chats: plan.chats,
+    from: plan.from,
+    to: plan.to,
+    left: plan.left,
   };
+}
+
+export function contactRecord(c: HistoryContact, now: number): ContactRecord {
+  const { on: _on, removedBy: _removedBy, ...rest } = c;
+  const res = planHistoryImport(
+    {
+      kind: "ommesh",
+      radioKey: null,
+      body: { channels: [], contacts: [rest], messages: [] },
+      console: 0,
+    },
+    {
+      self: { key: "", name: "", prefix: "" },
+      channels: [],
+      contacts: [],
+      now,
+    },
+    now,
+  ) as PlanImportEnvelope;
+  if (!res.ok) throw new OtherRadioError(res.error.radioKey);
+  return res.value.history.contacts[0]!;
 }

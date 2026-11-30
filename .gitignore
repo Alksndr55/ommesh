@@ -13,6 +13,7 @@ google-play-service-account*.json
 apps/desktop/src-tauri/target/
 crates/target/
 crates/*/target/
+packages/meshcore-wasm/pkg/
 apps/desktop/src-tauri/tauri.release.json
 
 # Written by `tauri-build` from the capabilities on every build.

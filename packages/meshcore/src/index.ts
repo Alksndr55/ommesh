@@ -18,3 +18,4 @@ export * from "./transport.js";
 export * from "./client.js";
 export * from "./peerDataGuard.js";
 export * from "./session.js";
+export { WasmSession } from "@meshnet/meshcore-wasm";
