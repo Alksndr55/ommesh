@@ -90,6 +90,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.layout.positionInRoot
@@ -146,9 +147,13 @@ import dev.cm4ker.meshnet.app.location.locateErrorMessageRu
 import dev.cm4ker.meshnet.app.model.MessageDirection
 import dev.cm4ker.meshnet.app.model.MessageRecord
 import dev.cm4ker.meshnet.app.model.MessageStatus
+import dev.cm4ker.meshnet.app.model.ReactionGroup
 import dev.cm4ker.meshnet.app.model.SessionSnapshot
 import dev.cm4ker.meshnet.app.model.SessionStatus
+import dev.cm4ker.meshnet.app.model.groupReactions
+import dev.cm4ker.meshnet.app.model.ownReactionEmoji
 import dev.cm4ker.meshnet.app.text.ComposerEngine
+import dev.cm4ker.meshnet.app.text.SharedDomainText
 import dev.cm4ker.meshnet.app.text.TextFormat
 import dev.cm4ker.meshnet.app.ui.components.AttachComposerBar
 import dev.cm4ker.meshnet.app.ui.components.AttachMenuSheet
@@ -219,13 +224,6 @@ private val COMPOSE_TAG_STYLE = TextStyle(
 )
 private val URL_REGEX = Regex("https?://\\S+")
 private val COORD_REGEX = Regex("(~?)\\s*(-?\\d{1,2}\\.\\d{2,6})\\s*,\\s*(-?\\d{1,3}\\.\\d{2,6})")
-private val QUICK_REACTIONS = listOf("👍", "💯", "👋", "😢", "🎉", "😈")
-private val MORE_REACTIONS = listOf(
-    "👍", "👎", "❤️", "🔥", "🎉", "💯",
-    "😂", "😮", "😢", "🤔", "👏", "🙏",
-    "👋", "😈", "👌", "🤝", "⚡", "📡",
-    "🏔️", "⛺", "🚲", "📻", "🔋", "✅"
-)
 
 private val EXACT_LOOKALIKES = mapOf(
     'а' to 'a', 'е' to 'e', 'о' to 'o', 'р' to 'p', 'с' to 'c', 'х' to 'x', 'і' to 'i',
@@ -258,39 +256,22 @@ fun packLookalikes(text: String): String {
 
 private data class ParsedReply(
     val mention: String?,
+    val gap: String,
     val quote: String?,
     val body: String
 )
 
-private val REPLY_MENTION_QUOTE = Regex("^@\\[([^\\]\\n]{1,32})\\]\\s*>([^\\n]+)\\n([\\s\\S]*)$")
-private val REPLY_QUOTE_ONLY = Regex("^>([^\\n]+)\\n([\\s\\S]*)$")
-private val REPLY_MENTION_ONLY = Regex("^@\\[([^\\]\\n]{1,32})\\]\\s+([\\s\\S]+)$")
-
 private fun parseReplyHead(text: String): ParsedReply? {
-    if (text.isEmpty()) return null
-    val first = text[0]
-    if (first != '@' && first != '>') return null
-    if (first == '@') {
-        if (text.length < 4 || text[1] != '[') return null
-        REPLY_MENTION_QUOTE.matchEntire(text)?.let { m ->
-            return ParsedReply(mention = m.groupValues[1], quote = m.groupValues[2].trim(), body = m.groupValues[3])
-        }
-        REPLY_MENTION_ONLY.matchEntire(text)?.let { m ->
-            return ParsedReply(mention = m.groupValues[1], quote = null, body = m.groupValues[2])
-        }
-        return null
-    }
-    REPLY_QUOTE_ONLY.matchEntire(text)?.let { m ->
-        return ParsedReply(mention = null, quote = m.groupValues[1].trim(), body = m.groupValues[2])
-    }
-    return null
+    val h = SharedDomainText.parseReplyHead(text) ?: return null
+    return ParsedReply(mention = h.mention, gap = h.gap, quote = h.quote, body = h.body)
 }
 
 /**
  * Cuts a quoted line at ~24 chars on a word boundary + "..." matching `quoteOf()` in `composer.ts`.
  */
 private fun buildQuoteSnippet(text: String): String {
-    val clean = text.replace(Regex("^@\\[[^\\]\\n]{1,32}\\]\\s*(?:>[^\\n]+\\n)?"), "")
+    val decoded = SharedDomainText.decodeLookalikes(text)
+    val clean = decoded.replace(Regex("^@\\[[^\\]\\n]{1,32}\\]\\s*(?:>[^\\n]+\\n)?"), "")
         .replace(Regex("^>[^\\n]+\\n"), "")
         .replace('\n', ' ')
         .trim()
@@ -401,9 +382,11 @@ fun ConversationScreen(
     onDraftChange: (String) -> Unit = {},
     onOpenChannelInfo: ((Int) -> Unit)? = null,
     onOpenContactProfile: ((String) -> Unit)? = null,
+    onOpenContactRoute: ((String) -> Unit)? = null,
     onOpenAttachmentsSettings: () -> Unit = {},
     onShowOnMeshMap: ((Double, Double) -> Unit)? = null,
     onSendAdvert: ((Boolean) -> Unit)? = null,
+    onSendReaction: (String, String) -> Unit = { _, _ -> },
     onBack: () -> Unit,
     onSend: (String) -> Unit
 ) {
@@ -440,7 +423,6 @@ fun ConversationScreen(
     var headerInfoSheetOpen by remember { mutableStateOf(false) }
     var whoPickMatches by remember { mutableStateOf<Pair<String, List<dev.cm4ker.meshnet.app.model.ContactRecord>>?>(null) }
     var whoUnknownMsg by remember { mutableStateOf<MessageRecord?>(null) }
-    var reactionsByMsg by remember(conversationId) { mutableStateOf<Map<String, Map<String, Int>>>(emptyMap()) }
     var attachMenuOpen by remember { mutableStateOf(false) }
     var sendMenuOpen by remember { mutableStateOf(false) }
     var cursiveOverride by remember(conversationId) { mutableStateOf(false) }
@@ -472,9 +454,51 @@ fun ConversationScreen(
         } else null
     }
     val isMany = isChannel || targetContact?.type == 3
+    val selfName = snapshot.selfInfo?.name?.ifBlank { null }
+    val channelExists = remember(conversationId, snapshot.channels) {
+        if (!isChannel) false
+        else {
+            val idx = conversationId.removePrefix("ch:").toIntOrNull()
+            idx != null && snapshot.channels.any { it.index == idx }
+        }
+    }
+
+    fun canReact(msg: MessageRecord): Boolean {
+        if (snapshot.status != SessionStatus.READY) return false
+        val open = if (isChannel) channelExists else targetContact?.type == 1
+        if (!open) return false
+        return msg.direction == MessageDirection.IN ||
+            msg.status == MessageStatus.SENT ||
+            msg.status == MessageStatus.DELIVERED
+    }
+
+    fun visibleReactionsFor(msg: MessageRecord): List<ReactionGroup> {
+        if (msg.reactions.isEmpty()) return emptyList()
+        val filtered = if (isChannel && blockedSenders.isNotEmpty()) {
+            msg.reactions.filter { r -> r.mine || r.by !in blockedSenders }
+        } else {
+            msg.reactions
+        }
+        return groupReactions(filtered, selfName)
+    }
 
     fun showToast(title: String, detail: String? = null, actionLabel: String? = null, onAction: (() -> Unit)? = null) {
         toastState = ComposerToast(title, detail, actionLabel, onAction)
+    }
+
+    fun reactToMessage(msg: MessageRecord, emoji: String) {
+        if (!canReact(msg)) {
+            showToast(
+                title = "Нельзя поставить реакцию",
+                detail = if (snapshot.status != SessionStatus.READY) "Радио не подключено" else null
+            )
+            return
+        }
+        val currentMine = ownReactionEmoji(msg.reactions, selfName)
+        if (emoji != currentMine) {
+            ReactionStore.note(context, emoji)
+        }
+        onSendReaction(msg.id, emoji)
     }
 
     fun askForBucket() {
@@ -811,7 +835,9 @@ fun ConversationScreen(
                 val key = conversationId.removePrefix("c:")
                 val contact = snapshot.contacts.find { it.publicKey.equals(key, ignoreCase = true) }
                 val name = contact?.name?.ifBlank { key.take(8) } ?: key.take(8)
-                val route = (contact?.let { routeLabelRu(it.outPathLen) } ?: "маршрут неизвестен") + " ›"
+                val route = contact?.let {
+                    dev.cm4ker.meshnet.app.routing.routeSubtitleRu(it, snapshot.routing, System.currentTimeMillis()).text + " ›"
+                } ?: "маршрут неизвестен ›"
                 Triple(name, route, Pair(contact?.type ?: 1, null))
             }
             conversationId.startsWith("p:") -> {
@@ -841,6 +867,7 @@ fun ConversationScreen(
             for (i in messages.indices) {
                 val m = messages[i]
                 if (m.text.contains(qTrim, ignoreCase = true) ||
+                    SharedDomainText.decodeLookalikes(m.text).contains(qTrim, ignoreCase = true) ||
                     (m.senderName?.contains(qTrim, ignoreCase = true) == true)
                 ) {
                     out.add(i)
@@ -903,8 +930,9 @@ fun ConversationScreen(
 
         var parsed = bodyCache.get(msg.id)
         if (parsed == null) {
-            val replyHead = parseReplyHead(msg.text)
-            val displayBody = replyHead?.body ?: msg.text
+            val shown = SharedDomainText.decodeLookalikes(msg.text)
+            val replyHead = parseReplyHead(shown)
+            val displayBody = replyHead?.body ?: shown
             val hasLinks = TextFormat.hasFormattingOrTokens(displayBody)
             val place = if (displayBody.contains(',') && displayBody.contains('.')) parsePlaceCoords(displayBody) else null
             val linkUrls = if (place == null && hasLinks) {
@@ -1380,18 +1408,14 @@ fun ConversationScreen(
                                 linkPreviewsEnabled = linkPreviewsEnabled,
                                 selfName = snapshot.selfInfo?.name,
                                 scope = scope,
-                                reactions = reactionsByMsg[msg.id].orEmpty(),
+                                reactions = visibleReactionsFor(msg),
+                                canReact = canReact(msg) && !selecting,
                                 selfLat = snapshot.selfInfo?.lat,
                                 selfLon = snapshot.selfInfo?.lon,
                                 highlightMatch = isActiveMatch,
                                 selecting = selecting,
                                 picked = msg.id in selectedIds,
-                                onToggleReaction = { emoji ->
-                                    val cur = reactionsByMsg[msg.id].orEmpty().toMutableMap()
-                                    val next = (cur[emoji] ?: 0)
-                                    if (next > 0) cur.remove(emoji) else cur[emoji] = 1
-                                    reactionsByMsg = reactionsByMsg + (msg.id to cur)
-                                },
+                                onToggleReaction = { emoji -> reactToMessage(msg, emoji) },
                                 onReply = { startReply(msg) },
                                 onJumpToQuote = { mention, quote ->
                                     val qPrefix = quote?.removeSuffix("...")?.trim().orEmpty()
@@ -2117,7 +2141,10 @@ fun ConversationScreen(
         // Exact floating `HoldMenu` overlay (Menu.tsx:271-440, EmojiPicker.tsx & orig_msg_longpress.png)
         val lpTarget = longPressTarget
         if (lpTarget != null) {
-            val (lpMsg, anchorYPx) = lpTarget
+            val (lpRaw, anchorYPx) = lpTarget
+            val lpMsg = messages.lastOrNull { it.id == lpRaw.id } ?: lpRaw
+            val lpCanReact = canReact(lpMsg)
+            val lpMineEmoji = ownReactionEmoji(lpMsg.reactions, selfName)
             val lpIsOut = lpMsg.direction == MessageDirection.OUT
             val lpFailed = lpIsOut && lpMsg.status == MessageStatus.FAILED
             val lpSender = lpMsg.senderName?.ifBlank { null }
@@ -2283,7 +2310,8 @@ fun ConversationScreen(
                             showSender = isChannel && !lpIsOut && !lpSender.isNullOrBlank(),
                             selfName = snapshot.selfInfo?.name,
                             timeStr = if (lpMsg.timestamp > 0) timeFmt.format(Date(lpMsg.timestamp * 1000L)) else "",
-                            reactions = reactionsByMsg[lpMsg.id].orEmpty(),
+                            reactions = visibleReactionsFor(lpMsg),
+                            canReact = false,
                             selfLat = snapshot.selfInfo?.lat,
                             selfLon = snapshot.selfInfo?.lon,
                             highlightMatch = false,
@@ -2319,12 +2347,10 @@ fun ConversationScreen(
                                 indication = null
                             ) {}
                     ) {
-                        if (holdMenuExpanded) {
-                            val curReacts = reactionsByMsg[lpMsg.id].orEmpty()
-                            val activeMine = curReacts.entries.firstOrNull { it.value > 0 }?.key
+                        if (holdMenuExpanded && lpCanReact) {
                             OmmeshEmojiPicker(
                                 context = context,
-                                activeEmoji = activeMine,
+                                activeEmoji = lpMineEmoji,
                                 fixedListHeight = (tallPickerH - 64.dp).coerceAtLeast(280.dp),
                                 nestedScrollConnection = emojiNestedScroll,
                                 onExpandFull = { animateSheetTo(0f) },
@@ -2337,9 +2363,7 @@ fun ConversationScreen(
                                 },
                                 onDragHandleEnd = { settleSheet() },
                                 onPick = { emoji ->
-                                    val updated = curReacts.toMutableMap()
-                                    if ((updated[emoji] ?: 0) > 0) updated.remove(emoji) else updated[emoji] = 1
-                                    reactionsByMsg = reactionsByMsg + (lpMsg.id to updated)
+                                    reactToMessage(lpMsg, emoji)
                                     longPressTarget = null
                                     holdMenuExpanded = false
                                 },
@@ -2349,65 +2373,59 @@ fun ConversationScreen(
                             )
                         } else {
                             Column(modifier = Modifier.padding(vertical = 6.dp)) {
-                                // `.react-strip` (sheets.css:102-140)
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(2.dp)
-                                ) {
-                                    val curReacts = reactionsByMsg[lpMsg.id].orEmpty()
-                                    stripEmojis.forEach { emoji ->
-                                        val active = (curReacts[emoji] ?: 0) > 0
+                                if (lpCanReact) {
+                                    // `.react-strip` (sheets.css:102-140)
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                                    ) {
+                                        stripEmojis.forEach { emoji ->
+                                            val active = lpMineEmoji == emoji
+                                            Box(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .height(42.dp)
+                                                    .clip(RoundedCornerShape(12.dp))
+                                                    .background(if (active) c.accentSubtle else Color.Transparent)
+                                                    .clickable {
+                                                        reactToMessage(lpMsg, emoji)
+                                                        longPressTarget = null
+                                                    },
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Text(text = emoji, fontSize = 23.sp)
+                                            }
+                                        }
                                         Box(
                                             modifier = Modifier
-                                                .weight(1f)
-                                                .height(42.dp)
-                                                .clip(RoundedCornerShape(12.dp))
-                                                .background(if (active) c.accentSubtle else Color.Transparent)
-                                                .clickable {
-                                                    val updated = curReacts.toMutableMap()
-                                                    if (active) {
-                                                        updated.remove(emoji)
-                                                    } else {
-                                                        ReactionStore.note(context, emoji)
-                                                        updated[emoji] = 1
-                                                    }
-                                                    reactionsByMsg = reactionsByMsg + (lpMsg.id to updated)
-                                                    longPressTarget = null
-                                                },
+                                                .size(34.dp)
+                                                .clickable { holdMenuExpanded = true },
                                             contentAlignment = Alignment.Center
                                         ) {
-                                            Text(text = emoji, fontSize = 23.sp)
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(28.dp)
+                                                    .clip(CircleShape)
+                                                    .background(c.panel),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                OmmeshIcon(OmmeshIcons.ChevronDown, tint = c.textMuted, size = 15.dp)
+                                            }
                                         }
                                     }
+
+                                    // `.hold-menu-sep` (6dp, sheets.css:96-100)
                                     Box(
                                         modifier = Modifier
-                                            .size(34.dp)
-                                            .clickable { holdMenuExpanded = true },
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(28.dp)
-                                                .clip(CircleShape)
-                                                .background(c.panel),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            OmmeshIcon(OmmeshIcons.ChevronDown, tint = c.textMuted, size = 15.dp)
-                                        }
-                                    }
+                                            .fillMaxWidth()
+                                            .padding(vertical = 4.dp)
+                                            .height(6.dp)
+                                            .background(c.hover)
+                                    )
                                 }
-
-                                // `.hold-menu-sep` (6dp, sheets.css:96-100)
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(vertical = 4.dp)
-                                        .height(6.dp)
-                                        .background(c.hover)
-                                )
 
                                 HoldMenuRow(
                                     icon = OmmeshIcons.Reply,
@@ -2422,7 +2440,7 @@ fun ConversationScreen(
                                     label = "Копировать текст",
                                     onClick = {
                                         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                        cm.setPrimaryClip(ClipData.newPlainText("message", lpMsg.text))
+                                        cm.setPrimaryClip(ClipData.newPlainText("message", SharedDomainText.decodeLookalikes(lpMsg.text)))
                                         showToast("Скопировано")
                                         longPressTarget = null
                                     }
@@ -2432,7 +2450,7 @@ fun ConversationScreen(
                                     label = "Поделиться",
                                     onClick = {
                                         longPressTarget = null
-                                        sharePlainText(lpMsg.text)
+                                        sharePlainText(SharedDomainText.decodeLookalikes(lpMsg.text))
                                     }
                                 )
                                 HoldMenuRow(
@@ -2491,8 +2509,10 @@ fun ConversationScreen(
     }
 
     // Exact `"Путь сообщения"` Sheet (orig_msg_details.png / messages.css:610-652)
-    val detailMsg = inspectedMsg
-    if (detailMsg != null) {
+    val detailRaw = inspectedMsg
+    if (detailRaw != null) {
+        val detailMsg = messages.lastOrNull { it.id == detailRaw.id } ?: detailRaw
+        val detailReacts = visibleReactionsFor(detailMsg)
         val secFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
         val sentStr = if (detailMsg.timestamp > 0) secFmt.format(Date(detailMsg.timestamp * 1000L)) else null
         val byteCount = remember(detailMsg.text) { detailMsg.text.toByteArray(Charsets.UTF_8).size }
@@ -2567,6 +2587,22 @@ fun ConversationScreen(
                     fontSize = 12.5.sp,
                     lineHeight = 18.sp
                 )
+                if (detailReacts.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        detailReacts.forEach { group ->
+                            val who = buildList {
+                                if (group.mine) add("Вы")
+                                addAll(group.names)
+                            }.joinToString(", ")
+                            Text(
+                                text = "${group.emoji}  $who",
+                                color = c.textMuted,
+                                fontSize = 13.sp,
+                                lineHeight = 18.sp
+                            )
+                        }
+                    }
+                }
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -2590,7 +2626,7 @@ fun ConversationScreen(
                     dev.cm4ker.meshnet.app.ui.components.OmmeshButton(
                         onClick = {
                             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            cm.setPrimaryClip(ClipData.newPlainText("message", detailMsg.text))
+                            cm.setPrimaryClip(ClipData.newPlainText("message", SharedDomainText.decodeLookalikes(detailMsg.text)))
                             inspectedMsg = null
                             showToast("Скопировано")
                         },
@@ -2815,10 +2851,21 @@ fun ConversationScreen(
                 }
                 OmmeshGroup {
                     if (contact != null) {
+                        val routeSub = dev.cm4ker.meshnet.app.routing.routeSubtitleRu(
+                            contact,
+                            snapshot.routing,
+                            System.currentTimeMillis()
+                        )
                         OmmeshLinkRow(
                             label = "Маршрут",
-                            value = routeLabelRu(contact.outPathLen),
-                            showChevron = false
+                            value = routeSub.text,
+                            showChevron = onOpenContactRoute != null,
+                            onClick = {
+                                if (onOpenContactRoute != null) {
+                                    headerInfoSheetOpen = false
+                                    onOpenContactRoute(contact.publicKey)
+                                }
+                            }
                         )
                         OmmeshRowDivider()
                         OmmeshLinkRow(
@@ -3013,7 +3060,8 @@ private fun MessageRow(
     linkPreviewsEnabled: Boolean = false,
     selfName: String? = null,
     scope: kotlinx.coroutines.CoroutineScope,
-    reactions: Map<String, Int>,
+    reactions: List<ReactionGroup>,
+    canReact: Boolean = true,
     selfLat: Double?,
     selfLon: Double?,
     highlightMatch: Boolean = false,
@@ -3184,14 +3232,26 @@ private fun MessageRow(
                         )
                     }
                     Text(text = row.displayBody.trim(), fontSize = 52.sp, lineHeight = 56.sp)
-                    if (row.timeStr.isNotEmpty()) {
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(c.panel)
-                                .padding(horizontal = 7.dp, vertical = 1.dp)
-                        ) {
-                            Text(text = row.timeStr, color = c.textFaint, fontSize = 11.sp)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        if (reactions.isNotEmpty()) {
+                            ReactionChipsRow(
+                                reactions = reactions,
+                                canReact = canReact,
+                                onToggleReaction = onToggleReaction
+                            )
+                        }
+                        if (row.timeStr.isNotEmpty()) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(c.panel)
+                                    .padding(horizontal = 7.dp, vertical = 1.dp)
+                            ) {
+                                Text(text = row.timeStr, color = c.textFaint, fontSize = 11.sp)
+                            }
                         }
                     }
                 }
@@ -3204,6 +3264,7 @@ private fun MessageRow(
                 selfName = selfName,
                 timeStr = row.timeStr,
                 reactions = reactions,
+                canReact = canReact,
                 selfLat = selfLat,
                 selfLon = selfLon,
                 linkPreviewsEnabled = linkPreviewsEnabled,
@@ -3231,14 +3292,15 @@ private fun MessageRow(
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
+@OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
 private fun MessageBubbleSurface(
     msg: MessageRecord,
     showSender: Boolean,
     selfName: String?,
     timeStr: String,
-    reactions: Map<String, Int>,
+    reactions: List<ReactionGroup>,
+    canReact: Boolean = true,
     selfLat: Double?,
     selfLon: Double?,
     linkPreviewsEnabled: Boolean = false,
@@ -3271,8 +3333,9 @@ private fun MessageBubbleSurface(
     val accentColor = if (picked) c.accentContrast else c.bubbleAccent
     val dangerColor = if (picked) c.accentContrast else c.bubbleDanger
 
-    val replyHead = if (preDisplayBody != null) preReplyHead else remember(msg.text) { parseReplyHead(msg.text) }
-    val displayBody = preDisplayBody ?: (replyHead?.body ?: msg.text)
+    val shownFallback = if (preDisplayBody != null) null else remember(msg.text) { SharedDomainText.decodeLookalikes(msg.text) }
+    val replyHead = if (preDisplayBody != null) preReplyHead else remember(shownFallback) { parseReplyHead(shownFallback ?: msg.text) }
+    val displayBody = preDisplayBody ?: (replyHead?.body ?: shownFallback ?: msg.text)
     val place = if (preDisplayBody != null) prePlace else remember(displayBody) { parsePlaceCoords(displayBody) }
     val hasRich = preHasLinks ?: remember(displayBody) { TextFormat.hasFormattingOrTokens(displayBody) }
     val linkUrls = preLinkUrls ?: remember(displayBody, place, hasRich) {
@@ -3302,9 +3365,9 @@ private fun MessageBubbleSurface(
                     pop()
                 }
                 if (replyHead.quote != null) {
-                    if (!replyHead.mention.isNullOrBlank()) append(" ")
+                    if (!replyHead.mention.isNullOrBlank()) append(replyHead.gap.ifEmpty { " " })
                     pushStyle(SpanStyle(color = accentColor, fontWeight = FontWeight.Normal))
-                    append(">${replyHead.quote}")
+                    append(">${TextFormat.plainText(replyHead.quote)}")
                     pop()
                 }
                 val headEnd = length
@@ -3317,7 +3380,7 @@ private fun MessageBubbleSurface(
                     end = headEnd
                 )
                 if (displayBody.isNotEmpty()) {
-                    append(if (replyHead.quote != null) "\n" else " ")
+                    append(if (replyHead.quote != null) "\n" else replyHead.gap.ifEmpty { " " })
                 }
             }
             TextFormat.appendFormatted(
@@ -3457,25 +3520,65 @@ private fun MessageBubbleSurface(
                                 style = BUBBLE_BODY_STYLE
                             )
                         }
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        BubbleMetaRow(
+                            timeStr = timeStr,
+                            isOut = isOut,
+                            status = msg.status,
+                            faintColor = faintColor,
+                            accentColor = accentColor,
+                            dangerColor = dangerColor,
                             modifier = Modifier.padding(bottom = 1.dp)
-                        ) {
-                            if (timeStr.isNotEmpty()) {
-                                Text(text = timeStr, color = faintColor, style = BUBBLE_META_STYLE)
-                            }
-                            if (isOut) {
-                                val (icon, tint) = when (msg.status) {
-                                    MessageStatus.SENDING -> OmmeshIcons.Clock to faintColor
-                                    MessageStatus.SENT -> OmmeshIcons.Check to faintColor
-                                    MessageStatus.DELIVERED -> OmmeshIcons.DoubleCheck to accentColor
-                                    MessageStatus.FAILED -> OmmeshIcons.Alert to dangerColor
-                                }
-                                OmmeshIcon(icon, tint = tint, size = 13.dp)
-                            }
-                        }
+                        )
                     }
+                } else if (place == null && reactions.isNotEmpty()) {
+                    // Exact `.msg-foot` single-pass layout: reactions flush LEFT, time flush RIGHT at the bottom of their last row.
+                    BubbleBodyAndFootLayout(
+                        body = {
+                            Column {
+                                if (textLen > 0) {
+                                    if (fullAnnotatedText != null) {
+                                        Text(
+                                            text = fullAnnotatedText,
+                                            color = textColor,
+                                            style = BUBBLE_BODY_STYLE
+                                        )
+                                    } else {
+                                        Text(
+                                            text = displayBody,
+                                            color = textColor,
+                                            style = BUBBLE_BODY_STYLE
+                                        )
+                                    }
+                                }
+                                if (linkUrls.isNotEmpty()) {
+                                    dev.cm4ker.meshnet.app.ui.components.LinkPreviewSection(
+                                        urls = linkUrls,
+                                        autoLoad = linkPreviewsEnabled,
+                                        textColor = textColor,
+                                        mutedColor = mutedColor,
+                                        accentColor = accentColor
+                                    )
+                                }
+                            }
+                        },
+                        reactions = {
+                            ReactionChipsRow(
+                                reactions = reactions,
+                                canReact = canReact,
+                                onToggleReaction = onToggleReaction
+                            )
+                        },
+                        meta = {
+                            BubbleMetaRow(
+                                timeStr = timeStr,
+                                isOut = isOut,
+                                status = msg.status,
+                                faintColor = faintColor,
+                                accentColor = accentColor,
+                                dangerColor = dangerColor
+                            )
+                        }
+                    )
                 } else {
                     if (place == null && textLen > 0) {
                         if (fullAnnotatedText != null) {
@@ -3501,48 +3604,43 @@ private fun MessageBubbleSurface(
                             accentColor = accentColor
                         )
                     }
-                    Row(
-                        modifier = Modifier
-                            .align(Alignment.End)
-                            .padding(top = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        if (reactions.isNotEmpty()) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                reactions.forEach { (emoji, count) ->
-                                    Row(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(12.dp))
-                                            .background(c.accent)
-                                            .clickable { onToggleReaction(emoji) }
-                                            .padding(start = 6.dp, end = 8.dp, top = 2.dp, bottom = 2.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                    ) {
-                                        Text(text = emoji, fontSize = 14.sp)
-                                        Text(text = "$count", color = c.accentContrast, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                                    }
-                                }
-                            }
-                        }
+                    if (place != null && reactions.isNotEmpty()) {
                         Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 5.dp),
+                            verticalAlignment = Alignment.Bottom,
+                            horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            if (timeStr.isNotEmpty()) {
-                                Text(text = timeStr, color = faintColor, style = BUBBLE_META_STYLE)
+                            Box(modifier = Modifier.weight(1f, fill = false)) {
+                                ReactionChipsRow(
+                                    reactions = reactions,
+                                    canReact = canReact,
+                                    onToggleReaction = onToggleReaction
+                                )
                             }
-                            if (isOut) {
-                                val (icon, tint) = when (msg.status) {
-                                    MessageStatus.SENDING -> OmmeshIcons.Clock to faintColor
-                                    MessageStatus.SENT -> OmmeshIcons.Check to faintColor
-                                    MessageStatus.DELIVERED -> OmmeshIcons.DoubleCheck to accentColor
-                                    MessageStatus.FAILED -> OmmeshIcons.Alert to dangerColor
-                                }
-                                OmmeshIcon(icon, tint = tint, size = 13.dp)
-                            }
+                            Spacer(Modifier.width(10.dp))
+                            BubbleMetaRow(
+                                timeStr = timeStr,
+                                isOut = isOut,
+                                status = msg.status,
+                                faintColor = faintColor,
+                                accentColor = accentColor,
+                                dangerColor = dangerColor
+                            )
                         }
+                    } else {
+                        BubbleMetaRow(
+                            timeStr = timeStr,
+                            isOut = isOut,
+                            status = msg.status,
+                            faintColor = faintColor,
+                            accentColor = accentColor,
+                            dangerColor = dangerColor,
+                            modifier = Modifier
+                                .align(Alignment.End)
+                                .padding(top = 4.dp)
+                        )
                     }
                 }
             }
@@ -3566,6 +3664,122 @@ private fun MessageBubbleSurface(
                         lineHeight = 14.sp
                     )
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BubbleMetaRow(
+    timeStr: String,
+    isOut: Boolean,
+    status: MessageStatus,
+    faintColor: Color,
+    accentColor: Color,
+    dangerColor: Color,
+    modifier: Modifier = Modifier
+) {
+    Row(
+        modifier = modifier,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        if (timeStr.isNotEmpty()) {
+            Text(text = timeStr, color = faintColor, style = BUBBLE_META_STYLE)
+        }
+        if (isOut) {
+            val (icon, tint) = when (status) {
+                MessageStatus.SENDING -> OmmeshIcons.Clock to faintColor
+                MessageStatus.SENT -> OmmeshIcons.Check to faintColor
+                MessageStatus.DELIVERED -> OmmeshIcons.DoubleCheck to accentColor
+                MessageStatus.FAILED -> OmmeshIcons.Alert to dangerColor
+            }
+            OmmeshIcon(icon, tint = tint, size = 13.dp)
+        }
+    }
+}
+
+/**
+ * Single-pass bubble body + footer layout matching web Ommesh `.msg-foot`:
+ * reactions sit flush LEFT, timestamp + checkmarks sit flush RIGHT at the bottom of their last row,
+ * while the bubble still wraps tightly around `max(bodyWidth, reactions + gap + meta)`.
+ */
+@Composable
+private fun BubbleBodyAndFootLayout(
+    body: @Composable () -> Unit,
+    reactions: @Composable () -> Unit,
+    meta: @Composable () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Layout(
+        content = {
+            Box { body() }
+            Box { reactions() }
+            Box { meta() }
+        },
+        modifier = modifier
+    ) { measurables, constraints ->
+        val maxW = constraints.maxWidth
+        val gapPx = 10.dp.roundToPx()
+        val topGapPx = 5.dp.roundToPx()
+        val loose = constraints.copy(minWidth = 0, minHeight = 0)
+        val bodyPlaceable = measurables[0].measure(loose)
+        val metaPlaceable = measurables[2].measure(loose)
+        val availReactsW = (maxW - metaPlaceable.width - gapPx).coerceAtLeast(0)
+        val reactsPlaceable = measurables[1].measure(
+            constraints.copy(minWidth = 0, maxWidth = availReactsW, minHeight = 0)
+        )
+        val footMinW = reactsPlaceable.width + gapPx + metaPlaceable.width
+        val width = maxOf(bodyPlaceable.width, footMinW).coerceIn(constraints.minWidth, maxW)
+        val footH = maxOf(reactsPlaceable.height, metaPlaceable.height)
+        val footY = if (bodyPlaceable.height > 0) bodyPlaceable.height + topGapPx else 0
+        val height = (footY + footH).coerceIn(constraints.minHeight, constraints.maxHeight)
+        layout(width, height) {
+            bodyPlaceable.placeRelative(0, 0)
+            reactsPlaceable.placeRelative(0, footY + (footH - reactsPlaceable.height))
+            metaPlaceable.placeRelative(
+                (width - metaPlaceable.width).coerceAtLeast(0),
+                footY + (footH - metaPlaceable.height)
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ReactionChipsRow(
+    reactions: List<ReactionGroup>,
+    canReact: Boolean,
+    onToggleReaction: (String) -> Unit
+) {
+    val c = LocalOmmeshColors.current
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        reactions.forEach { group ->
+            val bg = if (group.mine) c.accent else c.accent.copy(alpha = 0.14f)
+            val fg = if (group.mine) c.accentContrast else c.accent
+            Row(
+                modifier = Modifier
+                    .heightIn(min = 24.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(bg)
+                    .then(
+                        if (canReact) Modifier.clickable { onToggleReaction(group.emoji) }
+                        else Modifier
+                    )
+                    .padding(start = 6.dp, end = 8.dp, top = 2.dp, bottom = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(text = group.emoji, fontSize = 14.sp)
+                Text(
+                    text = "${group.count}",
+                    color = fg,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
             }
         }
     }

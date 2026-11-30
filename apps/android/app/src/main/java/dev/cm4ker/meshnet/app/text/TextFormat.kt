@@ -9,6 +9,10 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
+import dev.cm4ker.meshnet.core.domainFormatParseJson
+import dev.cm4ker.meshnet.core.domainFormatPlainText
+import org.json.JSONArray
+import org.json.JSONObject
 
 /**
  * 1-to-1 port of `apps/web/src/lib/textFormat.ts`:
@@ -138,9 +142,33 @@ object TextFormat {
         return out
     }
 
+    private fun decodeNodesJson(arr: JSONArray): List<FormatNode> {
+        val out = ArrayList<FormatNode>(arr.length())
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            when (o.optString("kind")) {
+                "text" -> out.add(FormatNode.Text(o.optString("text", "")))
+                "bold" -> out.add(FormatNode.Styled(FormatKind.BOLD, decodeNodesJson(o.optJSONArray("children") ?: JSONArray())))
+                "italic" -> out.add(FormatNode.Styled(FormatKind.ITALIC, decodeNodesJson(o.optJSONArray("children") ?: JSONArray())))
+                "strike" -> out.add(FormatNode.Styled(FormatKind.STRIKE, decodeNodesJson(o.optJSONArray("children") ?: JSONArray())))
+                "code" -> out.add(FormatNode.Styled(FormatKind.CODE, decodeNodesJson(o.optJSONArray("children") ?: JSONArray())))
+                "block" -> out.add(FormatNode.Styled(FormatKind.BLOCK, decodeNodesJson(o.optJSONArray("children") ?: JSONArray())))
+                "spoiler" -> out.add(FormatNode.Styled(FormatKind.SPOILER, decodeNodesJson(o.optJSONArray("children") ?: JSONArray())))
+                "math" -> out.add(FormatNode.Styled(FormatKind.MATH, decodeNodesJson(o.optJSONArray("children") ?: JSONArray())))
+            }
+        }
+        return out
+    }
+
     fun parse(text: String): List<FormatNode> {
         if (!ANY_MARK.containsMatchIn(text)) return listOf(FormatNode.Text(text))
-        return parseRange(text, 0, text.length, protectedRanges(text))
+        return try {
+            decodeNodesJson(JSONArray(domainFormatParseJson(text)))
+        } catch (_: UnsatisfiedLinkError) {
+            parseRange(text, 0, text.length, protectedRanges(text))
+        } catch (_: NoClassDefFoundError) {
+            parseRange(text, 0, text.length, protectedRanges(text))
+        }
     }
 
     private fun plainOf(nodes: List<FormatNode>): String = buildString {
@@ -157,7 +185,16 @@ object TextFormat {
         }
     }
 
-    fun plainText(text: String): String = plainOf(parse(text))
+    fun plainText(text: String): String {
+        if (!ANY_MARK.containsMatchIn(text)) return text
+        return try {
+            domainFormatPlainText(text)
+        } catch (_: UnsatisfiedLinkError) {
+            plainOf(parse(text))
+        } catch (_: NoClassDefFoundError) {
+            plainOf(parse(text))
+        }
+    }
 
     /** Appends formatted body (bold/italic/strike/code/block/spoiler/math + @mentions + URLs) into an AnnotatedString.Builder. */
     fun appendFormatted(

@@ -71,7 +71,7 @@
 | `N3` | `tools/WhoHears.tsx` — реальный протокольный Discover + hold-кольцо запуска замера | `MapToolsSheets.kt` | 🟡 | Подключить реальный discover-пакет в `meshcore-core` (сейчас 0-hop advert) + `Survey` |
 | `N4` | `tools/Survey.tsx` — замер покрытия в движении (wardrive) + выгрузка на `nw.ommesh.ru` | `SurveyStore.kt` + `MapToolsSheets.kt` + `NodesScreen.kt` | ✅ | Авто-пинг каждые 150 м / 30 с по GPS, ручная точка, список замеров, экспорт GeoJSON |
 | `N5` | `tools/LosView.tsx` — профиль высот (прямая видимость) между двумя точками/узлами | `LosEngine.kt` + `LosViewSheet.kt` + `NodeProfileScreen.kt` | ✅ | Тайлы Mapzen Terrarium + 1-я зона Френеля + ITU-R P.526 + бюджет канала (`7489c10`) |
-| `N6` | `tools/RouteSheet.tsx` + `tools/RoutePing.tsx` + `tools/SpanSheet.tsx` + `tools/NeighboursSheet.tsx` | — | ❌ | Редактор маршрута перетаскиванием, трассировка пролёта и граф соседей |
+| `N6` | `tools/RouteSheet.tsx` + `tools/RoutePing.tsx` + `tools/SpanSheet.tsx` + `tools/NeighboursSheet.tsx` | `RoutePingComponents.kt` + `RouteSheetComponents.kt` + `SpanAndNeighboursSheets.kt` + `routing/*.kt` | ✅ | 4 режима маршрута (Авто / Напрямую / Свой путь / Всегда по сети), редактор цепочки + перетаскивание ручек на карте + `RelayPicker` по `LinkGraph`, быстрый пинг + `WaysCard` (hold), поиск обрыва и обхода, трассировка пролёта (`SpanSheet`), граф и фильтр соседей (`NeighboursSheet` + `LinkCard`), авто-сброс маршрутов |
 | `N7` | `CleanUp.tsx` — массовая уборка старых контактов при заполнении памяти радио | `RadioScreen.kt` (`CONTACTS`) | ✅ | Полоска заполнения памяти, фильтр по давности (7/14/30 дн) и массовое удаление |
 
 ---

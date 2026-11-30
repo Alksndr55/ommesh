@@ -10,6 +10,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -37,6 +39,7 @@ import dev.cm4ker.meshnet.app.ui.components.pluralRu
 import java.text.SimpleDateFormat
 import java.util.Date
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -44,9 +47,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.foundation.text.KeyboardOptions
 import dev.cm4ker.meshnet.app.attachments.AttachErrorCode
 import dev.cm4ker.meshnet.app.attachments.AttachException
 import dev.cm4ker.meshnet.app.attachments.AttachmentsEngine
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -58,8 +64,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.cm4ker.meshnet.app.BuildConfig
+import dev.cm4ker.meshnet.app.model.LppReadingRecord
 import dev.cm4ker.meshnet.app.model.SessionSnapshot
 import dev.cm4ker.meshnet.app.model.SessionStatus
+import dev.cm4ker.meshnet.app.routing.ROUTE_LIMIT_OPTIONS
+import dev.cm4ker.meshnet.app.routing.limitLabelRu
 import dev.cm4ker.meshnet.app.ui.components.OmmeshAvatar
 import dev.cm4ker.meshnet.app.ui.components.OmmeshButton
 import dev.cm4ker.meshnet.app.ui.components.OmmeshButtonSize
@@ -144,9 +153,13 @@ fun RadioScreen(
     onResetAppSettings: () -> Unit,
     onSendAdvert: (Boolean) -> Unit,
     onRefreshBattery: () -> Unit,
+    onRefreshOwnReadings: () -> Unit = onRefreshBattery,
     onSetNodeName: (String) -> Unit = {},
-    onSetRadioParams: (Int, Int, Int, Int) -> Unit = { _, _, _, _ -> },
+    onSetRadioParams: (Int, Int, Int, Int, Boolean?) -> Unit = { _, _, _, _, _ -> },
     onSetTxPower: (Int) -> Unit = {},
+    onSetPathHashMode: (Int) -> Unit = {},
+    onSetDefaultFloodScope: (String?) -> Unit = {},
+    onSetRoutingDefaults: (Int?, Boolean) -> Unit = { _, _ -> },
     onSetPosition: (Double, Double) -> Unit = { _, _ -> },
     onRemoveContact: (String) -> Unit = {},
     onRunOwnCli: (String) -> Unit = {},
@@ -206,9 +219,13 @@ fun RadioScreen(
             onResetAppSettings = onResetAppSettings,
             onSendAdvert = onSendAdvert,
             onRefreshBattery = onRefreshBattery,
+            onRefreshOwnReadings = onRefreshOwnReadings,
             onSetNodeName = onSetNodeName,
             onSetRadioParams = onSetRadioParams,
             onSetTxPower = onSetTxPower,
+            onSetPathHashMode = onSetPathHashMode,
+            onSetDefaultFloodScope = onSetDefaultFloodScope,
+            onSetRoutingDefaults = onSetRoutingDefaults,
             onSetPosition = onSetPosition,
             onRemoveContact = onRemoveContact,
             onRebootRadio = onRebootRadio,
@@ -228,11 +245,12 @@ fun RadioScreen(
     val freqSummary = remember(self) {
         if (self == null) null
         else {
-            val preset = when {
-                self.frequencyKhz == 869525L && self.bandwidthHz == 62500L -> "OMS"
-                self.frequencyKhz == 869618L && self.bandwidthHz == 62500L -> "EU Narrow"
-                else -> String.format(Locale.US, "%.3f", self.frequencyKhz / 1000.0)
-            }
+            val preset = RADIO_PRESETS.find { p ->
+                self.frequencyKhz == p.freqKhz.toLong() &&
+                    self.bandwidthHz == p.bwHz.toLong() &&
+                    self.spreadingFactor == p.sf &&
+                    self.codingRate == p.cr
+            }?.label ?: String.format(Locale.US, "%.3f · SF%d", self.frequencyKhz / 1000.0, self.spreadingFactor)
             "$preset · ${self.txPower} дБм"
         }
     }
@@ -641,9 +659,13 @@ private fun SettingsSubPageView(
     onResetAppSettings: () -> Unit,
     onSendAdvert: (Boolean) -> Unit,
     onRefreshBattery: () -> Unit,
+    onRefreshOwnReadings: () -> Unit,
     onSetNodeName: (String) -> Unit,
-    onSetRadioParams: (Int, Int, Int, Int) -> Unit,
+    onSetRadioParams: (Int, Int, Int, Int, Boolean?) -> Unit,
     onSetTxPower: (Int) -> Unit,
+    onSetPathHashMode: (Int) -> Unit,
+    onSetDefaultFloodScope: (String?) -> Unit,
+    onSetRoutingDefaults: (Int?, Boolean) -> Unit,
     onSetPosition: (Double, Double) -> Unit,
     onRemoveContact: (String) -> Unit,
     onRebootRadio: () -> Unit,
@@ -716,206 +738,28 @@ private fun SettingsSubPageView(
 
                 SettingsSubPage.FREQUENCY -> {
                     if (self != null) {
-                        var powerVal by remember(self.txPower) { mutableStateOf(self.txPower) }
-                        val maxPow = self.maxTxPower.coerceAtLeast(10)
-                        OmmeshGroup(title = "ТЕКУЩИЕ ПАРАМЕТРЫ LORA") {
-                            OmmeshLinkRow(
-                                label = "Частота",
-                                value = String.format(Locale.US, "%.3f МГц", self.frequencyKhz / 1000.0),
-                                showChevron = false
-                            )
-                            OmmeshRowDivider()
-                            OmmeshLinkRow(
-                                label = "Полоса",
-                                value = String.format(Locale.US, "%.1f кГц", self.bandwidthHz / 1000.0),
-                                showChevron = false
-                            )
-                            OmmeshRowDivider()
-                            OmmeshLinkRow(label = "Spreading Factor", value = "SF${self.spreadingFactor}", showChevron = false)
-                            OmmeshRowDivider()
-                            OmmeshLinkRow(label = "Coding Rate", value = "4/${self.codingRate}", showChevron = false)
-                        }
-
-                        OmmeshGroup(title = "ПРЕСЕТЫ РЕГИОНОВ") {
-                            data class LoraPreset(val title: String, val freqKhz: Int, val bwHz: Int, val sf: Int, val cr: Int)
-                            val presets = listOf(
-                                LoraPreset("OMS (869.525 · 62.5 кГц · SF11)", 869_525, 62_500, 11, 5),
-                                LoraPreset("EU/UK Narrow (869.618 · 62.5 кГц · SF8)", 869_618, 62_500, 8, 8),
-                                LoraPreset("EU/UK Long (869.525 · 250 кГц · SF11)", 869_525, 250_000, 11, 5),
-                                LoraPreset("US/CA (910.525 · 62.5 кГц · SF7)", 910_525, 62_500, 7, 5)
-                            )
-                            presets.forEachIndexed { idx, p ->
-                                if (idx > 0) OmmeshRowDivider()
-                                val active = self.frequencyKhz.toInt() == p.freqKhz && self.bandwidthHz.toInt() == p.bwHz && self.spreadingFactor == p.sf
-                                OmmeshLinkRow(
-                                    label = p.title,
-                                    value = if (active) "✓" else null,
-                                    showChevron = false,
-                                    onClick = { onSetRadioParams(p.freqKhz, p.bwHz, p.sf, p.cr) }
-                                )
-                            }
-                        }
-
-                        OmmeshGroup(title = "МОЩНОСТЬ ПЕРЕДАТЧИКА") {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Text("Мощность", color = c.text, fontSize = 13.5.sp)
-                                    Text("$powerVal дБм (макс. $maxPow)", color = c.accent, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
-                                }
-                                androidx.compose.material3.Slider(
-                                    value = powerVal.toFloat().coerceIn(1f, maxPow.toFloat()),
-                                    onValueChange = { powerVal = it.toInt() },
-                                    onValueChangeFinished = { onSetTxPower(powerVal) },
-                                    valueRange = 1f..maxPow.toFloat(),
-                                    colors = androidx.compose.material3.SliderDefaults.colors(
-                                        thumbColor = c.accent,
-                                        activeTrackColor = c.accent,
-                                        inactiveTrackColor = c.borderStrong
-                                    )
-                                )
-                            }
-                        }
-
-                        val freqPrefs = remember { context.getSharedPreferences("ommesh_prefs", Context.MODE_PRIVATE) }
-                        var radioRegion by rememberSaveable { mutableStateOf(freqPrefs.getString("radio_region", "") ?: "") }
-                        var regionSheetOpen by remember { mutableStateOf(false) }
-                        var pathHashSize by rememberSaveable { mutableStateOf(freqPrefs.getInt("path_hash_size", 1).coerceIn(1, 3)) }
-                        var repeatEnabled by rememberSaveable { mutableStateOf(freqPrefs.getBoolean("radio_repeat_enabled", false)) }
-                        OmmeshGroup(title = "СЕТЬ И РЕГИОН") {
-                            OmmeshLinkRow(
-                                icon = OmmeshIcons.Location,
-                                label = "Регион радио",
-                                value = radioRegion.ifBlank { "Вся сеть" },
-                                onClick = { regionSheetOpen = true }
-                            )
-                            OmmeshRowDivider()
-                            OmmeshLinkRow(
-                                label = "Длина хеша маршрута",
-                                hint = "Байт на один хоп в заголовке пакета",
-                                value = "$pathHashSize Б",
-                                showChevron = false,
-                                onClick = {
-                                    val next = if (pathHashSize >= 3) 1 else pathHashSize + 1
-                                    pathHashSize = next
-                                    freqPrefs.edit().putInt("path_hash_size", next).apply()
-                                }
-                            )
-                            OmmeshRowDivider()
-                            SettingsSwitchRow(
-                                title = "Ретрансляция",
-                                hint = "Помогать сети пересылать чужие пакеты",
-                                checked = repeatEnabled,
-                                onCheckedChange = {
-                                    repeatEnabled = it
-                                    freqPrefs.edit().putBoolean("radio_repeat_enabled", it).apply()
-                                }
-                            )
-                        }
-                        if (regionSheetOpen) {
-                            RegionSheet(
-                                title = "Регион радио",
-                                prefKey = "radio_region",
-                                currentRegion = radioRegion,
-                                onSelect = { radioRegion = it },
-                                onDismiss = { regionSheetOpen = false }
-                            )
-                        }
+                        FrequencySubPage(
+                            self = self,
+                            dev = dev,
+                            floodRegion = snapshot.floodRegion,
+                            online = snapshot.status == SessionStatus.READY,
+                            onSetRadioParams = onSetRadioParams,
+                            onSetTxPower = onSetTxPower,
+                            onSetPathHashMode = onSetPathHashMode,
+                            onSetDefaultFloodScope = onSetDefaultFloodScope
+                        )
                     }
                 }
 
                 SettingsSubPage.READINGS -> {
-                    val prefs = remember { context.getSharedPreferences("ommesh_prefs", Context.MODE_PRIVATE) }
-                    var chemistry by rememberSaveable {
-                        mutableStateOf(prefs.getString("battery_chemistry", "li-ion") ?: "li-ion")
-                    }
-                    val chemistries = remember {
-                        listOf(
-                            "li-ion" to "Li-Ion (3.0–4.2 В)",
-                            "lifepo4" to "LiFePO4 (2.8–3.65 В)",
-                            "na-ion" to "Na-Ion (2.0–3.95 В)",
-                            "lto" to "LTO (1.8–2.7 В)",
-                            "none" to "Без АКБ (только В)"
+                    if (self != null) {
+                        OwnReadingsSubPage(
+                            self = self,
+                            snapshot = snapshot,
+                            online = snapshot.status == SessionStatus.READY,
+                            onRefreshOwnReadings = onRefreshOwnReadings,
+                            onOpenPrivacy = { onOpenSubPage(SettingsSubPage.PRIVACY) }
                         )
-                    }
-                    val computedPct = remember(batt?.batteryMv, batt?.percent, chemistry) {
-                        val mv = batt?.batteryMv ?: return@remember null
-                        when (chemistry) {
-                            "none" -> null
-                            "lifepo4" -> (((mv - 2800).toFloat() / (3650 - 2800)) * 100f).toInt().coerceIn(0, 100)
-                            "na-ion" -> (((mv - 2000).toFloat() / (3950 - 2000)) * 100f).toInt().coerceIn(0, 100)
-                            "lto" -> (((mv - 1800).toFloat() / (2700 - 1800)) * 100f).toInt().coerceIn(0, 100)
-                            else -> batt.percent
-                        }
-                    }
-                    OmmeshGroup(title = "ПИТАНИЕ И ПАМЯТЬ") {
-                        if (batt != null) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Text("Заряд батареи", color = c.text, fontSize = 14.sp)
-                                    val voltStr = String.format(Locale.US, "%.2f В", batt.batteryMv / 1000.0)
-                                    Text(
-                                        text = if (computedPct != null) "$computedPct% ($voltStr)" else voltStr,
-                                        color = if ((computedPct ?: 100) <= 20) c.warning else c.success,
-                                        fontSize = 14.sp,
-                                        fontWeight = FontWeight.Medium
-                                    )
-                                }
-                                if (computedPct != null) {
-                                    LinearProgressIndicator(
-                                        progress = { computedPct / 100f },
-                                        color = if (computedPct <= 20) c.warning else c.success,
-                                        trackColor = c.chrome,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .height(6.dp)
-                                            .clip(RoundedCornerShape(3.dp))
-                                    )
-                                }
-                            }
-                            OmmeshRowDivider()
-                            OmmeshLinkRow(
-                                label = "Память радио",
-                                value = "${batt.storageUsedKb} / ${batt.storageTotalKb} КБ",
-                                showChevron = false
-                            )
-                        }
-                        OmmeshRowDivider()
-                        OmmeshLinkRow(
-                            icon = OmmeshIcons.Refresh,
-                            label = "Обновить показания",
-                            showChevron = false,
-                            onClick = onRefreshBattery
-                        )
-                    }
-                    OmmeshGroup(title = "ТИП АККУМУЛЯТОРА") {
-                        chemistries.forEachIndexed { idx, (id, label) ->
-                            if (idx > 0) OmmeshRowDivider()
-                            OmmeshLinkRow(
-                                label = label,
-                                value = if (chemistry == id) "✓" else null,
-                                showChevron = false,
-                                onClick = {
-                                    chemistry = id
-                                    prefs.edit().putString("battery_chemistry", id).apply()
-                                }
-                            )
-                        }
                     }
                 }
 
@@ -1792,6 +1636,32 @@ private fun SettingsSubPageView(
                             )
                         }
                     }
+                    OmmeshGroup(
+                        title = "МАРШРУТЫ",
+                        note = "Сброшенный маршрут ничего не отправляет в эфир: следующее сообщение уйдёт по всей сети и принесёт свежий путь. Маршруты, заданные вручную, не забываются."
+                    ) {
+                        val curReset = snapshot.routing.resetAfterMin
+                        val curNodesToo = snapshot.routing.nodesToo
+                        OmmeshLinkRow(
+                            icon = OmmeshIcons.Clock,
+                            label = "Забывать маршрут",
+                            hint = "Через сколько минут сбрасывать выученный маршрут до собеседников и комнат",
+                            value = limitLabelRu(curReset),
+                            showChevron = false,
+                            onClick = {
+                                val idx = ROUTE_LIMIT_OPTIONS.indexOf(curReset)
+                                val next = ROUTE_LIMIT_OPTIONS[(idx + 1) % ROUTE_LIMIT_OPTIONS.size]
+                                onSetRoutingDefaults(next, curNodesToo)
+                            }
+                        )
+                        OmmeshRowDivider()
+                        SettingsSwitchRow(
+                            title = "И для репитеров и датчиков",
+                            hint = "Применять тот же срок к маршрутам до ретрансляторов и датчиков",
+                            checked = curNodesToo,
+                            onCheckedChange = { on -> onSetRoutingDefaults(curReset, on) }
+                        )
+                    }
                 }
 
                 SettingsSubPage.ATTACHMENTS -> {
@@ -2418,5 +2288,965 @@ private fun SettingsSwitchRow(
             }
         }
         OmmeshSwitch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+private data class RadioPresetSpec(
+    val id: String,
+    val label: String,
+    val freqKhz: Int,
+    val bwHz: Int,
+    val sf: Int,
+    val cr: Int
+)
+
+private val RADIO_PRESETS = listOf(
+    RadioPresetSpec("eu-uk", "EU/UK", 869_525, 250_000, 11, 5),
+    RadioPresetSpec("eu-narrow", "EU узкий", 869_618, 62_500, 8, 8),
+    RadioPresetSpec("us", "US", 910_525, 62_500, 7, 5),
+    RadioPresetSpec("anz", "ANZ", 915_800, 250_000, 10, 5),
+    RadioPresetSpec("oms", "OMS", 868_731, 62_500, 7, 7)
+)
+
+private val BANDWIDTH_OPTIONS = listOf(
+    "7.8" to 7_800,
+    "10.4" to 10_400,
+    "15.6" to 15_600,
+    "20.8" to 20_800,
+    "31.25" to 31_250,
+    "41.7" to 41_700,
+    "62.5" to 62_500,
+    "125" to 125_000,
+    "250" to 250_000,
+    "500" to 500_000
+)
+
+private fun formatBwOption(bwHz: Long): String {
+    BANDWIDTH_OPTIONS.firstOrNull { it.second.toLong() == bwHz }?.let { return it.first }
+    val khz = bwHz / 1000.0
+    return if (khz % 1.0 == 0.0) khz.toInt().toString() else String.format(Locale.US, "%.2f", khz).trimEnd('0').trimEnd('.')
+}
+
+private fun hashModeLabel(mode: Int): String = when (mode) {
+    1 -> "2 байта · до 32 хопов"
+    2 -> "3 байта · до 21 хопа"
+    else -> "1 байт · до 64 хопов"
+}
+
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
+@Composable
+private fun FrequencySubPage(
+    self: dev.cm4ker.meshnet.app.model.SelfInfo,
+    dev: dev.cm4ker.meshnet.app.model.DeviceInfo?,
+    floodRegion: String?,
+    online: Boolean,
+    onSetRadioParams: (Int, Int, Int, Int, Boolean?) -> Unit,
+    onSetTxPower: (Int) -> Unit,
+    onSetPathHashMode: (Int) -> Unit,
+    onSetDefaultFloodScope: (String?) -> Unit
+) {
+    val c = LocalOmmeshColors.current
+    val initialFreq = String.format(Locale.US, "%.3f", self.frequencyKhz / 1000.0)
+    val initialBw = formatBwOption(self.bandwidthHz)
+    val initialSf = self.spreadingFactor
+    val initialCr = self.codingRate
+    val initialTx = self.txPower.toString()
+    val initialRepeat = dev?.repeatEnabled ?: false
+    val initialHash = dev?.pathHashMode ?: 0
+
+    var freqText by remember(initialFreq) { mutableStateOf(initialFreq) }
+    var bwLabel by remember(initialBw) { mutableStateOf(initialBw) }
+    var sf by remember(initialSf) { mutableStateOf(initialSf) }
+    var cr by remember(initialCr) { mutableStateOf(initialCr) }
+    var txText by remember(initialTx) { mutableStateOf(initialTx) }
+    var repeat by remember(initialRepeat) { mutableStateOf(initialRepeat) }
+    var hashMode by remember(initialHash) { mutableStateOf(initialHash) }
+
+    var pickerSheet by remember { mutableStateOf<String?>(null) }
+    var regionSheetOpen by remember { mutableStateOf(false) }
+    var confirmApply by remember { mutableStateOf(false) }
+
+    val parsedFreq = freqText.replace(',', '.').toDoubleOrNull()
+    val freqKhz = parsedFreq?.let { kotlin.math.round(it * 1000.0).toInt() } ?: -1
+    val bwHz = BANDWIDTH_OPTIONS.firstOrNull { it.first == bwLabel }?.second
+        ?: bwLabel.replace(',', '.').toDoubleOrNull()?.let { kotlin.math.round(it * 1000.0).toInt() }
+        ?: self.bandwidthHz.toInt()
+    val parsedTx = txText.trim().toIntOrNull()
+    val maxTx = self.maxTxPower.coerceAtLeast(1)
+
+    val valid = parsedFreq != null && parsedFreq in 150.0..2500.0 &&
+        parsedTx != null && parsedTx in -9..maxTx
+    val radioChanged = freqKhz != self.frequencyKhz.toInt() ||
+        bwHz != self.bandwidthHz.toInt() ||
+        sf != self.spreadingFactor ||
+        cr != self.codingRate
+    val repeatChanged = dev?.repeatEnabled != null && repeat != dev.repeatEnabled
+    val txChanged = parsedTx != null && parsedTx != self.txPower
+    val hashChanged = dev?.pathHashMode != null && hashMode != dev.pathHashMode
+    val dirty = radioChanged || repeatChanged || txChanged || hashChanged
+
+    // Group 1: Пресет (horizontal wrapping chips, exact match with web FrequencyPage)
+    OmmeshGroup(title = "Пресет") {
+        FlowRow(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            RADIO_PRESETS.forEach { p ->
+                val active = freqKhz == p.freqKhz && bwHz == p.bwHz && sf == p.sf && cr == p.cr
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(if (active) c.accentSubtle else c.bg)
+                        .border(1.dp, if (active) c.accent else c.borderStrong, RoundedCornerShape(999.dp))
+                        .clickable(enabled = online) {
+                            freqText = String.format(Locale.US, "%.3f", p.freqKhz / 1000.0)
+                            bwLabel = formatBwOption(p.bwHz.toLong())
+                            sf = p.sf
+                            cr = p.cr
+                        }
+                        .padding(horizontal = 11.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = p.label,
+                        color = if (active) c.accent else c.text,
+                        fontSize = 12.5.sp,
+                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium
+                    )
+                    Text(
+                        text = String.format(Locale.US, "%.3f", p.freqKhz / 1000.0),
+                        color = c.textMuted,
+                        fontSize = 12.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
+            }
+        }
+    }
+
+    // Group 2: Значения (2-column editable form grid, exact match with web FrequencyPage)
+    OmmeshGroup(title = "Значения") {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("Частота, МГц", color = c.textMuted, fontSize = 12.sp)
+                    OmmeshTextInput(
+                        value = freqText,
+                        onValueChange = { freqText = it },
+                        placeholder = "869.525",
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal)
+                    )
+                }
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("Полоса, кГц", color = c.textMuted, fontSize = 12.sp)
+                    FrequencySelectField(
+                        value = bwLabel,
+                        enabled = online,
+                        onClick = { pickerSheet = "bw" }
+                    )
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("SF", color = c.textMuted, fontSize = 12.sp)
+                    FrequencySelectField(
+                        value = "SF$sf",
+                        enabled = online,
+                        onClick = { pickerSheet = "sf" }
+                    )
+                }
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("CR", color = c.textMuted, fontSize = 12.sp)
+                    FrequencySelectField(
+                        value = "4/$cr",
+                        enabled = online,
+                        onClick = { pickerSheet = "cr" }
+                    )
+                }
+            }
+            Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("Мощность передачи, дБм (до $maxTx)", color = c.textMuted, fontSize = 12.sp)
+                OmmeshTextInput(
+                    value = txText,
+                    onValueChange = { txText = it },
+                    placeholder = "$maxTx",
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
+                )
+            }
+        }
+    }
+
+    // Group 3: Сеть (real repeat, path hash mode, region)
+    val showRepeat = dev?.repeatEnabled != null
+    val showHash = dev?.pathHashMode != null
+    val showRegions = (dev?.firmwareVerCode ?: 0) >= 13
+    if (showRepeat || showHash || showRegions) {
+        OmmeshGroup(title = "Сеть") {
+            var anyRow = false
+            if (showRepeat) {
+                SettingsSwitchRow(
+                    title = "Ретрансляция",
+                    checked = repeat,
+                    onCheckedChange = { if (online) repeat = it }
+                )
+                anyRow = true
+            }
+            if (showHash) {
+                if (anyRow) OmmeshRowDivider()
+                OmmeshLinkRow(
+                    label = "Хеш маршрута",
+                    value = hashModeLabel(hashMode),
+                    onClick = if (online) ({ pickerSheet = "hash" }) else null
+                )
+                anyRow = true
+            }
+            if (showRegions) {
+                if (anyRow) OmmeshRowDivider()
+                OmmeshLinkRow(
+                    label = "Регион",
+                    value = floodRegion?.takeIf { it.isNotBlank() }?.let { "#$it" } ?: "Нет",
+                    onClick = if (online) ({ regionSheetOpen = true }) else null
+                )
+            }
+        }
+    }
+
+    // Page actions: Вернуть + Применить (exact match with web FrequencyPage)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (dirty) {
+            OmmeshButton(
+                onClick = {
+                    freqText = initialFreq
+                    bwLabel = initialBw
+                    sf = initialSf
+                    cr = initialCr
+                    txText = initialTx
+                    repeat = initialRepeat
+                    hashMode = initialHash
+                },
+                variant = OmmeshButtonVariant.GHOST
+            ) {
+                Text("Вернуть", color = c.textMuted, fontSize = 13.5.sp)
+            }
+        }
+        OmmeshButton(
+            onClick = { confirmApply = true },
+            enabled = dirty && valid && online,
+            variant = OmmeshButtonVariant.PRIMARY,
+            size = OmmeshButtonSize.LG
+        ) {
+            Text("Применить", color = c.accentContrast, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+        }
+    }
+
+    // Picker bottom sheet for BW / SF / CR / Hash mode
+    val activePicker = pickerSheet
+    if (activePicker != null) {
+        ModalBottomSheet(
+            onDismissRequest = { pickerSheet = null },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = c.elevated,
+            dragHandle = null
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(top = 14.dp, bottom = 20.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                val sheetTitle = when (activePicker) {
+                    "bw" -> "Полоса, кГц"
+                    "sf" -> "Spreading Factor (SF)"
+                    "cr" -> "Coding Rate (CR)"
+                    else -> "Хеш маршрута"
+                }
+                Text(
+                    text = sheetTitle,
+                    color = c.text,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                )
+                OmmeshGroup {
+                    when (activePicker) {
+                        "bw" -> BANDWIDTH_OPTIONS.forEachIndexed { idx, (lbl, _) ->
+                            if (idx > 0) OmmeshRowDivider()
+                            OmmeshLinkRow(
+                                label = "$lbl кГц",
+                                value = if (bwLabel == lbl) "✓" else null,
+                                showChevron = false,
+                                onClick = { bwLabel = lbl; pickerSheet = null }
+                            )
+                        }
+                        "sf" -> (5..12).forEachIndexed { idx, n ->
+                            if (idx > 0) OmmeshRowDivider()
+                            OmmeshLinkRow(
+                                label = "SF$n",
+                                value = if (sf == n) "✓" else null,
+                                showChevron = false,
+                                onClick = { sf = n; pickerSheet = null }
+                            )
+                        }
+                        "cr" -> (5..8).forEachIndexed { idx, n ->
+                            if (idx > 0) OmmeshRowDivider()
+                            OmmeshLinkRow(
+                                label = "4/$n",
+                                value = if (cr == n) "✓" else null,
+                                showChevron = false,
+                                onClick = { cr = n; pickerSheet = null }
+                            )
+                        }
+                        "hash" -> (0..2).forEachIndexed { idx, m ->
+                            if (idx > 0) OmmeshRowDivider()
+                            OmmeshLinkRow(
+                                label = hashModeLabel(m),
+                                value = if (hashMode == m) "✓" else null,
+                                showChevron = false,
+                                onClick = { hashMode = m; pickerSheet = null }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (regionSheetOpen) {
+        RegionSheet(
+            title = "Регион",
+            prefKey = "radio_region",
+            currentRegion = floodRegion.orEmpty(),
+            onSelect = { selected ->
+                onSetDefaultFloodScope(selected.ifBlank { null })
+            },
+            onDismiss = { regionSheetOpen = false }
+        )
+    }
+
+    if (confirmApply) {
+        val notes = buildList {
+            if (radioChanged) add("Радио перестанет слышать сеть на прежних настройках, пока параметры не совпадут с остальными узлами.")
+            if (repeatChanged) add(if (repeat) "Радио начнёт передавать дальше чужие сообщения." else "Радио перестанет передавать чужие сообщения.")
+            if (hashChanged) add(
+                if (hashMode > 0) "Сообщения с хешем в ${hashMode + 1} байта не проходят через репитеры с прошивкой до 1.14."
+                else "Сообщения снова пойдут через все репитеры."
+            )
+            if (isEmpty()) add("Новые параметры радио вступят в силу сразу после сохранения.")
+        }
+        AlertDialog(
+            onDismissRequest = { confirmApply = false },
+            containerColor = c.elevated,
+            title = { Text("Применить настройки радио?", color = c.text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    notes.forEach { line ->
+                        Text(line, color = c.textMuted, fontSize = 13.5.sp, lineHeight = 19.sp)
+                    }
+                }
+            },
+            confirmButton = {
+                OmmeshButton(
+                    onClick = {
+                        confirmApply = false
+                        if (radioChanged || repeatChanged) {
+                            onSetRadioParams(
+                                freqKhz,
+                                bwHz,
+                                sf,
+                                cr,
+                                if (dev?.repeatEnabled != null) repeat else null
+                            )
+                        }
+                        if (txChanged && parsedTx != null) {
+                            onSetTxPower(parsedTx)
+                        }
+                        if (hashChanged) {
+                            onSetPathHashMode(hashMode)
+                        }
+                    },
+                    variant = OmmeshButtonVariant.PRIMARY
+                ) {
+                    Text("Применить", color = c.accentContrast, fontSize = 13.sp)
+                }
+            },
+            dismissButton = {
+                OmmeshButton(onClick = { confirmApply = false }, variant = OmmeshButtonVariant.GHOST) {
+                    Text("Отмена", color = c.textMuted, fontSize = 13.sp)
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun FrequencySelectField(
+    value: String,
+    enabled: Boolean,
+    onClick: () -> Unit
+) {
+    val c = LocalOmmeshColors.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(34.dp)
+            .clip(RoundedCornerShape(4.dp))
+            .background(c.bg)
+            .border(1.dp, c.borderStrong, RoundedCornerShape(4.dp))
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(
+            text = value,
+            color = if (enabled) c.text else c.textFaint,
+            fontSize = 13.5.sp,
+            fontFamily = FontFamily.Monospace,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        OmmeshIcon(OmmeshIcons.ChevronDown, tint = c.textMuted, size = 14.dp)
+    }
+}
+
+private data class BatteryCurveOption(
+    val id: String,
+    val label: String,
+    val hint: String
+)
+
+private val BATTERY_TYPE_OPTIONS = listOf(
+    BatteryCurveOption("liion", "Li-ion", "3,1–4,2 В · типовая ячейка 18650 / LiPo"),
+    BatteryCurveOption("linear", "Линейная", "3,0–4,2 В · по прямой"),
+    BatteryCurveOption("lifepo4", "LiFePO4", "3,0–3,4 В · плоская полка разряда"),
+    BatteryCurveOption("naion", "Na-ion", "1,8–3,95 В · натрий-ионная ячейка"),
+    BatteryCurveOption("lto2s", "LTO 2S", "3,6–5,4 В · две титанатные ячейки"),
+    BatteryCurveOption("none", "Без батареи", "Показывать только напряжение")
+)
+
+private fun batteryPercentForCurve(mv: Int, type: String): Int? {
+    if (type == "none") return null
+    if (type == "linear") return (((mv - 3000) * 100) / 1200).coerceIn(0, 100)
+    val curve = when (type) {
+        "lifepo4" -> intArrayOf(3400, 3350, 3320, 3290, 3270, 3260, 3250, 3230, 3200, 3120, 3000)
+        "naion" -> intArrayOf(3950, 3830, 3670, 3530, 3380, 3220, 3020, 2780, 2510, 2200, 1800)
+        "lto2s" -> intArrayOf(5400, 5120, 5000, 4920, 4840, 4780, 4720, 4660, 4580, 4440, 3600)
+        else -> intArrayOf(4190, 4050, 3990, 3890, 3800, 3720, 3650, 3580, 3530, 3420, 3100)
+    }
+    if (mv >= curve[0]) return 100
+    val step = 100.0 / (curve.size - 1)
+    for (i in 1 until curve.size) {
+        val low = curve[i]
+        if (mv < low) continue
+        val high = curve[i - 1]
+        val frac = (mv - low).toDouble() / (high - low).toDouble()
+        return kotlin.math.round(100.0 - i * step + frac * step).toInt().coerceIn(0, 100)
+    }
+    return 0
+}
+
+private fun formatDurationRu(secs: Long): String {
+    val s = secs.coerceAtLeast(0L)
+    val d = s / 86_400
+    val h = (s % 86_400) / 3600
+    val m = (s % 3600) / 60
+    val r = s % 60
+    return when {
+        d > 0 -> "${d} д ${h} ч"
+        h > 0 -> "${h} ч ${m} м"
+        m > 0 -> "${m} м"
+        else -> "${r} с"
+    }
+}
+
+private fun telemetryModeRu(mode: Int): String = when (mode) {
+    1 -> "доверенные"
+    2 -> "все"
+    else -> "никто"
+}
+
+private data class ReadingTileModel(
+    val id: String,
+    val label: String,
+    val value: String,
+    val unit: String? = null,
+    val sub: String? = null,
+    val low: Boolean = false,
+    val wide: Boolean = false,
+    val onClick: (() -> Unit)? = null
+)
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun OwnReadingsSubPage(
+    self: dev.cm4ker.meshnet.app.model.SelfInfo,
+    snapshot: SessionSnapshot,
+    online: Boolean,
+    onRefreshOwnReadings: () -> Unit,
+    onOpenPrivacy: () -> Unit
+) {
+    val c = LocalOmmeshColors.current
+    val context = LocalContext.current
+    val prefs = remember(context) { context.getSharedPreferences("ommesh_prefs", Context.MODE_PRIVATE) }
+    val battKey = "battery_type_${self.publicKey.lowercase()}"
+    var batteryType by rememberSaveable(battKey) {
+        val saved = prefs.getString(battKey, null) ?: prefs.getString("battery_chemistry", "liion") ?: "liion"
+        mutableStateOf(
+            when (saved) {
+                "li-ion" -> "liion"
+                "na-ion" -> "naion"
+                "lto" -> "lto2s"
+                else -> saved
+            }
+        )
+    }
+    var pickingBattery by remember { mutableStateOf(false) }
+
+    // Ask the radio for battery, stats and own telemetry as the page opens and every 30s while open.
+    LaunchedEffect(online) {
+        if (!online) return@LaunchedEffect
+        while (true) {
+            onRefreshOwnReadings()
+            delay(30_000L)
+        }
+    }
+
+    val selfTelem = snapshot.telemetry["self"]
+    val selfVoltsMv = selfTelem?.readings
+        ?.firstOrNull { it.channel == 1 && it.type == "voltage" }
+        ?.value?.let { kotlin.math.round(it * 1000.0).toInt() }
+    val batteryMv = snapshot.battery?.batteryMv?.takeIf { it > 0 } ?: selfVoltsMv
+    val stats = snapshot.ownStats
+
+    val topTiles = buildList {
+        if (batteryMv != null && batteryMv > 0) {
+            val pct = batteryPercentForCurve(batteryMv, batteryType)
+            val voltStr = String.format(Locale.US, "%.2f В", batteryMv / 1000.0)
+            val typeLabel = BATTERY_TYPE_OPTIONS.firstOrNull { it.id == batteryType }?.label ?: "Li-ion"
+            if (pct == null) {
+                add(
+                    ReadingTileModel(
+                        id = "battery",
+                        label = "Напряжение",
+                        value = String.format(Locale.US, "%.2f", batteryMv / 1000.0),
+                        unit = "В",
+                        sub = typeLabel,
+                        onClick = { pickingBattery = true }
+                    )
+                )
+            } else {
+                add(
+                    ReadingTileModel(
+                        id = "battery",
+                        label = "Батарея",
+                        value = "$pct",
+                        unit = "%",
+                        sub = "$voltStr · $typeLabel",
+                        low = pct <= 20,
+                        onClick = { pickingBattery = true }
+                    )
+                )
+            }
+        }
+        stats.noiseFloor?.let { nf ->
+            add(
+                ReadingTileModel(
+                    id = "noise",
+                    label = "Шум",
+                    value = "$nf",
+                    unit = "дБм",
+                    sub = "ниже — тише"
+                )
+            )
+        }
+        val txAir = stats.txAirSecs
+        val rxAir = stats.rxAirSecs
+        val up = stats.uptimeSecs
+        if (txAir != null && rxAir != null && up != null) {
+            val airPct = if (up > 0L) String.format(Locale.US, "%.1f", (txAir.toDouble() / up.toDouble()) * 100.0) else "—"
+            add(
+                ReadingTileModel(
+                    id = "air",
+                    label = "В эфире",
+                    value = airPct,
+                    unit = "%",
+                    sub = "TX ${formatDurationRu(txAir)} · RX ${formatDurationRu(rxAir)}"
+                )
+            )
+        }
+        if (up != null) {
+            add(
+                ReadingTileModel(
+                    id = "uptime",
+                    label = "Работает",
+                    value = formatDurationRu(up)
+                )
+            )
+        }
+    }
+
+    val updatedMs = maxOf(stats.atMs, selfTelem?.atMs ?: 0L)
+    val groupTitle = if (updatedMs > 0L) {
+        val agoStr = formatAgo(updatedMs / 1000L)
+        if (agoStr.isNotBlank()) "Показания · $agoStr" else "Показания"
+    } else {
+        "Показания"
+    }
+
+    OmmeshGroup(
+        title = groupTitle,
+        note = "Считывается с самого радио по подключению, без выхода в эфир."
+    ) {
+        if (topTiles.isNotEmpty()) {
+            ReadingTileGrid(
+                tiles = topTiles,
+                modifier = Modifier.padding(12.dp)
+            )
+        }
+
+        // Cayenne LPP sensor channels (skipping channel 1 voltage already shown in Батарея)
+        val sensorChannels = remember(selfTelem) {
+            selfTelem?.readings
+                ?.filterNot { it.channel == 1 && it.type == "voltage" }
+                ?.groupBy { it.channel }
+                ?.toSortedMap()
+                ?: sortedMapOf()
+        }
+        if (sensorChannels.isNotEmpty()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                sensorChannels.forEach { (ch, list) ->
+                    val setTitle = when {
+                        ch == 1 -> "Устройство"
+                        list.any { it.type == "voltage" } && list.any { it.type == "current" } -> "Питание"
+                        list.any { it.type in setOf("temperature", "humidity", "barometer") } -> "Воздух"
+                        else -> "Датчик"
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(setTitle, color = c.text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            Text("канал $ch", color = c.textFaint, fontSize = 11.5.sp)
+                        }
+                        val chTiles = buildChannelReadingTiles(ch, list) { coords ->
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            cm.setPrimaryClip(ClipData.newPlainText("coords", coords))
+                        }
+                        ReadingTileGrid(tiles = chTiles)
+                    }
+                }
+            }
+        }
+
+        if (topTiles.isNotEmpty() || sensorChannels.isNotEmpty()) {
+            OmmeshRowDivider()
+        }
+        OmmeshLinkRow(
+            icon = OmmeshIcons.Refresh,
+            label = "Обновить",
+            showChevron = false,
+            onClick = if (online) onRefreshOwnReadings else null
+        )
+    }
+
+    // Group 2: Who may ask for this radio's readings -> Privacy (exact match with web OwnReadings)
+    val baseMode = self.telemetryModeBase
+    val envMode = minOf(self.telemetryModeEnvironment, baseMode)
+    val privacyHint = "батарея: ${telemetryModeRu(baseMode)} · датчики: ${telemetryModeRu(envMode)}"
+    OmmeshGroup {
+        OmmeshLinkRow(
+            label = "Кто может запросить показания",
+            hint = privacyHint,
+            onClick = onOpenPrivacy
+        )
+    }
+
+    if (pickingBattery && batteryMv != null) {
+        val nowVolts = String.format(Locale.US, "%.2f В", batteryMv / 1000.0)
+        ModalBottomSheet(
+            onDismissRequest = { pickingBattery = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = c.elevated,
+            dragHandle = null
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(top = 14.dp, bottom = 22.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "Батарея · ${self.name.ifBlank { "Радио" }}",
+                    color = c.text,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 16.dp)
+                )
+                OmmeshGroup(
+                    note = "Хранится на этом устройстве. Радио отдаёт только напряжение, тип нужен для расчёта процентов."
+                ) {
+                    OmmeshLinkRow(
+                        label = "Сейчас",
+                        value = nowVolts,
+                        showChevron = false
+                    )
+                    BATTERY_TYPE_OPTIONS.forEach { opt ->
+                        OmmeshRowDivider()
+                        val pct = batteryPercentForCurve(batteryMv, opt.id)
+                        val rightText = buildString {
+                            if (pct != null) append("$pct %")
+                            if (batteryType == opt.id) {
+                                if (isNotEmpty()) append("  ")
+                                append("✓")
+                            }
+                        }.ifEmpty { null }
+                        OmmeshLinkRow(
+                            label = opt.label,
+                            hint = opt.hint,
+                            value = rightText,
+                            showChevron = false,
+                            onClick = {
+                                batteryType = opt.id
+                                prefs.edit()
+                                    .putString(battKey, opt.id)
+                                    .putString("battery_chemistry", opt.id)
+                                    .apply()
+                                pickingBattery = false
+                            }
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun buildChannelReadingTiles(
+    channel: Int,
+    readings: List<LppReadingRecord>,
+    onCopyCoords: (String) -> Unit
+): List<ReadingTileModel> {
+    val out = ArrayList<ReadingTileModel>(readings.size + 1)
+    val volts = readings.firstOrNull { it.type == "voltage" }?.value
+    val amps = readings.firstOrNull { it.type == "current" }?.value
+    if (volts != null && amps != null) {
+        val watts = volts * amps
+        out.add(
+            ReadingTileModel(
+                id = "ch$channel:watts",
+                label = "Мощность",
+                value = String.format(Locale.US, "%.2f", watts),
+                unit = "Вт"
+            )
+        )
+    }
+    readings.forEachIndexed { idx, r ->
+        val tile = when (r.type) {
+            "temperature" -> ReadingTileModel(
+                id = "ch$channel:temp:$idx",
+                label = if (channel == 1) "Плата" else "Температура",
+                value = r.value?.let { String.format(Locale.US, "%.1f", it) } ?: "—",
+                unit = "°C"
+            )
+            "humidity" -> ReadingTileModel(
+                id = "ch$channel:hum:$idx",
+                label = "Влажность",
+                value = r.value?.let { String.format(Locale.US, "%.1f", it) } ?: "—",
+                unit = "%"
+            )
+            "barometer" -> ReadingTileModel(
+                id = "ch$channel:baro:$idx",
+                label = "Давление",
+                value = r.value?.let { String.format(Locale.US, "%.1f", it) } ?: "—",
+                unit = "гПа"
+            )
+            "voltage" -> ReadingTileModel(
+                id = "ch$channel:v:$idx",
+                label = "Напряжение",
+                value = r.value?.let { String.format(Locale.US, "%.2f", it) } ?: "—",
+                unit = "В"
+            )
+            "current" -> ReadingTileModel(
+                id = "ch$channel:a:$idx",
+                label = "Ток",
+                value = r.value?.let {
+                    if (kotlin.math.abs(it) < 1.0) String.format(Locale.US, "%.0f", it * 1000.0)
+                    else String.format(Locale.US, "%.2f", it)
+                } ?: "—",
+                unit = if (r.value != null && kotlin.math.abs(r.value) < 1.0) "мА" else "А"
+            )
+            "power" -> ReadingTileModel(
+                id = "ch$channel:p:$idx",
+                label = "Мощность",
+                value = r.value?.let { String.format(Locale.US, "%.0f", it) } ?: "—",
+                unit = "Вт"
+            )
+            "luminosity" -> ReadingTileModel(
+                id = "ch$channel:lux:$idx",
+                label = "Освещённость",
+                value = r.value?.let { String.format(Locale.US, "%.0f", it) } ?: "—",
+                unit = "лк"
+            )
+            "altitude" -> ReadingTileModel(
+                id = "ch$channel:alt:$idx",
+                label = "Высота",
+                value = r.value?.let { String.format(Locale.US, "%.0f", it) } ?: "—",
+                unit = "м"
+            )
+            "gps" -> {
+                val lat = r.lat ?: 0.0
+                val lon = r.lon ?: 0.0
+                val text = String.format(Locale.US, "%.5f, %.5f", lat, lon)
+                ReadingTileModel(
+                    id = "ch$channel:gps:$idx",
+                    label = "GPS",
+                    value = text,
+                    sub = r.alt?.let { String.format(Locale.US, "высота %.0f м · нажать для копирования", it) } ?: "нажать для копирования",
+                    wide = true,
+                    onClick = { onCopyCoords(text) }
+                )
+            }
+            else -> ReadingTileModel(
+                id = "ch$channel:${r.type}:$idx",
+                label = r.type,
+                value = r.value?.let { String.format(Locale.US, "%.2f", it) } ?: "—"
+            )
+        }
+        out.add(tile)
+    }
+    return out
+}
+
+@Composable
+private fun ReadingTileGrid(
+    tiles: List<ReadingTileModel>,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        var i = 0
+        while (i < tiles.size) {
+            val first = tiles[i]
+            if (first.wide) {
+                ReadingTileCard(tile = first, modifier = Modifier.fillMaxWidth())
+                i += 1
+            } else {
+                val second = tiles.getOrNull(i + 1)?.takeUnless { it.wide }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    ReadingTileCard(tile = first, modifier = Modifier.weight(1f))
+                    if (second != null) {
+                        ReadingTileCard(tile = second, modifier = Modifier.weight(1f))
+                        i += 2
+                    } else {
+                        Spacer(Modifier.weight(1f))
+                        i += 1
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReadingTileCard(
+    tile: ReadingTileModel,
+    modifier: Modifier = Modifier
+) {
+    val c = LocalOmmeshColors.current
+    val valueColor = if (tile.low) c.warning else c.text
+    val unitColor = if (tile.low) c.warning else c.textMuted
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(c.text.copy(alpha = 0.05f))
+            .then(
+                if (tile.onClick != null) Modifier.clickable(onClick = tile.onClick)
+                else Modifier
+            )
+            .padding(horizontal = 12.dp, vertical = 9.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        Text(
+            text = tile.label,
+            color = c.textMuted,
+            fontSize = 11.5.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Row(
+            verticalAlignment = Alignment.Bottom,
+            horizontalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            if (tile.low) {
+                OmmeshIcon(
+                    OmmeshIcons.Alert,
+                    tint = c.warning,
+                    size = 15.dp,
+                    modifier = Modifier.padding(bottom = 3.dp)
+                )
+            }
+            Text(
+                text = tile.value,
+                color = valueColor,
+                fontSize = 19.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (!tile.unit.isNullOrBlank()) {
+                Text(
+                    text = tile.unit,
+                    color = unitColor,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.padding(bottom = 2.dp)
+                )
+            }
+        }
+        if (!tile.sub.isNullOrBlank()) {
+            Text(
+                text = tile.sub,
+                color = c.textFaint,
+                fontSize = 11.sp,
+                lineHeight = 14.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
     }
 }

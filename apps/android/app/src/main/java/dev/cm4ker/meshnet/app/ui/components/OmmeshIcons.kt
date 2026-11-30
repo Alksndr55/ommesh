@@ -98,6 +98,19 @@ object OmmeshIcons {
         )
     }
 
+    /** Exact `AppsIcon` from `apps/web/src/components/Icons.tsx`: 2x2 rounded squares. */
+    val Apps: ImageVector by lazy {
+        strokeIcon(
+            name = "Apps",
+            strokePaths = listOf(
+                rectPath(4f, 4f, 6.5f, 6.5f, 1.5f),
+                rectPath(13.5f, 4f, 6.5f, 6.5f, 1.5f),
+                rectPath(4f, 13.5f, 6.5f, 6.5f, 1.5f),
+                rectPath(13.5f, 13.5f, 6.5f, 6.5f, 1.5f)
+            )
+        )
+    }
+
     val Bluetooth: ImageVector by lazy {
         strokeIcon("Bluetooth", strokePaths = listOf("M7 7l10 10-5 4V3l5 4L7 17"))
     }

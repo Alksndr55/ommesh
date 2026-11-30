@@ -40,8 +40,16 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.cm4ker.meshnet.app.model.PeerDataDelivery
+import dev.cm4ker.meshnet.app.model.PeerDataPacket
+import dev.cm4ker.meshnet.app.model.PeerDataRouteStatus
+import dev.cm4ker.meshnet.app.model.PeerDataSendOptions
+import dev.cm4ker.meshnet.app.model.PeerDataSendOutcome
 import dev.cm4ker.meshnet.app.model.SessionSnapshot
 import dev.cm4ker.meshnet.app.model.SessionStatus
+import dev.cm4ker.meshnet.app.routing.RoutingEngine
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
 import dev.cm4ker.meshnet.app.session.LogEntry
 import dev.cm4ker.meshnet.app.ui.components.OmmeshBadge
 import dev.cm4ker.meshnet.app.ui.components.OmmeshChatTabIcon
@@ -67,6 +75,7 @@ data class ParityRoute(
 @Composable
 fun WorkspaceScreen(
     snapshot: SessionSnapshot,
+    routingEngine: RoutingEngine? = null,
     transportLabel: String?,
     themeId: String,
     chatBackdropEnabled: Boolean,
@@ -84,11 +93,15 @@ fun WorkspaceScreen(
     onFocusConversation: (String?) -> Unit,
     onSendDirect: (String, String) -> Unit,
     onSendChannel: (Int, String) -> Unit,
+    onSendReaction: (String, String, String) -> Unit = { _, _, _ -> },
     onSendAdvert: (Boolean) -> Unit,
     onRefreshBattery: () -> Unit,
+    onRefreshOwnReadings: () -> Unit = onRefreshBattery,
     onSetNodeName: (String) -> Unit = {},
-    onSetRadioParams: (Int, Int, Int, Int) -> Unit = { _, _, _, _ -> },
+    onSetRadioParams: (Int, Int, Int, Int, Boolean?) -> Unit = { _, _, _, _, _ -> },
     onSetTxPower: (Int) -> Unit = {},
+    onSetPathHashMode: (Int) -> Unit = {},
+    onSetDefaultFloodScope: (String?) -> Unit = {},
     onSetPosition: (Double, Double) -> Unit = { _, _ -> },
     onResetContactPath: (String) -> Unit = {},
     onRemoveContact: (String) -> Unit = {},
@@ -99,6 +112,12 @@ fun WorkspaceScreen(
     onRunOwnCli: (String) -> Unit = {},
     onClearConsole: (String) -> Unit = {},
     onRebootRadio: () -> Unit = {},
+    peerDataPackets: Flow<PeerDataPacket> = emptyFlow(),
+    peerDataDeliveries: Flow<PeerDataDelivery> = emptyFlow(),
+    onSendPeerData: (String, Int, ByteArray, PeerDataSendOptions, (Result<PeerDataSendOutcome>) -> Unit) -> Unit = { _, _, _, _, cb ->
+        cb(Result.failure(IllegalStateException("peerData unavailable")))
+    },
+    onPeerDataRouteStatus: (String) -> PeerDataRouteStatus? = { null },
     onDisconnect: () -> Unit,
     parityRoute: ParityRoute? = null,
     openConversationRequest: Pair<Int, String>? = null,
@@ -114,6 +133,16 @@ fun WorkspaceScreen(
     var openMiniAppId by rememberSaveable { mutableStateOf<String?>(null) }
     var drafts by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     var internalSubPageReq by remember { mutableStateOf<Pair<Int, SettingsSubPage>?>(null) }
+    val showApps = snapshot.supportsMiniApps
+
+    androidx.compose.runtime.LaunchedEffect(showApps) {
+        if (!showApps) {
+            openMiniAppId = null
+            if (tab == WorkspaceTab.APPS) {
+                tab = WorkspaceTab.CHATS
+            }
+        }
+    }
 
     androidx.compose.runtime.LaunchedEffect(parityRoute?.seq) {
         if (parityRoute != null) {
@@ -183,7 +212,7 @@ fun WorkspaceScreen(
     }
 
     val miniAppId = openMiniAppId
-    if (miniAppId != null) {
+    if (miniAppId != null && showApps) {
         val ctx = androidx.compose.ui.platform.LocalContext.current
         remember(ctx) { dev.cm4ker.meshnet.app.miniapps.MiniAppsStore.ensureLoaded(ctx) }
         val pkg = dev.cm4ker.meshnet.app.miniapps.MiniAppsStore.state.value.installed[miniAppId]
@@ -191,6 +220,12 @@ fun WorkspaceScreen(
             BackHandler { openMiniAppId = null }
             MiniAppHostScreen(
                 pkg = pkg,
+                snapshot = snapshot,
+                textScale = appSettings.textScale(),
+                peerDataPackets = peerDataPackets,
+                peerDataDeliveries = peerDataDeliveries,
+                onSendPeerData = onSendPeerData,
+                onPeerDataRouteStatus = onPeerDataRouteStatus,
                 onUninstall = { dev.cm4ker.meshnet.app.miniapps.MiniAppsStore.uninstall(ctx, pkg.id) },
                 onBack = { openMiniAppId = null }
             )
@@ -209,6 +244,8 @@ fun WorkspaceScreen(
             NodeProfileScreen(
                 contact = contact,
                 selfInfo = snapshot.selfInfo,
+                snapshot = snapshot,
+                routingEngine = routingEngine,
                 login = snapshot.logins[contact.publicKey.lowercase()],
                 online = snapshot.status == SessionStatus.READY,
                 muted = contact.conversationId in mutedIds,
@@ -222,6 +259,33 @@ fun WorkspaceScreen(
                     activeConversation = null
                     tab = WorkspaceTab.MESH
                     // Keep openProfileKey set so it opens directly as a PullSheet over the live Mesh map!
+                },
+                onOpenRoute = routingEngine?.let { engine ->
+                    {
+                        val pk = contact.publicKey
+                        activeConversation = null
+                        openProfileKey = null
+                        tab = WorkspaceTab.MESH
+                        engine.openRoute(pk)
+                    }
+                },
+                onOpenSpan = routingEngine?.let { engine ->
+                    {
+                        val pk = contact.publicKey
+                        activeConversation = null
+                        openProfileKey = null
+                        tab = WorkspaceTab.MESH
+                        engine.openSpan(pk)
+                    }
+                },
+                onOpenNeighbours = routingEngine?.let { engine ->
+                    {
+                        val pk = contact.publicKey
+                        activeConversation = null
+                        openProfileKey = null
+                        tab = WorkspaceTab.MESH
+                        engine.openNeighbours(pk)
+                    }
                 },
                 onSendLogin = { pwd -> onSendLogin(contact.publicKey, pwd) },
                 onSendCli = { cmd -> onSendCli(contact.publicKey, cmd) },
@@ -256,6 +320,14 @@ fun WorkspaceScreen(
             },
             onOpenChannelInfo = { idx -> openChannelInfoIdx = idx },
             onOpenContactProfile = { key -> openProfileKey = key },
+            onOpenContactRoute = routingEngine?.let { engine ->
+                { key ->
+                    activeConversation = null
+                    openProfileKey = null
+                    tab = WorkspaceTab.MESH
+                    engine.openRoute(key)
+                }
+            },
             onOpenAttachmentsSettings = {
                 activeConversation = null
                 tab = WorkspaceTab.SETTINGS
@@ -267,6 +339,7 @@ fun WorkspaceScreen(
                 tab = WorkspaceTab.MESH
             },
             onSendAdvert = onSendAdvert,
+            onSendReaction = { msgId, emoji -> onSendReaction(openConv, msgId, emoji) },
             onBack = { activeConversation = null },
             onSend = { text ->
                 when {
@@ -327,6 +400,7 @@ fun WorkspaceScreen(
                 )
                 WorkspaceTab.MESH -> NodesScreen(
                     snapshot = snapshot,
+                    routingEngine = routingEngine,
                     selectedProfileKey = openProfileKey,
                     onSelectProfile = { openProfileKey = it },
                     mutedIds = mutedIds,
@@ -341,9 +415,30 @@ fun WorkspaceScreen(
                     onSetPosition = onSetPosition,
                     onSendAdvert = onSendAdvert
                 )
-                WorkspaceTab.APPS -> MiniAppsScreen(
-                    onOpenApp = { openMiniAppId = it }
-                )
+                WorkspaceTab.APPS -> if (showApps) {
+                    MiniAppsScreen(
+                        onOpenApp = { openMiniAppId = it }
+                    )
+                } else {
+                    ChatsScreen(
+                        snapshot = snapshot,
+                        pinnedIds = pinnedIds,
+                        mutedIds = mutedIds,
+                        drafts = drafts,
+                        onTogglePin = onTogglePin,
+                        onToggleMute = onToggleMute,
+                        onMarkRead = { convId ->
+                            onFocusConversation(convId)
+                            onFocusConversation(null)
+                        },
+                        onDeleteConversation = onDeleteConversation,
+                        onCreateChannel = onSetChannel,
+                        onOpenConversation = { activeConversation = it },
+                        onOpenProfile = { openProfileKey = it },
+                        onOpenChannelInfo = { openChannelInfoIdx = it },
+                        onOpenSettings = { tab = WorkspaceTab.SETTINGS }
+                    )
+                }
                 WorkspaceTab.SETTINGS -> RadioScreen(
                     snapshot = snapshot,
                     transportLabel = transportLabel,
@@ -358,9 +453,15 @@ fun WorkspaceScreen(
                     onResetAppSettings = onResetAppSettings,
                     onSendAdvert = onSendAdvert,
                     onRefreshBattery = onRefreshBattery,
+                    onRefreshOwnReadings = onRefreshOwnReadings,
                     onSetNodeName = onSetNodeName,
                     onSetRadioParams = onSetRadioParams,
                     onSetTxPower = onSetTxPower,
+                    onSetPathHashMode = onSetPathHashMode,
+                    onSetDefaultFloodScope = onSetDefaultFloodScope,
+                    onSetRoutingDefaults = { mins, nodesToo ->
+                        routingEngine?.setRoutingDefaults(mins, nodesToo)
+                    },
                     onSetPosition = onSetPosition,
                     onRemoveContact = onRemoveContact,
                     onRunOwnCli = onRunOwnCli,
@@ -411,15 +512,17 @@ fun WorkspaceScreen(
             ) { tint, _ ->
                 OmmeshIcon(OmmeshIcons.Nodes, tint = tint, size = 22.dp)
             }
-            TabBarItem(
-                label = WorkspaceTab.APPS.title,
-                selected = tab == WorkspaceTab.APPS,
-                badgeCount = 0,
-                showErrorDot = false,
-                onClick = { openProfileKey = null; tab = WorkspaceTab.APPS },
-                modifier = Modifier.weight(1f)
-            ) { tint, _ ->
-                OmmeshIcon(OmmeshIcons.Coverage, tint = tint, size = 22.dp)
+            if (showApps) {
+                TabBarItem(
+                    label = WorkspaceTab.APPS.title,
+                    selected = tab == WorkspaceTab.APPS,
+                    badgeCount = 0,
+                    showErrorDot = false,
+                    onClick = { openProfileKey = null; tab = WorkspaceTab.APPS },
+                    modifier = Modifier.weight(1f)
+                ) { tint, _ ->
+                    OmmeshIcon(OmmeshIcons.Apps, tint = tint, size = 22.dp)
+                }
             }
             TabBarItem(
                 label = WorkspaceTab.SETTINGS.title,

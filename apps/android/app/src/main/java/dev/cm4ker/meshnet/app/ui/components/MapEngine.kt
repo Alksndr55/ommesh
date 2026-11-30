@@ -268,12 +268,45 @@ fun Modifier.mapGestures(
     density: Float,
     scope: CoroutineScope,
     onTap: ((Offset, Float, Float) -> Unit)? = null,
-    onLongPress: ((Offset, Float, Float) -> Unit)? = null
+    onLongPress: ((Offset, Float, Float) -> Unit)? = null,
+    tryStartHandleDrag: ((Offset, Float, Float) -> Boolean)? = null,
+    onHandleDrag: ((Offset, Float, Float) -> Unit)? = null,
+    onHandleDragEnd: ((Offset, Float, Float) -> Unit)? = null,
+    onHandleDragCancel: (() -> Unit)? = null
 ): Modifier = this
-    .pointerInput(camera, density) {
+    .pointerInput(camera, density, tryStartHandleDrag, onHandleDrag, onHandleDragEnd, onHandleDragCancel) {
         val panSlopPx = 5f * density
         awaitEachGesture {
             val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Main)
+            val w = size.width.toFloat()
+            val h = size.height.toFloat()
+            val draggingHandle = tryStartHandleDrag?.invoke(down.position, w, h) == true
+            if (draggingHandle) {
+                camera.cancelAnimation()
+                var lastPos = down.position
+                var moved = false
+                while (true) {
+                    val event = awaitPointerEvent(PointerEventPass.Main)
+                    val pressed = event.changes.filter { it.pressed }
+                    if (pressed.isEmpty()) break
+                    val p = pressed[0]
+                    lastPos = p.position
+                    if (!moved && hypot(lastPos.x - down.position.x, lastPos.y - down.position.y) > panSlopPx) {
+                        moved = true
+                    }
+                    if (moved) {
+                        onHandleDrag?.invoke(lastPos, w, h)
+                        event.changes.forEach { if (it.positionChanged()) it.consume() }
+                    }
+                }
+                if (moved) {
+                    onHandleDragEnd?.invoke(lastPos, w, h)
+                } else {
+                    onHandleDragCancel?.invoke()
+                }
+                return@awaitEachGesture
+            }
+
             camera.cancelAnimation()
             val tracker = VelocityTracker()
             tracker.addPosition(down.uptimeMillis, down.position)

@@ -33,6 +33,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
@@ -106,7 +107,8 @@ data class ChatListItem(
     val isFavourite: Boolean,
     val preview: String,
     val lastTimestamp: Long,
-    val unread: Int
+    val unread: Int,
+    val hasUnreadReaction: Boolean = false
 )
 
 private data class MessageSearchHit(
@@ -187,7 +189,8 @@ fun ChatsScreen(
                     isFavourite = false,
                     preview = preview,
                     lastTimestamp = last?.timestamp ?: 0L,
-                    unread = if (ch.conversationId in clearedIds) 0 else (snapshot.unread[ch.conversationId] ?: 0)
+                    unread = if (ch.conversationId in clearedIds) 0 else (snapshot.unread[ch.conversationId] ?: 0),
+                    hasUnreadReaction = ch.conversationId !in clearedIds && snapshot.unreadReactions.containsKey(ch.conversationId)
                 )
             )
         }
@@ -207,7 +210,8 @@ fun ChatsScreen(
                     isFavourite = (contact.flags and 1) != 0,
                     preview = last?.let { formatChatPreviewText(it.text) } ?: "Пока тихо.",
                     lastTimestamp = last?.timestamp ?: contact.lastAdvert,
-                    unread = snapshot.unread[contact.conversationId] ?: 0
+                    unread = snapshot.unread[contact.conversationId] ?: 0,
+                    hasUnreadReaction = snapshot.unreadReactions.containsKey(contact.conversationId)
                 )
             )
         }
@@ -225,7 +229,8 @@ fun ChatsScreen(
                     isFavourite = false,
                     preview = formatChatPreviewText(last.text),
                     lastTimestamp = last.timestamp,
-                    unread = snapshot.unread[convId] ?: 0
+                    unread = snapshot.unread[convId] ?: 0,
+                    hasUnreadReaction = snapshot.unreadReactions.containsKey(convId)
                 )
             )
         }
@@ -1249,10 +1254,22 @@ private fun ChatRow(
                         modifier = Modifier.weight(1f)
                     )
                 }
+                if (item.hasUnreadReaction) {
+                    Spacer(Modifier.width(6.dp))
+                    Box(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(c.accentSubtle)
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(text = "♥", color = c.accent, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
                 if (item.unread > 0) {
                     Spacer(Modifier.width(8.dp))
                     OmmeshBadge(count = item.unread)
-                } else if (pinned) {
+                } else if (!item.hasUnreadReaction && pinned) {
                     Spacer(Modifier.width(8.dp))
                     OmmeshIcon(OmmeshIcons.Pin, tint = c.textFaint, size = 13.dp)
                 }
@@ -1303,9 +1320,10 @@ private fun ListGroupLabel(text: String) {
 private fun formatChatPreviewText(raw: String): String {
     val trimmed = raw.trim()
     if (trimmed.isEmpty()) return "Пока тихо."
-    val place = parsePlaceCoords(trimmed)
+    val shown = dev.cm4ker.meshnet.app.text.SharedDomainText.decodeLookalikes(trimmed)
+    val place = parsePlaceCoords(shown)
     if (place != null) {
         return if (place.caption.isNotBlank()) "📍 Место · ${place.caption}" else "📍 Место"
     }
-    return dev.cm4ker.meshnet.app.text.TextFormat.plainText(trimmed)
+    return dev.cm4ker.meshnet.app.text.TextFormat.plainText(shown)
 }

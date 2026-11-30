@@ -1,6 +1,7 @@
 package dev.cm4ker.meshnet.app.text
 
 import androidx.compose.runtime.Immutable
+import dev.cm4ker.meshnet.core.domainCliPrepareCommand
 
 /**
  * 1-to-1 Kotlin port of `apps/web/src/lib/cli.ts` with Russian strings from
@@ -71,10 +72,14 @@ object CliCatalog {
 
     fun isDangerous(command: String): Boolean = DANGEROUS_RE.containsMatchIn(command)
 
-    fun prepareCommand(draft: String): String {
+    fun prepareCommand(draft: String): String = try {
+        domainCliPrepareCommand(draft)
+    } catch (_: UnsatisfiedLinkError) {
         val trimmed = draft.trim()
-        if (trimmed.isEmpty()) return ""
-        return if (CLEARABLE_SET.matches(trimmed)) "$trimmed " else trimmed
+        if (trimmed.isEmpty()) "" else if (CLEARABLE_SET.matches(trimmed)) "$trimmed " else trimmed
+    } catch (_: NoClassDefFoundError) {
+        val trimmed = draft.trim()
+        if (trimmed.isEmpty()) "" else if (CLEARABLE_SET.matches(trimmed)) "$trimmed " else trimmed
     }
 
     private data class Setting(

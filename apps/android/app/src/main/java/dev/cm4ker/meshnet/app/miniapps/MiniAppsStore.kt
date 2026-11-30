@@ -1,6 +1,9 @@
 package dev.cm4ker.meshnet.app.miniapps
 
 import android.content.Context
+import dev.cm4ker.meshnet.core.domainOmappDecodeJson
+import dev.cm4ker.meshnet.core.domainOmappParseCatalogJson
+import dev.cm4ker.meshnet.core.domainOmappSha256Hex
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -61,9 +64,14 @@ object MiniAppsStore {
     val state: StateFlow<MiniAppsState> = _state.asStateFlow()
     private var loaded = false
 
-    fun sha256Hex(bytes: ByteArray): String {
+    fun sha256Hex(bytes: ByteArray): String = try {
+        domainOmappSha256Hex(bytes)
+    } catch (_: UnsatisfiedLinkError) {
         val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
-        return digest.joinToString("") { "%02x".format(it) }
+        digest.joinToString("") { "%02x".format(it) }
+    } catch (_: NoClassDefFoundError) {
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+        digest.joinToString("") { "%02x".format(it) }
     }
 
     fun pickLocalized(obj: JSONObject, key: String): String {
@@ -76,7 +84,14 @@ object MiniAppsStore {
     }
 
     fun parseCatalogJson(raw: String): List<MiniAppCatalogItem> {
-        val root = JSONObject(raw)
+        val normalized = try {
+            domainOmappParseCatalogJson(raw) ?: return emptyList()
+        } catch (_: UnsatisfiedLinkError) {
+            raw
+        } catch (_: NoClassDefFoundError) {
+            raw
+        }
+        val root = JSONObject(normalized)
         val arr = root.optJSONArray("apps") ?: return emptyList()
         val out = ArrayList<MiniAppCatalogItem>(arr.length())
         for (i in 0 until arr.length()) {
@@ -110,7 +125,14 @@ object MiniAppsStore {
     fun decodeOmapp(raw: String): MiniAppPackage {
         val bytes = raw.toByteArray(Charsets.UTF_8)
         require(bytes.size <= MAX_OMAPP_BYTES) { "Пакет больше ${MAX_OMAPP_BYTES / 1024} КБ" }
-        val root = JSONObject(raw)
+        val validated = try {
+            domainOmappDecodeJson(bytes) ?: error("Неверный формат или manifest .omapp")
+        } catch (_: UnsatisfiedLinkError) {
+            raw
+        } catch (_: NoClassDefFoundError) {
+            raw
+        }
+        val root = JSONObject(validated)
         require(root.optString("format") == "omapp-v1") { "Неизвестный формат .omapp" }
         val m = root.optJSONObject("manifest") ?: error("Нет manifest")
         val id = m.optString("id", "").trim()
@@ -222,11 +244,13 @@ object MiniAppsStore {
         ensureLoaded(context)
         File(dir(context), "pkg_$id.omapp").delete()
         File(dir(context), "kv_$id.json").delete()
+        File(dir(context), "grants_$id.json").delete()
         _state.value = _state.value.copy(installed = _state.value.installed - id)
     }
 
     // Scoped per-app KV storage for WebView JS bridge
     private fun kvFile(context: Context, appId: String): File = File(dir(context), "kv_$appId.json")
+    private fun grantsFile(context: Context, appId: String): File = File(dir(context), "grants_$appId.json")
 
     fun kvGet(context: Context, appId: String, key: String): String? {
         val f = kvFile(context, appId)
@@ -250,5 +274,42 @@ object MiniAppsStore {
         val o = runCatching { JSONObject(f.readText(Charsets.UTF_8)) }.getOrElse { return }
         o.remove(key)
         f.writeText(o.toString(), Charsets.UTF_8)
+    }
+
+    fun kvList(context: Context, appId: String): List<String> {
+        val f = kvFile(context, appId)
+        if (!f.exists()) return emptyList()
+        return runCatching {
+            val o = JSONObject(f.readText(Charsets.UTF_8))
+            buildList {
+                val it = o.keys()
+                while (it.hasNext()) add(it.next())
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    fun grantedPeers(context: Context, appId: String): List<String> {
+        val f = grantsFile(context, appId)
+        if (!f.exists()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(f.readText(Charsets.UTF_8))
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val p = arr.optString(i).trim().lowercase()
+                    if (p.length >= 12) add(p.take(12))
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    fun grantPeer(context: Context, appId: String, keyPrefix: String) {
+        val clean = keyPrefix.trim().lowercase().take(12)
+        if (clean.length < 12) return
+        val cur = grantedPeers(context, appId).toMutableSet()
+        if (cur.add(clean)) {
+            val arr = JSONArray()
+            cur.forEach { arr.put(it) }
+            grantsFile(context, appId).writeText(arr.toString(), Charsets.UTF_8)
+        }
     }
 }

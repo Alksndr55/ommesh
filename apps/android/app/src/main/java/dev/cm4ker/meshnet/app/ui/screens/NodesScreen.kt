@@ -111,9 +111,26 @@ import dev.cm4ker.meshnet.app.location.locateErrorMessageRu
 import dev.cm4ker.meshnet.app.model.ContactRecord
 import dev.cm4ker.meshnet.app.model.SessionSnapshot
 import dev.cm4ker.meshnet.app.model.SessionStatus
+import dev.cm4ker.meshnet.app.routing.EMPTY_OVERLAY
+import dev.cm4ker.meshnet.app.routing.HandleKind
+import dev.cm4ker.meshnet.app.routing.LineMark
+import dev.cm4ker.meshnet.app.routing.LineTone
+import dev.cm4ker.meshnet.app.routing.MapHandle
+import dev.cm4ker.meshnet.app.routing.MapOverlay
+import dev.cm4ker.meshnet.app.routing.MeasuredLeg
+import dev.cm4ker.meshnet.app.routing.MeshRoutingTool
+import dev.cm4ker.meshnet.app.routing.OverlayLine
+import dev.cm4ker.meshnet.app.routing.RoutingEngine
+import dev.cm4ker.meshnet.app.routing.contactRoute
+import dev.cm4ker.meshnet.app.routing.relayOf
+import dev.cm4ker.meshnet.app.routing.routeWordsRu
 import dev.cm4ker.meshnet.app.ui.components.CoverageCellPanel
+import dev.cm4ker.meshnet.app.ui.components.LosEnd
 import dev.cm4ker.meshnet.app.ui.components.MapCameraState
+import dev.cm4ker.meshnet.app.ui.components.NeighboursSheetPanel
 import dev.cm4ker.meshnet.app.ui.components.OmmeshAvatar
+import dev.cm4ker.meshnet.app.ui.components.RouteSheetPanel
+import dev.cm4ker.meshnet.app.ui.components.SpanSheetPanel
 import dev.cm4ker.meshnet.app.ui.components.WhoHearsPanel
 import dev.cm4ker.meshnet.app.ui.components.mapGestures
 import dev.cm4ker.meshnet.app.ui.components.rememberMapCameraState
@@ -177,6 +194,7 @@ private val SILENT_DAY_OPTIONS = listOf(
 @Composable
 fun NodesScreen(
     snapshot: SessionSnapshot,
+    routingEngine: RoutingEngine? = null,
     selectedProfileKey: String? = null,
     onSelectProfile: ((String?) -> Unit)? = null,
     mutedIds: Set<String> = emptySet(),
@@ -230,6 +248,17 @@ fun NodesScreen(
     var pickedKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
     var confirmBatchDelete by remember { mutableStateOf(false) }
     var toastMsg by remember { mutableStateOf<String?>(null) }
+    var overlayLosPair by remember { mutableStateOf<Triple<LosEnd, LosEnd, MeasuredLeg?>?>(null) }
+
+    val routingState = routingEngine?.state?.collectAsState()?.value
+    val activeRoutingTool = routingState?.activeTool
+    val activeOverlay = remember(snapshot.contacts, snapshot.selfInfo, snapshot.nodeNeighbours, routingState, activeProfileContact?.publicKey) {
+        if (routingEngine != null && routingState != null) {
+            routingEngine.computeOverlay(activeProfileContact?.publicKey)
+        } else {
+            EMPTY_OVERLAY
+        }
+    }
 
     val coverageLayer by CommunityCoverageStore.state.collectAsState()
     LaunchedEffect(Unit) {
@@ -281,6 +310,18 @@ fun NodesScreen(
     // Separate Pull-Sheet for Node Profile (`PULL_HALF = 0.56f`, `full = 0.92f` matching PullSheet.tsx)
     val profileSheetFracAnim = remember { Animatable(0f) }
     val profileScrollState = rememberScrollState()
+
+    LaunchedEffect(activeRoutingTool) {
+        if (activeRoutingTool != null) {
+            pickedCoverageCellId = null
+            groupNodes = null
+            whoHearsOpen = false
+            surveyOpen = false
+            if (sheetFracAnim.value < 0.44f) {
+                sheetFracAnim.animateTo(0.50f, tween(210))
+            }
+        }
+    }
 
     LaunchedEffect(toastMsg) {
         if (toastMsg != null) {
@@ -427,9 +468,16 @@ fun NodesScreen(
         }
     }
 
-    // Back button steps: dismiss profile sheet -> exit picking -> close active map tool/group -> fold full sheet to half
-    BackHandler(enabled = activeProfileContact != null || picking || groupNodes != null || pickedCoverageCellId != null || whoHearsOpen || sheetFracAnim.value > 0.75f) {
+    // Back button steps: close active routing tool -> dismiss profile sheet -> exit picking -> close map tool/group -> fold full sheet to half
+    BackHandler(enabled = activeRoutingTool != null || activeProfileContact != null || picking || groupNodes != null || pickedCoverageCellId != null || whoHearsOpen || sheetFracAnim.value > 0.75f) {
         when {
+            activeRoutingTool != null -> {
+                if (activeRoutingTool is MeshRoutingTool.Route && activeRoutingTool.draft != null) {
+                    routingEngine?.cancelRouteEdit()
+                } else {
+                    routingEngine?.closeTool()
+                }
+            }
             activeProfileContact != null -> dismissProfileSheet()
             picking -> {
                 picking = false
@@ -541,27 +589,119 @@ fun NodesScreen(
             MeshMapCanvas(
                 snapshot = snapshot,
                 nodes = filteredNodes,
-                selectedNodeKey = activeProfileContact?.publicKey,
-                showLinks = showLinks || whoHearsOpen,
+                selectedNodeKey = when (activeRoutingTool) {
+                    is MeshRoutingTool.Route -> activeRoutingTool.key
+                    is MeshRoutingTool.Span -> activeRoutingTool.to ?: activeRoutingTool.from
+                    is MeshRoutingTool.Neighbours -> activeRoutingTool.link ?: activeRoutingTool.key
+                    null -> activeProfileContact?.publicKey
+                },
+                overlay = activeOverlay,
+                showLinks = (showLinks || whoHearsOpen) && activeOverlay.lines.isEmpty(),
                 highlightDirect = whoHearsOpen,
                 communityCoverage = if (coverageLayer.on) coverageLayer.data else null,
                 pickedCoverageCellId = pickedCoverageCellId,
-                grouping = grouping,
+                grouping = grouping && activeRoutingTool == null,
                 phoneFix = if (showPhoneDot) phoneState.fix?.let { LatLon(it.lat, it.lon) } else null,
                 camera = camera,
                 scope = scope,
                 onTapEmpty = {
                     when {
+                        activeRoutingTool != null -> {}
                         activeProfileContact != null -> dismissProfileSheet()
                         pickedCoverageCellId != null -> pickedCoverageCellId = null
                         groupNodes != null -> groupNodes = null
                     }
                 },
                 onSelectNode = { node ->
-                    groupNodes = null
-                    pickedCoverageCellId = null
-                    whoHearsOpen = false
-                    setActiveProfileKey(node.publicKey)
+                    val tool = activeRoutingTool
+                    when {
+                        tool is MeshRoutingTool.Route && tool.draft != null && routingEngine != null -> {
+                            val nk = node.publicKey.lowercase()
+                            if (nk == tool.key) {
+                                toastMsg = "Это конечная точка маршрута"
+                            } else if (node.type != 2) {
+                                toastMsg = "Сообщения передают дальше только репитеры."
+                            } else {
+                                val resolvedDraft = tool.draft.map { h ->
+                                    snapshot.contacts.find { it.publicKey.equals(h, ignoreCase = true) }?.publicKey?.lowercase()
+                                        ?: relayOf(h, snapshot.contacts, tool.key)?.publicKey?.lowercase()
+                                        ?: h.lowercase()
+                                }
+                                val next = if (nk in resolvedDraft) {
+                                    resolvedDraft.filter { it != nk }
+                                } else {
+                                    resolvedDraft + nk
+                                }
+                                routingEngine.editRoute(tool.key, next)
+                            }
+                        }
+                        tool is MeshRoutingTool.Span && routingEngine != null -> {
+                            val nk = node.publicKey.lowercase()
+                            if (node.type != 2) {
+                                toastMsg = "Выберите репитер: трассировку передают дальше только они."
+                            } else if (nk != tool.from) {
+                                routingEngine.openSpan(tool.from, nk)
+                            }
+                        }
+                        tool is MeshRoutingTool.Neighbours && routingEngine != null -> {
+                            val nk = node.publicKey.lowercase()
+                            if (nk != tool.key) {
+                                routingEngine.setNeighbourLink(nk)
+                            }
+                        }
+                        else -> {
+                            groupNodes = null
+                            pickedCoverageCellId = null
+                            whoHearsOpen = false
+                            setActiveProfileKey(node.publicKey)
+                        }
+                    }
+                },
+                onSelectOverlayLine = { line ->
+                    val tool = activeRoutingTool
+                    if (tool is MeshRoutingTool.Neighbours && line.neighbourKey != null && routingEngine != null) {
+                        routingEngine.setNeighbourLink(line.neighbourKey)
+                    } else if (line.tappable) {
+                        overlayLosPair = Triple(line.from, line.to, line.measured)
+                    }
+                },
+                onDropHandle = { handle, targetRepeater ->
+                    val engine = routingEngine ?: return@MeshMapCanvas
+                    val routeKey = when (val t = activeRoutingTool) {
+                        is MeshRoutingTool.Route -> t.key
+                        else -> activeProfileContact?.publicKey?.lowercase()
+                    } ?: return@MeshMapCanvas
+                    val baseRelays = handle.relays.map { h ->
+                        snapshot.contacts.find { it.publicKey.equals(h, ignoreCase = true) }?.publicKey?.lowercase()
+                            ?: relayOf(h, snapshot.contacts, routeKey)?.publicKey?.lowercase()
+                            ?: h.lowercase()
+                    }.toMutableList()
+                    if (targetRepeater != null) {
+                        val rk = targetRepeater.publicKey.lowercase()
+                        if (rk == routeKey) return@MeshMapCanvas
+                        if (targetRepeater.type != 2) {
+                            toastMsg = "Сообщения передают дальше только репитеры."
+                            return@MeshMapCanvas
+                        }
+                        if (handle.kind == HandleKind.HOP) {
+                            if (handle.index in baseRelays.indices) {
+                                baseRelays.removeAll { it == rk && it != baseRelays[handle.index] }
+                                val idx = handle.index.coerceIn(0, baseRelays.lastIndex)
+                                baseRelays[idx] = rk
+                            }
+                        } else {
+                            if (rk !in baseRelays) {
+                                baseRelays.add(handle.index.coerceIn(0, baseRelays.size), rk)
+                            }
+                        }
+                        setActiveProfileKey(null)
+                        engine.editRoute(routeKey, baseRelays)
+                    } else if (handle.kind == HandleKind.HOP && handle.index in baseRelays.indices) {
+                        // Dragging a hop handle off onto empty space removes it from the route!
+                        baseRelays.removeAt(handle.index)
+                        setActiveProfileKey(null)
+                        engine.editRoute(routeKey, baseRelays)
+                    }
                 },
                 onSelectGroup = { members ->
                     // Exact web MapView.tsx:43 SAME_SPOT_M = 25m: zoom in if spread > 25m, else show "В одном месте"
@@ -722,7 +862,7 @@ fun NodesScreen(
         }
 
         // Bottom: GPU-translated 3-detent Pull-Sheet (slides down out of sight while Node Profile PullSheet is open!)
-        val listHiddenForProfile = activeProfileContact != null
+        val listHiddenForProfile = activeProfileContact != null && activeRoutingTool == null
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -815,7 +955,7 @@ fun NodesScreen(
                                 .padding(horizontal = 8.dp, vertical = 6.dp)
                         )
                     }
-                } else if (pickedCoverageCellId != null || whoHearsOpen || surveyOpen) {
+                } else if (activeRoutingTool != null || pickedCoverageCellId != null || whoHearsOpen || surveyOpen) {
                     // Tool panels render their own header inside the sheet body
                 } else if (groupNodes != null) {
                     val members = groupNodes!!
@@ -894,7 +1034,7 @@ fun NodesScreen(
             }
 
             // Active filter chips strip
-            if (!picking && groupNodes == null && pickedCoverageCellId == null && !whoHearsOpen && !surveyOpen && filterChanged) {
+            if (!picking && activeRoutingTool == null && groupNodes == null && pickedCoverageCellId == null && !whoHearsOpen && !surveyOpen && filterChanged) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -913,11 +1053,48 @@ fun NodesScreen(
                 }
             }
 
-            // Sheet body: CoverageCellPanel / WhoHearsPanel / GroupList / NodeList
+            // Sheet body: Active Routing Tool / CoverageCellPanel / WhoHearsPanel / GroupList / NodeList
             val pickedCell = remember(pickedCoverageCellId, coverageLayer.data) {
                 pickedCoverageCellId?.let { CommunityCoverageStore.findCell(coverageLayer.data, it) }
             }
-            if (pickedCell != null) {
+            if (activeRoutingTool != null && routingEngine != null) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .nestedScroll(sheetNestedScroll)
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    when (activeRoutingTool) {
+                        is MeshRoutingTool.Route -> RouteSheetPanel(
+                            tool = activeRoutingTool,
+                            snapshot = snapshot,
+                            routingEngine = routingEngine,
+                            onOpenLos = { a, b, measured -> overlayLosPair = Triple(a, b, measured) },
+                            onToast = { toastMsg = it },
+                            onClose = { routingEngine.closeTool() }
+                        )
+                        is MeshRoutingTool.Span -> SpanSheetPanel(
+                            tool = activeRoutingTool,
+                            snapshot = snapshot,
+                            routingEngine = routingEngine,
+                            onOpenLos = { a, b, measured -> overlayLosPair = Triple(a, b, measured) },
+                            onClose = { routingEngine.closeTool() }
+                        )
+                        is MeshRoutingTool.Neighbours -> NeighboursSheetPanel(
+                            tool = activeRoutingTool,
+                            snapshot = snapshot,
+                            routingEngine = routingEngine,
+                            onOpenProfile = { key ->
+                                routingEngine.closeAllTools()
+                                setActiveProfileKey(key)
+                            },
+                            onOpenLos = { a, b, measured -> overlayLosPair = Triple(a, b, measured) },
+                            onClose = { routingEngine.closeTool() }
+                        )
+                    }
+                }
+            } else if (pickedCell != null) {
                 Column(
                     modifier = Modifier
                         .weight(1f)
@@ -1104,7 +1281,7 @@ fun NodesScreen(
 
         // Web-style Node Profile PullSheet (`PullSheet` in Workspace.tsx:307-318) over the live Mesh map!
         val profileContact = activeProfileContact
-        if (profileContact != null) {
+        if (profileContact != null && activeRoutingTool == null) {
             val profileNestedScroll = remember(totalHeightPx) {
                 object : NestedScrollConnection {
                     override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
@@ -1198,6 +1375,8 @@ fun NodesScreen(
                     NodeProfileScreen(
                         contact = profileContact,
                         selfInfo = snapshot.selfInfo,
+                        snapshot = snapshot,
+                        routingEngine = routingEngine,
                         login = snapshot.logins[profileContact.publicKey.lowercase()],
                         online = snapshot.status == SessionStatus.READY,
                         muted = profileContact.conversationId in mutedIds,
@@ -1212,6 +1391,27 @@ fun NodesScreen(
                             onOpenConversation(convId)
                         },
                         onShowOnMap = null,
+                        onOpenRoute = routingEngine?.let { engine ->
+                            {
+                                val pk = profileContact.publicKey
+                                setActiveProfileKey(null)
+                                engine.openRoute(pk)
+                            }
+                        },
+                        onOpenSpan = routingEngine?.let { engine ->
+                            {
+                                val pk = profileContact.publicKey
+                                setActiveProfileKey(null)
+                                engine.openSpan(pk)
+                            }
+                        },
+                        onOpenNeighbours = routingEngine?.let { engine ->
+                            {
+                                val pk = profileContact.publicKey
+                                setActiveProfileKey(null)
+                                engine.openNeighbours(pk)
+                            }
+                        },
                         onSendLogin = { pwd -> onSendLogin(profileContact.publicKey, pwd) },
                         onSendCli = { cmd -> onSendCli(profileContact.publicKey, cmd) },
                         onOpenConsole = { onOpenConsole(profileContact.publicKey) },
@@ -1313,6 +1513,23 @@ fun NodesScreen(
                 )
             }
         }
+    }
+
+    val activeOverlayLos = overlayLosPair
+    val ovSelf = snapshot.selfInfo
+    if (activeOverlayLos != null && ovSelf != null) {
+        dev.cm4ker.meshnet.app.ui.components.LosViewSheet(
+            from = activeOverlayLos.first,
+            to = activeOverlayLos.second,
+            radio = dev.cm4ker.meshnet.app.location.LinkRadio(
+                frequencyKhz = if (ovSelf.frequencyKhz > 0) ovSelf.frequencyKhz.toDouble() else 869_525.0,
+                bandwidthHz = if (ovSelf.bandwidthHz > 0) ovSelf.bandwidthHz.toDouble() else 250_000.0,
+                spreadingFactor = if (ovSelf.spreadingFactor in 5..12) ovSelf.spreadingFactor else 11,
+                codingRate = if (ovSelf.codingRate in 5..8) ovSelf.codingRate else 5,
+                txPowerDbm = if (ovSelf.txPower > 0) ovSelf.txPower.toDouble() else 22.0
+            ),
+            onDismiss = { overlayLosPair = null }
+        )
     }
 
     val losSpot = spotLosTarget
@@ -1740,6 +1957,7 @@ private fun MeshMapCanvas(
     snapshot: SessionSnapshot,
     nodes: List<ContactRecord>,
     selectedNodeKey: String?,
+    overlay: MapOverlay = EMPTY_OVERLAY,
     showLinks: Boolean,
     highlightDirect: Boolean,
     communityCoverage: CommunityCoverage?,
@@ -1752,6 +1970,8 @@ private fun MeshMapCanvas(
     onSelectNode: (ContactRecord) -> Unit,
     onSelectGroup: (List<ContactRecord>) -> Unit,
     onSelectCoverageCell: (CommunityCell) -> Unit,
+    onSelectOverlayLine: (OverlayLine) -> Unit = {},
+    onDropHandle: (MapHandle, ContactRecord?) -> Unit = { _, _ -> },
     onLongPressMap: (LatLon) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -1769,14 +1989,64 @@ private fun MeshMapCanvas(
     val dstRect = remember { android.graphics.RectF() }
     val srcRect = remember { android.graphics.Rect() }
 
+    // Live handle drag state (drawn as rubber-band on canvas without recomposing outer screen)
+    var draggingHandle by remember { mutableStateOf<MapHandle?>(null) }
+    var dragFinger by remember { mutableStateOf<Offset?>(null) }
+
     val currentNodes by rememberUpdatedState(placedNodes)
+    val currentOverlay by rememberUpdatedState(overlay)
     val currentGrouping by rememberUpdatedState(grouping)
     val currentCoverage by rememberUpdatedState(communityCoverage)
     val currentOnTapEmpty by rememberUpdatedState(onTapEmpty)
     val currentOnSelect by rememberUpdatedState(onSelectNode)
     val currentOnSelectGroup by rememberUpdatedState(onSelectGroup)
     val currentOnSelectCell by rememberUpdatedState(onSelectCoverageCell)
+    val currentOnSelectLine by rememberUpdatedState(onSelectOverlayLine)
+    val currentOnDropHandle by rememberUpdatedState(onDropHandle)
     val currentOnLongPress by rememberUpdatedState(onLongPressMap)
+
+    val dashEffect = remember(density) {
+        androidx.compose.ui.graphics.PathEffect.dashPathEffect(floatArrayOf(10f * density, 7f * density), 0f)
+    }
+    val shortDashEffect = remember(density) {
+        androidx.compose.ui.graphics.PathEffect.dashPathEffect(floatArrayOf(5f * density, 5f * density), 0f)
+    }
+    val badgePaint = remember(c.text, density) {
+        android.graphics.Paint().apply {
+            isAntiAlias = true
+            color = c.text.toArgb()
+            textSize = 11.5f * density
+            textAlign = android.graphics.Paint.Align.CENTER
+            isFakeBoldText = true
+            setShadowLayer(4f, 0f, 1f, if (c.isDark) android.graphics.Color.BLACK else android.graphics.Color.WHITE)
+        }
+    }
+    val numberPaint = remember(c.accentContrast, density) {
+        android.graphics.Paint().apply {
+            isAntiAlias = true
+            color = c.accentContrast.toArgb()
+            textSize = 11f * density
+            textAlign = android.graphics.Paint.Align.CENTER
+            isFakeBoldText = true
+        }
+    }
+
+    fun pointToSegmentDistSq(p: Offset, a: Offset, b: Offset): Float {
+        val dx = b.x - a.x
+        val dy = b.y - a.y
+        val lenSq = dx * dx + dy * dy
+        if (lenSq <= 0.001f) {
+            val ex = p.x - a.x
+            val ey = p.y - a.y
+            return ex * ex + ey * ey
+        }
+        val t = (((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq).coerceIn(0f, 1f)
+        val px = a.x + t * dx
+        val py = a.y + t * dy
+        val ex = p.x - px
+        val ey = p.y - py
+        return ex * ex + ey * ey
+    }
 
     val labelPaint = remember(c.text) {
         android.graphics.Paint().apply {
@@ -1836,6 +2106,56 @@ private fun MeshMapCanvas(
                 camera = camera,
                 density = density,
                 scope = scope,
+                tryStartHandleDrag = { downOffset, w, h ->
+                    val handles = currentOverlay.handles
+                    if (handles.isEmpty()) {
+                        false
+                    } else {
+                        val hitR = 26f * density
+                        var bestH: MapHandle? = null
+                        var bestD = hitR
+                        for (hd in handles) {
+                            val pt = camera.project(hd.lat, hd.lon, w, h, density)
+                            val d = hypot(downOffset.x - pt.x, downOffset.y - pt.y)
+                            if (d < bestD) {
+                                bestD = d
+                                bestH = hd
+                            }
+                        }
+                        if (bestH != null) {
+                            draggingHandle = bestH
+                            dragFinger = downOffset
+                            true
+                        } else false
+                    }
+                },
+                onHandleDrag = { pos, _, _ ->
+                    dragFinger = pos
+                },
+                onHandleDragEnd = { endPos, w, h ->
+                    val hd = draggingHandle
+                    draggingHandle = null
+                    dragFinger = null
+                    if (hd != null) {
+                        val snapR = 42f * density
+                        var nearestRep: ContactRecord? = null
+                        var bestD = snapR
+                        for (n in currentNodes) {
+                            if (n.type != 2) continue
+                            val pt = camera.project(n.lat, n.lon, w, h, density)
+                            val d = hypot(endPos.x - pt.x, endPos.y - pt.y)
+                            if (d < bestD) {
+                                bestD = d
+                                nearestRep = n
+                            }
+                        }
+                        currentOnDropHandle(hd, nearestRep)
+                    }
+                },
+                onHandleDragCancel = {
+                    draggingHandle = null
+                    dragFinger = null
+                },
                 onTap = { tapOffset, w, h ->
                     val clusters = buildClusters(w, h, camera.lat, camera.lon, camera.zoom, currentGrouping, currentNodes)
                     val hitRadiusSq = (32f * density) * (32f * density)
@@ -1854,6 +2174,25 @@ private fun MeshMapCanvas(
                         if (best.members.size == 1) currentOnSelect(best.members[0])
                         else currentOnSelectGroup(best.members)
                     } else {
+                        // Hit-test tappable overlay lines (route legs & neighbour links)
+                        val lineHitSq = (18f * density) * (18f * density)
+                        var hitLine: OverlayLine? = null
+                        var bestLineSq = lineHitSq
+                        for (ln in currentOverlay.lines) {
+                            if (!ln.tappable) continue
+                            val a = camera.project(ln.from.lat, ln.from.lon, w, h, density)
+                            val b = camera.project(ln.to.lat, ln.to.lon, w, h, density)
+                            val dSq = pointToSegmentDistSq(tapOffset, a, b)
+                            if (dSq < bestLineSq) {
+                                bestLineSq = dSq
+                                hitLine = ln
+                            }
+                        }
+                        if (hitLine != null) {
+                            currentOnSelectLine(hitLine)
+                            return@mapGestures
+                        }
+
                         var hitAnyCell = false
                         val cov = currentCoverage
                         if (cov != null) {
@@ -1948,6 +2287,113 @@ private fun MeshMapCanvas(
 
         val selfPos = if (selfHasPos) project(self!!.lat, self.lon) else null
 
+        // Neighbour filter distance rings
+        for (ring in overlay.rings) {
+            val center = project(ring.lat, ring.lon)
+            val metresPerPx = (156_543.033_92 * cos(ring.lat * PI / 180.0)) / (2.0.pow(mapZoom) * density)
+            val radiusPx = ((ring.km * 1000.0) / metresPerPx).toFloat()
+            if (radiusPx > 8f && radiusPx < max(w, h) * 3f) {
+                drawCircle(
+                    color = c.accent.copy(alpha = 0.45f),
+                    radius = radiusPx,
+                    center = center,
+                    style = Stroke(width = 1.5f * density, pathEffect = dashEffect)
+                )
+                nativeCanvas.drawText(ring.label, center.x, center.y - radiusPx - 6f * density, badgePaint)
+            }
+        }
+
+        // Flood discovery expanding pulse rings
+        overlay.pulse?.let { pulsePt ->
+            val pCenter = project(pulsePt.lat, pulsePt.lon)
+            drawCircle(c.accent.copy(alpha = 0.20f), radius = 38f * density, center = pCenter, style = Stroke(width = 2.5f * density))
+            drawCircle(c.accent.copy(alpha = 0.12f), radius = 64f * density, center = pCenter, style = Stroke(width = 2f * density))
+            drawCircle(c.accent.copy(alpha = 0.07f), radius = 92f * density, center = pCenter, style = Stroke(width = 1.5f * density))
+        }
+
+        // Active routing overlay lines (routes, traces, detours, back-paths, spans, neighbours)
+        for (ln in overlay.lines) {
+            val a = project(ln.from.lat, ln.from.lon)
+            val b = project(ln.to.lat, ln.to.lon)
+            val baseColor = when (ln.tone) {
+                LineTone.GOOD -> c.success
+                LineTone.FAIR -> c.warning
+                LineTone.WEAK, LineTone.FAIL -> c.danger
+                LineTone.FLIGHT, LineTone.FOUND, LineTone.PLAIN, LineTone.DEST, LineTone.LOOK -> c.accent
+                LineTone.BACK, LineTone.UNKNOWN, LineTone.WAS -> c.textMuted
+            }
+            val alpha = when {
+                ln.tone == LineTone.WAS -> 0.32f
+                ln.mark == LineMark.ON -> 0.96f
+                ln.mark == LineMark.STALE_DIM -> 0.16f
+                ln.mark == LineMark.DIM -> 0.24f
+                ln.mark == LineMark.STALE -> 0.42f
+                ln.tone == LineTone.BACK -> 0.72f
+                else -> 0.88f
+            }
+            val strokeW = when {
+                ln.mark == LineMark.ON -> 4.2f * density
+                ln.tone == LineTone.WAS -> 2.0f * density
+                ln.tone == LineTone.FOUND -> 3.6f * density
+                else -> 3.0f * density
+            }
+            val effect = when (ln.tone) {
+                LineTone.FLIGHT, LineTone.BACK, LineTone.DEST, LineTone.UNKNOWN -> dashEffect
+                LineTone.WAS -> shortDashEffect
+                else -> null
+            }
+            drawLine(
+                color = baseColor.copy(alpha = alpha),
+                start = a,
+                end = b,
+                strokeWidth = strokeW,
+                pathEffect = effect
+            )
+            val midLabel = ln.label ?: ln.note
+            if (!midLabel.isNullOrBlank()) {
+                val mx = (a.x + b.x) / 2f
+                val my = (a.y + b.y) / 2f - 6f * density
+                nativeCanvas.drawText(midLabel, mx, my, badgePaint)
+            }
+        }
+
+        // Off-map route continuation tail badge
+        overlay.tail?.let { tail ->
+            val tp = project(tail.lat, tail.lon)
+            nativeCanvas.drawText("› ${tail.text}", tp.x + 16f * density, tp.y + 24f * density, badgePaint)
+        }
+
+        // Draggable route handles (gap midpoints & hop rings)
+        for (hd in overlay.handles) {
+            val hp = project(hd.lat, hd.lon)
+            if (hd.kind == HandleKind.GAP) {
+                drawCircle(c.elevated, radius = 8f * density, center = hp)
+                drawCircle(c.accent, radius = 8f * density, center = hp, style = Stroke(width = 1.8f * density))
+                val arm = 3.5f * density
+                drawLine(c.accent, Offset(hp.x - arm, hp.y), Offset(hp.x + arm, hp.y), strokeWidth = 1.6f * density)
+                drawLine(c.accent, Offset(hp.x, hp.y - arm), Offset(hp.x, hp.y + arm), strokeWidth = 1.6f * density)
+            } else {
+                drawCircle(c.accent.copy(alpha = 0.25f), radius = 15f * density, center = hp)
+                drawCircle(c.accent, radius = 12f * density, center = hp, style = Stroke(width = 2.2f * density))
+            }
+        }
+
+        // Rubber-band line while dragging a handle
+        val activeDrag = draggingHandle
+        val finger = dragFinger
+        if (activeDrag != null && finger != null) {
+            activeDrag.from?.let { fEnd ->
+                val fp = project(fEnd.lat, fEnd.lon)
+                drawLine(c.accent, fp, finger, strokeWidth = 3f * density, pathEffect = dashEffect)
+            }
+            activeDrag.to?.let { tEnd ->
+                val tp = project(tEnd.lat, tEnd.lon)
+                drawLine(c.accent, finger, tp, strokeWidth = 3f * density, pathEffect = dashEffect)
+            }
+            drawCircle(c.accent.copy(alpha = 0.28f), radius = 18f * density, center = finger)
+            drawCircle(c.accent, radius = 8f * density, center = finger)
+        }
+
         if (showLinks && selfPos != null) {
             for (n in placedNodes) {
                 val isSelected = selectedNodeKey != null && n.publicKey.equals(selectedNodeKey, ignoreCase = true)
@@ -2015,6 +2461,17 @@ private fun MeshMapCanvas(
                 }
                 drawPath(diamond, color = if (isSelected) c.accent else diamondFill)
                 drawCircle(diamondDot, radius = 4.5f, center = p)
+
+                // Numbered order badge for relays in an active route draft
+                val relayOrder = overlay.numbers[n.publicKey.lowercase()]
+                if (relayOrder != null) {
+                    val bx = p.x + r * 0.85f
+                    val by = p.y - r * 0.85f
+                    val br = 9f * density
+                    drawCircle(c.accent, radius = br, center = Offset(bx, by))
+                    drawCircle(c.bg, radius = br, center = Offset(bx, by), style = Stroke(width = 1.5f * density))
+                    nativeCanvas.drawText("$relayOrder", bx, by + 4f * density, numberPaint)
+                }
 
                 val nameStr = n.name.ifBlank { n.publicKey.take(6) }
                 val agoStr = if (n.lastAdvert > 0) " · ${formatAgo(n.lastAdvert)}" else ""

@@ -9,6 +9,11 @@ import android.util.Log
 import dev.cm4ker.meshnet.app.model.ChunkedMessageList
 import dev.cm4ker.meshnet.app.model.MessageDirection
 import dev.cm4ker.meshnet.app.model.MessageRecord
+import dev.cm4ker.meshnet.app.model.PeerDataDelivery
+import dev.cm4ker.meshnet.app.model.PeerDataPacket
+import dev.cm4ker.meshnet.app.model.PeerDataRouteStatus
+import dev.cm4ker.meshnet.app.model.PeerDataSendOptions
+import dev.cm4ker.meshnet.app.model.PeerDataSendOutcome
 import dev.cm4ker.meshnet.app.model.SessionSnapshot
 import dev.cm4ker.meshnet.app.model.SessionStatus
 import dev.cm4ker.meshnet.app.radio.BleDeviceInfo
@@ -17,12 +22,17 @@ import dev.cm4ker.meshnet.app.radio.BleTransport
 import dev.cm4ker.meshnet.app.radio.DemoTransport
 import dev.cm4ker.meshnet.app.radio.RadioTransport
 import dev.cm4ker.meshnet.app.radio.TcpTransport
+import dev.cm4ker.meshnet.app.routing.RoutingBackend
+import dev.cm4ker.meshnet.app.routing.RoutingEngine
 import dev.cm4ker.meshnet.app.service.MeshRelayService
 import dev.cm4ker.meshnet.app.service.MessageNotifier
 import dev.cm4ker.meshnet.core.Session
 import dev.cm4ker.meshnet.core.SessionAction
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -48,7 +58,7 @@ data class LogEntry(
  * Updates apply O(1) incremental deltas to persistent [ChunkedMessageList]s and coalesce UI
  * snapshot emissions to 8ms (120Hz frame cadence).
  */
-class OmmeshController(private val appContext: Context) {
+class OmmeshController(private val appContext: Context) : RoutingBackend {
     companion object {
         private const val TAG = "OmmeshNative"
         private const val BENCH_TAG = "OmmeshBench"
@@ -92,6 +102,8 @@ class OmmeshController(private val appContext: Context) {
     private val _snapshot = MutableStateFlow(SessionSnapshot())
     val snapshot: StateFlow<SessionSnapshot> = _snapshot.asStateFlow()
 
+    val routing: RoutingEngine = RoutingEngine(this)
+
     private val _transportLabel = MutableStateFlow<String?>(null)
     val transportLabel: StateFlow<String?> = _transportLabel.asStateFlow()
 
@@ -109,6 +121,12 @@ class OmmeshController(private val appContext: Context) {
 
     private val _logs = MutableStateFlow<List<LogEntry>>(emptyList())
     val logs: StateFlow<List<LogEntry>> = _logs.asStateFlow()
+
+    private val _peerDataPackets = MutableSharedFlow<PeerDataPacket>(extraBufferCapacity = 64)
+    val peerDataPackets: SharedFlow<PeerDataPacket> = _peerDataPackets.asSharedFlow()
+
+    private val _peerDataDeliveries = MutableSharedFlow<PeerDataDelivery>(extraBufferCapacity = 64)
+    val peerDataDeliveries: SharedFlow<PeerDataDelivery> = _peerDataDeliveries.asSharedFlow()
 
     init {
         sessionHandler.post { initSessionOnWorker() }
@@ -348,6 +366,25 @@ class OmmeshController(private val appContext: Context) {
         }
     }
 
+    fun sendReaction(conversationId: String, messageId: String, emoji: String) {
+        sessionHandler.post {
+            executeOnWorker(
+                requireSession().sendReaction(
+                    conversationId,
+                    messageId,
+                    emoji,
+                    System.currentTimeMillis()
+                )
+            )
+        }
+    }
+
+    fun clearUnreadReactions(conversationId: String) {
+        sessionHandler.post {
+            executeOnWorker(requireSession().clearUnreadReactions(conversationId))
+        }
+    }
+
     fun sendAdvert(flood: Boolean) {
         appendLog(if (flood) "Анонс: на всю сеть (flood)" else "Анонс: рядом (zero-hop)")
         sessionHandler.post {
@@ -361,6 +398,16 @@ class OmmeshController(private val appContext: Context) {
         }
     }
 
+    fun refreshOwnReadings() {
+        sessionHandler.post {
+            val now = System.currentTimeMillis()
+            val s = requireSession()
+            executeOnWorker(s.refreshBattery(now))
+            executeOnWorker(s.requestOwnStats(now))
+            executeOnWorker(s.sendTelemetryReq(null, now))
+        }
+    }
+
     fun setAdvertName(name: String) {
         appendLog("Смена имени узла: $name")
         sessionHandler.post {
@@ -368,15 +415,35 @@ class OmmeshController(private val appContext: Context) {
         }
     }
 
-    fun setRadioParams(frequencyKhz: Int, bandwidthHz: Int, sf: Int, cr: Int) {
+    fun setRadioParams(frequencyKhz: Int, bandwidthHz: Int, sf: Int, cr: Int, repeat: Boolean? = null) {
         appendLog("Параметры LoRa: ${frequencyKhz / 1000.0} МГц, SF$sf")
         sessionHandler.post {
             executeOnWorker(
-                requireSession().setRadioParams(
+                requireSession().setRadioParamsExt(
                     frequencyKhz.toUInt(),
                     bandwidthHz.toUInt(),
                     sf.toUByte(),
                     cr.toUByte(),
+                    repeat,
+                    System.currentTimeMillis()
+                )
+            )
+        }
+    }
+
+    fun setPathHashMode(mode: Int) {
+        appendLog("Хеш маршрута: ${mode + 1} Б")
+        sessionHandler.post {
+            executeOnWorker(requireSession().setPathHashMode(mode.toUByte(), System.currentTimeMillis()))
+        }
+    }
+
+    fun setDefaultFloodScope(region: String?) {
+        appendLog(if (region.isNullOrBlank()) "Регион радио сброшен" else "Регион радио: #$region")
+        sessionHandler.post {
+            executeOnWorker(
+                requireSession().setDefaultFloodScope(
+                    region?.trim()?.ifBlank { null },
                     System.currentTimeMillis()
                 )
             )
@@ -402,6 +469,311 @@ class OmmeshController(private val appContext: Context) {
         sessionHandler.post {
             executeOnWorker(requireSession().resetContactPath(publicKeyHex, System.currentTimeMillis()))
         }
+    }
+
+    fun setContactRoute(
+        publicKeyHex: String,
+        outPathLen: Int,
+        outPathHex: String,
+        learnedAt: Long?
+    ) {
+        appendLog("Запись маршрута: ${publicKeyHex.take(8)} (len=$outPathLen)")
+        sessionHandler.post {
+            executeOnWorker(
+                requireSession().setContactRoute(
+                    publicKeyHex,
+                    outPathLen.toUByte(),
+                    outPathHex,
+                    learnedAt,
+                    System.currentTimeMillis()
+                )
+            )
+        }
+    }
+
+    override fun setFloodPinned(publicKeyHex: String, flood: Boolean) {
+        appendLog(if (flood) "Закреплён flood: ${publicKeyHex.take(8)}" else "Снят flood: ${publicKeyHex.take(8)}")
+        sessionHandler.post {
+            executeOnWorker(
+                requireSession().setFloodPinned(publicKeyHex, flood, System.currentTimeMillis())
+            )
+        }
+    }
+
+    override fun useLearnedRoutes(publicKeyHex: String) {
+        appendLog("Автомаршрут: ${publicKeyHex.take(8)}")
+        sessionHandler.post {
+            executeOnWorker(
+                requireSession().useLearnedRoutes(publicKeyHex, System.currentTimeMillis())
+            )
+        }
+    }
+
+    override fun setRouteReset(publicKeyHex: String, minutes: Int?, followDefault: Boolean) {
+        sessionHandler.post {
+            executeOnWorker(
+                requireSession().setRouteReset(
+                    publicKeyHex,
+                    minutes?.toUInt(),
+                    followDefault,
+                    System.currentTimeMillis()
+                )
+            )
+        }
+    }
+
+    override fun setRoutingDefaults(resetAfterMin: Int?, nodesToo: Boolean) {
+        sessionHandler.post {
+            executeOnWorker(
+                requireSession().setRoutingDefaults(
+                    resetAfterMin?.toUInt(),
+                    nodesToo,
+                    System.currentTimeMillis()
+                )
+            )
+        }
+    }
+
+    fun sweepStaleRoutes() {
+        sessionHandler.post {
+            executeOnWorker(requireSession().sweepStaleRoutes(System.currentTimeMillis()))
+        }
+    }
+
+    fun sendTracePathTagged(tag: Long, pathBytes: ByteArray, flags: Int) {
+        sessionHandler.post {
+            executeOnWorker(
+                requireSession().sendTracePathTagged(
+                    tag.toUInt(),
+                    pathBytes,
+                    flags.toUByte(),
+                    System.currentTimeMillis()
+                )
+            )
+        }
+    }
+
+    fun sendPathDiscovery(publicKeyHex: String) {
+        appendLog("Поиск пути (flood): ${publicKeyHex.take(8)}")
+        sessionHandler.post {
+            executeOnWorker(
+                requireSession().sendPathDiscovery(publicKeyHex, System.currentTimeMillis())
+            )
+        }
+    }
+
+    fun getAdvertPath(publicKeyHex: String) {
+        sessionHandler.post {
+            executeOnWorker(
+                requireSession().getAdvertPath(publicKeyHex, System.currentTimeMillis())
+            )
+        }
+    }
+
+    fun sendNeighboursReq(publicKeyHex: String, count: Int, offset: Int) {
+        appendLog("Запрос соседей: ${publicKeyHex.take(8)} (offset=$offset)")
+        sessionHandler.post {
+            executeOnWorker(
+                requireSession().sendNeighboursReq(
+                    publicKeyHex,
+                    count.toUByte(),
+                    offset.toUShort(),
+                    System.currentTimeMillis()
+                )
+            )
+        }
+    }
+
+    // ---- Rust RoutingEngine UniFFI Backend ----
+
+    override fun routingOpenRoute(key: String, draft: List<String>?) {
+        sessionHandler.post {
+            executeOnWorker(requireSession().routingOpenRoute(key, draft, System.currentTimeMillis()))
+        }
+    }
+
+    override fun routingEditRoute(key: String, draft: List<String>) {
+        sessionHandler.post {
+            executeOnWorker(requireSession().routingEditRoute(key, draft, System.currentTimeMillis()))
+        }
+    }
+
+    override fun routingCancelRouteEdit() {
+        sessionHandler.post {
+            executeOnWorker(requireSession().routingCancelRouteEdit(System.currentTimeMillis()))
+        }
+    }
+
+    override fun routingOpenSpan(from: String, to: String?) {
+        sessionHandler.post {
+            executeOnWorker(requireSession().routingOpenSpan(from, to, System.currentTimeMillis()))
+        }
+    }
+
+    override fun routingOpenNeighbours(key: String, link: String?) {
+        sessionHandler.post {
+            executeOnWorker(requireSession().routingOpenNeighbours(key, link, System.currentTimeMillis()))
+        }
+    }
+
+    override fun routingSetNeighbourLink(link: String?) {
+        sessionHandler.post {
+            executeOnWorker(requireSession().routingSetNeighbourLink(link, System.currentTimeMillis()))
+        }
+    }
+
+    override fun routingSetNeighbourFilterJson(filterJson: String) {
+        sessionHandler.post {
+            executeOnWorker(requireSession().routingSetNeighbourFilterJson(filterJson, System.currentTimeMillis()))
+        }
+    }
+
+    override fun routingSetNeighbourSort(order: String) {
+        sessionHandler.post {
+            executeOnWorker(requireSession().routingSetNeighbourSort(order, System.currentTimeMillis()))
+        }
+    }
+
+    override fun routingCloseTool() {
+        sessionHandler.post {
+            executeOnWorker(requireSession().routingCloseTool(System.currentTimeMillis()))
+        }
+    }
+
+    override fun routingCloseAllTools() {
+        sessionHandler.post {
+            executeOnWorker(requireSession().routingCloseAllTools(System.currentTimeMillis()))
+        }
+    }
+
+    override fun routingSetRoute(key: String, hashes: List<String>, learnedAt: Long?) {
+        sessionHandler.post {
+            executeOnWorker(requireSession().routingSetRoute(key, hashes, learnedAt, System.currentTimeMillis()))
+        }
+    }
+
+    override fun routingForgetRoute(key: String) {
+        sessionHandler.post {
+            executeOnWorker(requireSession().routingForgetRoute(key, System.currentTimeMillis()))
+        }
+    }
+
+    override fun routingSetWay(key: String, way: String) {
+        sessionHandler.post {
+            executeOnWorker(requireSession().routingSetWay(key, way, System.currentTimeMillis()))
+        }
+    }
+
+    override fun routingForgetWay(key: String) {
+        sessionHandler.post {
+            executeOnWorker(requireSession().routingForgetWay(key, System.currentTimeMillis()))
+        }
+    }
+
+    override fun routingStopPing(key: String) {
+        sessionHandler.post {
+            executeOnWorker(requireSession().routingStopPing(key, System.currentTimeMillis()))
+        }
+    }
+
+    override fun routingClearPing(key: String) {
+        sessionHandler.post {
+            executeOnWorker(requireSession().routingClearPing(key, System.currentTimeMillis()))
+        }
+    }
+
+    override fun routingSettlePing(key: String, relays: List<String>) {
+        sessionHandler.post {
+            executeOnWorker(requireSession().routingSettlePing(key, relays, System.currentTimeMillis()))
+        }
+    }
+
+    override fun routingSettleDirect(key: String) {
+        sessionHandler.post {
+            executeOnWorker(requireSession().routingSettleDirect(key, System.currentTimeMillis()))
+        }
+    }
+
+    override fun routingPingOnce(key: String, direct: Boolean) {
+        sessionHandler.post {
+            executeOnWorker(requireSession().routingPingOnce(key, direct, System.currentTimeMillis()))
+        }
+    }
+
+    override fun routingPing(key: String, via: List<String>?) {
+        sessionHandler.post {
+            executeOnWorker(requireSession().routingPing(key, via, System.currentTimeMillis()))
+        }
+    }
+
+    override fun routingFindWayRound(key: String) {
+        sessionHandler.post {
+            executeOnWorker(requireSession().routingFindWayRound(key, System.currentTimeMillis()))
+        }
+    }
+
+    override fun routingKeepLooking(key: String) {
+        sessionHandler.post {
+            executeOnWorker(requireSession().routingKeepLooking(key, System.currentTimeMillis()))
+        }
+    }
+
+    override fun routingUndoFound(key: String) {
+        sessionHandler.post {
+            executeOnWorker(requireSession().routingUndoFound(key, System.currentTimeMillis()))
+        }
+    }
+
+    override fun routingDiscover(key: String) {
+        sessionHandler.post {
+            executeOnWorker(requireSession().routingDiscover(key, System.currentTimeMillis()))
+        }
+    }
+
+    override fun routingUndoDiscovery(key: String) {
+        sessionHandler.post {
+            executeOnWorker(requireSession().routingUndoDiscovery(key, System.currentTimeMillis()))
+        }
+    }
+
+    override fun routingForgetDiscovery(key: String) {
+        sessionHandler.post {
+            executeOnWorker(requireSession().routingForgetDiscovery(key, System.currentTimeMillis()))
+        }
+    }
+
+    override fun routingPingByMessage(key: String) {
+        sessionHandler.post {
+            executeOnWorker(requireSession().routingPingByMessage(key, System.currentTimeMillis()))
+        }
+    }
+
+    override fun routingFetchAllNeighbours(key: String, force: Boolean) {
+        sessionHandler.post {
+            executeOnWorker(requireSession().routingFetchAllNeighbours(key, force, System.currentTimeMillis()))
+        }
+    }
+
+    override fun routingOverlayJson(selectedProfileKey: String?, nowMs: Long, ru: Boolean): String {
+        val s = sessionRef ?: return "{}"
+        return s.routingOverlayJson(selectedProfileKey, nowMs, ru)
+    }
+
+    override fun routingRelayChoicesJson(
+        prev: String,
+        target: String,
+        taken: List<String>,
+        query: String,
+        sizeBytes: Int,
+        nowMs: Long
+    ): String {
+        val s = sessionRef ?: return "{}"
+        return s.routingRelayChoicesJson(prev, target, taken, query, sizeBytes.toUInt(), nowMs)
+    }
+
+    override fun routingNeighbourRowsJson(hubKey: String, nowMs: Long, order: String): String {
+        val s = sessionRef ?: return "[]"
+        return s.routingNeighbourRowsJson(hubKey, nowMs, order)
     }
 
     fun removeContact(publicKeyHex: String) {
@@ -456,6 +828,66 @@ class OmmeshController(private val appContext: Context) {
         sessionHandler.post {
             executeOnWorker(requireSession().clearConsole(publicKeyHex))
         }
+    }
+
+    fun sendPeerData(
+        peerPrefixHex: String,
+        appId: Int,
+        payload: ByteArray,
+        options: PeerDataSendOptions = PeerDataSendOptions(),
+        onResult: (Result<PeerDataSendOutcome>) -> Unit = {}
+    ) {
+        sessionHandler.post {
+            val res = requireSession().sendPeerData(
+                peerPrefixHex = peerPrefixHex,
+                appId = appId.toUShort(),
+                payload = payload,
+                retry = options.retry,
+                maxAttempts = options.maxAttempts?.coerceIn(1, 255)?.toUByte(),
+                replaceKey = options.replaceKey,
+                directOnly = options.directOnly,
+                nowMs = System.currentTimeMillis()
+            )
+            if (res.actions.isNotEmpty()) {
+                executeOnWorker(res.actions)
+            }
+            val pktId = res.packetId
+            val err = res.error
+            main.post {
+                if (pktId != null && err == null) {
+                    onResult(
+                        Result.success(
+                            PeerDataSendOutcome(
+                                packetId = pktId,
+                                flood = res.flood,
+                                estTimeoutMs = res.estTimeoutMs.toLong(),
+                                queued = res.queued,
+                                coalesced = res.coalesced
+                            )
+                        )
+                    )
+                } else {
+                    onResult(Result.failure(IllegalStateException(err ?: "peerData send failed")))
+                }
+            }
+        }
+    }
+
+    fun peerDataRouteStatus(peerPrefixHex: String): PeerDataRouteStatus? {
+        val s = sessionRef ?: return null
+        val r = s.peerDataRouteStatus(peerPrefixHex, System.currentTimeMillis()) ?: return null
+        return PeerDataRouteStatus(
+            contactKey = r.contactKey,
+            peerPrefix = r.peerPrefix,
+            mode = r.mode,
+            hops = r.hops?.toInt(),
+            manual = r.manual,
+            healthy = r.healthy,
+            floodCooldownRemainingMs = r.floodCooldownRemainingMs.toLong(),
+            queuedCount = r.queuedCount.toInt(),
+            airtimeWaitMs = r.airtimeWaitMs.toLong(),
+            channelBusy = r.channelBusy
+        )
     }
 
     /**
@@ -675,6 +1107,9 @@ class OmmeshController(private val appContext: Context) {
                     metaDirty = true
                     anyStateDirty = true
                 }
+                is SessionAction.RoutingChanged -> {
+                    routing.publishFromRustJson(requireSession().routingSnapshotJson())
+                }
                 is SessionAction.StateChanged -> {
                     anyStateDirty = true
                 }
@@ -716,6 +1151,37 @@ class OmmeshController(private val appContext: Context) {
                         unreadByConv[action.conversation] = count
                     }
                     anyStateDirty = true
+                }
+                is SessionAction.PeerDataReceived -> {
+                    val p = action.packet
+                    _peerDataPackets.tryEmit(
+                        PeerDataPacket(
+                            senderPrefix = p.senderPrefix,
+                            appId = p.appId.toInt(),
+                            payload = p.payload,
+                            timestamp = p.timestamp.toLong(),
+                            snr = p.snr,
+                            hops = p.hops?.toInt()
+                        )
+                    )
+                }
+                is SessionAction.PeerDataDelivery -> {
+                    val u = action.update
+                    _peerDataDeliveries.tryEmit(
+                        PeerDataDelivery(
+                            packetId = u.packetId,
+                            appId = u.appId.toInt(),
+                            peerPrefix = u.peerPrefix,
+                            status = u.status,
+                            attempt = u.attempt.toInt(),
+                            flood = u.flood,
+                            estTimeoutMs = u.estTimeoutMs?.toLong(),
+                            rttMs = u.rttMs?.toLong(),
+                            retryAfterMs = u.retryAfterMs?.toLong(),
+                            reason = u.reason,
+                            error = u.error
+                        )
+                    )
                 }
                 is SessionAction.Log -> {
                     Log.i(TAG, action.line)

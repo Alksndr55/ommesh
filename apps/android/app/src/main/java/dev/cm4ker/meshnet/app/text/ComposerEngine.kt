@@ -1,5 +1,11 @@
 package dev.cm4ker.meshnet.app.text
 
+import dev.cm4ker.meshnet.core.domainComposerAirtimeMs
+import dev.cm4ker.meshnet.core.domainComposerHasCyrillic
+import dev.cm4ker.meshnet.core.domainComposerMentionQueryJson
+import dev.cm4ker.meshnet.core.domainComposerSplitParts
+import dev.cm4ker.meshnet.core.domainComposerTranslit
+import dev.cm4ker.meshnet.core.domainPackLookalikesFlags
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -33,9 +39,24 @@ object ComposerEngine {
     const val DIRECT_TEXT_LEN = 158
     const val ROOM_TEXT_LEN = 151
 
-    /** Exact Semtech LoRa time-on-air in ms from `apps/web/src/lib/composer.ts`. */
+    /** Exact Semtech LoRa time-on-air in ms via Rust `meshcore-domain::composer`. */
     fun airtimeMs(size: Int, spreadingFactor: Int, bandwidthHz: Long, codingRate: Int): Double? {
         if (spreadingFactor !in 5..12 || bandwidthHz <= 0L || codingRate !in 5..8) return null
+        return try {
+            domainComposerAirtimeMs(
+                size.coerceAtLeast(0).toUInt(),
+                spreadingFactor.toUByte(),
+                bandwidthHz.coerceAtMost(UInt.MAX_VALUE.toLong()).toUInt(),
+                codingRate.toUByte()
+            )
+        } catch (_: UnsatisfiedLinkError) {
+            airtimeMsFallback(size, spreadingFactor, bandwidthHz, codingRate)
+        } catch (_: NoClassDefFoundError) {
+            airtimeMsFallback(size, spreadingFactor, bandwidthHz, codingRate)
+        }
+    }
+
+    private fun airtimeMsFallback(size: Int, spreadingFactor: Int, bandwidthHz: Long, codingRate: Int): Double {
         val symbol = ((1 shl spreadingFactor).toDouble() / bandwidthHz.toDouble()) * 1000.0
         val lowRate = if (symbol >= 16.0) 1 else 0
         val preamble = if (spreadingFactor <= 8) 32 else 16
@@ -133,6 +154,16 @@ object ComposerEngine {
 
     fun packLookalikes(text: String, on: Boolean = true, near: Boolean = false, cursive: Boolean = false): String {
         if (!on) return text
+        return try {
+            domainPackLookalikesFlags(text, on, near, cursive)
+        } catch (_: UnsatisfiedLinkError) {
+            packLookalikesFallback(text, near, cursive)
+        } catch (_: NoClassDefFoundError) {
+            packLookalikesFallback(text, near, cursive)
+        }
+    }
+
+    private fun packLookalikesFallback(text: String, near: Boolean, cursive: Boolean): String {
         val out = StringBuilder(text.length)
         var last = 0
         fun appendSwapped(from: Int, to: Int) {
@@ -156,9 +187,20 @@ object ComposerEngine {
 
     fun mentionQuery(value: String, caret: Int): MentionQuery? {
         val safeCaret = caret.coerceIn(0, value.length)
-        val m = MENTION_QUERY_RE.find(value.substring(0, safeCaret)) ?: return null
-        val q = m.groupValues[2]
-        return MentionQuery(start = safeCaret - q.length - 1, query = q)
+        return try {
+            domainComposerMentionQueryJson(value, safeCaret.toUInt())?.let { raw ->
+                val o = JSONObject(raw)
+                MentionQuery(start = o.optInt("start", 0), query = o.optString("query", ""))
+            }
+        } catch (_: UnsatisfiedLinkError) {
+            val m = MENTION_QUERY_RE.find(value.substring(0, safeCaret)) ?: return null
+            val q = m.groupValues[2]
+            MentionQuery(start = safeCaret - q.length - 1, query = q)
+        } catch (_: NoClassDefFoundError) {
+            val m = MENTION_QUERY_RE.find(value.substring(0, safeCaret)) ?: return null
+            val q = m.groupValues[2]
+            MentionQuery(start = safeCaret - q.length - 1, query = q)
+        }
     }
 
     fun mentionOf(name: String): String = "@[$name] "
@@ -171,9 +213,23 @@ object ComposerEngine {
         return (starts + contains).take(20)
     }
 
-    fun hasCyrillic(text: String): Boolean = CYRILLIC_RE.containsMatchIn(text)
+    fun hasCyrillic(text: String): Boolean = try {
+        domainComposerHasCyrillic(text)
+    } catch (_: UnsatisfiedLinkError) {
+        CYRILLIC_RE.containsMatchIn(text)
+    } catch (_: NoClassDefFoundError) {
+        CYRILLIC_RE.containsMatchIn(text)
+    }
 
-    fun translit(text: String): String {
+    fun translit(text: String): String = try {
+        domainComposerTranslit(text)
+    } catch (_: UnsatisfiedLinkError) {
+        translitFallback(text)
+    } catch (_: NoClassDefFoundError) {
+        translitFallback(text)
+    }
+
+    private fun translitFallback(text: String): String {
         val out = StringBuilder(text.length)
         for (ch in text) {
             val lower = ch.lowercaseChar()
@@ -189,9 +245,19 @@ object ComposerEngine {
         return out.toString()
     }
 
-    /** Exact `splitParts` from `apps/web/src/lib/composer.ts`. */
+    /** Exact `splitParts` via Rust `meshcore-domain::composer`. */
     fun splitParts(text: String, budget: Int): List<String> {
         if (budget <= 10) return listOf(text)
+        return try {
+            domainComposerSplitParts(text, budget.toUInt())
+        } catch (_: UnsatisfiedLinkError) {
+            splitPartsFallback(text, budget)
+        } catch (_: NoClassDefFoundError) {
+            splitPartsFallback(text, budget)
+        }
+    }
+
+    private fun splitPartsFallback(text: String, budget: Int): List<String> {
         val tokens = Regex("\\s+|\\S+").findAll(text).map { it.value }.toList()
         for (n in 2 until 16) {
             val parts = ArrayList<String>()

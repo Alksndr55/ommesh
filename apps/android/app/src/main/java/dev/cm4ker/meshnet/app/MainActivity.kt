@@ -344,8 +344,15 @@ class MainActivity : ComponentActivity() {
                         onCancelConnect = { controller.disconnect(null) }
                     )
                 } else {
+                    LaunchedEffect(snapshot.status) {
+                        while (snapshot.status == SessionStatus.READY) {
+                            kotlinx.coroutines.delay(30_000L)
+                            controller.sweepStaleRoutes()
+                        }
+                    }
                     WorkspaceScreen(
                         snapshot = snapshot,
+                        routingEngine = controller.routing,
                         transportLabel = transportLabel,
                         themeId = themeId,
                         chatBackdropEnabled = chatBackdropEnabled,
@@ -410,11 +417,15 @@ class MainActivity : ComponentActivity() {
                         onFocusConversation = { controller.focus(it) },
                         onSendDirect = { key, text -> controller.sendDirect(key, text) },
                         onSendChannel = { idx, text -> controller.sendChannel(idx, text) },
+                        onSendReaction = { convId, msgId, emoji -> controller.sendReaction(convId, msgId, emoji) },
                         onSendAdvert = { flood -> controller.sendAdvert(flood) },
                         onRefreshBattery = { controller.refreshBattery() },
+                        onRefreshOwnReadings = { controller.refreshOwnReadings() },
                         onSetNodeName = { name -> controller.setAdvertName(name) },
-                        onSetRadioParams = { freq, bw, sf, cr -> controller.setRadioParams(freq, bw, sf, cr) },
+                        onSetRadioParams = { freq, bw, sf, cr, repeat -> controller.setRadioParams(freq, bw, sf, cr, repeat) },
                         onSetTxPower = { dbm -> controller.setTxPower(dbm) },
+                        onSetPathHashMode = { mode -> controller.setPathHashMode(mode) },
+                        onSetDefaultFloodScope = { region -> controller.setDefaultFloodScope(region) },
                         onSetPosition = { lat, lon -> controller.setAdvertLatLon(lat, lon) },
                         onResetContactPath = { key -> controller.resetContactPath(key) },
                         onRemoveContact = { key -> controller.removeContact(key) },
@@ -425,6 +436,14 @@ class MainActivity : ComponentActivity() {
                         onRunOwnCli = { cmd -> controller.runOwnCli(cmd) },
                         onClearConsole = { key -> controller.clearConsole(key) },
                         onRebootRadio = { controller.rebootRadio() },
+                        peerDataPackets = controller.peerDataPackets,
+                        peerDataDeliveries = controller.peerDataDeliveries,
+                        onSendPeerData = { peerPrefix, appId, payload, options, onResult ->
+                            controller.sendPeerData(peerPrefix, appId, payload, options, onResult)
+                        },
+                        onPeerDataRouteStatus = { peerPrefix ->
+                            controller.peerDataRouteStatus(peerPrefix)
+                        },
                         onDisconnect = {
                             autoConnectAttempted = true
                             controller.disconnect(null)

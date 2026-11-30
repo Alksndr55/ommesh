@@ -817,10 +817,14 @@ fun formatDistanceRu(km: Double): String = when {
     else -> "${km.roundToInt()} км"
 }
 
-fun routeLabelRu(outPathLen: Int): String? = when {
-    outPathLen == 0 -> "напрямую"
-    outPathLen in 1..64 -> "через ${pluralRu(outPathLen, "ретранслятор", "ретранслятора", "ретрансляторов")}"
-    else -> null
+fun routeLabelRu(outPathLen: Int): String? {
+    if (outPathLen == 0xFF || outPathLen < 0) return null
+    val hops = outPathLen and 0x3F
+    return when {
+        hops == 0 -> "напрямую"
+        hops in 1..63 -> "через ${pluralRu(hops, "ретранслятор", "ретранслятора", "ретрансляторов")}"
+        else -> null
+    }
 }
 
 fun nodeKindRu(type: Int): String = when (type) {

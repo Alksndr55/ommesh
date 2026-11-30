@@ -44,6 +44,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.cm4ker.meshnet.app.model.ContactRecord
 import dev.cm4ker.meshnet.app.model.SelfInfo
+import dev.cm4ker.meshnet.app.model.SessionSnapshot
+import dev.cm4ker.meshnet.app.routing.MeasuredLeg
+import dev.cm4ker.meshnet.app.routing.RoutingEngine
+import dev.cm4ker.meshnet.app.ui.components.LosEnd
 import dev.cm4ker.meshnet.app.ui.components.OmmeshAvatar
 import dev.cm4ker.meshnet.app.ui.components.OmmeshButton
 import dev.cm4ker.meshnet.app.ui.components.OmmeshButtonVariant
@@ -54,6 +58,7 @@ import dev.cm4ker.meshnet.app.ui.components.OmmeshLinkRow
 import dev.cm4ker.meshnet.app.ui.components.OmmeshRowDivider
 import dev.cm4ker.meshnet.app.ui.components.OmmeshScreenHead
 import dev.cm4ker.meshnet.app.ui.components.OmmeshSwitch
+import dev.cm4ker.meshnet.app.ui.components.RouteRow
 import dev.cm4ker.meshnet.app.ui.components.bearingCompassRu
 import dev.cm4ker.meshnet.app.ui.components.distanceKm
 import dev.cm4ker.meshnet.app.ui.components.formatAgo
@@ -74,6 +79,8 @@ import java.util.Locale
 fun NodeProfileScreen(
     contact: ContactRecord,
     selfInfo: SelfInfo?,
+    snapshot: SessionSnapshot? = null,
+    routingEngine: RoutingEngine? = null,
     login: dev.cm4ker.meshnet.app.model.LoginRecord? = null,
     online: Boolean = true,
     muted: Boolean,
@@ -84,6 +91,9 @@ fun NodeProfileScreen(
     onToggleMute: () -> Unit,
     onOpenChat: () -> Unit,
     onShowOnMap: (() -> Unit)? = null,
+    onOpenRoute: (() -> Unit)? = null,
+    onOpenSpan: (() -> Unit)? = null,
+    onOpenNeighbours: (() -> Unit)? = null,
     onSendLogin: ((String) -> Unit)? = null,
     onSendCli: ((String) -> Unit)? = null,
     onOpenConsole: (() -> Unit)? = null,
@@ -101,6 +111,7 @@ fun NodeProfileScreen(
     var muteSheetOpen by remember { mutableStateOf(false) }
     var soundSheetOpen by remember { mutableStateOf(false) }
     var losOpen by remember { mutableStateOf(false) }
+    var customLosPair by remember { mutableStateOf<Triple<LosEnd, LosEnd, MeasuredLeg?>?>(null) }
     var signInOpen by remember { mutableStateOf(false) }
     val isNode = contact.type == 2 || contact.type == 3 || contact.type == 4
     val signedIn = login?.ok == true
@@ -374,6 +385,30 @@ fun NodeProfileScreen(
                 )
             }
 
+            // Route row + Quick Ping (1-to-1 with Profile.tsx:231-233)
+            if (routingEngine != null && snapshot != null && onOpenRoute != null) {
+                OmmeshGroup {
+                    RouteRow(
+                        contact = contact,
+                        snapshot = snapshot,
+                        routingEngine = routingEngine,
+                        onOpenRoute = onOpenRoute,
+                        onOpenLos = { a, b, measured ->
+                            customLosPair = Triple(a, b, measured)
+                        }
+                    )
+                    if (contact.type == 2 && onOpenSpan != null) {
+                        OmmeshRowDivider()
+                        OmmeshLinkRow(
+                            icon = OmmeshIcons.Radio,
+                            label = "Проверить отсюда до…",
+                            hint = "Как этот репитер и выбранный на карте слышат друг друга",
+                            onClick = onOpenSpan
+                        )
+                    }
+                }
+            }
+
             // ChatNotices group (Notifications + Sound — exact Profile.tsx:235)
             if (isConversation) {
                 OmmeshGroup(title = "УВЕДОМЛЕНИЯ") {
@@ -420,11 +455,16 @@ fun NodeProfileScreen(
                             OmmeshRowDivider()
                             OmmeshLinkRow(
                                 icon = OmmeshIcons.Users,
-                                label = "Соседи репитера (neighbors)",
-                                showChevron = false,
+                                label = "Соседи репитера",
+                                hint = if (onOpenNeighbours != null) "Список и граф на карте" else null,
+                                showChevron = onOpenNeighbours != null,
                                 onClick = {
-                                    onSendCli("neighbors")
-                                    onOpenConsole()
+                                    if (onOpenNeighbours != null) {
+                                        onOpenNeighbours()
+                                    } else {
+                                        onSendCli("neighbors")
+                                        onOpenConsole()
+                                    }
                                 }
                             )
                         }
@@ -444,18 +484,20 @@ fun NodeProfileScreen(
 
             // Details group
             OmmeshGroup(title = "СВЕДЕНИЯ") {
-                val routeStr = routeLabelRu(contact.outPathLen) ?: "маршрут неизвестен"
-                OmmeshLinkRow(label = "Маршрут", value = routeStr, showChevron = false)
-                OmmeshRowDivider()
-                OmmeshLinkRow(
-                    icon = OmmeshIcons.Refresh,
-                    label = "Сбросить маршрут",
-                    hint = "Радио заново найдёт путь при следующей отправке",
-                    showChevron = false,
-                    onClick = onResetPath
-                )
-                if (placed) {
+                if (routingEngine == null || snapshot == null || onOpenRoute == null) {
+                    val routeStr = routeLabelRu(contact.outPathLen) ?: "маршрут неизвестен"
+                    OmmeshLinkRow(label = "Маршрут", value = routeStr, showChevron = false)
                     OmmeshRowDivider()
+                    OmmeshLinkRow(
+                        icon = OmmeshIcons.Refresh,
+                        label = "Сбросить маршрут",
+                        hint = "Радио заново найдёт путь при следующей отправке",
+                        showChevron = false,
+                        onClick = onResetPath
+                    )
+                    if (placed) OmmeshRowDivider()
+                }
+                if (placed) {
                     OmmeshLinkRow(
                         icon = OmmeshIcons.Location,
                         label = "Координаты",
@@ -471,6 +513,13 @@ fun NodeProfileScreen(
                             onClick = { losOpen = true }
                         )
                     }
+                } else if (routingEngine != null && snapshot != null && onOpenRoute != null) {
+                    OmmeshLinkRow(
+                        icon = OmmeshIcons.Location,
+                        label = "Координаты",
+                        value = "Не указаны",
+                        showChevron = false
+                    )
                 }
             }
 
@@ -690,6 +739,22 @@ fun NodeProfileScreen(
                 }
             }
         }
+    }
+
+    val activeCustomLos = customLosPair
+    if (activeCustomLos != null && selfInfo != null) {
+        dev.cm4ker.meshnet.app.ui.components.LosViewSheet(
+            from = activeCustomLos.first,
+            to = activeCustomLos.second,
+            radio = dev.cm4ker.meshnet.app.location.LinkRadio(
+                frequencyKhz = if (selfInfo.frequencyKhz > 0) selfInfo.frequencyKhz.toDouble() else 869_525.0,
+                bandwidthHz = if (selfInfo.bandwidthHz > 0) selfInfo.bandwidthHz.toDouble() else 250_000.0,
+                spreadingFactor = if (selfInfo.spreadingFactor in 5..12) selfInfo.spreadingFactor else 11,
+                codingRate = if (selfInfo.codingRate in 5..8) selfInfo.codingRate else 5,
+                txPowerDbm = if (selfInfo.txPower > 0) selfInfo.txPower.toDouble() else 22.0
+            ),
+            onDismiss = { customLosPair = null }
+        )
     }
 
     if (losOpen && placed && selfInfo != null && selfHasPos) {
