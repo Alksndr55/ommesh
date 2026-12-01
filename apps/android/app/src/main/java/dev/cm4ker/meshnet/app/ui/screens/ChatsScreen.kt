@@ -82,6 +82,7 @@ import dev.cm4ker.meshnet.app.ui.components.OmmeshIcon
 import dev.cm4ker.meshnet.app.ui.components.OmmeshIconButton
 import dev.cm4ker.meshnet.app.ui.components.OmmeshIcons
 import dev.cm4ker.meshnet.app.ui.components.OmmeshRadioTag
+import dev.cm4ker.meshnet.app.ui.components.OmmeshReactionBadge
 import dev.cm4ker.meshnet.app.ui.components.OmmeshSearchField
 import dev.cm4ker.meshnet.app.ui.components.OmmeshSwitch
 import dev.cm4ker.meshnet.app.ui.components.OmmeshTextInput
@@ -1234,15 +1235,7 @@ private fun ChatRow(
                 }
                 if (item.hasUnreadReaction) {
                     Spacer(Modifier.width(6.dp))
-                    Box(
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(c.accentSubtle)
-                            .padding(horizontal = 6.dp, vertical = 2.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(text = "♥", color = c.accent, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                    }
+                    OmmeshReactionBadge()
                 }
                 if (item.unread > 0) {
                     Spacer(Modifier.width(8.dp))

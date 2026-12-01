@@ -1,6 +1,11 @@
 package dev.cm4ker.meshnet.app.ui.theme
 
 import android.app.Activity
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
@@ -9,14 +14,50 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.pow
 import kotlin.math.sin
+
+/**
+ * Beyond colour: corners, rules and typography for Olive (LCD) and Pebble (Classic),
+ * matching `ThemeLook` in `apps/web/src/theme/themes.ts` and `styles/looks.css`.
+ */
+enum class ThemeLook { LCD, CLASSIC }
+
+/**
+ * Shared colours that stay identical in every theme, matching `sharedTokens` in
+ * `apps/web/src/theme/themes.ts` (1-to-1 hex/alpha values).
+ */
+object OmmeshSharedTokens {
+    val onFill = Color(0xFFFFFFFF)
+    val toastBg = Color(0xF01C1F24)
+    val toastBorder = Color(0x14FFFFFF)
+    val toastText = Color(0xFFF1F3F6)
+    val toastMuted = Color(0xFF9AA3B1)
+    val toastAccent = Color(0xFF74A9EC)
+    val toastIcon = Color(0xFF2E3A4B)
+    val toastTrack = Color(0xFF3A404B)
+    val toastRingText = Color(0xFFE9EDF3)
+    val toastErrorBg = Color(0xF5341A1A)
+    val toastErrorBorder = Color(0xFF6B3434)
+    val toastError = Color(0xFFFF9B93)
+    val toastErrorIcon = Color(0xFF5A2A2A)
+    val windowClose = Color(0xFFC42B1C)
+}
 
 /**
  * Exact Ommesh palette tokens from `apps/web/src/theme/themes.ts` (all 12 themes).
@@ -49,15 +90,57 @@ data class OmmeshColors(
     val bubbleTextFaint: Color = textFaint,
     val bubbleAccent: Color = accent,
     val bubbleDanger: Color = danger,
-    val bubbleIsDark: Boolean = isDark
+    val bubbleIsDark: Boolean = isDark,
+    val look: ThemeLook? = null
 ) {
     val accentSubtle: Color get() = lerp(bg, accent, 0.18f)
     val dangerSubtle: Color get() = lerp(bg, danger, 0.14f)
     val successSubtle: Color get() = lerp(bg, success, 0.14f)
     val warningSubtle: Color get() = lerp(bg, warning, 0.14f)
     val bubbleBad: Color get() = lerp(bubbleOut, danger, 0.26f)
-    val onFill: Color get() = Color.White
+    val onFill: Color get() = OmmeshSharedTokens.onFill
+    val isSquareLook: Boolean get() = look != null
+
+    /** Square corners (`0.dp`) in LCD/Classic looks, matching `:root[data-look] * { border-radius: 0 !important }`. */
+    fun radius(dp: Dp): Dp = if (look != null) 0.dp else dp
+
+    /** Rounded shape in standard themes, sharp `RectangleShape` in LCD/Classic looks. */
+    fun shape(dp: Dp): Shape = if (look != null) RectangleShape else RoundedCornerShape(dp)
 }
+
+/** Classic Pebble raised bevel: light top/left (`elevated`), dark bottom/right (`borderStrong`). */
+fun Modifier.ommeshClassicRaised(c: OmmeshColors): Modifier =
+    if (c.look != ThemeLook.CLASSIC) {
+        this
+    } else {
+        drawBehind {
+            val w = size.width
+            val h = size.height
+            val stroke = 2.dp.toPx()
+            val half = stroke / 2f
+            drawLine(c.elevated, Offset(0f, half), Offset(w, half), stroke)
+            drawLine(c.elevated, Offset(half, 0f), Offset(half, h), stroke)
+            drawLine(c.borderStrong, Offset(0f, h - half), Offset(w, h - half), stroke)
+            drawLine(c.borderStrong, Offset(w - half, 0f), Offset(w - half, h), stroke)
+        }
+    }
+
+/** Classic Pebble sunken bevel: dark top/left (`border`), light bottom/right (`elevated`). */
+fun Modifier.ommeshClassicSunken(c: OmmeshColors): Modifier =
+    if (c.look != ThemeLook.CLASSIC) {
+        this
+    } else {
+        drawBehind {
+            val w = size.width
+            val h = size.height
+            val stroke = 2.dp.toPx()
+            val half = stroke / 2f
+            drawLine(c.border, Offset(0f, half), Offset(w, half), stroke)
+            drawLine(c.border, Offset(half, 0f), Offset(half, h), stroke)
+            drawLine(c.elevated, Offset(0f, h - half), Offset(w, h - half), stroke)
+            drawLine(c.elevated, Offset(w - half, 0f), Offset(w - half, h), stroke)
+        }
+    }
 
 val OneDarkColors = OmmeshColors(
     id = "one-dark",
@@ -326,7 +409,8 @@ val OliveColors = OmmeshColors(
     warning = Color(0xFF5A4A0A),
     success = Color(0xFF27330F),
     bubbleOut = Color(0xFFAEBB80),
-    bubbleIn = Color(0xFFD0D8AA)
+    bubbleIn = Color(0xFFD0D8AA),
+    look = ThemeLook.LCD
 )
 
 val PebbleColors = OmmeshColors(
@@ -350,7 +434,8 @@ val PebbleColors = OmmeshColors(
     warning = Color(0xFF806000),
     success = Color(0xFF008000),
     bubbleOut = Color(0xFFFFFFE1),
-    bubbleIn = Color(0xFFFFFFFF)
+    bubbleIn = Color(0xFFFFFFFF),
+    look = ThemeLook.CLASSIC
 )
 
 val AllOmmeshThemes: List<OmmeshColors> = listOf(
@@ -429,9 +514,40 @@ fun OmmeshTheme(
         androidx.compose.ui.platform.LocalDensity provides scaledDensity
     ) {
         MaterialTheme(
-            colorScheme = m3,
-            content = content
-        )
+            colorScheme = m3
+        ) {
+            val baseStyle = LocalTextStyle.current
+            val lookStyle = when (palette.look) {
+                ThemeLook.LCD -> baseStyle.copy(fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Medium)
+                ThemeLook.CLASSIC -> baseStyle.copy(fontFamily = FontFamily.SansSerif)
+                null -> baseStyle
+            }
+            CompositionLocalProvider(LocalTextStyle provides lookStyle) {
+                if (palette.look == ThemeLook.LCD) {
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        content()
+                        // Subtle 3dp LCD pixel grid matching `:root[data-look="lcd"] body::after` in styles/looks.css.
+                        Canvas(modifier = Modifier.fillMaxSize()) {
+                            val step = 3.dp.toPx()
+                            val gridColor = palette.text.copy(alpha = 0.045f)
+                            val stroke = 1f
+                            var x = 0f
+                            while (x < size.width) {
+                                drawLine(gridColor, Offset(x, 0f), Offset(x, size.height), stroke)
+                                x += step
+                            }
+                            var y = 0f
+                            while (y < size.height) {
+                                drawLine(gridColor, Offset(0f, y), Offset(size.width, y), stroke)
+                                y += step
+                            }
+                        }
+                    }
+                } else {
+                    content()
+                }
+            }
+        }
     }
 }
 

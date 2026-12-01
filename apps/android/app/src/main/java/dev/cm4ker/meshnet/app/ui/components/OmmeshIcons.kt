@@ -640,6 +640,459 @@ object OmmeshIcons {
             )
         )
     }
+
+    // ---- Additional icons ported 1-to-1 from apps/web/src/components/Icons.tsx ----
+
+    val Contacts: ImageVector by lazy { Users }
+
+    val Eye: ImageVector by lazy {
+        strokeIcon(
+            "Eye",
+            strokePaths = listOf(
+                "M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z",
+                circlePath(12f, 12f, 3f)
+            )
+        )
+    }
+
+    val EyeOff: ImageVector by lazy {
+        strokeIcon(
+            "EyeOff",
+            strokePaths = listOf(
+                "M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z",
+                circlePath(12f, 12f, 3f),
+                "M4 20L20 4"
+            )
+        )
+    }
+
+    val Usb: ImageVector by lazy {
+        strokeIcon(
+            "Usb",
+            strokePaths = listOf(
+                "M12 3v18",
+                "M12 21l-3-3",
+                "M12 21l3-3",
+                "M12 9l4-2v4",
+                "M12 13l-4-2V7",
+                circlePath(12f, 3f, 1f)
+            )
+        )
+    }
+
+    val Phone: ImageVector by lazy {
+        strokeIcon(
+            "Phone",
+            strokePaths = listOf(
+                rectPath(7f, 3f, 10f, 18f, 2f),
+                "M11 18h2"
+            )
+        )
+    }
+
+    val Port: ImageVector by lazy {
+        strokeIcon(
+            "Port",
+            strokePaths = listOf(
+                rectPath(3.5f, 8f, 17f, 8f, 1.5f),
+                "M8 12h.01",
+                "M12 12h.01",
+                "M16 12h.01"
+            )
+        )
+    }
+
+    val Stop: ImageVector by lazy {
+        strokeIcon("Stop", strokePaths = listOf(rectPath(7f, 7f, 10f, 10f, 1.5f)))
+    }
+
+    val Pause: ImageVector by lazy {
+        strokeIcon("Pause", strokePaths = listOf("M9 6.5v11", "M15 6.5v11"))
+    }
+
+    val Minus: ImageVector by lazy {
+        strokeIcon("Minus", strokePaths = listOf("M5 12h14"))
+    }
+
+    val PersonAdd: ImageVector by lazy {
+        strokeIcon(
+            "PersonAdd",
+            strokePaths = listOf(
+                circlePath(9f, 8f, 4f),
+                "M2 21c0-4 3.1-7 7-7s7 3 7 7",
+                "M19 8v6",
+                "M16 11h6"
+            )
+        )
+    }
+
+    val Signal: ImageVector by lazy {
+        strokeIcon(
+            "Signal",
+            strokePaths = listOf("M4 18v-3", "M9 18v-7", "M14 18V7", "M19 18V4")
+        )
+    }
+
+    val Ping: ImageVector by lazy {
+        strokeIcon(
+            "Ping",
+            strokePaths = listOf(
+                "M4 8h15",
+                "M15 4l4 4-4 4",
+                "M20 16H5",
+                "M9 12l-4 4 4 4"
+            )
+        )
+    }
+
+    val Save: ImageVector by lazy {
+        strokeIcon(
+            "Save",
+            strokePaths = listOf(
+                "M5 4h11l3 3v13H5z",
+                "M8 4v5h7V4",
+                "M8 20v-6h8v6"
+            )
+        )
+    }
+
+    val Direct: ImageVector by lazy {
+        strokeIcon(
+            "Direct",
+            strokePaths = listOf(
+                circlePath(5f, 12f, 2.4f),
+                circlePath(19f, 12f, 2.4f),
+                "M8 12h8"
+            )
+        )
+    }
+
+    val LinkOff: ImageVector by lazy {
+        strokeIcon(
+            "LinkOff",
+            strokePaths = listOf(
+                "M10 14l4-4",
+                "M8.5 15.5l-2 2a3 3 0 0 1-4-4l2-2",
+                "M15.5 8.5l2-2a3 3 0 0 1 4 4l-2 2",
+                "M4 4l16 16"
+            )
+        )
+    }
+
+    val Map: ImageVector by lazy {
+        strokeIcon(
+            "Map",
+            strokePaths = listOf(
+                "M3 6l6-2 6 2 6-2v14l-6 2-6-2-6 2z",
+                "M9 4v14",
+                "M15 6v14"
+            )
+        )
+    }
+
+    val LocateOn: ImageVector by lazy {
+        strokeIcon(
+            "LocateOn",
+            strokePaths = listOf(
+                "M12 2.5v4", "M12 17.5v4", "M2.5 12h4", "M17.5 12h4"
+            ),
+            fillPaths = listOf(circlePath(12f, 12f, 3.5f))
+        )
+    }
+
+    val Heading: ImageVector by lazy {
+        strokeIcon(
+            "Heading",
+            strokePaths = listOf("M12 3l7 18-7-4-7 4z"),
+            fillPaths = listOf("M12 3l7 18-7-4-7 4z")
+        )
+    }
+
+    val Compass: ImageVector by lazy {
+        strokeIcon(
+            "Compass",
+            strokePaths = listOf("M12 3l4 9h-8z", "M8 12l4 9 4-9"),
+            fillPaths = listOf("M12 3l4 9h-8z")
+        )
+    }
+
+    val Battery: ImageVector by lazy {
+        strokeIcon(
+            "Battery",
+            strokePaths = listOf(
+                rectPath(2.5f, 7f, 16.5f, 10f, 2f),
+                "M21.5 10.5v3",
+                "M6 10.5v3",
+                "M9 10.5v3"
+            )
+        )
+    }
+
+    val Down: ImageVector by lazy {
+        strokeIcon("Down", strokePaths = listOf("M12 5v14", "M6 13l6 6 6-6"))
+    }
+
+    val Up: ImageVector by lazy {
+        strokeIcon("Up", strokePaths = listOf("M12 19V5", "M6 11l6-6 6 6"))
+    }
+
+    val Filter: ImageVector by lazy {
+        strokeIcon("Filter", strokePaths = listOf("M4 5h16l-6.2 7.4V18l-3.6 2v-7.6z"))
+    }
+
+    val Survey: ImageVector by lazy {
+        strokeIcon(
+            "Survey",
+            strokePaths = listOf(
+                "M4 18.5c3.5 0 4-5 8-5s4.5-5 8-5",
+                circlePath(4f, 18.5f, 1.6f),
+                circlePath(12f, 13.5f, 1.6f),
+                circlePath(20f, 8.5f, 1.6f)
+            )
+        )
+    }
+
+    val CloudUp: ImageVector by lazy {
+        strokeIcon(
+            "CloudUp",
+            strokePaths = listOf(
+                "M4 14.9A7 7 0 1 1 15.7 8h1.8a4.5 4.5 0 0 1 2.5 8.2",
+                "M12 12v9",
+                "M8 16l4-4 4 4"
+            )
+        )
+    }
+
+    val CloudCheck: ImageVector by lazy {
+        strokeIcon(
+            "CloudCheck",
+            strokePaths = listOf(
+                "M17.5 19H9a7 7 0 1 1 6.7-9h1.8a4.5 4.5 0 1 1 0 9z",
+                "M8.6 13.2l2.2 2.2 3.8-4"
+            )
+        )
+    }
+
+    val Sound: ImageVector by lazy {
+        strokeIcon(
+            "Sound",
+            strokePaths = listOf(
+                "M4 9.5v5h3.5l4.5 4v-13l-4.5 4z",
+                "M15.5 9a4.2 4.2 0 0 1 0 6",
+                "M18 6.5a7.8 7.8 0 0 1 0 11"
+            )
+        )
+    }
+
+    val SoundOff: ImageVector by lazy {
+        strokeIcon(
+            "SoundOff",
+            strokePaths = listOf(
+                "M4 9.5v5h3.5l4.5 4v-13l-4.5 4z",
+                "M16 9.5l5 5",
+                "M21 9.5l-5 5"
+            )
+        )
+    }
+
+    val Smile: ImageVector by lazy {
+        strokeIcon(
+            "Smile",
+            strokePaths = listOf(
+                circlePath(12f, 12f, 9f),
+                "M8.5 14.5a4.5 4.5 0 0 0 7 0",
+                "M9 9.5h.01",
+                "M15 9.5h.01"
+            )
+        )
+    }
+
+    val Sad: ImageVector by lazy {
+        strokeIcon(
+            "Sad",
+            strokePaths = listOf(
+                circlePath(12f, 12f, 9f),
+                "M8.5 16.5a4.5 4.5 0 0 1 7 0",
+                "M9 9.5h.01",
+                "M15 9.5h.01"
+            )
+        )
+    }
+
+    val Heart: ImageVector by lazy {
+        strokeIcon(
+            "Heart",
+            strokePaths = listOf("M12 20s-7.5-4.6-7.5-10.2A4.2 4.2 0 0 1 12 7.3a4.2 4.2 0 0 1 7.5 2.5C19.5 15.4 12 20 12 20z")
+        )
+    }
+
+    val HeartFilled: ImageVector by lazy {
+        strokeIcon(
+            "HeartFilled",
+            fillPaths = listOf("M12 20s-7.5-4.6-7.5-10.2A4.2 4.2 0 0 1 12 7.3a4.2 4.2 0 0 1 7.5 2.5C19.5 15.4 12 20 12 20z")
+        )
+    }
+
+    val ThumbUp: ImageVector by lazy {
+        strokeIcon(
+            "ThumbUp",
+            strokePaths = listOf(
+                "M7 11v9H4v-9z",
+                "M7 11l4-7c1.5 0 2.5 1 2.5 2.5V10h5a2 2 0 0 1 2 2.3l-1.2 6A2 2 0 0 1 17.3 20H7"
+            )
+        )
+    }
+
+    val ThumbDown: ImageVector by lazy {
+        strokeIcon(
+            "ThumbDown",
+            strokePaths = listOf(
+                "M7 13V4H4v9z",
+                "M7 13l4 7c1.5 0 2.5-1 2.5-2.5V14h5a2 2 0 0 0 2-2.3l-1.2-6A2 2 0 0 0 17.3 4H7"
+            )
+        )
+    }
+
+    val Party: ImageVector by lazy {
+        strokeIcon(
+            "Party",
+            strokePaths = listOf(
+                "M4 20l4-11 7 7z",
+                "M13 3.5v2",
+                "M18.5 5.5L17 7",
+                "M20.5 11h-2",
+                "M15.5 9.5c1-1 2.5-1 3.5 0"
+            )
+        )
+    }
+
+    val Leaf: ImageVector by lazy {
+        strokeIcon(
+            "Leaf",
+            strokePaths = listOf(
+                "M5 19C5 10 10 5 19 5c0 9-5 14-14 14z",
+                "M5 19l7-7"
+            )
+        )
+    }
+
+    val Cup: ImageVector by lazy {
+        strokeIcon(
+            "Cup",
+            strokePaths = listOf(
+                "M5 9h11v5a5 5 0 0 1-5 5h-1a5 5 0 0 1-5-5z",
+                "M16 10.5h1.5a2.5 2.5 0 0 1 0 5H16",
+                "M9 3.5V6",
+                "M12.5 3.5V6"
+            )
+        )
+    }
+
+    val Car: ImageVector by lazy {
+        strokeIcon(
+            "Car",
+            strokePaths = listOf(
+                "M5 16.5v-4l2.2-5h9.6l2.2 5v4z",
+                "M5 16.5v2",
+                "M19 16.5v2",
+                "M8 13.5h.01",
+                "M16 13.5h.01"
+            )
+        )
+    }
+
+    val Ball: ImageVector by lazy {
+        strokeIcon(
+            "Ball",
+            strokePaths = listOf(
+                circlePath(12f, 12f, 9f),
+                "M5.6 5.6a9 9 0 0 1 0 12.8",
+                "M18.4 5.6a9 9 0 0 0 0 12.8"
+            )
+        )
+    }
+
+    val Bulb: ImageVector by lazy {
+        strokeIcon(
+            "Bulb",
+            strokePaths = listOf(
+                "M9.5 18h5",
+                "M10.5 21h3",
+                "M12 3a6 6 0 0 0-3.5 10.9V15.5h7v-1.6A6 6 0 0 0 12 3z"
+            )
+        )
+    }
+
+    val Edit: ImageVector by lazy {
+        strokeIcon("Edit", strokePaths = listOf("M4 20h4L19 9l-4-4L4 16z"))
+    }
+
+    val Hash: ImageVector by lazy {
+        strokeIcon("Hash", strokePaths = listOf("M9 4L7 20", "M17 4l-2 16", "M4.5 9h15", "M3.5 15h15"))
+    }
+
+    val Key: ImageVector by lazy {
+        strokeIcon(
+            "Key",
+            strokePaths = listOf(
+                circlePath(8f, 15f, 4f),
+                "M11 12l9-9",
+                "M17 6l3 3"
+            )
+        )
+    }
+
+    val PinOff: ImageVector by lazy {
+        strokeIcon(
+            "PinOff",
+            strokePaths = listOf(
+                "M9 3.5h6",
+                "M10 3.5v5.2L7 12v1.5h10V12l-3-3.3V3.5",
+                "M12 13.5v7",
+                "M4 4l16 16"
+            )
+        )
+    }
+
+    val Moon: ImageVector by lazy {
+        strokeIcon(
+            "Moon",
+            strokePaths = listOf("M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z")
+        )
+    }
+
+    val Preview: ImageVector by lazy {
+        strokeIcon(
+            "Preview",
+            strokePaths = listOf(
+                rectPath(3f, 4f, 18f, 16f, 2.5f),
+                "M7 9h6",
+                "M7 13h10",
+                "M7 17h7"
+            )
+        )
+    }
+
+    val Chart: ImageVector by lazy {
+        strokeIcon(
+            "Chart",
+            strokePaths = listOf(
+                "M4 19h16",
+                "M6 15l4-5 3 3 5-7"
+            )
+        )
+    }
+
+    val External: ImageVector by lazy {
+        strokeIcon(
+            "External",
+            strokePaths = listOf(
+                "M14 4h6v6",
+                "M20 4l-9 9",
+                "M18 14v5.5H4.5V6H10"
+            )
+        )
+    }
 }
 
 /**

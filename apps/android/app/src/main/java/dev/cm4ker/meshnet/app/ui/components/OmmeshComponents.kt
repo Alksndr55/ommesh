@@ -29,22 +29,30 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -53,8 +61,11 @@ import androidx.compose.ui.unit.sp
 import dev.cm4ker.meshnet.app.location.LosEngine
 import dev.cm4ker.meshnet.app.text.SharedDomainText
 import dev.cm4ker.meshnet.app.ui.theme.LocalOmmeshColors
+import dev.cm4ker.meshnet.app.ui.theme.ThemeLook
 import dev.cm4ker.meshnet.app.ui.theme.avatarBgColor
 import dev.cm4ker.meshnet.app.ui.theme.avatarFgColor
+import dev.cm4ker.meshnet.app.ui.theme.ommeshClassicRaised
+import dev.cm4ker.meshnet.app.ui.theme.ommeshClassicSunken
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -75,15 +86,19 @@ fun OmmeshAvatar(
     overrideIcon: ImageVector? = null,
     modifier: Modifier = Modifier
 ) {
-    val bg = remember(name) { avatarBgColor(name) }
-    val fg = remember(name) { avatarFgColor(name) }
+    val c = LocalOmmeshColors.current
+    val isLcd = c.look == ThemeLook.LCD
+    val bg = if (isLcd) Color.Transparent else remember(name) { avatarBgColor(name) }
+    val fg = if (isLcd) c.text else remember(name) { avatarFgColor(name) }
+    val shape = c.shape(999.dp)
     val iconSize = size * 0.55f
 
     Box(
         modifier = modifier
             .size(size)
-            .clip(CircleShape)
-            .background(bg),
+            .clip(shape)
+            .background(bg)
+            .let { m -> if (isLcd) m.border(2.dp, c.text, shape) else m },
         contentAlignment = Alignment.Center
     ) {
         when {
@@ -122,15 +137,19 @@ fun OmmeshAvatar(
 
 /**
  * Exact Ommesh switch matching `.switch` in `apps/web/src/styles/row-parts.css`:
- * 40x24dp pill, 20dp white circle knob, `--border-strong` off, `--success` on.
+ * 40x24dp pill (square in LCD/Classic), 20dp knob, `--border-strong` off, `--success` on.
  */
 @Composable
 fun OmmeshSwitch(
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true
 ) {
     val c = LocalOmmeshColors.current
+    val isLcd = c.look == ThemeLook.LCD
+    val trackShape = c.shape(12.dp)
+    val knobShape = c.shape(10.dp)
     val knobOffset by animateDpAsState(
         targetValue = if (checked) 18.dp else 2.dp,
         animationSpec = tween(150),
@@ -139,9 +158,11 @@ fun OmmeshSwitch(
     Box(
         modifier = modifier
             .size(width = 40.dp, height = 24.dp)
-            .clip(RoundedCornerShape(12.dp))
+            .alpha(if (enabled) 1f else 0.45f)
+            .clip(trackShape)
             .background(if (checked) c.success else c.borderStrong)
             .clickable(
+                enabled = enabled,
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null
             ) { onCheckedChange(!checked) },
@@ -151,18 +172,34 @@ fun OmmeshSwitch(
             modifier = Modifier
                 .offset(x = knobOffset)
                 .size(20.dp)
-                .shadow(1.dp, CircleShape)
-                .clip(CircleShape)
-                .background(c.onFill)
+                .let { m -> if (isLcd) m else m.shadow(1.dp, knobShape) }
+                .clip(knobShape)
+                .background(if (isLcd) c.bg else c.onFill)
         )
     }
+}
+
+/** Exact `.spinner` from `apps/web/src/styles/controls.css`. */
+@Composable
+fun OmmeshSpinner(
+    size: Dp = 14.dp,
+    color: Color = LocalOmmeshColors.current.textMuted,
+    strokeWidth: Dp = 2.dp,
+    modifier: Modifier = Modifier
+) {
+    CircularProgressIndicator(
+        color = color,
+        strokeWidth = strokeWidth,
+        modifier = modifier.size(size)
+    )
 }
 
 enum class OmmeshButtonVariant { DEFAULT, PRIMARY, DANGER, GHOST }
 enum class OmmeshButtonSize { SM, DEFAULT, LG }
 
 /**
- * Exact Ommesh button matching `.button` in `apps/web/src/styles/controls.css`.
+ * Exact Ommesh button matching `.button` in `apps/web/src/styles/controls.css`:
+ * 24 / 32 / 40dp heights, 4dp radius (0dp in LCD/Classic), and `busy` spinner state.
  */
 @Composable
 fun OmmeshButton(
@@ -171,12 +208,14 @@ fun OmmeshButton(
     variant: OmmeshButtonVariant = OmmeshButtonVariant.DEFAULT,
     size: OmmeshButtonSize = OmmeshButtonSize.DEFAULT,
     enabled: Boolean = true,
+    busy: Boolean = false,
     content: @Composable RowScope.() -> Unit
 ) {
     val c = LocalOmmeshColors.current
+    val isClassic = c.look == ThemeLook.CLASSIC
     val height = when (size) {
-        OmmeshButtonSize.SM -> 26.dp
-        OmmeshButtonSize.DEFAULT -> 34.dp
+        OmmeshButtonSize.SM -> 24.dp
+        OmmeshButtonSize.DEFAULT -> 32.dp
         OmmeshButtonSize.LG -> 40.dp
     }
     val hPad = when (size) {
@@ -186,37 +225,51 @@ fun OmmeshButton(
     }
     val bg = when (variant) {
         OmmeshButtonVariant.PRIMARY -> c.accent
-        OmmeshButtonVariant.DEFAULT -> c.elevated
-        OmmeshButtonVariant.DANGER -> c.elevated
+        OmmeshButtonVariant.DEFAULT -> if (isClassic) c.panel else c.elevated
+        OmmeshButtonVariant.DANGER -> if (isClassic) c.panel else c.elevated
         OmmeshButtonVariant.GHOST -> Color.Transparent
     }
-    val border = when (variant) {
-        OmmeshButtonVariant.PRIMARY -> BorderStroke(1.dp, c.accent)
-        OmmeshButtonVariant.DEFAULT -> BorderStroke(1.dp, c.borderStrong)
-        OmmeshButtonVariant.DANGER -> BorderStroke(1.dp, c.danger.copy(alpha = 0.5f))
-        OmmeshButtonVariant.GHOST -> null
+    val border = when {
+        isClassic && variant != OmmeshButtonVariant.GHOST -> null
+        variant == OmmeshButtonVariant.PRIMARY -> BorderStroke(1.dp, c.accent)
+        variant == OmmeshButtonVariant.DEFAULT -> BorderStroke(1.dp, c.borderStrong)
+        variant == OmmeshButtonVariant.DANGER -> BorderStroke(1.dp, lerp(c.borderStrong, c.danger, 0.5f))
+        else -> null
     }
+    val shape = c.shape(4.dp)
+    val interactive = enabled && !busy
     Surface(
         color = bg,
-        shape = RoundedCornerShape(4.dp),
+        shape = shape,
         border = border,
         modifier = modifier
             .height(height)
             .alpha(if (enabled) 1f else 0.5f)
-            .clip(RoundedCornerShape(4.dp))
-            .clickable(enabled = enabled, onClick = onClick)
+            .clip(shape)
+            .let { m -> if (isClassic && variant != OmmeshButtonVariant.GHOST) m.ommeshClassicRaised(c) else m }
+            .clickable(enabled = interactive, onClick = onClick)
     ) {
-        Row(
-            modifier = Modifier.padding(horizontal = hPad),
-            horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
-            verticalAlignment = Alignment.CenterVertically,
-            content = content
-        )
+        Box(contentAlignment = Alignment.Center) {
+            Row(
+                modifier = Modifier
+                    .padding(horizontal = hPad)
+                    .alpha(if (busy) 0f else 1f),
+                horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
+                verticalAlignment = Alignment.CenterVertically,
+                content = content
+            )
+            if (busy) {
+                OmmeshSpinner(
+                    size = 14.dp,
+                    color = if (variant == OmmeshButtonVariant.PRIMARY) c.accentContrast else c.textMuted
+                )
+            }
+        }
     }
 }
 
 /**
- * Exact `.icon-button` from `controls.css` (32dp square, 4dp radius).
+ * Exact `.icon-button` from `controls.css` (32dp square, 4dp radius, 0.4 alpha when disabled).
  */
 @Composable
 fun OmmeshIconButton(
@@ -224,14 +277,16 @@ fun OmmeshIconButton(
     modifier: Modifier = Modifier,
     active: Boolean = false,
     enabled: Boolean = true,
-    size: Dp = 36.dp,
+    size: Dp = 32.dp,
     content: @Composable () -> Unit
 ) {
     val c = LocalOmmeshColors.current
+    val shape = c.shape(4.dp)
     Box(
         modifier = modifier
             .size(size)
-            .clip(RoundedCornerShape(4.dp))
+            .alpha(if (enabled) 1f else 0.4f)
+            .clip(shape)
             .background(if (active) c.accentSubtle else Color.Transparent)
             .clickable(enabled = enabled, onClick = onClick),
         contentAlignment = Alignment.Center
@@ -242,7 +297,7 @@ fun OmmeshIconButton(
 
 /**
  * Exact `.search` field from `apps/web/src/styles/screens.css`:
- * 34dp height, 8dp radius, `--hover` bg, leading SearchIcon, optional trailing note & clear button.
+ * 32dp height, 8dp radius (0dp in LCD/Classic), `--hover` bg, leading SearchIcon, optional trailing note & clear button.
  */
 @Composable
 fun OmmeshSearchField(
@@ -254,11 +309,14 @@ fun OmmeshSearchField(
     noteHighlighted: Boolean = false
 ) {
     val c = LocalOmmeshColors.current
+    val isClassic = c.look == ThemeLook.CLASSIC
+    val shape = c.shape(8.dp)
     Row(
         modifier = modifier
-            .height(34.dp)
-            .clip(RoundedCornerShape(8.dp))
-            .background(c.hover)
+            .height(32.dp)
+            .clip(shape)
+            .background(if (isClassic) c.elevated else c.hover)
+            .let { m -> if (isClassic) m.ommeshClassicSunken(c) else m }
             .padding(horizontal = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -272,7 +330,7 @@ fun OmmeshSearchField(
                 Text(
                     text = placeholder,
                     color = c.textFaint,
-                    fontSize = 14.sp,
+                    fontSize = 13.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -283,7 +341,7 @@ fun OmmeshSearchField(
                 singleLine = true,
                 textStyle = TextStyle(
                     color = c.text,
-                    fontSize = 14.sp
+                    fontSize = 13.sp
                 ),
                 cursorBrush = SolidColor(c.accent),
                 modifier = Modifier.fillMaxWidth()
@@ -292,8 +350,8 @@ fun OmmeshSearchField(
         if (value.isNotEmpty()) {
             Box(
                 modifier = Modifier
-                    .size(26.dp)
-                    .clip(CircleShape)
+                    .size(24.dp)
+                    .clip(c.shape(999.dp))
                     .clickable { onValueChange("") },
                 contentAlignment = Alignment.Center
             ) {
@@ -311,7 +369,39 @@ fun OmmeshSearchField(
 }
 
 /**
- * Exact `.input` from `apps/web/src/styles/controls.css`.
+ * Exact `Field` wrapper from `apps/web/src/ui/Field.tsx`: label above, optional hint below.
+ */
+@Composable
+fun OmmeshField(
+    label: String,
+    hint: String? = null,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit
+) {
+    val c = LocalOmmeshColors.current
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Text(
+            text = label,
+            color = c.textMuted,
+            fontSize = 12.sp
+        )
+        content()
+        if (!hint.isNullOrBlank()) {
+            Text(
+                text = hint,
+                color = c.textFaint,
+                fontSize = 11.sp
+            )
+        }
+    }
+}
+
+/**
+ * Exact `.input` from `apps/web/src/styles/controls.css`:
+ * 32dp height, 4dp radius (0dp in LCD/Classic), optional leading prefix (e.g. "#") and trailing slot.
  */
 @Composable
 fun OmmeshTextInput(
@@ -320,39 +410,106 @@ fun OmmeshTextInput(
     placeholder: String,
     modifier: Modifier = Modifier,
     singleLine: Boolean = true,
+    enabled: Boolean = true,
+    prefix: String? = null,
+    visualTransformation: VisualTransformation = VisualTransformation.None,
+    trailing: (@Composable () -> Unit)? = null,
     keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
     keyboardActions: KeyboardActions = KeyboardActions.Default
 ) {
     val c = LocalOmmeshColors.current
-    Box(
+    val isClassic = c.look == ThemeLook.CLASSIC
+    val shape = c.shape(4.dp)
+    Row(
         modifier = modifier
-            .height(34.dp)
-            .clip(RoundedCornerShape(4.dp))
-            .background(c.bg)
-            .border(1.dp, c.borderStrong, RoundedCornerShape(4.dp))
-            .padding(horizontal = 8.dp),
-        contentAlignment = Alignment.CenterStart
+            .height(32.dp)
+            .alpha(if (enabled) 1f else 0.6f)
+            .clip(shape)
+            .background(if (isClassic) c.elevated else c.bg)
+            .let { m ->
+                if (isClassic) m.ommeshClassicSunken(c) else m.border(1.dp, c.borderStrong, shape)
+            }
+            .padding(start = 8.dp, end = if (trailing != null) 0.dp else 8.dp),
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        if (value.isEmpty()) {
+        if (!prefix.isNullOrEmpty()) {
             Text(
-                text = placeholder,
+                text = prefix,
                 color = c.textFaint,
-                fontSize = 14.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
+                fontSize = 13.sp,
+                modifier = Modifier.padding(end = 2.dp)
             )
         }
-        BasicTextField(
-            value = value,
-            onValueChange = onValueChange,
-            singleLine = singleLine,
-            textStyle = TextStyle(color = c.text, fontSize = 14.sp),
-            cursorBrush = SolidColor(c.accent),
-            keyboardOptions = keyboardOptions,
-            keyboardActions = keyboardActions,
-            modifier = Modifier.fillMaxWidth()
-        )
+        Box(
+            modifier = Modifier.weight(1f),
+            contentAlignment = Alignment.CenterStart
+        ) {
+            if (value.isEmpty()) {
+                Text(
+                    text = placeholder,
+                    color = c.textFaint,
+                    fontSize = 13.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            BasicTextField(
+                value = value,
+                onValueChange = onValueChange,
+                enabled = enabled,
+                singleLine = singleLine,
+                visualTransformation = visualTransformation,
+                textStyle = TextStyle(color = c.text, fontSize = 13.sp),
+                cursorBrush = SolidColor(c.accent),
+                keyboardOptions = keyboardOptions,
+                keyboardActions = keyboardActions,
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+        if (trailing != null) {
+            trailing()
+        }
     }
+}
+
+/**
+ * Exact `PasswordInput` from `apps/web/src/ui/Field.tsx`: masked input with an eye button to reveal/hide.
+ */
+@Composable
+fun OmmeshPasswordInput(
+    value: String,
+    onValueChange: (String) -> Unit,
+    placeholder: String = "",
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
+    keyboardActions: KeyboardActions = KeyboardActions.Default
+) {
+    val c = LocalOmmeshColors.current
+    var shown by remember { mutableStateOf(false) }
+    OmmeshTextInput(
+        value = value,
+        onValueChange = onValueChange,
+        placeholder = placeholder,
+        modifier = modifier,
+        enabled = enabled,
+        visualTransformation = if (shown) VisualTransformation.None else PasswordVisualTransformation(),
+        keyboardOptions = keyboardOptions,
+        keyboardActions = keyboardActions,
+        trailing = {
+            OmmeshIconButton(
+                onClick = { shown = !shown },
+                enabled = enabled,
+                size = 32.dp
+            ) {
+                OmmeshIcon(
+                    imageVector = if (shown) OmmeshIcons.EyeOff else OmmeshIcons.Eye,
+                    tint = if (shown) c.accent else c.textFaint,
+                    size = 18.dp
+                )
+            }
+        }
+    )
 }
 
 data class SegmentedTab(
@@ -362,7 +519,7 @@ data class SegmentedTab(
 )
 
 /**
- * Exact `.segmented` from `apps/web/src/styles/controls.css`.
+ * Exact `.segmented` from `apps/web/src/styles/controls.css`: 32dp height, 4dp radius.
  */
 @Composable
 fun OmmeshSegmentedControl(
@@ -372,12 +529,13 @@ fun OmmeshSegmentedControl(
     modifier: Modifier = Modifier
 ) {
     val c = LocalOmmeshColors.current
+    val shape = c.shape(4.dp)
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .height(34.dp)
-            .clip(RoundedCornerShape(4.dp))
-            .border(1.dp, c.borderStrong, RoundedCornerShape(4.dp))
+            .height(32.dp)
+            .clip(shape)
+            .border(1.dp, c.borderStrong, shape)
     ) {
         tabs.forEachIndexed { idx, tab ->
             if (idx > 0) {
@@ -395,7 +553,7 @@ fun OmmeshSegmentedControl(
                     .fillMaxHeight()
                     .background(if (selected) c.selected else Color.Transparent)
                     .clickable { onSelect(tab.id) },
-                horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 OmmeshIcon(
@@ -473,6 +631,8 @@ fun OmmeshGroup(
     content: @Composable ColumnScope.() -> Unit
 ) {
     val c = LocalOmmeshColors.current
+    val isClassic = c.look == ThemeLook.CLASSIC
+    val shape = c.shape(10.dp)
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -491,8 +651,9 @@ fun OmmeshGroup(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(10.dp))
-                .background(c.panel),
+                .clip(shape)
+                .background(if (isClassic) c.elevated else c.panel)
+                .let { m -> if (isClassic) m.ommeshClassicSunken(c) else m },
             content = content
         )
         if (!note.isNullOrBlank()) {
@@ -510,8 +671,23 @@ fun OmmeshGroup(
 @Composable
 fun OmmeshRowDivider() {
     val c = LocalOmmeshColors.current
-    HorizontalDivider(color = c.border, thickness = 1.dp)
+    val dividerColor = if (c.look == ThemeLook.CLASSIC) c.hover else c.border
+    HorizontalDivider(color = dividerColor, thickness = 1.dp)
 }
+
+/** Exact `AirMark` from `apps/web/src/ui/List.tsx`: marks actions that transmit over LoRa. */
+@Composable
+fun OmmeshAirMark(modifier: Modifier = Modifier) {
+    val c = LocalOmmeshColors.current
+    OmmeshIcon(
+        imageVector = OmmeshIcons.Air,
+        tint = c.textFaint,
+        size = 14.dp,
+        modifier = modifier
+    )
+}
+
+enum class OmmeshRowTone { DEFAULT, ACCENT, WARN, DANGER }
 
 /**
  * Exact `LinkRow` (`.line`) from `apps/web/src/ui/List.tsx` & `rows.css`.
@@ -524,16 +700,33 @@ fun OmmeshLinkRow(
     hint: String? = null,
     danger: Boolean = false,
     showChevron: Boolean = true,
+    tone: OmmeshRowTone = if (danger) OmmeshRowTone.DANGER else OmmeshRowTone.DEFAULT,
+    selected: Boolean = false,
+    disabled: Boolean = false,
+    trailing: (@Composable () -> Unit)? = null,
     onClick: (() -> Unit)? = null
 ) {
     val c = LocalOmmeshColors.current
-    val labelColor = if (danger) c.danger else c.text
-    val iconColor = if (danger) c.danger else c.textMuted
+    val effectiveTone = if (danger) OmmeshRowTone.DANGER else tone
+    val labelColor = when (effectiveTone) {
+        OmmeshRowTone.DANGER -> c.danger
+        OmmeshRowTone.WARN -> c.warning
+        OmmeshRowTone.ACCENT -> c.accent
+        OmmeshRowTone.DEFAULT -> c.text
+    }
+    val iconColor = when (effectiveTone) {
+        OmmeshRowTone.DANGER -> c.danger
+        OmmeshRowTone.WARN -> c.warning
+        OmmeshRowTone.ACCENT -> c.accent
+        OmmeshRowTone.DEFAULT -> c.textMuted
+    }
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 48.dp)
-            .let { if (onClick != null) it.clickable(onClick = onClick) else it }
+            .alpha(if (disabled) 0.45f else 1f)
+            .background(if (selected) c.selected else Color.Transparent)
+            .let { if (onClick != null && !disabled) it.clickable(onClick = onClick) else it }
             .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -547,7 +740,7 @@ fun OmmeshLinkRow(
             Text(
                 text = label,
                 color = labelColor,
-                fontSize = 13.5.sp,
+                fontSize = 14.sp,
                 lineHeight = 18.sp
             )
             if (!hint.isNullOrBlank()) {
@@ -564,21 +757,206 @@ fun OmmeshLinkRow(
             Text(
                 text = value,
                 color = c.textMuted,
-                fontSize = 13.5.sp,
+                fontSize = 14.sp,
                 textAlign = TextAlign.End,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.widthIn(max = 155.dp)
             )
         }
-        if (showChevron) {
+        if (trailing != null) {
+            trailing()
+        } else if (showChevron) {
             OmmeshIcon(OmmeshIcons.ChevronRight, tint = c.textFaint, size = 14.dp)
         }
     }
 }
 
+/** Exact `SwitchRow` from `apps/web/src/ui/List.tsx`. */
+@Composable
+fun OmmeshSwitchRow(
+    label: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    icon: ImageVector? = null,
+    hint: String? = null,
+    disabled: Boolean = false
+) {
+    OmmeshLinkRow(
+        icon = icon,
+        label = label,
+        hint = hint,
+        showChevron = false,
+        disabled = disabled,
+        onClick = { onCheckedChange(!checked) },
+        trailing = {
+            OmmeshSwitch(
+                checked = checked,
+                onCheckedChange = onCheckedChange,
+                enabled = !disabled
+            )
+        }
+    )
+}
+
+/** Exact `ActionRow` from `apps/web/src/ui/List.tsx`: immediate action with optional AirMark or busy spinner. */
+@Composable
+fun OmmeshActionRow(
+    label: String,
+    onClick: () -> Unit,
+    icon: ImageVector? = null,
+    hint: String? = null,
+    danger: Boolean = false,
+    air: Boolean = false,
+    busy: Boolean = false,
+    disabled: Boolean = false
+) {
+    val c = LocalOmmeshColors.current
+    OmmeshLinkRow(
+        icon = icon,
+        label = label,
+        hint = hint,
+        danger = danger,
+        showChevron = false,
+        disabled = disabled || busy,
+        onClick = onClick,
+        trailing = when {
+            busy -> ({ OmmeshSpinner(size = 12.dp, color = c.textMuted) })
+            air -> ({ OmmeshAirMark() })
+            else -> null
+        }
+    )
+}
+
+/** Exact `InfoRow` from `apps/web/src/ui/List.tsx`: a read-only label and value, optionally monospace. */
+@Composable
+fun OmmeshInfoRow(
+    label: String,
+    value: String,
+    icon: ImageVector? = null,
+    hint: String? = null,
+    mono: Boolean = false
+) {
+    val c = LocalOmmeshColors.current
+    OmmeshLinkRow(
+        icon = icon,
+        label = label,
+        hint = hint,
+        showChevron = false,
+        onClick = null,
+        trailing = {
+            Text(
+                text = value,
+                color = c.textMuted,
+                fontSize = if (mono) 13.sp else 14.sp,
+                fontFamily = if (mono) FontFamily.Monospace else FontFamily.Default,
+                textAlign = TextAlign.End,
+                maxLines = if (mono) 1 else 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.widthIn(max = 175.dp)
+            )
+        }
+    )
+}
+
+/** Exact `ChoiceRow` from `apps/web/src/ui/List.tsx`: radio choice carrying a checkmark when selected. */
+@Composable
+fun OmmeshChoiceRow(
+    label: String,
+    checked: Boolean,
+    onSelect: () -> Unit,
+    icon: ImageVector? = null,
+    hint: String? = null,
+    value: String? = null,
+    disabled: Boolean = false
+) {
+    val c = LocalOmmeshColors.current
+    OmmeshLinkRow(
+        icon = icon,
+        label = label,
+        hint = hint,
+        value = value,
+        showChevron = false,
+        disabled = disabled,
+        onClick = onSelect,
+        trailing = {
+            Box(modifier = Modifier.size(16.dp), contentAlignment = Alignment.Center) {
+                if (checked) {
+                    OmmeshIcon(OmmeshIcons.Check, tint = c.accent, size = 16.dp)
+                }
+            }
+        }
+    )
+}
+
+/** Exact `StepperRow` from `apps/web/src/ui/List.tsx`: minus/plus buttons with the value between them. */
+@Composable
+fun OmmeshStepperRow(
+    label: String,
+    value: Int,
+    min: Int,
+    max: Int,
+    onValueChange: (Int) -> Unit,
+    icon: ImageVector? = null,
+    hint: String? = null,
+    format: ((Int) -> String)? = null,
+    disabled: Boolean = false
+) {
+    val c = LocalOmmeshColors.current
+    val shape = c.shape(4.dp)
+    OmmeshLinkRow(
+        icon = icon,
+        label = label,
+        hint = hint,
+        showChevron = false,
+        disabled = disabled,
+        onClick = null,
+        trailing = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                val canDec = !disabled && value > min
+                val canInc = !disabled && value < max
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .alpha(if (canDec) 1f else 0.35f)
+                        .clip(shape)
+                        .border(1.dp, c.borderStrong, shape)
+                        .background(c.bg)
+                        .clickable(enabled = canDec) { onValueChange(value - 1) },
+                    contentAlignment = Alignment.Center
+                ) {
+                    OmmeshIcon(OmmeshIcons.Minus, tint = c.text, size = 14.dp)
+                }
+                Text(
+                    text = format?.invoke(value) ?: value.toString(),
+                    color = c.text,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.widthIn(min = 28.dp)
+                )
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .alpha(if (canInc) 1f else 0.35f)
+                        .clip(shape)
+                        .border(1.dp, c.borderStrong, shape)
+                        .background(c.bg)
+                        .clickable(enabled = canInc) { onValueChange(value + 1) },
+                    contentAlignment = Alignment.Center
+                ) {
+                    OmmeshIcon(OmmeshIcons.Plus, tint = c.text, size = 14.dp)
+                }
+            }
+        }
+    )
+}
+
 /**
- * Exact `.screen-head` from `apps/web/src/styles/screens.css`.
+ * Exact `.screen-head` from `apps/web/src/styles/screens.css` and Classic Pebble titlebar from `styles/looks.css`.
  */
 @Composable
 fun OmmeshScreenHead(
@@ -589,10 +967,22 @@ fun OmmeshScreenHead(
     actions: @Composable RowScope.() -> Unit = {}
 ) {
     val c = LocalOmmeshColors.current
+    val isClassic = c.look == ThemeLook.CLASSIC
+    val titleColor = if (isClassic) c.accentContrast else c.text
+    val subColor = if (isClassic) c.accentContrast.copy(alpha = 0.85f) else c.textMuted
+    val headBgModifier = if (isClassic) {
+        Modifier.background(
+            Brush.horizontalGradient(
+                listOf(c.accent, lerp(c.accentContrast, c.accent, 0.35f))
+            )
+        )
+    } else {
+        Modifier.background(c.bg)
+    }
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(c.bg)
+            .then(headBgModifier)
     ) {
         Row(
             modifier = Modifier
@@ -605,7 +995,7 @@ fun OmmeshScreenHead(
         ) {
             if (onBack != null) {
                 OmmeshIconButton(onClick = onBack) {
-                    OmmeshIcon(OmmeshIcons.Back, tint = c.textMuted, size = 20.dp)
+                    OmmeshIcon(OmmeshIcons.Back, tint = if (isClassic) c.accentContrast else c.textMuted, size = 20.dp)
                 }
             }
             if (leading != null) {
@@ -618,7 +1008,7 @@ fun OmmeshScreenHead(
             ) {
                 Text(
                     text = title,
-                    color = c.text,
+                    color = titleColor,
                     fontSize = 15.sp,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
@@ -627,7 +1017,7 @@ fun OmmeshScreenHead(
                 if (!subtitle.isNullOrBlank()) {
                     Text(
                         text = subtitle,
-                        color = c.textMuted,
+                        color = subColor,
                         fontSize = 12.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -636,7 +1026,9 @@ fun OmmeshScreenHead(
             }
             actions()
         }
-        HorizontalDivider(color = c.border, thickness = 1.dp)
+        if (!isClassic) {
+            HorizontalDivider(color = c.border, thickness = 1.dp)
+        }
     }
 }
 
@@ -657,7 +1049,7 @@ fun OmmeshBadge(
         modifier = modifier
             .height(h)
             .widthIn(min = h)
-            .clip(RoundedCornerShape(999.dp))
+            .clip(c.shape(999.dp))
             .background(c.accent)
             .padding(horizontal = hPad),
         contentAlignment = Alignment.Center
@@ -673,7 +1065,28 @@ fun OmmeshBadge(
 }
 
 /**
- * Exact `RadioTag` from `apps/web/src/components/RadioTag.tsx`.
+ * Unread reaction badge matching `.badge.react` in `controls.css`: 18dp danger circle with filled heart.
+ */
+@Composable
+fun OmmeshReactionBadge(modifier: Modifier = Modifier) {
+    val c = LocalOmmeshColors.current
+    Box(
+        modifier = modifier
+            .size(18.dp)
+            .clip(c.shape(999.dp))
+            .background(c.danger),
+        contentAlignment = Alignment.Center
+    ) {
+        OmmeshIcon(
+            imageVector = OmmeshIcons.HeartFilled,
+            tint = c.accentContrast,
+            size = 10.dp
+        )
+    }
+}
+
+/**
+ * Exact `RadioTag` from `apps/web/src/components/RadioTag.tsx` (including AlertIcon on low charge).
  */
 @Composable
 fun OmmeshRadioTag(
@@ -686,7 +1099,7 @@ fun OmmeshRadioTag(
     Row(
         modifier = Modifier
             .height(32.dp)
-            .clip(RoundedCornerShape(4.dp))
+            .clip(c.shape(4.dp))
             .clickable(onClick = onClick)
             .padding(horizontal = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -696,7 +1109,7 @@ fun OmmeshRadioTag(
             Box(
                 modifier = Modifier
                     .size(8.dp)
-                    .clip(CircleShape)
+                    .clip(c.shape(999.dp))
                     .background(c.danger)
             )
         }
@@ -711,11 +1124,23 @@ fun OmmeshRadioTag(
         )
         if (online && batteryPercent != null) {
             val low = batteryPercent <= 20
-            Text(
-                text = "$batteryPercent%",
-                color = if (low) c.warning else c.textMuted,
-                fontSize = 12.sp
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                if (low) {
+                    OmmeshIcon(
+                        imageVector = OmmeshIcons.Alert,
+                        tint = c.warning,
+                        size = 11.dp
+                    )
+                }
+                Text(
+                    text = "$batteryPercent%",
+                    color = if (low) c.warning else c.textMuted,
+                    fontSize = 12.sp
+                )
+            }
         }
     }
 }
