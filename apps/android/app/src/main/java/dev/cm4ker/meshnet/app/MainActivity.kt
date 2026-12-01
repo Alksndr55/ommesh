@@ -352,6 +352,7 @@ class MainActivity : ComponentActivity() {
                     }
                     WorkspaceScreen(
                         snapshot = snapshot,
+                        messagesFlowProvider = { convId -> controller.messagesFlow(convId) },
                         routingEngine = controller.routing,
                         transportLabel = transportLabel,
                         themeId = themeId,
@@ -418,6 +419,9 @@ class MainActivity : ComponentActivity() {
                         onSendDirect = { key, text -> controller.sendDirect(key, text) },
                         onSendChannel = { idx, text -> controller.sendChannel(idx, text) },
                         onSendReaction = { convId, msgId, emoji -> controller.sendReaction(convId, msgId, emoji) },
+                        onClearUnreadReactions = { convId -> controller.clearUnreadReactions(convId) },
+                        onDeleteMessage = { convId, msgId -> controller.deleteMessage(convId, msgId) },
+                        onRetryMessage = { convId, msgId, flood -> controller.retryMessage(convId, msgId, flood) },
                         onSendAdvert = { flood -> controller.sendAdvert(flood) },
                         onRefreshBattery = { controller.refreshBattery() },
                         onRefreshOwnReadings = { controller.refreshOwnReadings() },
@@ -427,19 +431,35 @@ class MainActivity : ComponentActivity() {
                         onSetPathHashMode = { mode -> controller.setPathHashMode(mode) },
                         onSetDefaultFloodScope = { region -> controller.setDefaultFloodScope(region) },
                         onSetPosition = { lat, lon -> controller.setAdvertLatLon(lat, lon) },
+                        onSetDevicePin = { pin -> controller.setDevicePin(pin) },
+                        onResync = { controller.resync() },
+                        onAddContactByKey = { key, name, kind -> controller.addContactByKey(key, name, kind) },
+                        onSetContactFavourite = { key, fav -> controller.setContactFavourite(key, fav) },
+                        onRenameContact = { key, name -> controller.renameContact(key, name) },
+                        onShareContactOverRadio = { key -> controller.shareContact(key) },
                         onResetContactPath = { key -> controller.resetContactPath(key) },
                         onRemoveContact = { key -> controller.removeContact(key) },
                         onSetChannel = { idx, name, secret -> controller.setChannel(idx, name, secret) },
                         onDeleteConversation = { convId -> controller.deleteConversation(convId) },
                         onSendLogin = { key, pwd -> controller.sendLogin(key, pwd) },
+                        onLogout = { key -> controller.logout(key) },
+                        onSendTelemetryReq = { key -> controller.sendTelemetryReq(key) },
+                        onSendStatusReq = { key -> controller.sendStatusReq(key) },
+                        onSendNodeDiscover = { filter -> controller.sendNodeDiscover(filter) },
+                        onStopNodeDiscover = { controller.stopNodeDiscover() },
                         onSendCli = { key, cmd -> controller.sendCli(key, cmd) },
                         onRunOwnCli = { cmd -> controller.runOwnCli(cmd) },
                         onClearConsole = { key -> controller.clearConsole(key) },
                         onRebootRadio = { controller.rebootRadio() },
+                        onExportHistoryJson = { cb -> controller.exportHistoryJson(cb) },
+                        onRestoreBackupJson = { json, cb -> controller.restoreBackupJson(json, cb) },
                         peerDataPackets = controller.peerDataPackets,
                         peerDataDeliveries = controller.peerDataDeliveries,
                         onSendPeerData = { peerPrefix, appId, payload, options, onResult ->
                             controller.sendPeerData(peerPrefix, appId, payload, options, onResult)
+                        },
+                        onCancelPeerData = { peerPrefix, appId, replaceKey ->
+                            controller.cancelPeerData(peerPrefix, appId, replaceKey)
                         },
                         onPeerDataRouteStatus = { peerPrefix ->
                             controller.peerDataRouteStatus(peerPrefix)

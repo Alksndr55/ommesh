@@ -97,18 +97,14 @@ fun heardInList(
     return n.snr to (n.heardSecsAgo + sinceS)
 }
 
-fun withinDistance(row: NeighbourRow, filter: NeighbourFilter?): Boolean {
-    if (filter == null || row.km == null) return true
-    if (row.km < filter.fromKm) return false
-    if (filter.toKm != null && row.km > filter.toKm) return false
-    return true
-}
-
 fun passesNeighbourFilter(row: NeighbourRow, filter: NeighbourFilter?): Boolean {
     if (filter == null) return true
     if (filter.minSnr != null && row.snr < filter.minSnr) return false
     if (filter.recent && row.stale) return false
-    return withinDistance(row, filter)
+    val km = row.km ?: return true
+    if (km < filter.fromKm) return false
+    if (filter.toKm != null && km > filter.toKm) return false
+    return true
 }
 
 private val ROUND_KM = listOf(1.0, 2.0, 5.0, 10.0, 20.0, 30.0, 50.0, 100.0, 150.0, 200.0, 300.0, 500.0)
@@ -205,13 +201,6 @@ fun contactLosEnd(c: ContactRecord): LosEnd? {
         key = c.publicKey.lowercase(),
         defaultHeightM = h
     )
-}
-
-fun shownRelays(contact: ContactRecord, ping: PingState?): List<String>? {
-    if (ping != null && ping.chain.isNotEmpty() && ping.via == null && !(ping.search != null && !ping.search.found)) {
-        return if (ping.targetInChain) ping.chain.dropLast(1) else ping.chain
-    }
-    return contactRoute(contact)
 }
 
 private fun parseLosEnd(o: JSONObject?): LosEnd? {

@@ -1,7 +1,5 @@
 package dev.cm4ker.meshnet.app.ui.screens
 
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Context
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -75,6 +73,7 @@ import androidx.compose.ui.unit.sp
 import dev.cm4ker.meshnet.app.model.ConsoleEntryRecord
 import dev.cm4ker.meshnet.app.model.ContactRecord
 import dev.cm4ker.meshnet.app.model.LoginRecord
+import dev.cm4ker.meshnet.app.model.McrsInfo
 import dev.cm4ker.meshnet.app.text.CliCatalog
 import dev.cm4ker.meshnet.app.text.CliCommand
 import dev.cm4ker.meshnet.app.text.CliGroup
@@ -90,6 +89,7 @@ import dev.cm4ker.meshnet.app.ui.components.OmmeshIcons
 import dev.cm4ker.meshnet.app.ui.components.OmmeshLinkRow
 import dev.cm4ker.meshnet.app.ui.components.OmmeshSearchField
 import dev.cm4ker.meshnet.app.ui.components.OmmeshSwitch
+import dev.cm4ker.meshnet.app.ui.components.copyToClipboard
 import dev.cm4ker.meshnet.app.ui.components.formatDayLabel
 import dev.cm4ker.meshnet.app.ui.theme.LocalOmmeshColors
 import java.text.SimpleDateFormat
@@ -276,6 +276,7 @@ fun NodeConsoleScreen(
     entries: List<ConsoleEntryRecord>,
     online: Boolean,
     isRs: Boolean = false,
+    mcrs: McrsInfo? = null,
     onSendCommand: (String) -> Unit,
     onClearHistory: () -> Unit,
     onBack: () -> Unit
@@ -335,8 +336,8 @@ fun NodeConsoleScreen(
     }
 
     val typed = draft.text.trim()
-    val suggestions = remember(draft.text, target, isRs) {
-        CliCatalog.suggest(draft.text, target, limit = 12, isRs = isRs)
+    val suggestions = remember(draft.text, target, isRs, mcrs) {
+        CliCatalog.suggest(draft.text, target, limit = 12, isRs = isRs, mcrs = mcrs)
     }
     val assist = remember(draft.text, suggestions, inputFocused, dismissed, dismissedHint) {
         CliCatalog.consoleAssist(
@@ -868,8 +869,7 @@ fun NodeConsoleScreen(
                         label = "Копировать команду",
                         showChevron = false,
                         onClick = {
-                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                            cm?.setPrimaryClip(ClipData.newPlainText("cli_cmd", cmdText))
+                            copyToClipboard(context, "cli_cmd", cmdText)
                             menuEntry = null
                         }
                     )
@@ -881,8 +881,7 @@ fun NodeConsoleScreen(
                         label = "Копировать ответ",
                         showChevron = false,
                         onClick = {
-                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                            cm?.setPrimaryClip(ClipData.newPlainText("cli_reply", replyText))
+                            copyToClipboard(context, "cli_reply", replyText)
                             menuEntry = null
                         }
                     )
@@ -905,7 +904,7 @@ fun NodeConsoleScreen(
 
     // Full Command Reference Sheet (exact `CommandHelp.tsx` + `Sheet.tsx`)
     if (helpOpen) {
-        val allCmds = remember(target) { CliCatalog.commandsFor(target) }
+        val allCmds = remember(target, isRs, mcrs) { CliCatalog.commandsFor(target, isRs = isRs, mcrs = mcrs) }
         val qLower = helpQuery.trim().lowercase()
         val grouped = remember(allCmds, qLower) {
             val filtered = if (qLower.isEmpty()) allCmds else {
@@ -1053,9 +1052,10 @@ fun NodeConsoleScreen(
                 else "После следующей перезагрузки это радио перейдёт на новые настройки."
             dangerCmd.startsWith("password", ignoreCase = true) ||
                 dangerCmd.startsWith("set guest.password", ignoreCase = true) ->
-                "Со старым паролем больше не войти. Вкладка «Настройки» меняет пароль администратора и заодно обновляет сохранённый."
+                "Со старым паролем больше не войти. Запомните новый пароль — его понадобится ввести при следующем входе."
             else -> "$displayName выполнит её сразу."
         }
+        val maskedDanger = CliCatalog.maskSensitive(dangerCmd.trim())
         AlertDialog(
             onDismissRequest = { confirmingCmd = null },
             containerColor = c.elevated,
@@ -1063,7 +1063,7 @@ fun NodeConsoleScreen(
             textContentColor = c.textMuted,
             title = {
                 Text(
-                    text = "Отправить «${dangerCmd.trim()}»?",
+                    text = "Отправить «$maskedDanger»?",
                     fontSize = 15.sp,
                     fontWeight = FontWeight.SemiBold
                 )

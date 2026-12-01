@@ -2,6 +2,7 @@ package dev.cm4ker.meshnet.app.model
 
 import androidx.compose.runtime.Immutable
 import dev.cm4ker.meshnet.core.FfiMessage
+import dev.cm4ker.meshnet.core.domainBatteryPercent
 import org.json.JSONObject
 
 enum class SessionStatus {
@@ -89,8 +90,12 @@ data class BatteryInfo(
     val storageUsedKb: Long,
     val storageTotalKb: Long
 ) {
+    /** Canonical OCV discharge-curve battery percentage computed in Rust (`meshcore-domain::battery`). */
+    fun percent(chemistry: String = "liion"): Int? =
+        domainBatteryPercent(chemistry, batteryMv.coerceIn(0, 65535).toUShort())?.toInt()
+
     val percent: Int
-        get() = (((batteryMv - 3300).toFloat() / (4200 - 3300)) * 100f).toInt().coerceIn(0, 100)
+        get() = percent("liion") ?: 0
 }
 
 @Immutable
@@ -422,73 +427,10 @@ data class SessionSnapshot(
 
         fun fromMetaJson(
             json: String,
-            messages: Map<String, List<MessageRecord>>
+            messages: Map<String, List<MessageRecord>> = emptyMap()
         ): SessionSnapshot {
             val root = runCatching { JSONObject(json) }.getOrNull()
                 ?: return SessionSnapshot(messages = messages)
-            return parseMeta(root, messages)
-        }
-
-        fun fromJson(json: String): SessionSnapshot {
-            val root = runCatching { JSONObject(json) }.getOrNull() ?: return SessionSnapshot()
-            val messages = mutableMapOf<String, List<MessageRecord>>()
-            root.optJSONObject("messages")?.let { mapObj ->
-                val keys = mapObj.keys()
-                while (keys.hasNext()) {
-                    val conv = keys.next()
-                    val arr = mapObj.optJSONArray(conv) ?: continue
-                    val list = ArrayList<MessageRecord>(arr.length())
-                    for (i in 0 until arr.length()) {
-                        val o = arr.optJSONObject(i) ?: continue
-                        list.add(
-                            MessageRecord(
-                                id = o.optString("id"),
-                                conversation = o.optString("conversation", conv),
-                                direction = if (o.optString("direction") == "out") {
-                                    MessageDirection.OUT
-                                } else {
-                                    MessageDirection.IN
-                                },
-                                text = o.optString("text"),
-                                senderName = o.optNullableString("senderName"),
-                                timestamp = o.optLong("timestamp"),
-                                receivedAt = o.optLong("receivedAt"),
-                                snr = if (o.isNull("snr")) null else o.optDouble("snr"),
-                                hops = if (o.isNull("hops")) null else o.optInt("hops"),
-                                status = when (o.optString("status")) {
-                                    "sending" -> MessageStatus.SENDING
-                                    "sent" -> MessageStatus.SENT
-                                    "failed" -> MessageStatus.FAILED
-                                    else -> MessageStatus.DELIVERED
-                                },
-                                ackTag = if (o.isNull("ackTag")) null else o.optLong("ackTag"),
-                                roundTripMs = if (o.isNull("roundTripMs")) null else o.optLong("roundTripMs"),
-                                error = o.optNullableString("error"),
-                                reactions = buildList {
-                                    val rArr = o.optJSONArray("reactions")
-                                    if (rArr != null) {
-                                        for (ri in 0 until rArr.length()) {
-                                            val ro = rArr.optJSONObject(ri) ?: continue
-                                            val emoji = ro.optString("emoji")
-                                            if (emoji.isNotEmpty()) {
-                                                add(
-                                                    ReactionRecord(
-                                                        emoji = emoji,
-                                                        by = ro.optString("by"),
-                                                        stamp = ro.optLong("stamp", 0L),
-                                                        mine = ro.optBoolean("mine", false)
-                                                    )
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                            )
-                        )
-                    }
-                    messages[conv] = ChunkedMessageList.fromList(list)
-                }
-            }
             return parseMeta(root, messages)
         }
 

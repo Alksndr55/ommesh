@@ -252,16 +252,6 @@ class RoutingEngine(private val backend: RoutingBackend) {
         fun directKey(key: String): String =
             "direct:${key.lowercase()}"
 
-        fun spanEnds(key: String): Pair<String, String>? {
-            if (!key.startsWith("span:")) return null
-            val parts = key.split(':')
-            if (parts.size != 3) return null
-            return parts[1] to parts[2]
-        }
-
-        fun directOf(key: String): String? =
-            if (key.startsWith("direct:")) key.removePrefix("direct:") else null
-
         fun measuredLegs(p: PingState?): List<MeasuredLeg> {
             if (p == null) return emptyList()
             val lastOk = p.runs.lastOrNull { it.ok } ?: return emptyList()

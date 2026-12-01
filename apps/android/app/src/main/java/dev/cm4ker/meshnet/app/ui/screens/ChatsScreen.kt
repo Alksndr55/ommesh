@@ -1,13 +1,7 @@
 package dev.cm4ker.meshnet.app.ui.screens
 
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Context
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
+import android.content.SharedPreferences
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -44,7 +38,10 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -68,11 +65,15 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.cm4ker.meshnet.app.location.PlaceFormat
 import dev.cm4ker.meshnet.app.model.MessageDirection
 import dev.cm4ker.meshnet.app.model.MessageRecord
 import dev.cm4ker.meshnet.app.model.SessionSnapshot
 import dev.cm4ker.meshnet.app.model.SessionStatus
+import dev.cm4ker.meshnet.app.text.SharedDomainText
+import dev.cm4ker.meshnet.app.text.TextFormat
 import dev.cm4ker.meshnet.app.ui.components.ChannelAccess
+import dev.cm4ker.meshnet.app.ui.components.MuteDurationSheet
 import dev.cm4ker.meshnet.app.ui.components.OmmeshAvatar
 import dev.cm4ker.meshnet.app.ui.components.OmmeshBadge
 import dev.cm4ker.meshnet.app.ui.components.OmmeshButton
@@ -84,9 +85,13 @@ import dev.cm4ker.meshnet.app.ui.components.OmmeshRadioTag
 import dev.cm4ker.meshnet.app.ui.components.OmmeshSearchField
 import dev.cm4ker.meshnet.app.ui.components.OmmeshSwitch
 import dev.cm4ker.meshnet.app.ui.components.OmmeshTextInput
+import dev.cm4ker.meshnet.app.ui.components.OmmeshToastBanner
+import dev.cm4ker.meshnet.app.ui.components.channelAccessOf
+import dev.cm4ker.meshnet.app.ui.components.copyToClipboard
 import dev.cm4ker.meshnet.app.ui.components.formatAgo
 import dev.cm4ker.meshnet.app.ui.components.nodeKindRu
 import dev.cm4ker.meshnet.app.ui.components.pluralRu
+import dev.cm4ker.meshnet.app.ui.components.readBatteryChemistry
 import dev.cm4ker.meshnet.app.ui.theme.LocalOmmeshColors
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -128,6 +133,7 @@ fun ChatsScreen(
     onMarkRead: (String) -> Unit = {},
     onDeleteConversation: (String) -> Unit = {},
     onCreateChannel: (Int, String, String?) -> Unit = { _, _, _ -> },
+    onAddContactByKey: (String, String, Int) -> Unit = { _, _, _ -> },
     onOpenConversation: (String) -> Unit,
     onOpenProfile: (String) -> Unit = {},
     onOpenChannelInfo: (Int) -> Unit = {},
@@ -150,11 +156,27 @@ fun ChatsScreen(
     var menuTarget by remember { mutableStateOf<ChatListItem?>(null) }
     var muteTarget by remember { mutableStateOf<ChatListItem?>(null) }
     var deleteTarget by remember { mutableStateOf<ChatListItem?>(null) }
-    var clearedIds by remember { mutableStateOf(emptySet<String>()) }
     var deletedDmIds by remember { mutableStateOf(emptySet<String>()) }
     var toastMsg by remember { mutableStateOf<String?>(null) }
     var quietUntil by remember { mutableStateOf(prefs.getLong("quiet_until", 0L)) }
+    var batteryChem by remember(snapshot.selfInfo?.publicKey) {
+        mutableStateOf(readBatteryChemistry(prefs, snapshot.selfInfo?.publicKey))
+    }
     var quietMenuOpen by remember { mutableStateOf(false) }
+
+    DisposableEffect(prefs, snapshot.selfInfo?.publicKey) {
+        quietUntil = prefs.getLong("quiet_until", 0L)
+        batteryChem = readBatteryChemistry(prefs, snapshot.selfInfo?.publicKey)
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { p, key ->
+            when {
+                key == "quiet_until" -> quietUntil = p.getLong("quiet_until", 0L)
+                key == "battery_chemistry" || key?.startsWith("battery_type_") == true ->
+                    batteryChem = readBatteryChemistry(p, snapshot.selfInfo?.publicKey)
+            }
+        }
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+        onDispose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+    }
 
     LaunchedEffect(toastMsg) {
         if (toastMsg != null) {
@@ -163,22 +185,19 @@ fun ChatsScreen(
         }
     }
 
-    val allItems = remember(snapshot, clearedIds, deletedDmIds) {
+    val allItems = remember(snapshot, deletedDmIds) {
         val list = mutableListOf<ChatListItem>()
         val included = mutableSetOf<String>()
         for (ch in snapshot.channels) {
             included.add(ch.conversationId)
-            val msgs = if (ch.conversationId in clearedIds) emptyList() else snapshot.messages[ch.conversationId].orEmpty()
+            val msgs = snapshot.messages[ch.conversationId].orEmpty()
             val last = msgs.lastOrNull()
             val preview = when {
                 last == null -> "Пока тихо."
                 !last.senderName.isNullOrBlank() -> "${last.senderName}: ${formatChatPreviewText(last.text)}"
                 else -> formatChatPreviewText(last.text)
             }
-            val access = when {
-                ch.index == 0 || ch.name.equals("Public", ignoreCase = true) || ch.name.startsWith("#") -> ChannelAccess.PUBLIC
-                else -> ChannelAccess.PRIVATE
-            }
+            val access = channelAccessOf(ch.index, ch.name)
             list.add(
                 ChatListItem(
                     conversationId = ch.conversationId,
@@ -189,14 +208,14 @@ fun ChatsScreen(
                     isFavourite = false,
                     preview = preview,
                     lastTimestamp = last?.timestamp ?: 0L,
-                    unread = if (ch.conversationId in clearedIds) 0 else (snapshot.unread[ch.conversationId] ?: 0),
-                    hasUnreadReaction = ch.conversationId !in clearedIds && snapshot.unreadReactions.containsKey(ch.conversationId)
+                    unread = snapshot.unread[ch.conversationId] ?: 0,
+                    hasUnreadReaction = snapshot.unreadReactions.containsKey(ch.conversationId)
                 )
             )
         }
         for (contact in snapshot.contacts) {
-            if (contact.conversationId in deletedDmIds) continue
             val msgs = snapshot.messages[contact.conversationId].orEmpty()
+            if (contact.conversationId in deletedDmIds && msgs.isEmpty()) continue
             if (msgs.isEmpty() && contact.type != 1) continue
             included.add(contact.conversationId)
             val last = msgs.lastOrNull()
@@ -216,7 +235,7 @@ fun ChatsScreen(
             )
         }
         for ((convId, msgs) in snapshot.messages) {
-            if (convId in included || convId in deletedDmIds || msgs.isEmpty()) continue
+            if (convId in included || msgs.isEmpty()) continue
             val last = msgs.last()
             val label = convId.removePrefix("p:").removePrefix("c:").take(12).uppercase()
             list.add(
@@ -290,7 +309,8 @@ fun ChatsScreen(
                         }
                     }
                     val m = msgs[i]
-                    if (m.text.contains(q, ignoreCase = true) ||
+                    val decoded = SharedDomainText.decodeLookalikes(m.text)
+                    if (decoded.contains(q, ignoreCase = true) ||
                         (m.senderName?.contains(q, ignoreCase = true) == true)
                     ) {
                         hits.add(MessageSearchHit(m, chat))
@@ -357,7 +377,7 @@ fun ChatsScreen(
                 if (snapshot.selfInfo != null) {
                     OmmeshRadioTag(
                         name = snapshot.selfInfo.name.ifBlank { "Радио" },
-                        batteryPercent = snapshot.battery?.percent,
+                        batteryPercent = snapshot.battery?.percent(batteryChem),
                         online = snapshot.status == SessionStatus.READY,
                         onClick = onOpenSettings
                     )
@@ -620,28 +640,12 @@ fun ChatsScreen(
         }
 
         // ToastHost
-        AnimatedVisibility(
-            visible = toastMsg != null,
-            enter = fadeIn(tween(140)),
-            exit = fadeOut(tween(180)),
+        OmmeshToastBanner(
+            text = toastMsg,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .padding(horizontal = 16.dp, vertical = 14.dp)
-        ) {
-            Surface(
-                color = c.elevated,
-                shape = RoundedCornerShape(8.dp),
-                border = BorderStroke(1.dp, c.borderStrong),
-                shadowElevation = 6.dp
-            ) {
-                Text(
-                    text = toastMsg.orEmpty(),
-                    color = c.text,
-                    fontSize = 13.sp,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp)
-                )
-            }
-        }
+        )
     }
 
     // Exact web "Сортировка чатов" Bottom Sheet (`openSortMenu` in ChatList.tsx:290-313)
@@ -853,8 +857,7 @@ fun ChatsScreen(
                     icon = OmmeshIcons.Copy,
                     label = if (target.isChannel) "Скопировать название" else "Скопировать имя",
                     onClick = {
-                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                        cm?.setPrimaryClip(ClipData.newPlainText("name", target.title))
+                        copyToClipboard(context, "name", target.title)
                         toastMsg = "Скопировано: ${target.title}"
                         menuTarget = null
                     }
@@ -876,47 +879,22 @@ fun ChatsScreen(
     // Mute duration picker (1h / 8h / 2d / Forever) matching ChatList.tsx
     val mTarget = muteTarget
     if (mTarget != null) {
-        ModalBottomSheet(
-            onDismissRequest = { muteTarget = null },
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-            containerColor = c.elevated,
-            dragHandle = null
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .padding(vertical = 12.dp)
-            ) {
-                Text(
-                    text = "Без уведомлений · ${mTarget.title}",
-                    color = c.textMuted,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
-                )
-                val options = listOf(
-                    "На 1 час" to 3_600_000L,
-                    "На 8 часов" to 28_800_000L,
-                    "На 2 дня" to 172_800_000L,
-                    "Навсегда" to Long.MAX_VALUE / 2
-                )
-                options.forEach { (label, durMs) ->
-                    HorizontalDivider(color = c.border)
-                    ChatMenuSheetRow(
-                        icon = OmmeshIcons.BellOff,
-                        label = label,
-                        onClick = {
-                            val until = if (durMs >= Long.MAX_VALUE / 2) durMs else System.currentTimeMillis() + durMs
-                            prefs.edit().putLong("mute_until_${mTarget.conversationId}", until).apply()
-                            if (mTarget.conversationId !in mutedIds) onToggleMute(mTarget.conversationId)
-                            toastMsg = "Без уведомлений: ${label.lowercase()}"
-                            muteTarget = null
-                        }
-                    )
-                }
-            }
-        }
+        MuteDurationSheet(
+            title = "Без уведомлений · ${mTarget.title}",
+            muted = mTarget.conversationId in mutedIds,
+            onUnmute = {
+                prefs.edit().remove("mute_until_${mTarget.conversationId}").apply()
+                if (mTarget.conversationId in mutedIds) onToggleMute(mTarget.conversationId)
+                toastMsg = "Уведомления включены"
+            },
+            onMuteForMs = { durMs ->
+                val until = if (durMs >= Long.MAX_VALUE / 2) durMs else System.currentTimeMillis() + durMs
+                prefs.edit().putLong("mute_until_${mTarget.conversationId}", until).apply()
+                if (mTarget.conversationId !in mutedIds) onToggleMute(mTarget.conversationId)
+                toastMsg = "Уведомления выключены"
+            },
+            onDismiss = { muteTarget = null }
+        )
     }
 
     // Confirm clear / delete conversation dialog
@@ -951,7 +929,6 @@ fun ChatsScreen(
                     onClick = {
                         onDeleteConversation(toDelete.conversationId)
                         if (isChannel) {
-                            clearedIds = clearedIds + toDelete.conversationId
                             onMarkRead(toDelete.conversationId)
                             toastMsg = "Сообщения очищены"
                         } else {
@@ -1033,7 +1010,8 @@ fun ChatsScreen(
                 deletedDmIds = deletedDmIds - convId
                 onOpenConversation(convId)
             },
-            onCreateChannel = onCreateChannel
+            onCreateChannel = onCreateChannel,
+            onAddContactByKey = onAddContactByKey
         )
     }
 }
@@ -1320,10 +1298,10 @@ private fun ListGroupLabel(text: String) {
 private fun formatChatPreviewText(raw: String): String {
     val trimmed = raw.trim()
     if (trimmed.isEmpty()) return "Пока тихо."
-    val shown = dev.cm4ker.meshnet.app.text.SharedDomainText.decodeLookalikes(trimmed)
-    val place = parsePlaceCoords(shown)
+    val shown = SharedDomainText.decodeLookalikes(trimmed)
+    val place = PlaceFormat.placeMessage(shown)
     if (place != null) {
         return if (place.caption.isNotBlank()) "📍 Место · ${place.caption}" else "📍 Место"
     }
-    return dev.cm4ker.meshnet.app.text.TextFormat.plainText(shown)
+    return TextFormat.plainText(PlaceFormat.textWithPlaces(shown, "Место"))
 }

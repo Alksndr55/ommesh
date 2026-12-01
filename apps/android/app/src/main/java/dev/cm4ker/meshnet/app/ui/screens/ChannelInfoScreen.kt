@@ -1,14 +1,7 @@
 package dev.cm4ker.meshnet.app.ui.screens
 
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Context
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -32,7 +25,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -68,6 +60,9 @@ import dev.cm4ker.meshnet.app.ui.components.OmmeshRowDivider
 import dev.cm4ker.meshnet.app.ui.components.OmmeshScreenHead
 import dev.cm4ker.meshnet.app.ui.components.OmmeshSearchField
 import dev.cm4ker.meshnet.app.ui.components.OmmeshTextInput
+import dev.cm4ker.meshnet.app.ui.components.OmmeshToastBanner
+import dev.cm4ker.meshnet.app.ui.components.channelAccessOf
+import dev.cm4ker.meshnet.app.ui.components.copyToClipboard
 import dev.cm4ker.meshnet.app.ui.components.formatAgo
 import dev.cm4ker.meshnet.app.ui.components.nodeKindRu
 import dev.cm4ker.meshnet.app.ui.components.pluralRu
@@ -93,7 +88,7 @@ private val NOTICE_LEVELS = listOf(
 private val SOUND_OPTIONS = listOf(
     "default" to "По умолчанию (Чирп)",
     "chirp" to "Чирп",
-    "roger" to "Принято",
+    "ack" to "Принято",
     "hop" to "Хоп",
     "sonar" to "Сонар",
     "none" to "Без звука"
@@ -128,7 +123,7 @@ fun ChannelInfoScreen(
     val c = LocalOmmeshColors.current
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
-    val prefs = remember(context) { context.getSharedPreferences("ommesh_chat_prefs", Context.MODE_PRIVATE) }
+    val prefs = remember(context) { context.getSharedPreferences("ommesh_prefs", Context.MODE_PRIVATE) }
     val convId = channel.conversationId
 
     var nameDraft by remember(channel.name) { mutableStateOf(channel.name) }
@@ -142,7 +137,10 @@ fun ChannelInfoScreen(
         )
     }
     var soundId by remember(convId) {
-        mutableStateOf(prefs.getString("sound_$convId", "default") ?: "default")
+        val raw = prefs.getString("chat_sound_$convId", null)
+            ?: prefs.getString("sound_$convId", "default")
+            ?: "default"
+        mutableStateOf(if (raw == "roger") "ack" else raw)
     }
     var bgId by remember(convId) {
         mutableStateOf(prefs.getString("bg_$convId", "default") ?: "default")
@@ -156,11 +154,7 @@ fun ChannelInfoScreen(
         }
     }
 
-    val access = if (channel.index == 0 || channel.name.equals("Public", ignoreCase = true) || channel.name.startsWith("#")) {
-        ChannelAccess.PUBLIC
-    } else {
-        ChannelAccess.PRIVATE
-    }
+    val access = channelAccessOf(channel.index, channel.name)
     val displayTitle = channel.name.ifBlank { "Канал ${channel.index}" }
 
     val writers = remember(messages, selfName) {
@@ -249,8 +243,7 @@ fun ChannelInfoScreen(
                         modifier = Modifier
                             .clip(RoundedCornerShape(4.dp))
                             .clickable {
-                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                cm?.setPrimaryClip(ClipData.newPlainText("channel", displayTitle))
+                                copyToClipboard(context, "channel", displayTitle)
                                 toastMsg = "Скопировано"
                             }
                             .padding(horizontal = 6.dp, vertical = 2.dp)
@@ -387,8 +380,7 @@ fun ChannelInfoScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clickable {
-                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                cm?.setPrimaryClip(ClipData.newPlainText("channel-key", channel.secret))
+                                copyToClipboard(context, "channel-key", channel.secret)
                                 toastMsg = "Ключ скопирован"
                             }
                             .padding(horizontal = 12.dp, vertical = 12.dp),
@@ -427,31 +419,13 @@ fun ChannelInfoScreen(
             }
         }
 
-        // Toast
-        AnimatedVisibility(
-            visible = toastMsg != null,
-            enter = fadeIn(tween(150)),
-            exit = fadeOut(tween(200)),
+        OmmeshToastBanner(
+            text = toastMsg,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
                 .padding(bottom = 18.dp)
-        ) {
-            Surface(
-                color = c.elevated.copy(alpha = 0.96f),
-                shape = RoundedCornerShape(999.dp),
-                border = BorderStroke(1.dp, c.borderStrong),
-                shadowElevation = 4.dp
-            ) {
-                Text(
-                    text = toastMsg.orEmpty(),
-                    color = c.text,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
-                )
-            }
-        }
+        )
     }
 
     // Select picker bottom sheet (Уведомления / Звук / Фон)
@@ -507,7 +481,7 @@ fun ChannelInfoScreen(
                                     }
                                     "sound" -> {
                                         soundId = id
-                                        prefs.edit().putString("sound_$convId", id).apply()
+                                        prefs.edit().putString("chat_sound_$convId", id).apply()
                                     }
                                     else -> {
                                         bgId = id
@@ -723,8 +697,8 @@ private fun ChannelWritersScreen(
                     label = "Профиль",
                     hint = when {
                         found.isEmpty() -> "Анонса ещё не слышно"
-                        one != null -> "${nodeKindRu(one.type)} · ${routeLabelRu(one.outPathLen)}"
-                        else -> "${found.size} узла с именем ${w.name}"
+                        one != null -> "${nodeKindRu(one.type)} · ${routeLabelRu(one.outPathLen) ?: "по всей сети"}"
+                        else -> "${pluralRu(found.size, "узел", "узла", "узлов")} с именем ${w.name}"
                     },
                     showChevron = false,
                     onClick = {
@@ -760,8 +734,7 @@ private fun ChannelWritersScreen(
                     label = "Копировать имя",
                     showChevron = false,
                     onClick = {
-                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                        cm?.setPrimaryClip(ClipData.newPlainText("name", w.name))
+                        copyToClipboard(context, "name", w.name)
                         menuWriter = null
                     }
                 )
@@ -784,7 +757,7 @@ private fun ChannelWritersScreen(
                     .padding(top = 14.dp, bottom = 18.dp)
             ) {
                 Text(
-                    text = "${matches.second.size} узла с именем ${matches.first}",
+                    text = "${pluralRu(matches.second.size, "узел", "узла", "узлов")} с именем ${matches.first}",
                     color = c.textMuted,
                     fontSize = 12.5.sp,
                     fontWeight = FontWeight.Medium,
@@ -806,7 +779,7 @@ private fun ChannelWritersScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Text(contact.name, color = c.text, fontSize = 14.5.sp, fontWeight = FontWeight.Medium)
                             Text(
-                                text = "${nodeKindRu(contact.type)} · ${routeLabelRu(contact.outPathLen)}",
+                                text = "${nodeKindRu(contact.type)} · ${routeLabelRu(contact.outPathLen) ?: "по всей сети"}",
                                 color = c.textMuted,
                                 fontSize = 12.sp
                             )

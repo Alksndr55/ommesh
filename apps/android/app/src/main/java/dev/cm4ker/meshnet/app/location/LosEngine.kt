@@ -3,25 +3,24 @@ package dev.cm4ker.meshnet.app.location
 import android.content.Context
 import android.graphics.BitmapFactory
 import android.util.LruCache
+import dev.cm4ker.meshnet.app.model.SelfInfo
+import dev.cm4ker.meshnet.core.domainBearingDeg
+import dev.cm4ker.meshnet.core.domainComputeLosJson
+import dev.cm4ker.meshnet.core.domainDistanceM
+import dev.cm4ker.meshnet.core.domainSnrLimit
+import dev.cm4ker.meshnet.core.domainTerrariumDecodeArgb
+import dev.cm4ker.meshnet.core.domainTerrariumMercatorPixel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
-import kotlin.math.PI
-import kotlin.math.asin
 import kotlin.math.ceil
-import kotlin.math.cos
 import kotlin.math.floor
-import kotlin.math.ln
-import kotlin.math.log10
 import kotlin.math.max
 import kotlin.math.min
-import kotlin.math.pow
 import kotlin.math.round
-import kotlin.math.sin
-import kotlin.math.sqrt
-import kotlin.math.tan
 
 data class ElevationProfile(
     val distanceM: Double,
@@ -37,6 +36,17 @@ data class LinkRadio(
     val antennaGainDbi: Double = 2.0,
     val noiseFigureDb: Double = 6.0
 )
+
+fun SelfInfo?.toLinkRadio(): LinkRadio {
+    val s = this ?: return LinkRadio()
+    return LinkRadio(
+        frequencyKhz = s.frequencyKhz.toDouble().takeIf { it > 0.0 } ?: 869_525.0,
+        bandwidthHz = s.bandwidthHz.toDouble().takeIf { it > 0.0 } ?: 250_000.0,
+        spreadingFactor = s.spreadingFactor.takeIf { it in 5..12 } ?: 11,
+        codingRate = s.codingRate.takeIf { it in 5..8 } ?: 5,
+        txPowerDbm = s.txPower.toDouble().takeIf { it > 0.0 } ?: 22.0
+    )
+}
 
 enum class LosVerdict { CLEAR, GRAZED, BLOCKED }
 
@@ -68,41 +78,26 @@ data class LineOfSightResult(
 )
 
 /**
- * 1-to-1 port of `apps/web/src/lib/los.ts` + `apps/web/src/lib/elevation.ts`:
- * - Mapzen Terrarium elevation PNG tiles (`R*256 + G + B/256 - 32768`) with disk + LRU cache
- * - 4/3 Earth curvature bulge, 1st Fresnel zone radius, ITU-R P.526 single knife-edge diffraction,
- *   and LoRa link budget (Semtech SNR floor).
+ * Android Terrarium tile fetcher/cache + thin UniFFI facade over Rust `meshcore-domain::los`:
+ * all 4/3 Earth bulge, Fresnel zone, ITU-R P.526 diffraction, LoRa link budget, geodesic math,
+ * Mercator projection, and Terrarium RGB elevation decoding run in Rust.
  */
 object LosEngine {
-    private const val K_FACTOR = 4.0 / 3.0
-    private const val EARTH_M = 6_371_000.0
-    private const val NEAR_M = 250.0
-    private const val MODEL_SLACK_M = 3.0
     private const val ZOOM = 12
     private const val TILE_SIZE = 256
 
-    private val SNR_LIMIT = mapOf(
-        5 to -2.5,
-        6 to -5.0,
-        7 to -7.5,
-        8 to -10.0,
-        9 to -12.5,
-        10 to -15.0,
-        11 to -17.5,
-        12 to -20.0
-    )
-
     private val decodedCache = object : LruCache<String, FloatArray>(24) {}
 
-    fun snrLimit(sf: Int): Double = SNR_LIMIT[sf] ?: -7.5
+    fun snrLimit(sf: Int): Double = domainSnrLimit(sf.coerceIn(0, 255).toUByte())
 
-    fun distanceM(a: LatLon, b: LatLon): Double {
-        val r = PI / 180.0
-        val dLat = (b.lat - a.lat) * r
-        val dLon = (b.lon - a.lon) * r
-        val h = sin(dLat / 2.0).pow(2) + cos(a.lat * r) * cos(b.lat * r) * sin(dLon / 2.0).pow(2)
-        return 2.0 * 6_371_008.8 * asin(min(1.0, sqrt(h)))
-    }
+    fun distanceM(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double =
+        domainDistanceM(lat1, lon1, lat2, lon2)
+
+    fun distanceM(a: LatLon, b: LatLon): Double =
+        domainDistanceM(a.lat, a.lon, b.lat, b.lon)
+
+    fun bearingDeg(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double =
+        domainBearingDeg(lat1, lon1, lat2, lon2)
 
     fun compute(
         profile: ElevationProfile,
@@ -110,79 +105,66 @@ object LosEngine {
         heightB: Double,
         radio: LinkRadio
     ): LineOfSightResult {
-        val e = profile.elevations
-        val n = e.size
-        require(n >= 2) { "a profile needs both ends" }
-        val totalD = profile.distanceM
-        val ghz = (radio.frequencyKhz / 1_000_000.0).coerceAtLeast(0.001)
-        val a = e[0] + heightA
-        val b = e[n - 1] + heightB
-
-        val points = ArrayList<ProfilePoint>(n)
-        for (i in 0 until n) {
-            val t = i.toDouble() / (n - 1)
-            val d1 = totalD * t
-            val d2 = totalD - d1
-            val bulge = (d1 * d2) / (2.0 * K_FACTOR * EARTH_M)
-            val fresnel = if (d1 > 0.0 && d2 > 0.0 && totalD > 0.0) {
-                17.32 * sqrt(((d1 / 1000.0) * (d2 / 1000.0)) / (ghz * (totalD / 1000.0)))
-            } else 0.0
+        require(profile.elevations.size >= 2) { "a profile needs both ends" }
+        val radioJson = JSONObject()
+            .put("frequencyKhz", radio.frequencyKhz)
+            .put("bandwidthHz", radio.bandwidthHz)
+            .put("spreadingFactor", radio.spreadingFactor)
+            .put("codingRate", radio.codingRate)
+            .put("txPowerDbm", radio.txPowerDbm)
+            .put("antennaGainDbi", radio.antennaGainDbi)
+            .put("noiseFigureDb", radio.noiseFigureDb)
+            .toString()
+        val raw = domainComputeLosJson(
+            distanceM = profile.distanceM,
+            elevations = profile.elevations.toList(),
+            heightA = heightA,
+            heightB = heightB,
+            radioJson = radioJson
+        ) ?: error("LOS calculation failed")
+        val root = JSONObject(raw)
+        val ptsArr = root.getJSONArray("points")
+        val points = ArrayList<ProfilePoint>(ptsArr.length())
+        for (i in 0 until ptsArr.length()) {
+            val o = ptsArr.getJSONObject(i)
             points.add(
                 ProfilePoint(
-                    d = d1,
-                    ground = e[i] + bulge,
-                    line = a + (b - a) * t,
-                    fresnel = fresnel,
-                    near = d1 < NEAR_M || d2 < NEAR_M
+                    d = o.getDouble("d"),
+                    ground = o.getDouble("ground"),
+                    line = o.getDouble("line"),
+                    fresnel = o.getDouble("fresnel"),
+                    near = o.getBoolean("near")
                 )
             )
         }
-
-        var worst: WorstPoint? = null
-        for (i in points.indices) {
-            val p = points[i]
-            if (p.near || p.fresnel == 0.0) continue
-            val clearanceM = p.line - p.ground
-            val ratio = (clearanceM + MODEL_SLACK_M) / p.fresnel
-            if (worst == null || ratio < worst.ratio) {
-                worst = WorstPoint(i, p.d, clearanceM, ratio)
-            }
-        }
-        val w = worst ?: WorstPoint(n / 2, totalD / 2.0, Double.POSITIVE_INFINITY, Double.POSITIVE_INFINITY)
-        val v = -sqrt(2.0) * w.ratio
-        val terrainDb = if (v > -0.78) {
-            6.9 + 20.0 * log10(sqrt((v - 0.1).pow(2) + 1.0) + v - 0.1)
-        } else 0.0
-        val freeSpaceDb = 20.0 * log10(max(totalD, 1.0) / 1000.0) +
-            20.0 * log10((radio.frequencyKhz / 1000.0).coerceAtLeast(0.001)) + 32.44
-        val arrivesDbm = radio.txPowerDbm + 2.0 * radio.antennaGainDbi - freeSpaceDb - terrainDb
-        val limitDbm = -174.0 + 10.0 * log10(radio.bandwidthHz.coerceAtLeast(1.0)) +
-            radio.noiseFigureDb + snrLimit(radio.spreadingFactor)
-        val verdict = when {
-            w.ratio >= 0.6 -> LosVerdict.CLEAR
-            w.ratio >= 0.0 -> LosVerdict.GRAZED
+        val wObj = root.getJSONObject("worst")
+        val worst = WorstPoint(
+            index = wObj.getInt("index"),
+            d = wObj.getDouble("d"),
+            clearanceM = wObj.getDouble("clearanceM"),
+            ratio = wObj.getDouble("ratio")
+        )
+        val verdict = when (root.optString("verdict").lowercase()) {
+            "clear" -> LosVerdict.CLEAR
+            "grazed" -> LosVerdict.GRAZED
             else -> LosVerdict.BLOCKED
         }
-        val bulgeM = (totalD / 2.0).pow(2) / (2.0 * K_FACTOR * EARTH_M)
         return LineOfSightResult(
             points = points,
-            worst = w,
+            worst = worst,
             verdict = verdict,
-            terrainDb = terrainDb,
-            freeSpaceDb = freeSpaceDb,
-            arrivesDbm = arrivesDbm,
-            limitDbm = limitDbm,
-            marginDb = arrivesDbm - limitDbm,
-            bulgeM = bulgeM
+            terrainDb = root.getDouble("terrainDb"),
+            freeSpaceDb = root.getDouble("freeSpaceDb"),
+            arrivesDbm = root.getDouble("arrivesDbm"),
+            limitDbm = root.getDouble("limitDbm"),
+            marginDb = root.getDouble("marginDb"),
+            bulgeM = root.getDouble("bulgeM")
         )
     }
 
     private fun mercatorPixel(lat: Double, lon: Double): Pair<Double, Double> {
-        val n = (1 shl ZOOM) * TILE_SIZE.toDouble()
-        val r = lat * PI / 180.0
-        val x = ((lon + 180.0) / 360.0) * n
-        val y = ((1.0 - ln(tan(r) + 1.0 / cos(r)) / PI) / 2.0) * n
-        return x to y
+        val xy = domainTerrariumMercatorPixel(lat, lon)
+        return xy[0] to xy[1]
     }
 
     private fun loadTile(context: Context, tx: Int, ty: Int): FloatArray {
@@ -219,14 +201,8 @@ object LosEngine {
         bmp.getPixels(pixels, 0, TILE_SIZE, 0, 0, TILE_SIZE, TILE_SIZE)
         bmp.recycle()
 
-        val out = FloatArray(TILE_SIZE * TILE_SIZE)
-        for (i in pixels.indices) {
-            val c = pixels[i]
-            val r = (c shr 16) and 0xFF
-            val g = (c shr 8) and 0xFF
-            val b = c and 0xFF
-            out[i] = (r * 256.0 + g + b / 256.0 - 32768.0).toFloat()
-        }
+        val decoded = domainTerrariumDecodeArgb(pixels.toList())
+        val out = FloatArray(decoded.size) { idx -> decoded[idx] }
         decodedCache.put(key, out)
         return out
     }

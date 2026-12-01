@@ -1,10 +1,13 @@
 package dev.cm4ker.meshnet.app
 
 import dev.cm4ker.meshnet.app.model.McrsInfo
+import dev.cm4ker.meshnet.app.model.MessageRecord
 import dev.cm4ker.meshnet.app.model.ReactionRecord
 import dev.cm4ker.meshnet.app.model.SessionSnapshot
 import dev.cm4ker.meshnet.app.model.groupReactions
 import dev.cm4ker.meshnet.app.model.ownReactionEmoji
+import dev.cm4ker.meshnet.core.FfiMessage
+import dev.cm4ker.meshnet.core.FfiReaction
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -51,31 +54,33 @@ class ReactionsModelTest {
 
     @Test
     fun sessionSnapshotParsesReactionsAndUnreadReactions() {
+        val ffiMsg = FfiMessage(
+            id = "m-1",
+            conversation = "ch:0",
+            isOut = true,
+            text = "hello",
+            senderName = null,
+            timestamp = 1_730_000_000u,
+            receivedAt = 1_730_000_000_000L,
+            snr = null,
+            hops = null,
+            status = 1u,
+            ackTag = null,
+            roundTripMs = null,
+            error = null,
+            reactions = listOf(
+                FfiReaction(emoji = "❤️", by = "Alice", stamp = 1_730_000_010u, mine = false),
+                FfiReaction(emoji = "🔥", by = "Me", stamp = 1_730_000_015u, mine = true)
+            )
+        )
         val json = """
             {
               "status": "ready",
               "unread": {},
-              "unreadReactions": { "ch:0": "m-1" },
-              "messages": {
-                "ch:0": [
-                  {
-                    "id": "m-1",
-                    "conversation": "ch:0",
-                    "direction": "out",
-                    "text": "hello",
-                    "timestamp": 1730000000,
-                    "receivedAt": 1730000000000,
-                    "status": "sent",
-                    "reactions": [
-                      { "emoji": "❤️", "by": "Alice", "stamp": 1730000010, "mine": false },
-                      { "emoji": "🔥", "by": "Me", "stamp": 1730000015, "mine": true }
-                    ]
-                  }
-                ]
-              }
+              "unreadReactions": { "ch:0": "m-1" }
             }
         """.trimIndent()
-        val snap = SessionSnapshot.fromJson(json)
+        val snap = SessionSnapshot.fromMetaJson(json, mapOf("ch:0" to listOf(MessageRecord.fromFfi(ffiMsg))))
         assertEquals("m-1", snap.unreadReactions["ch:0"])
         val msg = snap.messages["ch:0"]!!.single()
         assertEquals(2, msg.reactions.size)
@@ -121,7 +126,7 @@ class ReactionsModelTest {
               }
             }
         """.trimIndent()
-        val snap = SessionSnapshot.fromJson(json)
+        val snap = SessionSnapshot.fromMetaJson(json)
         assertEquals("omsk", snap.floodRegion)
         assertEquals(true, snap.deviceInfo?.repeatEnabled)
         assertEquals(1, snap.deviceInfo?.pathHashMode)

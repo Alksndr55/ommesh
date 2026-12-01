@@ -76,15 +76,16 @@ fun CoverageCellPanel(
         CoverageTone.WEAK -> "Слабый сигнал"
         CoverageTone.NONE -> "Никто не ответил"
     }
+    val ruLocale = remember { Locale.forLanguageTag("ru-RU") }
     val sizeLabel = if (cell.cellM >= 1000) {
-        String.format(Locale("ru", "RU"), "%.1f км", cell.cellM / 1000.0)
+        String.format(ruLocale, "%.1f км", cell.cellM / 1000.0)
     } else {
         "${cell.cellM} м"
     }
     val whenLabel = remember(cell.firstAtMs, cell.lastAtMs) {
         if (cell.lastAtMs <= 0L) "" else {
-            val dayFmt = SimpleDateFormat("d MMM", Locale("ru", "RU"))
-            val timeFmt = SimpleDateFormat("HH:mm", Locale("ru", "RU"))
+            val dayFmt = SimpleDateFormat("d MMM", ruLocale)
+            val timeFmt = SimpleDateFormat("HH:mm", ruLocale)
             val fromStr = dayFmt.format(Date(cell.firstAtMs))
             val toStr = dayFmt.format(Date(cell.lastAtMs))
             when {
@@ -160,8 +161,8 @@ fun CoverageCellPanel(
             val pct = if (cell.n > 0) ((cell.ok.toDouble() / cell.n.toDouble()) * 100.0).roundToInt() else 0
             CoverageStatCol("${cell.n}", pluralRu(cell.n, "пинг", "пинга", "пингов").substringAfter(' '), Modifier.weight(1f))
             CoverageStatCol("$pct %", "ответили", Modifier.weight(1f))
-            CoverageStatCol(cell.snr?.let { formatSnrRu(it) } ?: "—", "медиана", Modifier.weight(1f))
-            CoverageStatCol(cell.best?.let { formatSnrRu(it) } ?: "—", "лучший", Modifier.weight(1f))
+            CoverageStatCol(cell.snr?.let { "${dev.cm4ker.meshnet.app.routing.formatSnrRu(it)} дБ" } ?: "—", "медиана", Modifier.weight(1f))
+            CoverageStatCol(cell.best?.let { "${dev.cm4ker.meshnet.app.routing.formatSnrRu(it)} дБ" } ?: "—", "лучший", Modifier.weight(1f))
         }
 
         // Repeaters list
@@ -285,13 +286,8 @@ private fun SnrChip(snr: Double) {
             .background(fg.copy(alpha = 0.14f))
             .padding(horizontal = 7.dp, vertical = 2.dp)
     ) {
-        Text(formatSnrRu(snr), color = fg, fontSize = 11.5.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Medium)
+        Text("${dev.cm4ker.meshnet.app.routing.formatSnrRu(snr)} дБ", color = fg, fontSize = 11.5.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Medium)
     }
-}
-
-private fun formatSnrRu(snr: Double): String {
-    val sign = if (snr > 0) "+" else ""
-    return "$sign${String.format(Locale("ru", "RU"), "%.1f", snr)} дБ"
 }
 
 /**

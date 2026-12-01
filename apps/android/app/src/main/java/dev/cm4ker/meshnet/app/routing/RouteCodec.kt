@@ -3,6 +3,11 @@ package dev.cm4ker.meshnet.app.routing
 import dev.cm4ker.meshnet.app.model.ContactRecord
 import dev.cm4ker.meshnet.app.model.RoutingConfigRecord
 import dev.cm4ker.meshnet.app.ui.components.pluralRu
+import dev.cm4ker.meshnet.core.domainDecodeRouteJson
+import dev.cm4ker.meshnet.core.domainEncodeRouteJson
+import dev.cm4ker.meshnet.core.domainTraceLegsJson
+import org.json.JSONArray
+import org.json.JSONObject
 import java.util.Locale
 import kotlin.math.ceil
 import kotlin.math.max
@@ -112,20 +117,9 @@ fun contactHashBytes(outPathLen: Int, defaultPathHashMode: Int? = null): Int =
  * Returns `emptyList()` for a 0-hop direct route, and `null` when unknown (`outPathLen == 0xFF`).
  */
 fun contactRoute(outPathLen: Int, outPath: String): List<String>? {
-    if (outPathLen == 0xFF || outPathLen < 0) return null
-    val count = outPathLen and 0x3F
-    if (count == 0) return emptyList()
-    val hexWidth = (((outPathLen ushr 6) and 0x03) + 1) * 2
-    val clean = outPath.lowercase()
-    val out = ArrayList<String>(count)
-    for (i in 0 until count) {
-        val start = i * hexWidth
-        val end = start + hexWidth
-        if (end <= clean.length) {
-            out.add(clean.substring(start, end))
-        }
-    }
-    return out
+    val raw = domainDecodeRouteJson(outPathLen, outPath) ?: return null
+    val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return null
+    return List(arr.length()) { i -> arr.optString(i) }
 }
 
 fun contactRoute(contact: ContactRecord): List<String>? =
@@ -144,37 +138,25 @@ fun routeSignature(outPathLen: Int, outPath: String): String {
  * Returns `null` if invalid (mixed sizes, >63 hops, >64 bytes, or non-hex).
  */
 fun encodeRoute(hashes: List<String>, defaultHashBytes: Int = 1): Pair<Int, String>? {
-    val clean = hashes.map { it.trim().lowercase() }
-    val sizeBytes = if (clean.isNotEmpty()) {
-        val len = clean[0].length
-        if (len == 0 || len % 2 != 0) return null
-        len / 2
-    } else {
-        defaultHashBytes.coerceIn(1, 3)
-    }
-    if (sizeBytes !in 1..4) return null
-    if (clean.size > 63 || clean.size * sizeBytes > 64) return null
-    val hexLen = sizeBytes * 2
-    if (clean.any { h -> h.length != hexLen || h.any { c -> c !in '0'..'9' && c !in 'a'..'f' } }) {
-        return null
-    }
-    val outPathLen = clean.size or ((sizeBytes - 1) shl 6)
-    val joined = clean.joinToString("")
-    val padded = joined.padEnd(128, '0')
-    return outPathLen to padded
+    val raw = domainEncodeRouteJson(hashes, defaultHashBytes.coerceIn(1, 4).toUInt()) ?: return null
+    return runCatching {
+        val o = JSONObject(raw)
+        o.getInt("outPathLen") to o.getString("outPathHex")
+    }.getOrNull()
 }
 
 /** Pairs outbound and return SNRs from a symmetric trace through [relays] hops. */
 fun traceLegs(snrs: List<Double>, relays: Int): List<MeasuredLeg> {
     if (relays <= 0 || snrs.isEmpty()) return emptyList()
-    val out = ArrayList<MeasuredLeg>(relays)
-    for (j in 0 until relays) {
-        val outSnr = snrs.getOrNull(j) ?: break
-        val backIdx = 2 * relays - 1 - j
-        val backSnr = snrs.getOrNull(backIdx) ?: break
-        out.add(MeasuredLeg(outSnr = outSnr, backSnr = backSnr))
+    val raw = domainTraceLegsJson(snrs, relays.toUInt())
+    val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
+    return List(arr.length()) { i ->
+        val o = arr.getJSONObject(i)
+        MeasuredLeg(
+            outSnr = o.getDouble("outSnr"),
+            backSnr = if (o.has("backSnr") && !o.isNull("backSnr")) o.getDouble("backSnr") else null
+        )
     }
-    return out
 }
 
 /** Contacts whose key starts with [hash] (excluding [excludeKey]), preferring repeaters/rooms. */

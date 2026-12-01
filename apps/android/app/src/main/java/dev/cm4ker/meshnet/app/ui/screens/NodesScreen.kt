@@ -1,20 +1,13 @@
 package dev.cm4ker.meshnet.app.ui.screens
 
 import android.Manifest
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Context
-import android.content.Intent
-import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -108,7 +101,9 @@ import dev.cm4ker.meshnet.app.location.LatLon
 import dev.cm4ker.meshnet.app.location.PhoneLocationStore
 import dev.cm4ker.meshnet.app.location.PlaceFormat
 import dev.cm4ker.meshnet.app.location.locateErrorMessageRu
+import dev.cm4ker.meshnet.app.location.toLinkRadio
 import dev.cm4ker.meshnet.app.model.ContactRecord
+import dev.cm4ker.meshnet.app.model.DomainHelpers
 import dev.cm4ker.meshnet.app.model.SessionSnapshot
 import dev.cm4ker.meshnet.app.model.SessionStatus
 import dev.cm4ker.meshnet.app.routing.EMPTY_OVERLAY
@@ -145,8 +140,10 @@ import dev.cm4ker.meshnet.app.ui.components.OmmeshLinkRow
 import dev.cm4ker.meshnet.app.ui.components.OmmeshRowDivider
 import dev.cm4ker.meshnet.app.ui.components.OmmeshSearchField
 import dev.cm4ker.meshnet.app.ui.components.OmmeshSwitch
+import dev.cm4ker.meshnet.app.ui.components.OmmeshToastBanner
 import dev.cm4ker.meshnet.app.ui.components.OsmTileCache
 import dev.cm4ker.meshnet.app.ui.components.bearingCompassRu
+import dev.cm4ker.meshnet.app.ui.components.copyToClipboard
 import dev.cm4ker.meshnet.app.ui.components.distanceKm
 import dev.cm4ker.meshnet.app.ui.components.formatAgo
 import dev.cm4ker.meshnet.app.ui.components.formatDistanceRu
@@ -158,29 +155,25 @@ import dev.cm4ker.meshnet.app.ui.theme.LocalOmmeshColors
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Locale
-import kotlin.math.PI
 import kotlin.math.abs
-import kotlin.math.atan
-import kotlin.math.cos
 import kotlin.math.hypot
-import kotlin.math.ln
 import kotlin.math.max
-import kotlin.math.pow
-import kotlin.math.sinh
 
-enum class NodeKindFilter(val label: String) {
-    ALL("Все"),
-    FAVOURITES("Избранные"),
-    PEOPLE("Люди"),
-    REPEATERS("Репитеры"),
-    ROOMS("Комнаты"),
-    SENSORS("Датчики")
+enum class NodeKindFilter(val id: String, val label: String) {
+    ALL("all", "Все"),
+    FAVOURITES("favourites", "Избранные"),
+    YOURS("yours", "Ваши"),
+    PEOPLE("people", "Люди"),
+    REPEATERS("repeaters", "Репитеры"),
+    ROOMS("rooms", "Комнаты"),
+    SENSORS("sensors", "Датчики")
 }
 
-enum class NodeSortOrder(val label: String) {
-    RECENT("Недавно слышны"),
-    NEAR("Ближе"),
-    NAME("По имени")
+enum class NodeSortOrder(val id: String, val label: String) {
+    RECENT("heard", "Недавно слышны"),
+    NEAR("nearest", "Ближе"),
+    RELAYS("relays", "Меньше хопов"),
+    NAME("name", "По имени")
 }
 
 private val SILENT_DAY_OPTIONS = listOf(
@@ -197,13 +190,21 @@ fun NodesScreen(
     routingEngine: RoutingEngine? = null,
     selectedProfileKey: String? = null,
     onSelectProfile: ((String?) -> Unit)? = null,
+    focusTarget: Pair<Int, LatLon>? = null,
     mutedIds: Set<String> = emptySet(),
     onToggleMute: (String) -> Unit = {},
     onSendLogin: (String, String) -> Unit = { _, _ -> },
+    onLogout: (String) -> Unit = {},
+    onSendTelemetryReq: (String) -> Unit = {},
+    onSendStatusReq: (String) -> Unit = {},
+    onSetContactFavourite: (String, Boolean) -> Unit = { _, _ -> },
+    onRenameContact: (String, String) -> Unit = { _, _ -> },
+    onShareContactOverRadio: (String) -> Unit = {},
+    onSendNodeDiscover: (Int) -> Unit = {},
+    onStopNodeDiscover: () -> Unit = {},
     onSendCli: (String, String) -> Unit = { _, _ -> },
     onOpenConsole: (String) -> Unit = {},
     onOpenConversation: (String) -> Unit,
-    onOpenProfile: ((String) -> Unit)? = null,
     onResetContactPath: (String) -> Unit = {},
     onRemoveContact: (String) -> Unit = {},
     onSetPosition: (Double, Double) -> Unit = { _, _ -> },
@@ -222,10 +223,7 @@ fun NodesScreen(
     var pinnedFirst by rememberSaveable { mutableStateOf(true) }
     var silentDays by rememberSaveable { mutableStateOf<Int?>(null) }
     var filterOpen by remember { mutableStateOf(false) }
-    var directOnly by rememberSaveable { mutableStateOf(false) }
     var grouping by remember { mutableStateOf(mapPrefs.getBoolean("grouping_on", true)) }
-    var showLinks by rememberSaveable { mutableStateOf(true) }
-    var selectedNode by remember { mutableStateOf<ContactRecord?>(null) }
     var internalProfileKey by remember { mutableStateOf<String?>(null) }
     val activeProfileKey = if (onSelectProfile != null) selectedProfileKey else internalProfileKey
     val setActiveProfileKey: (String?) -> Unit = { key ->
@@ -333,45 +331,24 @@ fun NodesScreen(
     val filterChanged = kindFilter != NodeKindFilter.ALL ||
         sortOrder != NodeSortOrder.RECENT ||
         !pinnedFirst ||
-        silentDays != null ||
-        directOnly
+        silentDays != null
 
-    val nowSec = System.currentTimeMillis() / 1000L
-    val filteredNodes = remember(snapshot.contacts, query, kindFilter, sortOrder, pinnedFirst, silentDays, directOnly, self) {
-        val q = query.trim().lowercase()
-        val cutoffSec = silentDays?.let { nowSec - it * 86_400L }
-        val base = snapshot.contacts.filter { node ->
-            val matchesQuery = q.isEmpty() ||
-                node.name.lowercase().contains(q) ||
-                node.publicKey.lowercase().startsWith(q)
-            val matchesKind = when (kindFilter) {
-                NodeKindFilter.ALL -> true
-                NodeKindFilter.FAVOURITES -> (node.flags and 1) != 0
-                NodeKindFilter.PEOPLE -> node.type == 1
-                NodeKindFilter.REPEATERS -> node.type == 2
-                NodeKindFilter.ROOMS -> node.type == 3
-                NodeKindFilter.SENSORS -> node.type == 4
-            }
-            val matchesDirect = !directOnly || node.outPathLen == 0
-            val matchesSilent = q.isNotEmpty() || cutoffSec == null || node.lastAdvert == 0L || node.lastAdvert >= cutoffSec
-            matchesQuery && matchesKind && matchesDirect && matchesSilent
-        }
-        val comparator = when (sortOrder) {
-            NodeSortOrder.RECENT -> compareByDescending<ContactRecord> { it.lastAdvert }
-                .thenBy { it.name.lowercase() }
-            NodeSortOrder.NEAR -> compareBy<ContactRecord> { node ->
-                if (selfHasPos && hasValidPosition(node.lat, node.lon)) {
-                    distanceKm(self!!.lat, self.lon, node.lat, node.lon)
-                } else Double.MAX_VALUE
-            }
-            NodeSortOrder.NAME -> compareBy<ContactRecord> { it.name.lowercase() }
-        }
-        if (pinnedFirst) {
-            base.sortedWith(compareByDescending<ContactRecord> { (it.flags and 1) != 0 }.then(comparator))
-        } else {
-            base.sortedWith(comparator)
-        }
+    val nodeOrder = remember(snapshot.contacts, snapshot.logins, query, kindFilter, sortOrder, pinnedFirst, silentDays, self) {
+        DomainHelpers.filterAndSortNodes(
+            contacts = snapshot.contacts,
+            logins = snapshot.logins,
+            filter = kindFilter.id,
+            sort = sortOrder.id,
+            favouritesFirst = pinnedFirst,
+            query = query,
+            silentDays = silentDays,
+            nowSecs = System.currentTimeMillis() / 1000L,
+            selfLat = if (selfHasPos) self!!.lat else null,
+            selfLon = if (selfHasPos) self!!.lon else null
+        )
     }
+    val filteredNodes = nodeOrder.contacts
+    val hiddenSilentCount = nodeOrder.hiddenSilent
 
     fun settleSheet(velocityYPxPerSec: Float = 0f) {
         val cur = sheetFracAnim.value
@@ -451,6 +428,7 @@ fun NodesScreen(
     fun startWhoHearsAsk() {
         if (hearsListening || snapshot.status != SessionStatus.READY) return
         onSendAdvert(false)
+        onSendNodeDiscover(0x0F)
         hearsListening = true
         hearsProgress = 0f
         hearsLastAtMs = System.currentTimeMillis()
@@ -465,6 +443,16 @@ fun NodesScreen(
             }
             hearsListening = false
             hearsProgress = 0f
+            onStopNodeDiscover()
+        }
+    }
+    androidx.compose.runtime.DisposableEffect(whoHearsOpen) {
+        onDispose {
+            if (hearsListening) {
+                hearsListening = false
+                hearsProgress = 0f
+                onStopNodeDiscover()
+            }
         }
     }
 
@@ -508,6 +496,16 @@ fun NodesScreen(
                 camInitialized = true
                 val visibleCenterY = max(140f, (1f - sheetFracAnim.value) * totalHeightPx) / 2f
                 camera.snapPointTo(baseLat, baseLon, camera.zoom, totalWidthPx, totalHeightPx, density.density, totalWidthPx / 2f, visibleCenterY)
+            }
+        }
+
+        // Fly camera when opened from a chat place message ("На карте сети")
+        LaunchedEffect(focusTarget?.first, totalWidthPx, totalHeightPx) {
+            val pt = focusTarget?.second ?: return@LaunchedEffect
+            if (totalHeightPx > 100f && hasValidPosition(pt.lat, pt.lon)) {
+                camInitialized = true
+                val visibleCenterY = max(140f, (1f - sheetFracAnim.value) * totalHeightPx) / 2f
+                camera.easeTo(pt.lat, pt.lon, max(camera.zoom, 14.5), totalWidthPx, totalHeightPx, density.density, scope, totalWidthPx / 2f, visibleCenterY)
             }
         }
 
@@ -596,7 +594,7 @@ fun NodesScreen(
                     null -> activeProfileContact?.publicKey
                 },
                 overlay = activeOverlay,
-                showLinks = (showLinks || whoHearsOpen) && activeOverlay.lines.isEmpty(),
+                showLinks = activeOverlay.lines.isEmpty(),
                 highlightDirect = whoHearsOpen,
                 communityCoverage = if (coverageLayer.on) coverageLayer.data else null,
                 pickedCoverageCellId = pickedCoverageCellId,
@@ -615,7 +613,7 @@ fun NodesScreen(
                 onSelectNode = { node ->
                     val tool = activeRoutingTool
                     when {
-                        tool is MeshRoutingTool.Route && tool.draft != null && routingEngine != null -> {
+                        tool is MeshRoutingTool.Route && tool.draft != null -> {
                             val nk = node.publicKey.lowercase()
                             if (nk == tool.key) {
                                 toastMsg = "Это конечная точка маршрута"
@@ -632,21 +630,21 @@ fun NodesScreen(
                                 } else {
                                     resolvedDraft + nk
                                 }
-                                routingEngine.editRoute(tool.key, next)
+                                routingEngine?.editRoute(tool.key, next)
                             }
                         }
-                        tool is MeshRoutingTool.Span && routingEngine != null -> {
+                        tool is MeshRoutingTool.Span -> {
                             val nk = node.publicKey.lowercase()
                             if (node.type != 2) {
                                 toastMsg = "Выберите репитер: трассировку передают дальше только они."
                             } else if (nk != tool.from) {
-                                routingEngine.openSpan(tool.from, nk)
+                                routingEngine?.openSpan(tool.from, nk)
                             }
                         }
-                        tool is MeshRoutingTool.Neighbours && routingEngine != null -> {
+                        tool is MeshRoutingTool.Neighbours -> {
                             val nk = node.publicKey.lowercase()
                             if (nk != tool.key) {
-                                routingEngine.setNeighbourLink(nk)
+                                routingEngine?.setNeighbourLink(nk)
                             }
                         }
                         else -> {
@@ -659,8 +657,8 @@ fun NodesScreen(
                 },
                 onSelectOverlayLine = { line ->
                     val tool = activeRoutingTool
-                    if (tool is MeshRoutingTool.Neighbours && line.neighbourKey != null && routingEngine != null) {
-                        routingEngine.setNeighbourLink(line.neighbourKey)
+                    if (tool is MeshRoutingTool.Neighbours && line.neighbourKey != null) {
+                        routingEngine?.setNeighbourLink(line.neighbourKey)
                     } else if (line.tappable) {
                         overlayLosPair = Triple(line.from, line.to, line.measured)
                     }
@@ -765,8 +763,7 @@ fun NodesScreen(
 
             // Floating "Поставить радио сюда" pill when phone fix is shown and far from radio (> 50m)
             val pFix = if (showPhoneDot) phoneState.fix else null
-            val showPutHere = pFix != null && (!selfHasPos || distanceKm(pFix.lat, pFix.lon, self!!.lat, self.lon) * 1000.0 > 50.0)
-            if (showPutHere && pFix != null) {
+            if (pFix != null && (!selfHasPos || distanceKm(pFix.lat, pFix.lon, self!!.lat, self.lon) * 1000.0 > 50.0)) {
                 Surface(
                     color = c.elevated.copy(alpha = 0.95f),
                     shape = RoundedCornerShape(999.dp),
@@ -1047,8 +1044,8 @@ fun NodesScreen(
                     if (sortOrder != NodeSortOrder.RECENT) {
                         FilterChipPill(label = "${sortOrder.label} ×", selected = true) { sortOrder = NodeSortOrder.RECENT }
                     }
-                    if (directOnly) {
-                        FilterChipPill(label = "Напрямую ×", selected = true) { directOnly = false }
+                    if (silentDays != null) {
+                        FilterChipPill(label = "Скрыты > $silentDays дн. ×", selected = true) { silentDays = null }
                     }
                 }
             }
@@ -1057,7 +1054,7 @@ fun NodesScreen(
             val pickedCell = remember(pickedCoverageCellId, coverageLayer.data) {
                 pickedCoverageCellId?.let { CommunityCoverageStore.findCell(coverageLayer.data, it) }
             }
-            if (activeRoutingTool != null && routingEngine != null) {
+            if (activeRoutingTool != null) {
                 Column(
                     modifier = Modifier
                         .weight(1f)
@@ -1247,6 +1244,25 @@ fun NodesScreen(
                                 }
                             )
                         }
+                        if (groupNodes == null && hiddenSilentCount > 0) {
+                            item(key = "__hidden_silent__") {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { silentDays = null }
+                                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                                    horizontalArrangement = Arrangement.Center,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "Скрыто молчащих: $hiddenSilentCount · показать все",
+                                        color = c.accent,
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                }
+                            }
+                        }
                         item { Spacer(Modifier.height(24.dp)) }
                     }
                 }
@@ -1413,6 +1429,12 @@ fun NodesScreen(
                             }
                         },
                         onSendLogin = { pwd -> onSendLogin(profileContact.publicKey, pwd) },
+                        onLogout = { onLogout(profileContact.publicKey) },
+                        onSendTelemetryReq = { onSendTelemetryReq(profileContact.publicKey) },
+                        onSendStatusReq = { onSendStatusReq(profileContact.publicKey) },
+                        onSetFavourite = { fav -> onSetContactFavourite(profileContact.publicKey, fav) },
+                        onRenameContact = { name -> onRenameContact(profileContact.publicKey, name) },
+                        onShareContactOverRadio = { onShareContactOverRadio(profileContact.publicKey) },
                         onSendCli = { cmd -> onSendCli(profileContact.publicKey, cmd) },
                         onOpenConsole = { onOpenConsole(profileContact.publicKey) },
                         onResetPath = { onResetContactPath(profileContact.publicKey) },
@@ -1426,30 +1448,12 @@ fun NodesScreen(
             }
         }
 
-        // Toast overlay
-        AnimatedVisibility(
-            visible = toastMsg != null,
-            enter = fadeIn(tween(150)),
-            exit = fadeOut(tween(200)),
+        OmmeshToastBanner(
+            text = toastMsg,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .padding(bottom = 20.dp)
-        ) {
-            Surface(
-                color = c.elevated.copy(alpha = 0.96f),
-                shape = RoundedCornerShape(999.dp),
-                border = BorderStroke(1.dp, c.borderStrong),
-                shadowElevation = 4.dp
-            ) {
-                Text(
-                    text = toastMsg.orEmpty(),
-                    color = c.text,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
-                )
-            }
-        }
+        )
     }
 
     // Long-press on map spot menu (`openSpotMenu` in Mesh.tsx:717-743)
@@ -1505,8 +1509,7 @@ fun NodesScreen(
                     label = "Копировать координаты",
                     showChevron = false,
                     onClick = {
-                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        cm.setPrimaryClip(ClipData.newPlainText("coords", coordsText))
+                        copyToClipboard(context, "coords", coordsText)
                         toastMsg = "Скопировано"
                         spotMenu = null
                     }
@@ -1521,13 +1524,7 @@ fun NodesScreen(
         dev.cm4ker.meshnet.app.ui.components.LosViewSheet(
             from = activeOverlayLos.first,
             to = activeOverlayLos.second,
-            radio = dev.cm4ker.meshnet.app.location.LinkRadio(
-                frequencyKhz = if (ovSelf.frequencyKhz > 0) ovSelf.frequencyKhz.toDouble() else 869_525.0,
-                bandwidthHz = if (ovSelf.bandwidthHz > 0) ovSelf.bandwidthHz.toDouble() else 250_000.0,
-                spreadingFactor = if (ovSelf.spreadingFactor in 5..12) ovSelf.spreadingFactor else 11,
-                codingRate = if (ovSelf.codingRate in 5..8) ovSelf.codingRate else 5,
-                txPowerDbm = if (ovSelf.txPower > 0) ovSelf.txPower.toDouble() else 22.0
-            ),
+            radio = ovSelf.toLinkRadio(),
             onDismiss = { overlayLosPair = null }
         )
     }
@@ -1550,13 +1547,7 @@ fun NodesScreen(
                 key = null,
                 defaultHeightM = 2.0
             ),
-            radio = dev.cm4ker.meshnet.app.location.LinkRadio(
-                frequencyKhz = if (losSelf.frequencyKhz > 0) losSelf.frequencyKhz.toDouble() else 869_525.0,
-                bandwidthHz = if (losSelf.bandwidthHz > 0) losSelf.bandwidthHz.toDouble() else 250_000.0,
-                spreadingFactor = if (losSelf.spreadingFactor in 5..12) losSelf.spreadingFactor else 11,
-                codingRate = if (losSelf.codingRate in 5..8) losSelf.codingRate else 5,
-                txPowerDbm = if (losSelf.txPower > 0) losSelf.txPower.toDouble() else 22.0
-            ),
+            radio = losSelf.toLinkRadio(),
             onDismiss = { spotLosTarget = null }
         )
     }
@@ -1703,79 +1694,10 @@ fun NodesScreen(
                                 sortOrder = NodeSortOrder.RECENT
                                 pinnedFirst = true
                                 silentDays = null
-                                directOnly = false
                                 filterOpen = false
                             }
                         )
                     }
-                }
-            }
-        }
-    }
-
-    // Fallback Node Profile Bottom Sheet
-    val node = selectedNode
-    if (node != null) {
-        ModalBottomSheet(
-            onDismissRequest = { selectedNode = null },
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-            containerColor = c.bg,
-            dragHandle = null
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .padding(top = 14.dp, bottom = 20.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp)
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    OmmeshAvatar(name = node.name.ifBlank { node.publicKey.take(8) }, size = 48.dp, nodeType = node.type)
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(node.name.ifBlank { node.publicKey.take(10) }, color = c.text, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(nodeKindRu(node.type), color = c.textMuted, fontSize = 12.5.sp)
-                    }
-                    OmmeshIconButton(onClick = { selectedNode = null }) {
-                        OmmeshIcon(OmmeshIcons.Close, tint = c.textMuted, size = 18.dp)
-                    }
-                }
-                if (node.type == 1 || node.type == 3) {
-                    Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-                        OmmeshButton(
-                            onClick = {
-                                val convId = node.conversationId
-                                selectedNode = null
-                                onOpenConversation(convId)
-                            },
-                            variant = OmmeshButtonVariant.PRIMARY,
-                            size = OmmeshButtonSize.LG,
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text("Написать", color = c.accentContrast, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                        }
-                    }
-                }
-                OmmeshGroup {
-                    OmmeshLinkRow(
-                        icon = OmmeshIcons.Refresh,
-                        label = "Сбросить маршрут",
-                        showChevron = false,
-                        onClick = { onResetContactPath(node.publicKey); selectedNode = null }
-                    )
-                    OmmeshRowDivider()
-                    OmmeshLinkRow(
-                        icon = OmmeshIcons.Trash,
-                        label = "Удалить контакт",
-                        danger = true,
-                        showChevron = false,
-                        onClick = { onRemoveContact(node.publicKey); selectedNode = null }
-                    )
                 }
             }
         }
@@ -2048,31 +1970,32 @@ private fun MeshMapCanvas(
         return ex * ex + ey * ey
     }
 
-    val labelPaint = remember(c.text) {
+    val labelPaint = remember(c.text, c.isDark, density) {
         android.graphics.Paint().apply {
             isAntiAlias = true
             color = c.text.toArgb()
-            textSize = 32f
+            textSize = 11.5f * density
             setShadowLayer(4f, 0f, 1f, if (c.isDark) android.graphics.Color.BLACK else android.graphics.Color.WHITE)
         }
     }
-    val timePaint = remember(c.textMuted) {
+    val timePaint = remember(c.textMuted, c.isDark, density) {
         android.graphics.Paint().apply {
             isAntiAlias = true
             color = c.textMuted.toArgb()
-            textSize = 28f
+            textSize = 10f * density
             setShadowLayer(4f, 0f, 1f, if (c.isDark) android.graphics.Color.BLACK else android.graphics.Color.WHITE)
         }
     }
-    val clusterCountPaint = remember(c.accentContrast) {
+    val clusterCountPaint = remember(c.accentContrast, density) {
         android.graphics.Paint().apply {
             isAntiAlias = true
             color = c.accentContrast.toArgb()
-            textSize = 32f
+            textSize = 11.5f * density
             textAlign = android.graphics.Paint.Align.CENTER
             isFakeBoldText = true
         }
     }
+    val reusablePath = remember { Path() }
 
     val tileSizePx = 256f * density
 
@@ -2199,7 +2122,7 @@ private fun MeshMapCanvas(
                             val mapZoom = camera.zoom.coerceIn(3.0, 18.5)
                             val lvl = CommunityCoverageStore.pickLevel(cov, mapZoom, camera.lat)
                             if (lvl != null) {
-                                val metresPerPx = (156_543.033_92 * cos(camera.lat * PI / 180.0)) / (2.0.pow(mapZoom) * density)
+                                val metresPerPx = PlaceFormat.tileMetresPerPixel(camera.lat, mapZoom) / density
                                 val cellRadiusPx = (lvl.cellM / 1.7320508 / metresPerPx).toFloat().coerceAtLeast(14f * density)
                                 val hitCell = lvl.cells.minByOrNull { cell ->
                                     val p = camera.project(cell.lat, cell.lon, w, h, density)
@@ -2262,12 +2185,12 @@ private fun MeshMapCanvas(
                     val centerPt = project(cell.lat, cell.lon)
                     if (centerPt.x < -padPx || centerPt.x > w + padPx || centerPt.y < -padPx || centerPt.y > h + padPx) continue
                     val verts = CommunityCoverageStore.hexVertices(cell.lat, cell.lon, lvl.cellM)
-                    val hexPath = Path()
+                    reusablePath.reset()
                     verts.forEachIndexed { idx, v ->
                         val vp = project(v.lat, v.lon)
-                        if (idx == 0) hexPath.moveTo(vp.x, vp.y) else hexPath.lineTo(vp.x, vp.y)
+                        if (idx == 0) reusablePath.moveTo(vp.x, vp.y) else reusablePath.lineTo(vp.x, vp.y)
                     }
-                    hexPath.close()
+                    reusablePath.close()
                     val baseColor = when (cell.tone) {
                         CoverageTone.GOOD -> c.success
                         CoverageTone.FAIR -> c.warning
@@ -2275,9 +2198,9 @@ private fun MeshMapCanvas(
                         CoverageTone.NONE -> c.textMuted
                     }
                     val isPicked = cell.id == pickedCoverageCellId
-                    drawPath(hexPath, color = baseColor.copy(alpha = if (isPicked) 0.42f else 0.24f))
+                    drawPath(reusablePath, color = baseColor.copy(alpha = if (isPicked) 0.42f else 0.24f))
                     drawPath(
-                        hexPath,
+                        reusablePath,
                         color = if (isPicked) c.text else baseColor.copy(alpha = 0.65f),
                         style = Stroke(width = if (isPicked) 2.5.dp.toPx() else 1.dp.toPx())
                     )
@@ -2290,7 +2213,7 @@ private fun MeshMapCanvas(
         // Neighbour filter distance rings
         for (ring in overlay.rings) {
             val center = project(ring.lat, ring.lon)
-            val metresPerPx = (156_543.033_92 * cos(ring.lat * PI / 180.0)) / (2.0.pow(mapZoom) * density)
+            val metresPerPx = PlaceFormat.tileMetresPerPixel(ring.lat, mapZoom) / density
             val radiusPx = ((ring.km * 1000.0) / metresPerPx).toFloat()
             if (radiusPx > 8f && radiusPx < max(w, h) * 3f) {
                 drawCircle(
@@ -2422,13 +2345,13 @@ private fun MeshMapCanvas(
 
         // Self radio beacon (projected at its true geographic lat/lon!)
         if (selfPos != null) {
-            drawCircle(c.accent.copy(alpha = 0.24f), radius = 52f, center = selfPos)
-            drawCircle(c.accent.copy(alpha = 0.72f), radius = 32f, center = selfPos)
-            drawCircle(c.bg, radius = 14f, center = selfPos)
-            drawCircle(c.text, radius = 14f, center = selfPos, style = Stroke(width = 4f))
+            drawCircle(c.accent.copy(alpha = 0.24f), radius = 19f * density, center = selfPos)
+            drawCircle(c.accent.copy(alpha = 0.72f), radius = 11.5f * density, center = selfPos)
+            drawCircle(c.bg, radius = 5f * density, center = selfPos)
+            drawCircle(c.text, radius = 5f * density, center = selfPos, style = Stroke(width = 1.5f * density))
 
             val selfName = self?.name?.ifBlank { "Радио" } ?: "Радио"
-            nativeCanvas.drawText(selfName, selfPos.x + 22f, selfPos.y + 10f, labelPaint)
+            nativeCanvas.drawText(selfName, selfPos.x + 8f * density, selfPos.y + 4f * density, labelPaint)
         }
 
         // Placed node markers or grouped cluster badges
@@ -2443,24 +2366,23 @@ private fun MeshMapCanvas(
                 }
                 drawCircle(c.accent, radius = r, center = p)
                 drawCircle(c.bg, radius = r, center = p, style = Stroke(width = 2.dp.toPx()))
-                nativeCanvas.drawText("${cl.members.size}", p.x, p.y + 11f, clusterCountPaint)
+                nativeCanvas.drawText("${cl.members.size}", p.x, p.y + 4f * density, clusterCountPaint)
             } else {
                 val n = cl.members[0]
                 val isSelected = selectedNodeKey != null && n.publicKey.equals(selectedNodeKey, ignoreCase = true)
-                val r = if (isSelected) 21f else 18f
+                val r = (if (isSelected) 7.5f else 6.5f) * density
                 if (isSelected) {
-                    drawCircle(c.accent.copy(alpha = 0.26f), radius = 38f, center = p)
-                    drawCircle(c.accent, radius = 26f, center = p, style = Stroke(width = 3.5f))
+                    drawCircle(c.accent.copy(alpha = 0.26f), radius = 14f * density, center = p)
+                    drawCircle(c.accent, radius = 9.5f * density, center = p, style = Stroke(width = 1.3f * density))
                 }
-                val diamond = Path().apply {
-                    moveTo(p.x, p.y - r)
-                    lineTo(p.x + r, p.y)
-                    lineTo(p.x, p.y + r)
-                    lineTo(p.x - r, p.y)
-                    close()
-                }
-                drawPath(diamond, color = if (isSelected) c.accent else diamondFill)
-                drawCircle(diamondDot, radius = 4.5f, center = p)
+                reusablePath.reset()
+                reusablePath.moveTo(p.x, p.y - r)
+                reusablePath.lineTo(p.x + r, p.y)
+                reusablePath.lineTo(p.x, p.y + r)
+                reusablePath.lineTo(p.x - r, p.y)
+                reusablePath.close()
+                drawPath(reusablePath, color = if (isSelected) c.accent else diamondFill)
+                drawCircle(diamondDot, radius = 1.7f * density, center = p)
 
                 // Numbered order badge for relays in an active route draft
                 val relayOrder = overlay.numbers[n.publicKey.lowercase()]
@@ -2478,15 +2400,16 @@ private fun MeshMapCanvas(
                 val nameW = labelPaint.measureText(nameStr)
                 val agoW = if (agoStr.isNotEmpty()) timePaint.measureText(agoStr) else 0f
                 val totalW = nameW + agoW
-                val rightSafeLimit = w - 180f
-                val textX = if (p.x + r + 10f + totalW > rightSafeLimit) {
-                    (p.x - r - 10f - totalW).coerceAtLeast(16f)
+                val rightSafeLimit = w - 64f * density
+                val labelGap = 4f * density
+                val textX = if (p.x + r + labelGap + totalW > rightSafeLimit) {
+                    (p.x - r - labelGap - totalW).coerceAtLeast(6f * density)
                 } else {
-                    p.x + r + 10f
+                    p.x + r + labelGap
                 }
-                nativeCanvas.drawText(nameStr, textX, p.y + 10f, labelPaint)
+                nativeCanvas.drawText(nameStr, textX, p.y + 4f * density, labelPaint)
                 if (agoStr.isNotEmpty()) {
-                    nativeCanvas.drawText(agoStr, textX + nameW, p.y + 10f, timePaint)
+                    nativeCanvas.drawText(agoStr, textX + nameW, p.y + 4f * density, timePaint)
                 }
             }
         }

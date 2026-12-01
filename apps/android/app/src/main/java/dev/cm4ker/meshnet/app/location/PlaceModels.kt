@@ -11,24 +11,27 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Looper
 import androidx.core.content.ContextCompat
+import dev.cm4ker.meshnet.core.domainFindPlacesUtf16Json
+import dev.cm4ker.meshnet.core.domainPlaceMessageJson
+import dev.cm4ker.meshnet.core.domainPlaceOfMarkJson
+import dev.cm4ker.meshnet.core.domainPlaceText
+import dev.cm4ker.meshnet.core.domainPointFromTextJson
+import dev.cm4ker.meshnet.core.domainRoughPointJson
+import dev.cm4ker.meshnet.core.domainTextWithPlaces
+import dev.cm4ker.meshnet.core.domainTileMetresPerPixel
+import dev.cm4ker.meshnet.core.domainZoomToFit
 import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
 import kotlin.coroutines.resume
-import kotlin.math.PI
 import kotlin.math.abs
-import kotlin.math.cos
-import kotlin.math.floor
-import kotlin.math.ln
 import kotlin.math.max
-import kotlin.math.min
-import kotlin.math.pow
-import kotlin.math.roundToInt
 
 /**
  * 1-to-1 port of `apps/web/src/lib/place.ts`, `placeDraft.ts`, and `phonePosition.ts`.
@@ -80,154 +83,74 @@ fun hasValidCoords(lat: Double, lon: Double): Boolean =
         !(lat == 0.0 && lon == 0.0)
 
 object PlaceFormat {
-    private const val NUM = "-?\\d{1,3}(?:\\.\\d+)?"
-    private const val WHOLE = "(?!\\d|\\.\\d|\\.\\.|…)"
-    private val PLACE_REGEX = Regex(
-        "geo:$NUM,$NUM$WHOLE(?:;[A-Za-z-]+=[^;\\s]*)*|\\bm:$NUM,$NUM\\|[^|\\n]*\\|[A-Za-z]+|\\[(?:WAY|LOC)\\]$NUM,$NUM$WHOLE",
-        RegexOption.IGNORE_CASE
+    private fun parsePlace(o: JSONObject): PlaceMark = PlaceMark(
+        lat = o.getDouble("lat"),
+        lon = o.getDouble("lon"),
+        u = if (o.has("u") && !o.isNull("u")) o.optDouble("u") else null,
+        rough = o.optBoolean("rough", false),
+        label = o.optString("label", "")
     )
-    private val PARTS_REGEX = Regex(
-        "^geo:($NUM),($NUM)((?:;[A-Za-z-]+=[^;\\s]*)*)$|^m:($NUM),($NUM)\\|([^|\\n]*)\\|[A-Za-z]+$|^\\[(?:WAY|LOC)\\]($NUM),($NUM)$",
-        RegexOption.IGNORE_CASE
-    )
-
-    private fun decimals(number: String): Int {
-        val dot = number.indexOf('.')
-        return if (dot < 0) 0 else number.length - dot - 1
-    }
 
     fun placeOfMark(mark: String): PlaceMark? {
-        val m = PARTS_REGEX.matchEntire(mark) ?: return null
-        val (latText, lonText) = when {
-            m.groupValues[1].isNotEmpty() -> m.groupValues[1] to m.groupValues[2]
-            m.groupValues[4].isNotEmpty() -> m.groupValues[4] to m.groupValues[5]
-            else -> m.groupValues[7] to m.groupValues[8]
-        }
-        val lat = latText.toDoubleOrNull() ?: return null
-        val lon = lonText.toDoubleOrNull() ?: return null
-        if (!lat.isFinite() || !lon.isFinite() || abs(lat) > 90.0 || abs(lon) > 180.0) return null
-        var u: Double? = null
-        val params = m.groupValues[3]
-        if (params.isNotEmpty()) {
-            for (param in params.split(';')) {
-                val eq = param.indexOf('=')
-                if (eq > 0) {
-                    val key = param.substring(0, eq).lowercase(Locale.US)
-                    val value = param.substring(eq + 1).toDoubleOrNull()
-                    if (key == "u" && value != null && value >= 0.0) u = value
-                }
-            }
-        }
-        val fewest = min(decimals(latText), decimals(lonText))
-        val cell = when {
-            fewest <= 0 -> 100_000.0
-            fewest == 1 -> 10_000.0
-            fewest == 2 -> ROUGH_M.toDouble()
-            else -> null
-        }
-        if (u == null && cell != null) u = cell
-        val label = m.groupValues[6].trim()
-        return PlaceMark(lat = lat, lon = lon, u = u, rough = u != null && u >= 500.0, label = label)
+        val raw = domainPlaceOfMarkJson(mark) ?: return null
+        return runCatching { parsePlace(JSONObject(raw)) }.getOrNull()
     }
 
     fun findPlaces(text: String): List<FoundPlace> {
-        val out = ArrayList<FoundPlace>(2)
-        for (m in PLACE_REGEX.findAll(text)) {
-            val place = placeOfMark(m.value)
-            if (place != null) {
-                out.add(FoundPlace(m.range.first, m.range.last + 1, place))
-            }
+        val raw = domainFindPlacesUtf16Json(text)
+        val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
+        val out = ArrayList<FoundPlace>(arr.length())
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val pObj = o.optJSONObject("place") ?: continue
+            out.add(FoundPlace(o.optInt("start"), o.optInt("end"), parsePlace(pObj)))
         }
         return out
     }
 
     fun placeMessage(text: String, from: Int = 0): PlaceMessageResult? {
-        val found = findPlaces(text).filter { it.start >= from }
-        if (found.size != 1) return null
-        val f = found[0]
-        val before = text.substring(0, f.start).trimEnd()
-        val after = text.substring(f.end).trimStart()
-        val caption = when {
-            before.isNotEmpty() && after.isNotEmpty() -> "$before $after"
-            before.isNotEmpty() -> before
-            else -> after
-        }
-        return PlaceMessageResult(f.place, caption)
+        val raw = domainPlaceMessageJson(text, from.coerceAtLeast(0).toUInt()) ?: return null
+        return runCatching {
+            val o = JSONObject(raw)
+            PlaceMessageResult(
+                place = parsePlace(o.getJSONObject("place")),
+                caption = o.optString("caption", "")
+            )
+        }.getOrNull()
     }
 
-    fun roughPoint(lat: Double, lon: Double): LatLon =
-        LatLon(
-            lat = String.format(Locale.US, "%.2f", lat).toDouble(),
-            lon = String.format(Locale.US, "%.2f", lon).toDouble()
-        )
+    fun textWithPlaces(text: String, fallbackLabel: String = "Точка"): String =
+        domainTextWithPlaces(text, fallbackLabel)
 
-    fun placeText(lat: Double, lon: Double, rough: Boolean, accuracy: Float? = null): String {
-        if (rough) return String.format(Locale.US, "geo:%.2f,%.2f;u=%d", lat, lon, ROUGH_M)
-        val u = if (accuracy != null && accuracy > 0f) ";u=${max(1, accuracy.roundToInt())}" else ""
-        return String.format(Locale.US, "geo:%.5f,%.5f%s", lat, lon, u)
+    fun roughPoint(lat: Double, lon: Double): LatLon {
+        val o = JSONObject(domainRoughPointJson(lat, lon))
+        return LatLon(lat = o.getDouble("lat"), lon = o.getDouble("lon"))
     }
+
+    fun placeText(lat: Double, lon: Double, rough: Boolean, accuracy: Float? = null): String =
+        domainPlaceText(lat, lon, rough, accuracy?.toDouble())
 
     fun coordsText(lat: Double, lon: Double, rough: Boolean = false): String =
         if (rough) String.format(Locale.US, "%.2f, %.2f", lat, lon)
         else String.format(Locale.US, "%.5f, %.5f", lat, lon)
 
-    private const val N = "(-?\\d+(?:\\.\\d+)?)"
-    private val YANDEX_RE = Regex("[?&](?:ll|pt)=$N(?:,|%2C)$N", RegexOption.IGNORE_CASE)
-    private val HASH_MAP_RE = Regex("#map=\\d+(?:\\.\\d+)?/$N/$N")
-    private val OSM_MLAT_RE = Regex("[?&]mlat=$N&mlon=$N")
-    private val AT_RE = Regex("@$N,$N")
-    private val QUERY_RE = Regex("[?&](?:q|query|ll|daddr|destination)=$N(?:,|%2C)\\s*(?:\\+|%20)?$N", RegexOption.IGNORE_CASE)
-    private val PLAIN_RE = Regex("^$N\\s*[,;\\s]\\s*$N$")
-    private val COMMA_DEC_RE = Regex("^(-?\\d+,\\d+)\\s*[;,]?\\s+(-?\\d+,\\d+)$|^(-?\\d+,\\d+),\\s*(-?\\d+,\\d+)$")
-
-    private fun onGlobe(lat: Double?, lon: Double?): LatLon? =
-        if (lat != null && lon != null && lat.isFinite() && lon.isFinite() && abs(lat) <= 90.0 && abs(lon) <= 180.0) {
-            LatLon(lat, lon)
-        } else null
-
     /** Parses coordinates or map links (geo:, Yandex, Google, Apple, OSM, comma decimals). */
     fun pointFromText(text: String): LatLon? {
-        val t = text.trim()
-        if (t.isEmpty()) return null
-        findPlaces(t).firstOrNull()?.let { return LatLon(it.place.lat, it.place.lon) }
-        if (t.contains("yandex.", ignoreCase = true)) {
-            YANDEX_RE.find(t)?.let { m ->
-                return onGlobe(m.groupValues[2].toDoubleOrNull(), m.groupValues[1].toDoubleOrNull())
-            }
-        }
-        HASH_MAP_RE.find(t)?.let { m ->
-            return onGlobe(m.groupValues[1].toDoubleOrNull(), m.groupValues[2].toDoubleOrNull())
-        }
-        OSM_MLAT_RE.find(t)?.let { m ->
-            return onGlobe(m.groupValues[1].toDoubleOrNull(), m.groupValues[2].toDoubleOrNull())
-        }
-        AT_RE.find(t)?.let { m ->
-            return onGlobe(m.groupValues[1].toDoubleOrNull(), m.groupValues[2].toDoubleOrNull())
-        }
-        QUERY_RE.find(t)?.let { m ->
-            return onGlobe(m.groupValues[1].toDoubleOrNull(), m.groupValues[2].toDoubleOrNull())
-        }
-        PLAIN_RE.matchEntire(t)?.let { m ->
-            return onGlobe(m.groupValues[1].toDoubleOrNull(), m.groupValues[2].toDoubleOrNull())
-        }
-        COMMA_DEC_RE.matchEntire(t)?.let { m ->
-            val (a, b) = if (m.groupValues[1].isNotEmpty()) {
-                m.groupValues[1] to m.groupValues[2]
-            } else {
-                m.groupValues[3] to m.groupValues[4]
-            }
-            return onGlobe(a.replace(',', '.').toDoubleOrNull(), b.replace(',', '.').toDoubleOrNull())
-        }
-        return null
+        val raw = domainPointFromTextJson(text) ?: return null
+        return runCatching {
+            val o = JSONObject(raw)
+            LatLon(lat = o.getDouble("lat"), lon = o.getDouble("lon"))
+        }.getOrNull()
     }
 
     fun tileMetresPerPixel(lat: Double, zoom: Int): Double =
-        (156_543.033_92 * cos(lat * PI / 180.0)) / 2.0.pow(zoom.toDouble())
+        domainTileMetresPerPixel(lat, zoom.toDouble())
 
-    fun zoomToFit(lat: Double, metres: Double, px: Double): Int {
-        val z = floor(ln((156_543.033_92 * cos(lat * PI / 180.0) * px) / max(1.0, metres)) / ln(2.0)).toInt()
-        return z.coerceIn(2, 17)
-    }
+    fun tileMetresPerPixel(lat: Double, zoom: Double): Double =
+        domainTileMetresPerPixel(lat, zoom)
+
+    fun zoomToFit(lat: Double, metres: Double, px: Double): Int =
+        domainZoomToFit(lat, metres, px).toInt()
 
     fun firstSource(
         fix: PhoneFix?,
@@ -474,6 +397,7 @@ object PhoneLocationStore {
                         runCatching { lm.removeUpdates(this) }
                         if (cont.isActive) cont.resume(location)
                     }
+                    @Suppress("OVERRIDE_DEPRECATION")
                     @Deprecated("Deprecated in Java")
                     override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
                     override fun onProviderEnabled(provider: String) {}
@@ -509,6 +433,7 @@ object PhoneLocationStore {
                     override fun onLocationChanged(location: Location) {
                         _state.value = PhoneLocationState(fix = toFix(location), problem = null)
                     }
+                    @Suppress("OVERRIDE_DEPRECATION")
                     @Deprecated("Deprecated in Java")
                     override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
                     override fun onProviderEnabled(provider: String) {}

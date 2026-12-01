@@ -40,6 +40,8 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.cm4ker.meshnet.app.location.LatLon
+import dev.cm4ker.meshnet.app.model.ChunkedMessageList
 import dev.cm4ker.meshnet.app.model.PeerDataDelivery
 import dev.cm4ker.meshnet.app.model.PeerDataPacket
 import dev.cm4ker.meshnet.app.model.PeerDataRouteStatus
@@ -49,12 +51,14 @@ import dev.cm4ker.meshnet.app.model.SessionSnapshot
 import dev.cm4ker.meshnet.app.model.SessionStatus
 import dev.cm4ker.meshnet.app.routing.RoutingEngine
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import dev.cm4ker.meshnet.app.session.LogEntry
 import dev.cm4ker.meshnet.app.ui.components.OmmeshBadge
 import dev.cm4ker.meshnet.app.ui.components.OmmeshChatTabIcon
 import dev.cm4ker.meshnet.app.ui.components.OmmeshIcon
 import dev.cm4ker.meshnet.app.ui.components.OmmeshIcons
+import dev.cm4ker.meshnet.app.ui.components.channelAccessOf
 import dev.cm4ker.meshnet.app.ui.theme.LocalOmmeshColors
 
 enum class WorkspaceTab(val title: String) {
@@ -75,6 +79,7 @@ data class ParityRoute(
 @Composable
 fun WorkspaceScreen(
     snapshot: SessionSnapshot,
+    messagesFlowProvider: ((String) -> StateFlow<ChunkedMessageList>)? = null,
     routingEngine: RoutingEngine? = null,
     transportLabel: String?,
     themeId: String,
@@ -94,6 +99,9 @@ fun WorkspaceScreen(
     onSendDirect: (String, String) -> Unit,
     onSendChannel: (Int, String) -> Unit,
     onSendReaction: (String, String, String) -> Unit = { _, _, _ -> },
+    onClearUnreadReactions: (String) -> Unit = {},
+    onDeleteMessage: (String, String) -> Unit = { _, _ -> },
+    onRetryMessage: (String, String, Boolean) -> Unit = { _, _, _ -> },
     onSendAdvert: (Boolean) -> Unit,
     onRefreshBattery: () -> Unit,
     onRefreshOwnReadings: () -> Unit = onRefreshBattery,
@@ -103,20 +111,34 @@ fun WorkspaceScreen(
     onSetPathHashMode: (Int) -> Unit = {},
     onSetDefaultFloodScope: (String?) -> Unit = {},
     onSetPosition: (Double, Double) -> Unit = { _, _ -> },
+    onSetDevicePin: (Int) -> Unit = {},
+    onResync: () -> Unit = {},
+    onAddContactByKey: (String, String, Int) -> Unit = { _, _, _ -> },
+    onSetContactFavourite: (String, Boolean) -> Unit = { _, _ -> },
+    onRenameContact: (String, String) -> Unit = { _, _ -> },
+    onShareContactOverRadio: (String) -> Unit = {},
     onResetContactPath: (String) -> Unit = {},
     onRemoveContact: (String) -> Unit = {},
     onSetChannel: (Int, String, String?) -> Unit = { _, _, _ -> },
     onDeleteConversation: (String) -> Unit = {},
     onSendLogin: (String, String) -> Unit = { _, _ -> },
+    onLogout: (String) -> Unit = {},
+    onSendTelemetryReq: (String?) -> Unit = {},
+    onSendStatusReq: (String) -> Unit = {},
+    onSendNodeDiscover: (Int) -> Unit = {},
+    onStopNodeDiscover: () -> Unit = {},
     onSendCli: (String, String) -> Unit = { _, _ -> },
     onRunOwnCli: (String) -> Unit = {},
     onClearConsole: (String) -> Unit = {},
     onRebootRadio: () -> Unit = {},
+    onExportHistoryJson: ((String?) -> Unit) -> Unit = { it(null) },
+    onRestoreBackupJson: (String, (Boolean) -> Unit) -> Unit = { _, cb -> cb(false) },
     peerDataPackets: Flow<PeerDataPacket> = emptyFlow(),
     peerDataDeliveries: Flow<PeerDataDelivery> = emptyFlow(),
     onSendPeerData: (String, Int, ByteArray, PeerDataSendOptions, (Result<PeerDataSendOutcome>) -> Unit) -> Unit = { _, _, _, _, cb ->
         cb(Result.failure(IllegalStateException("peerData unavailable")))
     },
+    onCancelPeerData: (String, Int, String?) -> Unit = { _, _, _ -> },
     onPeerDataRouteStatus: (String) -> PeerDataRouteStatus? = { null },
     onDisconnect: () -> Unit,
     parityRoute: ParityRoute? = null,
@@ -133,6 +155,7 @@ fun WorkspaceScreen(
     var openMiniAppId by rememberSaveable { mutableStateOf<String?>(null) }
     var drafts by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     var internalSubPageReq by remember { mutableStateOf<Pair<Int, SettingsSubPage>?>(null) }
+    var mapFocusTarget by remember { mutableStateOf<Pair<Int, LatLon>?>(null) }
     val showApps = snapshot.supportsMiniApps
 
     androidx.compose.runtime.LaunchedEffect(showApps) {
@@ -225,6 +248,7 @@ fun WorkspaceScreen(
                 peerDataPackets = peerDataPackets,
                 peerDataDeliveries = peerDataDeliveries,
                 onSendPeerData = onSendPeerData,
+                onCancelPeerData = onCancelPeerData,
                 onPeerDataRouteStatus = onPeerDataRouteStatus,
                 onUninstall = { dev.cm4ker.meshnet.app.miniapps.MiniAppsStore.uninstall(ctx, pkg.id) },
                 onBack = { openMiniAppId = null }
@@ -288,6 +312,12 @@ fun WorkspaceScreen(
                     }
                 },
                 onSendLogin = { pwd -> onSendLogin(contact.publicKey, pwd) },
+                onLogout = { onLogout(contact.publicKey) },
+                onSendTelemetryReq = { onSendTelemetryReq(contact.publicKey) },
+                onSendStatusReq = { onSendStatusReq(contact.publicKey) },
+                onSetFavourite = { fav -> onSetContactFavourite(contact.publicKey, fav) },
+                onRenameContact = { name -> onRenameContact(contact.publicKey, name) },
+                onShareContactOverRadio = { onShareContactOverRadio(contact.publicKey) },
                 onSendCli = { cmd -> onSendCli(contact.publicKey, cmd) },
                 onOpenConsole = { openConsoleKey = contact.publicKey },
                 onResetPath = { onResetContactPath(contact.publicKey) },
@@ -307,9 +337,13 @@ fun WorkspaceScreen(
     val openConv = activeConversation
     if (openConv != null) {
         BackHandler { activeConversation = null }
+        val convMessagesFlow = remember(openConv, messagesFlowProvider) {
+            messagesFlowProvider?.invoke(openConv)
+        }
         ConversationScreen(
             conversationId = openConv,
             snapshot = snapshot,
+            messagesFlow = convMessagesFlow,
             backdropEnabled = chatBackdropEnabled,
             largeEmoji = appSettings.largeEmoji,
             homoglyphsEnabled = appSettings.homoglyphsEnabled,
@@ -334,12 +368,18 @@ fun WorkspaceScreen(
                 val nextSeq = (internalSubPageReq?.first ?: 0) + 1
                 internalSubPageReq = nextSeq to SettingsSubPage.ATTACHMENTS
             },
-            onShowOnMeshMap = { _, _ ->
+            onShowOnMeshMap = { lat, lon ->
+                val nextSeq = (mapFocusTarget?.first ?: 0) + 1
+                mapFocusTarget = nextSeq to LatLon(lat, lon)
                 activeConversation = null
+                openProfileKey = null
                 tab = WorkspaceTab.MESH
             },
             onSendAdvert = onSendAdvert,
             onSendReaction = { msgId, emoji -> onSendReaction(openConv, msgId, emoji) },
+            onClearUnreadReactions = { onClearUnreadReactions(openConv) },
+            onDeleteMessage = { msgId -> onDeleteMessage(openConv, msgId) },
+            onRetryMessage = { msgId, flood -> onRetryMessage(openConv, msgId, flood) },
             onBack = { activeConversation = null },
             onSend = { text ->
                 when {
@@ -393,6 +433,7 @@ fun WorkspaceScreen(
                     },
                     onDeleteConversation = onDeleteConversation,
                     onCreateChannel = onSetChannel,
+                    onAddContactByKey = onAddContactByKey,
                     onOpenConversation = { activeConversation = it },
                     onOpenProfile = { openProfileKey = it },
                     onOpenChannelInfo = { openChannelInfoIdx = it },
@@ -403,13 +444,21 @@ fun WorkspaceScreen(
                     routingEngine = routingEngine,
                     selectedProfileKey = openProfileKey,
                     onSelectProfile = { openProfileKey = it },
+                    focusTarget = mapFocusTarget,
                     mutedIds = mutedIds,
                     onToggleMute = onToggleMute,
                     onSendLogin = onSendLogin,
+                    onLogout = onLogout,
+                    onSendTelemetryReq = onSendTelemetryReq,
+                    onSendStatusReq = onSendStatusReq,
+                    onSetContactFavourite = onSetContactFavourite,
+                    onRenameContact = onRenameContact,
+                    onShareContactOverRadio = onShareContactOverRadio,
+                    onSendNodeDiscover = onSendNodeDiscover,
+                    onStopNodeDiscover = onStopNodeDiscover,
                     onSendCli = onSendCli,
                     onOpenConsole = { openConsoleKey = it },
                     onOpenConversation = { activeConversation = it },
-                    onOpenProfile = { openProfileKey = it },
                     onResetContactPath = onResetContactPath,
                     onRemoveContact = onRemoveContact,
                     onSetPosition = onSetPosition,
@@ -433,6 +482,7 @@ fun WorkspaceScreen(
                         },
                         onDeleteConversation = onDeleteConversation,
                         onCreateChannel = onSetChannel,
+                        onAddContactByKey = onAddContactByKey,
                         onOpenConversation = { activeConversation = it },
                         onOpenProfile = { openProfileKey = it },
                         onOpenChannelInfo = { openChannelInfoIdx = it },
@@ -463,10 +513,14 @@ fun WorkspaceScreen(
                         routingEngine?.setRoutingDefaults(mins, nodesToo)
                     },
                     onSetPosition = onSetPosition,
+                    onSetDevicePin = onSetDevicePin,
+                    onResync = onResync,
                     onRemoveContact = onRemoveContact,
                     onRunOwnCli = onRunOwnCli,
                     onClearConsole = onClearConsole,
                     onRebootRadio = onRebootRadio,
+                    onExportHistoryJson = onExportHistoryJson,
+                    onRestoreBackupJson = onRestoreBackupJson,
                     onDisconnect = onDisconnect,
                     paritySubPage = internalSubPageReq?.second ?: parityRoute?.settingsSubPage,
                     paritySeq = (parityRoute?.seq ?: 0) * 1000 + (internalSubPageReq?.first ?: 0)
@@ -568,11 +622,7 @@ private fun ShareTargetSheet(
     val targets = remember(snapshot.channels, snapshot.contacts) {
         buildList {
             snapshot.channels.forEach { ch ->
-                val access = if (ch.index == 0 || ch.name.equals("Public", ignoreCase = true) || ch.name.startsWith("#")) {
-                    dev.cm4ker.meshnet.app.ui.components.ChannelAccess.PUBLIC
-                } else {
-                    dev.cm4ker.meshnet.app.ui.components.ChannelAccess.PRIVATE
-                }
+                val access = channelAccessOf(ch.index, ch.name)
                 add(Triple(ch.conversationId, ch.name.ifBlank { "Канал ${ch.index}" }, Pair(0, access)))
             }
             snapshot.contacts.filter { it.type == 1 || it.type == 3 }.forEach { ct ->

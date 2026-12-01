@@ -196,7 +196,7 @@ object AttachmentsEngine {
         (extRegex.find(name)?.groupValues?.get(1) ?: "FILE").uppercase(Locale.US).take(4)
 
     fun sizeText(bytes: Long): String {
-        val symbols = DecimalFormatSymbols(Locale("ru", "RU"))
+        val symbols = DecimalFormatSymbols(Locale.forLanguageTag("ru-RU"))
         val fmt = DecimalFormat("#.#", symbols)
         return if (bytes >= 1024L * 1024L) {
             "${fmt.format(bytes / 1024.0 / 1024.0)} МБ"

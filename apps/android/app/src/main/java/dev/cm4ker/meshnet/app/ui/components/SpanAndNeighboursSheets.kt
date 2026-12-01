@@ -86,7 +86,7 @@ fun SpanSheetPanel(
     val nameA = a?.name?.ifBlank { tool.from.take(8) } ?: "?"
     val online = snapshot.status == SessionStatus.READY
 
-    if (b == null || tool.to == null) {
+    if (b == null) {
         val repeaters = remember(snapshot.contacts, tool.from) {
             snapshot.contacts
                 .filter { it.type == 2 && !it.publicKey.equals(tool.from, ignoreCase = true) }
@@ -322,7 +322,7 @@ private fun NeighbourListView(
     val subtitle = when {
         rawList == null -> if (running) "Запрос к $hubName…" else "Ещё не запрошено"
         complete -> {
-            val ago = if (meta != null && meta.atMs > 0L) formatAgo(meta.atMs / 1000L) else ""
+            val ago = if (meta.atMs > 0L) formatAgo(meta.atMs / 1000L) else ""
             if (filtering) "Слышно: $total · на карте: ${placed.size} из ${all.count { it.placed }} · $ago"
             else "Слышно: $total · на карте: ${placed.size} · $ago"
         }

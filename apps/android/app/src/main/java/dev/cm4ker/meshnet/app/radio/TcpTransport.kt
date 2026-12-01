@@ -2,6 +2,7 @@ package dev.cm4ker.meshnet.app.radio
 
 import android.os.Handler
 import android.os.Looper
+import dev.cm4ker.meshnet.core.domainFrameForStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetSocketAddress
@@ -92,11 +93,8 @@ class TcpTransport(
             writer.execute {
                 try {
                     val out = output ?: throw IllegalStateException("Not connected")
-                    val packet = ByteArray(frame.size + 3)
-                    packet[0] = '<'.code.toByte()
-                    packet[1] = (frame.size and 0xFF).toByte()
-                    packet[2] = ((frame.size ushr 8) and 0xFF).toByte()
-                    frame.copyInto(packet, 3)
+                    val packet = domainFrameForStream(frame)
+                        ?: throw IllegalArgumentException("Frame too large (${frame.size} bytes)")
                     out.write(packet)
                     out.flush()
                     main.post { onResult(true, null) }

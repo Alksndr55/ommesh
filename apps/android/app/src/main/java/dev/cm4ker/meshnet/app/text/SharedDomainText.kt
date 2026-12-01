@@ -1,7 +1,12 @@
 package dev.cm4ker.meshnet.app.text
 
+import dev.cm4ker.meshnet.core.domainChannelHashtagSecretHex
 import dev.cm4ker.meshnet.core.domainDecodeLookalikes
+import dev.cm4ker.meshnet.core.domainEmojiOnlyCount
+import dev.cm4ker.meshnet.core.domainFirstEmojiGrapheme
+import dev.cm4ker.meshnet.core.domainParsePastedKeyJson
 import dev.cm4ker.meshnet.core.domainParseReplyHead
+import org.json.JSONObject
 
 data class SharedReplyHead(
     val mention: String?,
@@ -10,74 +15,71 @@ data class SharedReplyHead(
     val body: String
 )
 
+data class ParsedPastedKey(
+    val keyHex: String,
+    val name: String? = null,
+    val kind: Int? = null,
+    val isChannelSecret: Boolean = false
+)
+
 /**
- * Thin bridge to the shared Rust `meshcore-domain` text layer (`domain_ffi.rs`),
- * keeping a graceful fallback for host JVM unit tests where Android `.so` is absent.
+ * Direct thin bridge to shared Rust `meshcore-domain` text & key utilities (`domain_ffi.rs`).
  */
 object SharedDomainText {
     fun decodeLookalikes(text: String): String {
         if (text.isEmpty()) return text
-        return try {
-            domainDecodeLookalikes(text)
-        } catch (_: UnsatisfiedLinkError) {
-            text
-        } catch (_: NoClassDefFoundError) {
-            text
-        }
+        return domainDecodeLookalikes(text)
     }
 
     fun parseReplyHead(text: String): SharedReplyHead? {
         if (text.isEmpty()) return null
         val first = text[0]
         if (first != '@' && first != '>') return null
-        return try {
-            domainParseReplyHead(text)?.let { h ->
-                SharedReplyHead(
-                    mention = h.name,
-                    gap = h.gap,
-                    quote = h.quote,
-                    body = h.body
-                )
-            }
-        } catch (_: UnsatisfiedLinkError) {
-            fallbackParseReplyHead(text)
-        } catch (_: NoClassDefFoundError) {
-            fallbackParseReplyHead(text)
+        return domainParseReplyHead(text)?.let { h ->
+            SharedReplyHead(
+                mention = h.name,
+                gap = h.gap,
+                quote = h.quote,
+                body = h.body
+            )
         }
     }
 
-    private val FALLBACK_QUOTED = Regex("^@\\[([^\\]\\n]{1,32})\\]([ \\n])>([^\\n]+)\\n([\\s\\S]*)$")
-    private val FALLBACK_NAMED = Regex("^@\\[([^\\]\\n]{1,32})\\](:? ?)(\\S[\\s\\S]*)$")
-    private val FALLBACK_DM_QUOTE = Regex("^>([^\\n]+)\\n([\\s\\S]*)$")
+    fun emojiOnlyCount(text: String): Int? =
+        domainEmojiOnlyCount(text)?.toInt()
 
-    private fun fallbackParseReplyHead(text: String): SharedReplyHead? {
-        if (text.startsWith("@[")) {
-            FALLBACK_QUOTED.matchEntire(text)?.let { m ->
-                return SharedReplyHead(
-                    mention = m.groupValues[1],
-                    gap = m.groupValues[2],
-                    quote = m.groupValues[3],
-                    body = m.groupValues[4]
+    fun firstEmojiGrapheme(name: String): String? =
+        if (name.isEmpty()) null else domainFirstEmojiGrapheme(name)
+
+    fun parsePastedKey(raw: String): ParsedPastedKey? {
+        val t = raw.trim()
+        if (t.isEmpty()) return null
+        val rawJson = domainParsePastedKeyJson(t) ?: return null
+        val root = runCatching { JSONObject(rawJson) }.getOrNull() ?: return null
+        root.optJSONObject("contact")?.let { c ->
+            val key = c.optString("public_key", "").trim().lowercase()
+            if (key.length == 64) {
+                return ParsedPastedKey(
+                    keyHex = key,
+                    name = if (c.isNull("name")) null else c.optString("name", "").trim().ifBlank { null },
+                    kind = if (c.has("kind") && !c.isNull("kind")) c.optInt("kind") else null,
+                    isChannelSecret = false
                 )
             }
-            FALLBACK_NAMED.matchEntire(text)?.let { m ->
-                return SharedReplyHead(
-                    mention = m.groupValues[1],
-                    gap = m.groupValues[2],
-                    quote = null,
-                    body = m.groupValues[3]
-                )
-            }
-            return null
         }
-        FALLBACK_DM_QUOTE.matchEntire(text)?.let { m ->
-            return SharedReplyHead(
-                mention = null,
-                gap = "",
-                quote = m.groupValues[1],
-                body = m.groupValues[2]
-            )
+        root.optJSONObject("channel")?.let { ch ->
+            val sec = ch.optString("secret_hex", "").trim().lowercase()
+            if (sec.length == 32) {
+                return ParsedPastedKey(
+                    keyHex = sec,
+                    name = if (ch.isNull("name")) null else ch.optString("name", "").trim().ifBlank { null },
+                    isChannelSecret = true
+                )
+            }
         }
         return null
     }
+
+    fun hashtagChannelSecretHex(rawName: String): String =
+        domainChannelHashtagSecretHex(rawName)
 }

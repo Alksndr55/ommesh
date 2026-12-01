@@ -26,6 +26,8 @@ import dev.cm4ker.meshnet.app.routing.RoutingBackend
 import dev.cm4ker.meshnet.app.routing.RoutingEngine
 import dev.cm4ker.meshnet.app.service.MeshRelayService
 import dev.cm4ker.meshnet.app.service.MessageNotifier
+import dev.cm4ker.meshnet.app.text.CliCatalog
+import dev.cm4ker.meshnet.app.text.SharedDomainText
 import dev.cm4ker.meshnet.core.Session
 import dev.cm4ker.meshnet.core.SessionAction
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -153,6 +155,17 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
         sessionRef = s
 
         val metaJson = s.metaSnapshotJson()
+        val restoredCount = reloadAllMessagesFromSession(s)
+        val meta = SessionSnapshot.fromMetaJson(metaJson, emptyMap())
+        cachedMeta = meta
+        unreadByConv.clear()
+        unreadByConv.putAll(meta.unread)
+        publishUiNow()
+        val elapsed = SystemClock.elapsedRealtime() - t0
+        Log.i(BENCH_TAG, "Session opened in ${elapsed}ms ($restoredCount messages restored)")
+    }
+
+    private fun reloadAllMessagesFromSession(s: Session): Int {
         val grouped = HashMap<String, ArrayList<MessageRecord>>()
         var offset = 0u
         while (true) {
@@ -165,19 +178,14 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
             offset += page.size.toUInt()
             if (page.size.toUInt() < INIT_PAGE_SIZE) break
         }
+        val prevKeys = messagesByConv.keys.toList()
         messagesByConv.clear()
+        for (k in prevKeys) dirtyConversations.add(k)
         for ((conv, list) in grouped) {
-            val chunked = ChunkedMessageList.fromList(list)
-            messagesByConv[conv] = chunked
+            messagesByConv[conv] = ChunkedMessageList.fromList(list)
             dirtyConversations.add(conv)
         }
-        val meta = SessionSnapshot.fromMetaJson(metaJson, emptyMap())
-        cachedMeta = meta
-        unreadByConv.clear()
-        unreadByConv.putAll(meta.unread)
-        publishUiNow()
-        val elapsed = SystemClock.elapsedRealtime() - t0
-        Log.i(BENCH_TAG, "Session opened in ${elapsed}ms (${offset} messages restored)")
+        return offset.toInt()
     }
 
     private fun requireSession(): Session {
@@ -385,6 +393,152 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
         }
     }
 
+    fun deleteMessage(conversationId: String, messageId: String) {
+        sessionHandler.post {
+            executeOnWorker(requireSession().deleteMessage(conversationId, messageId))
+        }
+    }
+
+    fun retryMessage(conversationId: String, messageId: String, flood: Boolean = false) {
+        sessionHandler.post {
+            executeOnWorker(
+                requireSession().retryMessage(conversationId, messageId, flood, System.currentTimeMillis())
+            )
+        }
+    }
+
+    fun addContactByKey(publicKeyHex: String, name: String, kind: Int = 1) {
+        appendLog("Добавлен контакт: ${name.ifBlank { publicKeyHex.take(8) }}")
+        sessionHandler.post {
+            executeOnWorker(
+                requireSession().addContactByKey(
+                    publicKeyHex,
+                    name,
+                    kind.coerceIn(0, 255).toUByte(),
+                    System.currentTimeMillis()
+                )
+            )
+        }
+    }
+
+    fun addHeardContact(publicKeyHex: String, kind: Int = 1) {
+        appendLog("Добавлен услышанный узел: ${publicKeyHex.take(8)}")
+        sessionHandler.post {
+            executeOnWorker(
+                requireSession().addHeardContact(
+                    publicKeyHex,
+                    kind.coerceIn(0, 255).toUByte(),
+                    System.currentTimeMillis()
+                )
+            )
+        }
+    }
+
+    fun setContactFavourite(publicKeyHex: String, favourite: Boolean) {
+        sessionHandler.post {
+            executeOnWorker(
+                requireSession().setContactFavourite(publicKeyHex, favourite, System.currentTimeMillis())
+            )
+        }
+    }
+
+    fun renameContact(publicKeyHex: String, name: String) {
+        appendLog("Переименование узла ${publicKeyHex.take(8)}: $name")
+        sessionHandler.post {
+            executeOnWorker(
+                requireSession().renameContact(publicKeyHex, name, System.currentTimeMillis())
+            )
+        }
+    }
+
+    fun shareContact(publicKeyHex: String) {
+        appendLog("Отправка контакта в эфир: ${publicKeyHex.take(8)}")
+        sessionHandler.post {
+            executeOnWorker(requireSession().shareContact(publicKeyHex, System.currentTimeMillis()))
+        }
+    }
+
+    fun resync() {
+        appendLog("Повторная синхронизация с радио…")
+        sessionHandler.post {
+            executeOnWorker(requireSession().resync(System.currentTimeMillis()))
+        }
+    }
+
+    fun setDevicePin(pin: Int) {
+        appendLog(if (pin == 0) "Bluetooth PIN сброшен" else "Обновление Bluetooth PIN…")
+        sessionHandler.post {
+            executeOnWorker(
+                requireSession().setDevicePin(pin.coerceIn(0, 999_999).toUInt(), System.currentTimeMillis())
+            )
+        }
+    }
+
+    fun sendTelemetryReq(publicKeyHex: String? = null) {
+        sessionHandler.post {
+            executeOnWorker(requireSession().sendTelemetryReq(publicKeyHex, System.currentTimeMillis()))
+        }
+    }
+
+    fun sendStatusReq(publicKeyHex: String) {
+        appendLog("Запрос статуса узла: ${publicKeyHex.take(8)}")
+        sessionHandler.post {
+            executeOnWorker(requireSession().sendStatusReq(publicKeyHex, System.currentTimeMillis()))
+        }
+    }
+
+    fun sendNodeDiscover(filter: Int = 0x0F) {
+        appendLog("Поиск узлов рядом…")
+        sessionHandler.post {
+            executeOnWorker(
+                requireSession().sendNodeDiscover(filter.coerceIn(0, 255).toUByte(), System.currentTimeMillis())
+            )
+        }
+    }
+
+    fun stopNodeDiscover() {
+        sessionHandler.post {
+            executeOnWorker(requireSession().stopNodeDiscover())
+        }
+    }
+
+    fun logout(publicKeyHex: String) {
+        appendLog("Выход из узла: ${publicKeyHex.take(8)}")
+        sessionHandler.post {
+            executeOnWorker(requireSession().logout(publicKeyHex, System.currentTimeMillis()))
+        }
+    }
+
+    fun exportHistoryJson(onResult: (String?) -> Unit) {
+        sessionHandler.post {
+            val json = requireSession().exportHistoryJson("Ommesh Android", System.currentTimeMillis())
+            main.post { onResult(json) }
+        }
+    }
+
+    fun restoreBackupJson(json: String, onDone: (Boolean) -> Unit = {}) {
+        sessionHandler.post {
+            val actions = requireSession().restoreBackupJson(json)
+            val ok = actions.any { it is SessionAction.MessagesReloaded }
+            executeOnWorker(actions)
+            publishUiNow()
+            main.post { onDone(ok) }
+        }
+    }
+
+    fun cancelPeerData(peerPrefixHex: String, appId: Int, replaceKey: String? = null) {
+        sessionHandler.post {
+            executeOnWorker(
+                requireSession().cancelPeerData(
+                    peerPrefixHex,
+                    appId.coerceIn(0, 65535).toUShort(),
+                    replaceKey,
+                    System.currentTimeMillis()
+                )
+            )
+        }
+    }
+
     fun sendAdvert(flood: Boolean) {
         appendLog(if (flood) "Анонс: на всю сеть (flood)" else "Анонс: рядом (zero-hop)")
         sessionHandler.post {
@@ -471,26 +625,6 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
         }
     }
 
-    fun setContactRoute(
-        publicKeyHex: String,
-        outPathLen: Int,
-        outPathHex: String,
-        learnedAt: Long?
-    ) {
-        appendLog("Запись маршрута: ${publicKeyHex.take(8)} (len=$outPathLen)")
-        sessionHandler.post {
-            executeOnWorker(
-                requireSession().setContactRoute(
-                    publicKeyHex,
-                    outPathLen.toUByte(),
-                    outPathHex,
-                    learnedAt,
-                    System.currentTimeMillis()
-                )
-            )
-        }
-    }
-
     override fun setFloodPinned(publicKeyHex: String, flood: Boolean) {
         appendLog(if (flood) "Закреплён flood: ${publicKeyHex.take(8)}" else "Снят flood: ${publicKeyHex.take(8)}")
         sessionHandler.post {
@@ -537,50 +671,6 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
     fun sweepStaleRoutes() {
         sessionHandler.post {
             executeOnWorker(requireSession().sweepStaleRoutes(System.currentTimeMillis()))
-        }
-    }
-
-    fun sendTracePathTagged(tag: Long, pathBytes: ByteArray, flags: Int) {
-        sessionHandler.post {
-            executeOnWorker(
-                requireSession().sendTracePathTagged(
-                    tag.toUInt(),
-                    pathBytes,
-                    flags.toUByte(),
-                    System.currentTimeMillis()
-                )
-            )
-        }
-    }
-
-    fun sendPathDiscovery(publicKeyHex: String) {
-        appendLog("Поиск пути (flood): ${publicKeyHex.take(8)}")
-        sessionHandler.post {
-            executeOnWorker(
-                requireSession().sendPathDiscovery(publicKeyHex, System.currentTimeMillis())
-            )
-        }
-    }
-
-    fun getAdvertPath(publicKeyHex: String) {
-        sessionHandler.post {
-            executeOnWorker(
-                requireSession().getAdvertPath(publicKeyHex, System.currentTimeMillis())
-            )
-        }
-    }
-
-    fun sendNeighboursReq(publicKeyHex: String, count: Int, offset: Int) {
-        appendLog("Запрос соседей: ${publicKeyHex.take(8)} (offset=$offset)")
-        sessionHandler.post {
-            executeOnWorker(
-                requireSession().sendNeighboursReq(
-                    publicKeyHex,
-                    count.toUByte(),
-                    offset.toUShort(),
-                    System.currentTimeMillis()
-                )
-            )
         }
     }
 
@@ -811,14 +901,14 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
     }
 
     fun sendCli(publicKeyHex: String, command: String) {
-        appendLog("CLI ${publicKeyHex.take(8)}: $command")
+        appendLog("CLI ${publicKeyHex.take(8)}: ${CliCatalog.maskSensitive(command)}")
         sessionHandler.post {
             executeOnWorker(requireSession().sendCli(publicKeyHex, command, System.currentTimeMillis()))
         }
     }
 
     fun runOwnCli(command: String) {
-        appendLog("Radio CLI: $command")
+        appendLog("Radio CLI: ${CliCatalog.maskSensitive(command)}")
         sessionHandler.post {
             executeOnWorker(requireSession().runOwnCli(command, System.currentTimeMillis()))
         }
@@ -1136,6 +1226,22 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
                     dirtyConversations.add(rec.conversation)
                     anyStateDirty = true
                 }
+                is SessionAction.MessageDeleted -> {
+                    addedByConv?.get(action.conversation)?.removeAll { it.id == action.messageId }
+                    val cur = messagesByConv[action.conversation]
+                    if (cur != null) {
+                        val next = cur.removeById(action.messageId)
+                        if (next.isEmpty()) messagesByConv.remove(action.conversation) else messagesByConv[action.conversation] = next
+                        dirtyConversations.add(action.conversation)
+                    }
+                    anyStateDirty = true
+                }
+                is SessionAction.MessagesReloaded -> {
+                    addedByConv?.clear()
+                    reloadAllMessagesFromSession(requireSession())
+                    metaDirty = true
+                    anyStateDirty = true
+                }
                 is SessionAction.ConversationCleared -> {
                     addedByConv?.remove(action.conversation)
                     messagesByConv.remove(action.conversation)
@@ -1274,12 +1380,19 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
                 if (now - lastAt < NOTIFY_MIN_INTERVAL_MS) continue
                 lastNotifyByConv[convId] = now
                 val title = resolveConversationTitle(next, convId)
+                val decodedText = SharedDomainText.decodeLookalikes(lastMsg.text)
                 val body = if (!lastMsg.senderName.isNullOrBlank() && convId.startsWith("ch:")) {
-                    "${lastMsg.senderName}: ${lastMsg.text}"
+                    "${lastMsg.senderName}: $decodedText"
                 } else {
-                    lastMsg.text
+                    decodedText
                 }
-                MessageNotifier.notifyMessage(appContext, convId, title, body)
+                MessageNotifier.notifyMessage(
+                    context = appContext,
+                    conversationId = convId,
+                    title = title,
+                    body = body,
+                    selfName = next.selfInfo?.name
+                )
             }
         } else {
             pendingNotifyByConv.clear()

@@ -11,6 +11,7 @@ import android.util.LruCache
 import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import dev.cm4ker.meshnet.core.domainExtractWebLinks
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -79,7 +80,6 @@ data class LinkPreviewData(
 object LinkPreviewStore {
     const val ENDPOINT = "https://preview.ommesh.ru/v1/preview"
     private const val TIMEOUT_MS = 6_000
-    private val URL_RE = Regex("""https?://[^\s<>'"()\[\]]+""")
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val cache = object : LruCache<String, LinkPreviewData>(160) {}
@@ -88,15 +88,7 @@ object LinkPreviewStore {
 
     fun extractUrls(text: String, maxCount: Int = 3): List<String> {
         if (!text.contains("http://") && !text.contains("https://")) return emptyList()
-        val seen = LinkedHashSet<String>()
-        for (m in URL_RE.findAll(text)) {
-            val cleaned = m.value.trimEnd('.', ',', ';', ':', '!', '?', ')', ']', '}')
-            if (cleaned.length >= 10) {
-                seen.add(cleaned)
-                if (seen.size >= maxCount) break
-            }
-        }
-        return seen.toList()
+        return domainExtractWebLinks(text).take(maxCount)
     }
 
     fun parseJson(raw: String): LinkPreviewParsed? {

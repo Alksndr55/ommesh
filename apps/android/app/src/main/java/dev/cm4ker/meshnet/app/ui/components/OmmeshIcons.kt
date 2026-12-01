@@ -660,15 +660,16 @@ fun OmmeshChatTabIcon(
             "M7.5 3h9a5 5 0 0 1 5 5v5.5a5 5 0 0 1-5 5H9.5l-6 3v-5a5 5 0 0 1-1-3V8a5 5 0 0 1 5-5Z"
         ).toPath()
     }
+    val scaledBubble = remember { Path() }
+    val scaleMatrix = remember { androidx.compose.ui.graphics.Matrix() }
     Canvas(modifier = modifier.size(size)) {
         val sx = this.size.width / 24f
         val sy = this.size.height / 24f
-        val scaledBubble = Path().apply {
-            addPath(bubblePath)
-            val m = androidx.compose.ui.graphics.Matrix()
-            m.scale(sx, sy)
-            transform(m)
-        }
+        scaledBubble.reset()
+        scaledBubble.addPath(bubblePath)
+        scaleMatrix.reset()
+        scaleMatrix.scale(sx, sy)
+        scaledBubble.transform(scaleMatrix)
         drawPath(
             path = scaledBubble,
             color = tint,
@@ -711,6 +712,8 @@ fun OmmeshAppIcon(
             "M23 15h18a10 10 0 0 1 10 10v11a10 10 0 0 1-10 10H27L15 52V42a10 10 0 0 1-2-6V25a10 10 0 0 1 10-10Z"
         ).toPath()
     }
+    val scaledBubble = remember { Path() }
+    val scaleMatrix = remember { androidx.compose.ui.graphics.Matrix() }
     Canvas(modifier = modifier.size(size)) {
         val sx = this.size.width / 64f
         val sy = this.size.height / 64f
@@ -720,12 +723,11 @@ fun OmmeshAppIcon(
             size = Size(this.size.width, this.size.height),
             cornerRadius = CornerRadius(14f * sx, 14f * sy)
         )
-        val scaledBubble = Path().apply {
-            addPath(bubblePath)
-            val m = androidx.compose.ui.graphics.Matrix()
-            m.scale(sx, sy)
-            transform(m)
-        }
+        scaledBubble.reset()
+        scaledBubble.addPath(bubblePath)
+        scaleMatrix.reset()
+        scaleMatrix.scale(sx, sy)
+        scaledBubble.transform(scaleMatrix)
         val blue = Color(0xFF74ADE8)
         val green = Color(0xFFA1C181)
         drawPath(

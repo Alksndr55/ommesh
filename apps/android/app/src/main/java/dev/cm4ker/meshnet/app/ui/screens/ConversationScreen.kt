@@ -1,16 +1,12 @@
 package dev.cm4ker.meshnet.app.ui.screens
 
 import android.Manifest
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Context
-import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.BitmapShader
 import android.graphics.Paint
 import android.graphics.Shader
-import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -141,9 +137,11 @@ import dev.cm4ker.meshnet.app.location.PhoneLocationStore
 import dev.cm4ker.meshnet.app.location.PlaceDraft
 import dev.cm4ker.meshnet.app.location.PlaceDraftStore
 import dev.cm4ker.meshnet.app.location.PlaceFormat
+import dev.cm4ker.meshnet.app.location.PlaceMessageResult
 import dev.cm4ker.meshnet.app.location.PlaceSource
 import dev.cm4ker.meshnet.app.location.hasValidCoords
 import dev.cm4ker.meshnet.app.location.locateErrorMessageRu
+import dev.cm4ker.meshnet.app.model.ChunkedMessageList
 import dev.cm4ker.meshnet.app.model.MessageDirection
 import dev.cm4ker.meshnet.app.model.MessageRecord
 import dev.cm4ker.meshnet.app.model.MessageStatus
@@ -176,14 +174,18 @@ import dev.cm4ker.meshnet.app.ui.components.PlacePickerScreen
 import dev.cm4ker.meshnet.app.ui.components.ReactionStore
 import dev.cm4ker.meshnet.app.ui.components.StagedAttachment
 import dev.cm4ker.meshnet.app.ui.components.StagedPhase
+import dev.cm4ker.meshnet.app.ui.components.channelAccessOf
+import dev.cm4ker.meshnet.app.ui.components.copyToClipboard
 import dev.cm4ker.meshnet.app.ui.components.formatDayLabel
 import dev.cm4ker.meshnet.app.ui.components.nodeKindRu
 import dev.cm4ker.meshnet.app.ui.components.pluralRu
 import dev.cm4ker.meshnet.app.ui.components.routeLabelRu
+import dev.cm4ker.meshnet.app.ui.components.sharePlainText
 import dev.cm4ker.meshnet.app.ui.theme.LocalOmmeshColors
 import dev.cm4ker.meshnet.app.ui.theme.senderNameColor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
@@ -222,38 +224,6 @@ private val COMPOSE_TAG_STYLE = TextStyle(
         trim = LineHeightStyle.Trim.None
     )
 )
-private val URL_REGEX = Regex("https?://\\S+")
-private val COORD_REGEX = Regex("(~?)\\s*(-?\\d{1,2}\\.\\d{2,6})\\s*,\\s*(-?\\d{1,3}\\.\\d{2,6})")
-
-private val EXACT_LOOKALIKES = mapOf(
-    'а' to 'a', 'е' to 'e', 'о' to 'o', 'р' to 'p', 'с' to 'c', 'х' to 'x', 'і' to 'i',
-    'А' to 'A', 'В' to 'B', 'Е' to 'E', 'К' to 'K', 'М' to 'M', 'Н' to 'H',
-    'О' to 'O', 'Р' to 'P', 'С' to 'C', 'Т' to 'T', 'Х' to 'X', 'І' to 'I'
-)
-private val PRESERVE_TOKENS = Regex("(@\\[[^\\]\\n]{1,32}\\]|\\$\\$(?!\\$)[\\s\\S]+?\\$\\$)")
-
-/**
- * Exact `packLookalikes()` from `apps/web/src/lib/lookalikes.ts`:
- * replaces Cyrillic visual twins with 1-byte Latin twins outside `@[mentions]` and `$$formulas$$`.
- */
-fun packLookalikes(text: String): String {
-    val out = StringBuilder(text.length)
-    var last = 0
-    for (m in PRESERVE_TOKENS.findAll(text)) {
-        for (i in last until m.range.first) {
-            val ch = text[i]
-            out.append(EXACT_LOOKALIKES[ch] ?: ch)
-        }
-        out.append(m.value)
-        last = m.range.last + 1
-    }
-    for (i in last until text.length) {
-        val ch = text[i]
-        out.append(EXACT_LOOKALIKES[ch] ?: ch)
-    }
-    return out.toString()
-}
-
 private data class ParsedReply(
     val mention: String?,
     val gap: String,
@@ -266,28 +236,8 @@ private fun parseReplyHead(text: String): ParsedReply? {
     return ParsedReply(mention = h.mention, gap = h.gap, quote = h.quote, body = h.body)
 }
 
-/**
- * Cuts a quoted line at ~24 chars on a word boundary + "..." matching `quoteOf()` in `composer.ts`.
- */
-private fun buildQuoteSnippet(text: String): String {
-    val decoded = SharedDomainText.decodeLookalikes(text)
-    val clean = decoded.replace(Regex("^@\\[[^\\]\\n]{1,32}\\]\\s*(?:>[^\\n]+\\n)?"), "")
-        .replace(Regex("^>[^\\n]+\\n"), "")
-        .replace('\n', ' ')
-        .trim()
-    if (clean.length <= 24) return clean
-    val cut = clean.take(24)
-    val space = cut.lastIndexOf(' ')
-    val base = if (space >= 10) cut.substring(0, space) else cut
-    return base.trimEnd(' ', '.', ',', ';', ':', '!', '?', '-') + "..."
-}
-
-internal data class ParsedPlace(
-    val approx: Boolean,
-    val lat: Double,
-    val lon: Double,
-    val caption: String
-)
+private fun PlaceMessageResult.displayCaption(): String =
+    listOf(place.label, caption).filter { it.isNotBlank() }.joinToString(" · ")
 
 private data class ComposerToast(
     val title: String,
@@ -295,26 +245,6 @@ private data class ComposerToast(
     val actionLabel: String? = null,
     val onAction: (() -> Unit)? = null
 )
-
-internal fun parsePlaceCoords(text: String): ParsedPlace? {
-    PlaceFormat.placeMessage(text)?.let { pm ->
-        val cap = listOf(pm.place.label, pm.caption).filter { it.isNotBlank() }.joinToString(" · ")
-        return ParsedPlace(approx = pm.place.rough, lat = pm.place.lat, lon = pm.place.lon, caption = cap)
-    }
-    val m = COORD_REGEX.find(text) ?: return null
-    val lat = m.groupValues[2].toDoubleOrNull() ?: return null
-    val lon = m.groupValues[3].toDoubleOrNull() ?: return null
-    if (lat !in -90.0..90.0 || lon !in -180.0..180.0) return null
-    val caption = text.removeRange(m.range).trim().trimStart('-', '·', ':', '\n').trim()
-    return ParsedPlace(approx = m.groupValues[1] == "~", lat = lat, lon = lon, caption = caption)
-}
-
-private fun isSoloEmoji(text: String): Boolean {
-    val s = text.trim()
-    if (s.isEmpty() || s.length > 10 || s.any { it.isLetterOrDigit() || it.isWhitespace() }) return false
-    val firstCp = s.codePointAt(0)
-    return firstCp >= 0x2000
-}
 
 private val BUBBLE_SHAPE = RoundedCornerShape(16.dp)
 private val RU_LOCALE: Locale = Locale.forLanguageTag("ru")
@@ -343,7 +273,7 @@ private data class ParsedBodyCacheEntry(
     val replyHead: ParsedReply?,
     val displayBody: String,
     val isSoloEmojiText: Boolean,
-    val place: ParsedPlace?,
+    val place: PlaceMessageResult?,
     val hasLinks: Boolean,
     val linkUrls: List<String>,
     val timeStr: String
@@ -361,7 +291,7 @@ private data class PreparedMessageRow(
     val replyHead: ParsedReply?,
     val displayBody: String,
     val isSoloEmojiText: Boolean,
-    val place: ParsedPlace?,
+    val place: PlaceMessageResult?,
     val hasLinks: Boolean,
     val linkUrls: List<String>
 )
@@ -374,6 +304,7 @@ private fun fastDayBucket(tsSec: Long, tzOffsetSec: Long): Long =
 fun ConversationScreen(
     conversationId: String,
     snapshot: SessionSnapshot,
+    messagesFlow: StateFlow<ChunkedMessageList>? = null,
     backdropEnabled: Boolean,
     largeEmoji: Boolean = true,
     homoglyphsEnabled: Boolean = true,
@@ -387,18 +318,39 @@ fun ConversationScreen(
     onShowOnMeshMap: ((Double, Double) -> Unit)? = null,
     onSendAdvert: ((Boolean) -> Unit)? = null,
     onSendReaction: (String, String) -> Unit = { _, _ -> },
+    onClearUnreadReactions: () -> Unit = {},
+    onDeleteMessage: (String) -> Unit = {},
+    onRetryMessage: (String, Boolean) -> Unit = { _, _ -> },
     onBack: () -> Unit,
     onSend: (String) -> Unit
 ) {
     val c = LocalOmmeshColors.current
     val context = LocalContext.current
+    val prefs = remember(context) { context.getSharedPreferences("ommesh_prefs", Context.MODE_PRIVATE) }
+    val homoglyphLevel = remember(prefs, homoglyphsEnabled) {
+        prefs.getString("homoglyphs_level", if (homoglyphsEnabled) "exact" else "off")
+            ?: if (homoglyphsEnabled) "exact" else "off"
+    }
+    val readCyrillic = remember(prefs) { prefs.getBoolean("read_cyrillic", true) }
+    val previewMode = remember(prefs, linkPreviewsEnabled) {
+        prefs.getString("preview_mode", if (linkPreviewsEnabled) "auto" else "tap")
+            ?: if (linkPreviewsEnabled) "auto" else "tap"
+    }
+    val previewsAllowed = previewMode != "off"
+    val previewsAutoLoad = previewMode == "auto"
+
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
     fun hideKeyboard() {
         focusManager.clearFocus(force = true)
         keyboardController?.hide()
     }
-    val messages = snapshot.messages[conversationId].orEmpty()
+    val flowMessages = messagesFlow?.collectAsState()?.value
+    val messages: List<MessageRecord> = flowMessages ?: snapshot.messages[conversationId].orEmpty()
+    val unreadReactionMsgId = snapshot.unreadReactions[conversationId]
+    LaunchedEffect(conversationId, unreadReactionMsgId) {
+        if (!unreadReactionMsgId.isNullOrEmpty()) onClearUnreadReactions()
+    }
     val listState = rememberLazyListState(
         initialFirstVisibleItemIndex = (messages.size - 1).coerceAtLeast(0)
     )
@@ -415,11 +367,22 @@ fun ConversationScreen(
     var autoQuoteLine by remember(conversationId) { mutableStateOf("") }
     var selecting by remember(conversationId) { mutableStateOf(false) }
     var selectedIds by remember(conversationId) { mutableStateOf<Set<String>>(emptySet()) }
-    var blockedSenders by remember(conversationId) { mutableStateOf<Set<String>>(emptySet()) }
+    var blockedSenders by remember(conversationId, prefs) {
+        mutableStateOf(
+            prefs.getStringSet("blocked_senders_$conversationId", null)?.toSet() ?: emptySet()
+        )
+    }
+    fun updateBlockedSenders(next: Set<String>) {
+        blockedSenders = next
+        prefs.edit().apply {
+            if (next.isEmpty()) remove("blocked_senders_$conversationId")
+            else putStringSet("blocked_senders_$conversationId", next)
+        }.apply()
+    }
     var flashMsgId by remember { mutableStateOf<String?>(null) }
     var toastState by remember { mutableStateOf<ComposerToast?>(null) }
     val composerFocusRequester = remember { FocusRequester() }
-    var inspectedPlace by remember { mutableStateOf<ParsedPlace?>(null) }
+    var inspectedPlace by remember { mutableStateOf<PlaceMessageResult?>(null) }
     var headerInfoSheetOpen by remember { mutableStateOf(false) }
     var whoPickMatches by remember { mutableStateOf<Pair<String, List<dev.cm4ker.meshnet.app.model.ContactRecord>>?>(null) }
     var whoUnknownMsg by remember { mutableStateOf<MessageRecord?>(null) }
@@ -744,10 +707,10 @@ fun ConversationScreen(
     if (placeDetailFull != null) {
         val mePos = phoneState.fix?.let { LatLon(it.lat, it.lon) } ?: radioAt
         dev.cm4ker.meshnet.app.ui.components.PlaceViewScreen(
-            lat = placeDetailFull.lat,
-            lon = placeDetailFull.lon,
-            approx = placeDetailFull.approx,
-            caption = placeDetailFull.caption,
+            lat = placeDetailFull.place.lat,
+            lon = placeDetailFull.place.lon,
+            approx = placeDetailFull.place.rough,
+            caption = placeDetailFull.displayCaption(),
             title = "Место",
             me = mePos,
             onShowOnMeshMap = onShowOnMeshMap?.let { cb ->
@@ -762,7 +725,16 @@ fun ConversationScreen(
     }
 
     fun startReply(msg: MessageRecord) {
-        val snippet = buildQuoteSnippet(msg.text)
+        val msgIdx = messages.indexOfLast { it.id == msg.id }
+        val laterFromSame = if (msgIdx >= 0) {
+            messages.subList(msgIdx + 1, messages.size)
+                .filter { it.direction == msg.direction && it.senderName == msg.senderName }
+                .takeLast(12)
+                .map { it.text }
+        } else {
+            emptyList()
+        }
+        val snippet = ComposerEngine.quoteOf(msg.text, later = laterFromSame, placeFallback = "Место")
         val quoteLine = if (snippet.isNotEmpty()) ">$snippet\n" else ""
         val base = if (autoQuoteLine.isNotEmpty() && draft.text.startsWith(autoQuoteLine)) {
             draft.text.removePrefix(autoQuoteLine)
@@ -795,15 +767,6 @@ fun ConversationScreen(
         if (next.isEmpty()) selecting = false
     }
 
-    fun sharePlainText(textToShare: String) {
-        val sendIntent = Intent(Intent.ACTION_SEND).apply {
-            action = Intent.ACTION_SEND
-            putExtra(Intent.EXTRA_TEXT, textToShare)
-            type = "text/plain"
-        }
-        runCatching { context.startActivity(Intent.createChooser(sendIntent, null)) }
-    }
-
     LaunchedEffect(flashMsgId) {
         if (flashMsgId != null) {
             delay(1_800)
@@ -824,11 +787,7 @@ fun ConversationScreen(
                 val idx = conversationId.removePrefix("ch:").toIntOrNull() ?: 0
                 val ch = snapshot.channels.find { it.index == idx }
                 val name = ch?.name?.ifBlank { "Канал $idx" } ?: "Канал $idx"
-                val access = if (idx == 0 || name.equals("Public", ignoreCase = true) || name.startsWith("#")) {
-                    ChannelAccess.PUBLIC
-                } else {
-                    ChannelAccess.PRIVATE
-                }
+                val access = channelAccessOf(idx, name)
                 Triple(name, null as String?, Pair(0, access))
             }
             conversationId.startsWith("c:") -> {
@@ -907,7 +866,9 @@ fun ConversationScreen(
     }
 
     val tzOffsetSec = remember { TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 1000L }
-    val bodyCache = remember(conversationId) { android.util.LruCache<String, ParsedBodyCacheEntry>(512) }
+    val bodyCache = remember(conversationId, readCyrillic, previewsAllowed) {
+        android.util.LruCache<String, ParsedBodyCacheEntry>(512)
+    }
     val dayLabelCache = remember { HashMap<Long, String>(32) }
 
     fun prepareRowAt(index: Int): PreparedMessageRow {
@@ -930,12 +891,12 @@ fun ConversationScreen(
 
         var parsed = bodyCache.get(msg.id)
         if (parsed == null) {
-            val shown = SharedDomainText.decodeLookalikes(msg.text)
+            val shown = if (readCyrillic) SharedDomainText.decodeLookalikes(msg.text) else msg.text
             val replyHead = parseReplyHead(shown)
             val displayBody = replyHead?.body ?: shown
             val hasLinks = TextFormat.hasFormattingOrTokens(displayBody)
-            val place = if (displayBody.contains(',') && displayBody.contains('.')) parsePlaceCoords(displayBody) else null
-            val linkUrls = if (place == null && hasLinks) {
+            val place = PlaceFormat.placeMessage(displayBody)
+            val linkUrls = if (previewsAllowed && place == null && hasLinks) {
                 dev.cm4ker.meshnet.app.text.LinkPreviewStore.extractUrls(displayBody)
             } else {
                 emptyList()
@@ -943,7 +904,7 @@ fun ConversationScreen(
             parsed = ParsedBodyCacheEntry(
                 replyHead = replyHead,
                 displayBody = displayBody,
-                isSoloEmojiText = replyHead == null && isSoloEmoji(displayBody),
+                isSoloEmojiText = replyHead == null && place == null && SharedDomainText.emojiOnlyCount(displayBody) != null,
                 place = place,
                 hasLinks = hasLinks,
                 linkUrls = linkUrls,
@@ -1210,12 +1171,14 @@ fun ConversationScreen(
             )
         }
         val bodyTrim = if (emptyText) "" else draft.text.trim()
-        val packedBody = remember(bodyTrim, homoglyphsEnabled, cursiveOverride) {
+        val packOn = homoglyphLevel != "off" || cursiveOverride
+        val packCursive = homoglyphLevel == "cursive" || cursiveOverride
+        val packedBody = remember(bodyTrim, packOn, packCursive) {
             ComposerEngine.packLookalikes(
                 bodyTrim,
-                on = homoglyphsEnabled || cursiveOverride,
-                near = cursiveOverride,
-                cursive = cursiveOverride
+                on = packOn,
+                near = packCursive,
+                cursive = packCursive
             )
         }
         val cost = remember(bodyTrim, packedBody, wirePrefix, ceiling, headerBytes, snapshot.selfInfo) {
@@ -1388,7 +1351,7 @@ fun ConversationScreen(
                                     .padding(start = 34.dp, top = 4.dp, bottom = 4.dp)
                                     .clip(RoundedCornerShape(14.dp))
                                     .border(1.dp, c.borderStrong, RoundedCornerShape(14.dp))
-                                    .clickable { blockedSenders = blockedSenders - msg.senderName!! }
+                                    .clickable { updateBlockedSenders(blockedSenders - msg.senderName!!) }
                                     .padding(horizontal = 12.dp, vertical = 5.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -1405,7 +1368,7 @@ fun ConversationScreen(
                                 row = row,
                                 isChannel = isChannel,
                                 largeEmoji = largeEmoji,
-                                linkPreviewsEnabled = linkPreviewsEnabled,
+                                linkPreviewsEnabled = previewsAutoLoad,
                                 selfName = snapshot.selfInfo?.name,
                                 scope = scope,
                                 reactions = visibleReactionsFor(msg),
@@ -1422,7 +1385,9 @@ fun ConversationScreen(
                                     val targetIdx = visibleMessages.indexOfLast { candidate ->
                                         candidate.id != msg.id &&
                                             (mention == null || candidate.senderName.equals(mention, ignoreCase = true) || (!isChannel && candidate.direction == MessageDirection.IN)) &&
-                                            (qPrefix.isEmpty() || candidate.text.contains(qPrefix, ignoreCase = true))
+                                            (qPrefix.isEmpty() ||
+                                                candidate.text.contains(qPrefix, ignoreCase = true) ||
+                                                SharedDomainText.decodeLookalikes(candidate.text).contains(qPrefix, ignoreCase = true))
                                     }
                                     if (targetIdx >= 0) {
                                         flashMsgId = visibleMessages[targetIdx].id
@@ -1668,21 +1633,21 @@ fun ConversationScreen(
         val hasCyr = remember(overLimit, draft.text) {
             overLimit && ComposerEngine.hasCyrillic(draft.text)
         }
-        val cursiveCost = remember(overLimit, cursiveOverride, hasCyr, bodyTrim) {
-            if (!overLimit || cursiveOverride || !hasCyr) null
+        val cursiveCost = remember(overLimit, packCursive, hasCyr, bodyTrim) {
+            if (!overLimit || packCursive || !hasCyr) null
             else {
                 val all = ComposerEngine.utf8Bytes(ComposerEngine.packLookalikes(bodyTrim, on = true, near = true, cursive = true))
                 if (all < packedBodyBytes) all else null
             }
         }
-        val translitCost = remember(overLimit, hasCyr, bodyTrim, homoglyphsEnabled, cursiveOverride) {
+        val translitCost = remember(overLimit, hasCyr, bodyTrim, packOn, packCursive) {
             if (!overLimit || !hasCyr) null
             else ComposerEngine.utf8Bytes(
                 ComposerEngine.packLookalikes(
                     ComposerEngine.translit(bodyTrim),
-                    on = homoglyphsEnabled || cursiveOverride,
-                    near = cursiveOverride,
-                    cursive = cursiveOverride
+                    on = packOn,
+                    near = packCursive,
+                    cursive = packCursive
                 )
             )
         }
@@ -1704,9 +1669,10 @@ fun ConversationScreen(
                         .fillMaxWidth()
                         .padding(horizontal = 8.dp, vertical = 4.dp)
                 ) {
-                    val pickedText = remember(selectedIds, visibleMessages) {
+                    val pickedText = remember(selectedIds, visibleMessages, readCyrillic) {
                         visibleMessages.filter { it.id in selectedIds }.joinToString("\n") { m ->
-                            if (isChannel && !m.senderName.isNullOrBlank()) "${m.senderName}: ${m.text}" else m.text
+                            val shown = if (readCyrillic) SharedDomainText.decodeLookalikes(m.text) else m.text
+                            if (isChannel && !m.senderName.isNullOrBlank()) "${m.senderName}: $shown" else shown
                         }
                     }
                     Column(
@@ -1715,8 +1681,7 @@ fun ConversationScreen(
                             .heightIn(min = 52.dp)
                             .clip(RoundedCornerShape(10.dp))
                             .clickable(enabled = selectedIds.isNotEmpty()) {
-                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                cm.setPrimaryClip(ClipData.newPlainText("messages", pickedText))
+                                copyToClipboard(context, "messages", pickedText)
                                 showToast("Скопировано")
                                 selecting = false
                                 selectedIds = emptySet()
@@ -1734,7 +1699,7 @@ fun ConversationScreen(
                             .heightIn(min = 52.dp)
                             .clip(RoundedCornerShape(10.dp))
                             .clickable(enabled = selectedIds.isNotEmpty()) {
-                                sharePlainText(pickedText)
+                                sharePlainText(context, pickedText)
                                 selecting = false
                                 selectedIds = emptySet()
                             },
@@ -1744,6 +1709,25 @@ fun ConversationScreen(
                         OmmeshIcon(OmmeshIcons.Share, tint = c.text, size = 19.dp)
                         Spacer(Modifier.height(3.dp))
                         Text("Поделиться", color = c.text, fontSize = 11.sp)
+                    }
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 52.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable(enabled = selectedIds.isNotEmpty()) {
+                                val toDelete = selectedIds.toList()
+                                selecting = false
+                                selectedIds = emptySet()
+                                toDelete.forEach(onDeleteMessage)
+                                showToast("Удалено")
+                            },
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center
+                    ) {
+                        OmmeshIcon(OmmeshIcons.Trash, tint = c.danger, size = 19.dp)
+                        Spacer(Modifier.height(3.dp))
+                        Text("Удалить", color = c.danger, fontSize = 11.sp)
                     }
                 }
             }
@@ -2314,6 +2298,9 @@ fun ConversationScreen(
                             canReact = false,
                             selfLat = snapshot.selfInfo?.lat,
                             selfLon = snapshot.selfInfo?.lon,
+                            readCyrillic = readCyrillic,
+                            linkPreviewsAllowed = previewsAllowed,
+                            linkPreviewsEnabled = previewsAutoLoad,
                             highlightMatch = false,
                             picked = false,
                             onToggleReaction = {},
@@ -2439,8 +2426,8 @@ fun ConversationScreen(
                                     icon = OmmeshIcons.Copy,
                                     label = "Копировать текст",
                                     onClick = {
-                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                        cm.setPrimaryClip(ClipData.newPlainText("message", SharedDomainText.decodeLookalikes(lpMsg.text)))
+                                        val txt = if (readCyrillic) SharedDomainText.decodeLookalikes(lpMsg.text) else lpMsg.text
+                                        copyToClipboard(context, "message", txt)
                                         showToast("Скопировано")
                                         longPressTarget = null
                                     }
@@ -2449,8 +2436,9 @@ fun ConversationScreen(
                                     icon = OmmeshIcons.Share,
                                     label = "Поделиться",
                                     onClick = {
+                                        val txt = if (readCyrillic) SharedDomainText.decodeLookalikes(lpMsg.text) else lpMsg.text
                                         longPressTarget = null
-                                        sharePlainText(SharedDomainText.decodeLookalikes(lpMsg.text))
+                                        sharePlainText(context, txt)
                                     }
                                 )
                                 HoldMenuRow(
@@ -2468,7 +2456,7 @@ fun ConversationScreen(
                                         label = "Отправить снова",
                                         onClick = {
                                             longPressTarget = null
-                                            onSend(lpMsg.text)
+                                            onRetryMessage(lpMsg.id, false)
                                         }
                                     )
                                 }
@@ -2478,6 +2466,16 @@ fun ConversationScreen(
                                     onClick = {
                                         longPressTarget = null
                                         inspectedMsg = lpMsg
+                                    }
+                                )
+                                HoldMenuRow(
+                                    icon = OmmeshIcons.Trash,
+                                    label = "Удалить сообщение",
+                                    danger = true,
+                                    onClick = {
+                                        longPressTarget = null
+                                        onDeleteMessage(lpMsg.id)
+                                        showToast("Сообщение удалено")
                                     }
                                 )
 
@@ -2495,7 +2493,9 @@ fun ConversationScreen(
                                         hint = if (!lpIsBlocked) "Всех, кто подписывается этим именем" else null,
                                         danger = !lpIsBlocked,
                                         onClick = {
-                                            blockedSenders = if (lpIsBlocked) blockedSenders - lpSender else blockedSenders + lpSender
+                                            updateBlockedSenders(
+                                                if (lpIsBlocked) blockedSenders - lpSender else blockedSenders + lpSender
+                                            )
                                             longPressTarget = null
                                         }
                                     )
@@ -2612,9 +2612,9 @@ fun ConversationScreen(
                     if (detailMsg.direction == MessageDirection.OUT) {
                         dev.cm4ker.meshnet.app.ui.components.OmmeshButton(
                             onClick = {
-                                val retryText = detailMsg.text
+                                val retryId = detailMsg.id
                                 inspectedMsg = null
-                                onSend(retryText)
+                                onRetryMessage(retryId, true)
                                 showToast("Отправлено повторно")
                             },
                             variant = dev.cm4ker.meshnet.app.ui.components.OmmeshButtonVariant.PRIMARY,
@@ -2625,8 +2625,8 @@ fun ConversationScreen(
                     }
                     dev.cm4ker.meshnet.app.ui.components.OmmeshButton(
                         onClick = {
-                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            cm.setPrimaryClip(ClipData.newPlainText("message", SharedDomainText.decodeLookalikes(detailMsg.text)))
+                            val txt = if (readCyrillic) SharedDomainText.decodeLookalikes(detailMsg.text) else detailMsg.text
+                            copyToClipboard(context, "message", txt)
                             inspectedMsg = null
                             showToast("Скопировано")
                         },
@@ -2650,9 +2650,7 @@ fun ConversationScreen(
 
     // Hold-on-Send menu ("Отправить как набрано")
     if (sendMenuOpen) {
-        val rawBody = if (autoQuoteLine.isNotEmpty() && draft.text.startsWith(autoQuoteLine)) {
-            draft.text.removePrefix(autoQuoteLine).trim()
-        } else draft.text.trim()
+        val rawBody = draft.text.trim()
         val mPrefix = replyTarget?.let { rt ->
             val who = rt.senderName?.ifBlank { null }
                 ?: if (rt.direction == MessageDirection.OUT) snapshot.selfInfo?.name else title
@@ -2663,8 +2661,12 @@ fun ConversationScreen(
         val pBytes = if (place != null) ComposerEngine.utf8Bytes(place.wireLine()) + (if (rawBody.isEmpty()) 0 else 1) else 0
         val budget = (ComposerEngine.ceilingOf(isChannel, targetContact?.type == 3) - cBytes - mBytes - pBytes).coerceAtLeast(0)
         val rawBytes = ComposerEngine.utf8Bytes(rawBody)
-        val packedBytes = if (homoglyphsEnabled) {
-            ComposerEngine.utf8Bytes(ComposerEngine.packLookalikes(rawBody, cursive = cursiveOverride))
+        val menuPackOn = homoglyphLevel != "off" || cursiveOverride
+        val menuPackCursive = homoglyphLevel == "cursive" || cursiveOverride
+        val packedBytes = if (menuPackOn) {
+            ComposerEngine.utf8Bytes(
+                ComposerEngine.packLookalikes(rawBody, on = true, near = menuPackCursive, cursive = menuPackCursive)
+            )
         } else rawBytes
         val saved = (rawBytes - packedBytes).coerceAtLeast(0)
         val rawFits = rawBytes <= budget
@@ -2745,7 +2747,7 @@ fun ConversationScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Text(contact.name, color = c.text, fontSize = 14.5.sp, fontWeight = FontWeight.Medium)
                             Text(
-                                text = "${nodeKindRu(contact.type)} · ${routeLabelRu(contact.outPathLen)}",
+                                text = "${nodeKindRu(contact.type)} · ${routeLabelRu(contact.outPathLen) ?: "по всей сети"}",
                                 color = c.textMuted,
                                 fontSize = 12.sp
                             )
@@ -2793,8 +2795,7 @@ fun ConversationScreen(
                     label = "Копировать имя",
                     showChevron = false,
                     onClick = {
-                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        cm.setPrimaryClip(ClipData.newPlainText("name", senderName))
+                        copyToClipboard(context, "name", senderName)
                         showToast("Скопировано")
                         whoUnknownMsg = null
                     }
@@ -2873,8 +2874,7 @@ fun ConversationScreen(
                             value = contact.publicKey.take(12).uppercase() + "…",
                             showChevron = false,
                             onClick = {
-                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                cm.setPrimaryClip(ClipData.newPlainText("pubkey", contact.publicKey))
+                                copyToClipboard(context, "pubkey", contact.publicKey)
                             }
                         )
                         if (dev.cm4ker.meshnet.app.ui.components.hasValidPosition(contact.lat, contact.lon)) {
@@ -3070,7 +3070,7 @@ private fun MessageRow(
     onToggleReaction: (String) -> Unit,
     onReply: () -> Unit = {},
     onJumpToQuote: (String?, String?) -> Unit = { _, _ -> },
-    onOpenPlace: (ParsedPlace) -> Unit = {},
+    onOpenPlace: (PlaceMessageResult) -> Unit = {},
     onSenderClick: () -> Unit = {},
     onClick: () -> Unit,
     onLongClick: (Float) -> Unit = {}
@@ -3303,17 +3303,19 @@ private fun MessageBubbleSurface(
     canReact: Boolean = true,
     selfLat: Double?,
     selfLon: Double?,
+    readCyrillic: Boolean = true,
+    linkPreviewsAllowed: Boolean = true,
     linkPreviewsEnabled: Boolean = false,
     highlightMatch: Boolean,
     picked: Boolean,
     preReplyHead: ParsedReply? = null,
     preDisplayBody: String? = null,
-    prePlace: ParsedPlace? = null,
+    prePlace: PlaceMessageResult? = null,
     preHasLinks: Boolean? = null,
     preLinkUrls: List<String>? = null,
     onToggleReaction: (String) -> Unit,
     onJumpToQuote: (String?, String?) -> Unit,
-    onOpenPlace: (ParsedPlace) -> Unit,
+    onOpenPlace: (PlaceMessageResult) -> Unit,
     onSenderClick: () -> Unit = {},
     onClick: () -> Unit,
     onLongClick: () -> Unit
@@ -3333,13 +3335,15 @@ private fun MessageBubbleSurface(
     val accentColor = if (picked) c.accentContrast else c.bubbleAccent
     val dangerColor = if (picked) c.accentContrast else c.bubbleDanger
 
-    val shownFallback = if (preDisplayBody != null) null else remember(msg.text) { SharedDomainText.decodeLookalikes(msg.text) }
+    val shownFallback = if (preDisplayBody != null) null else remember(msg.text, readCyrillic) {
+        if (readCyrillic) SharedDomainText.decodeLookalikes(msg.text) else msg.text
+    }
     val replyHead = if (preDisplayBody != null) preReplyHead else remember(shownFallback) { parseReplyHead(shownFallback ?: msg.text) }
     val displayBody = preDisplayBody ?: (replyHead?.body ?: shownFallback ?: msg.text)
-    val place = if (preDisplayBody != null) prePlace else remember(displayBody) { parsePlaceCoords(displayBody) }
+    val place = if (preDisplayBody != null) prePlace else remember(displayBody) { PlaceFormat.placeMessage(displayBody) }
     val hasRich = preHasLinks ?: remember(displayBody) { TextFormat.hasFormattingOrTokens(displayBody) }
-    val linkUrls = preLinkUrls ?: remember(displayBody, place, hasRich) {
-        if (place != null || !hasRich) emptyList()
+    val linkUrls = preLinkUrls ?: remember(displayBody, place, hasRich, linkPreviewsAllowed) {
+        if (!linkPreviewsAllowed || place != null || !hasRich) emptyList()
         else dev.cm4ker.meshnet.app.text.LinkPreviewStore.extractUrls(displayBody)
     }
     val needsRichText = replyHead != null || hasRich
@@ -3429,13 +3433,13 @@ private fun MessageBubbleSurface(
                             .clickable(onClick = onSenderClick)
                     )
                 }
-                val placeDraft = remember(place.lat, place.lon, place.approx) {
+                val placeDraft = remember(place.place.lat, place.place.lon, place.place.rough) {
                     PlaceDraft(
                         source = PlaceSource.POINT,
-                        lat = place.lat,
-                        lon = place.lon,
+                        lat = place.place.lat,
+                        lon = place.place.lon,
                         accuracy = null,
-                        rough = place.approx,
+                        rough = place.place.rough,
                         open = false
                     )
                 }
@@ -3443,7 +3447,7 @@ private fun MessageBubbleSurface(
                     place = placeDraft,
                     height = 118.dp,
                     phoneProblem = null,
-                    forceRough = place.approx,
+                    forceRough = place.place.rough,
                     showCross = false,
                     modifier = Modifier
                         .fillMaxWidth()
@@ -3472,27 +3476,28 @@ private fun MessageBubbleSurface(
                         if (selfLat != null && selfLon != null &&
                             dev.cm4ker.meshnet.app.ui.components.hasValidPosition(selfLat, selfLon)
                         ) {
-                            val km = dev.cm4ker.meshnet.app.ui.components.distanceKm(selfLat, selfLon, place.lat, place.lon)
+                            val km = dev.cm4ker.meshnet.app.ui.components.distanceKm(selfLat, selfLon, place.place.lat, place.place.lon)
                             when {
-                                !place.approx && km < 0.03 -> if (isOut) "Ваше место" else "Рядом с вами"
+                                !place.place.rough && km < 0.03 -> if (isOut) "Ваше место" else "Рядом с вами"
                                 else -> {
-                                    val dir = dev.cm4ker.meshnet.app.ui.components.bearingCompassRu(selfLat, selfLon, place.lat, place.lon)
-                                    val prefix = if (place.approx) "≈ " else ""
+                                    val dir = dev.cm4ker.meshnet.app.ui.components.bearingCompassRu(selfLat, selfLon, place.place.lat, place.place.lon)
+                                    val prefix = if (place.place.rough) "≈ " else ""
                                     if (km < 1.0) String.format(RU_LOCALE, "%s%d м · %s", prefix, (km * 1000).toInt(), dir)
                                     else String.format(RU_LOCALE, "%s%.1f км · %s", prefix, km, dir)
                                 }
                             }
                         } else {
-                            String.format(Locale.US, "%.4f, %.4f", place.lat, place.lon)
+                            String.format(Locale.US, "%.4f, %.4f", place.place.lat, place.place.lon)
                         }
                     }
+                    val placeCap = remember(place) { place.displayCaption() }
                     Text(text = distText, color = textColor, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
-                    if (place.approx) {
+                    if (place.place.rough) {
                         Text(text = "примерно, до 1 км", color = mutedColor, fontSize = 11.5.sp)
                     }
-                    if (place.caption.isNotEmpty()) {
+                    if (placeCap.isNotEmpty()) {
                         Text(
-                            text = place.caption,
+                            text = placeCap,
                             color = textColor,
                             style = BUBBLE_BODY_STYLE,
                             modifier = Modifier.padding(top = 3.dp)

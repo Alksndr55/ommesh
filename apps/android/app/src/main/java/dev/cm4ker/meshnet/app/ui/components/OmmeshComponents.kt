@@ -50,6 +50,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.cm4ker.meshnet.app.location.LosEngine
+import dev.cm4ker.meshnet.app.text.SharedDomainText
 import dev.cm4ker.meshnet.app.ui.theme.LocalOmmeshColors
 import dev.cm4ker.meshnet.app.ui.theme.avatarBgColor
 import dev.cm4ker.meshnet.app.ui.theme.avatarFgColor
@@ -57,11 +59,7 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
-import kotlin.math.atan2
-import kotlin.math.cos
 import kotlin.math.roundToInt
-import kotlin.math.sin
-import kotlin.math.sqrt
 
 enum class ChannelAccess { PUBLIC, PRIVATE, KEYLESS }
 
@@ -735,15 +733,8 @@ fun initials(name: String): String {
     return (words[0].first().toString() + words[1].first().toString()).uppercase()
 }
 
-fun trailingEmoji(name: String): String? {
-    val trimmed = name.trimEnd()
-    if (trimmed.isEmpty()) return null
-    val lastCp = trimmed.codePointBefore(trimmed.length)
-    val isEmojiCp = (lastCp in 0x1F300..0x1FAFF) || (lastCp in 0x2600..0x27BF)
-    if (!isEmojiCp) return null
-    val chars = Character.toChars(lastCp)
-    return String(chars)
-}
+fun trailingEmoji(name: String): String? =
+    SharedDomainText.firstEmojiGrapheme(name)
 
 fun formatAgo(unixSeconds: Long, nowMs: Long = System.currentTimeMillis()): String {
     if (unixSeconds <= 0L) return ""
@@ -790,23 +781,13 @@ fun pluralRu(count: Int, one: String, few: String, many: String): String {
 }
 
 fun hasValidPosition(lat: Double, lon: Double): Boolean =
-    (lat != 0.0 || lon != 0.0) && lat in -90.0..90.0 && lon in -180.0..180.0
+    lat.isFinite() && lon.isFinite() && (lat != 0.0 || lon != 0.0) && lat in -90.0..90.0 && lon in -180.0..180.0
 
-fun distanceKm(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
-    val r = 6371.0
-    val dLat = Math.toRadians(lat2 - lat1)
-    val dLon = Math.toRadians(lon2 - lon1)
-    val a = sin(dLat / 2) * sin(dLat / 2) +
-        cos(Math.toRadians(lat1)) * cos(Math.toRadians(lat2)) *
-        sin(dLon / 2) * sin(dLon / 2)
-    return 2 * r * atan2(sqrt(a), sqrt(1 - a))
-}
+fun distanceKm(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double =
+    LosEngine.distanceM(lat1, lon1, lat2, lon2) / 1000.0
 
 fun bearingCompassRu(lat1: Double, lon1: Double, lat2: Double, lon2: Double): String {
-    val y = sin(Math.toRadians(lon2 - lon1)) * cos(Math.toRadians(lat2))
-    val x = cos(Math.toRadians(lat1)) * sin(Math.toRadians(lat2)) -
-        sin(Math.toRadians(lat1)) * cos(Math.toRadians(lat2)) * cos(Math.toRadians(lon2 - lon1))
-    val deg = (Math.toDegrees(atan2(y, x)) + 360.0) % 360.0
+    val deg = LosEngine.bearingDeg(lat1, lon1, lat2, lon2)
     val dirs = arrayOf("С", "СВ", "В", "ЮВ", "Ю", "ЮЗ", "З", "СЗ")
     return dirs[((deg + 22.5) / 45.0).toInt() % 8]
 }

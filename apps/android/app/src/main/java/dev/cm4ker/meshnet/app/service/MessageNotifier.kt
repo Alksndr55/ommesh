@@ -15,7 +15,8 @@ import dev.cm4ker.meshnet.app.R
 
 /**
  * Posts Android system notifications for new incoming mesh messages,
- * respecting user notification and per-chat mute preferences.
+ * respecting global quiet hours, timed/permanent per-chat mute, notice level (mentions/off),
+ * and per-chat sound preferences in `ommesh_prefs`.
  */
 object MessageNotifier {
     const val CHANNEL_ID = "ommesh_messages"
@@ -24,14 +25,36 @@ object MessageNotifier {
         context: Context,
         conversationId: String,
         title: String,
-        body: String
+        body: String,
+        selfName: String? = null
     ) {
         val prefs = context.getSharedPreferences("ommesh_prefs", Context.MODE_PRIVATE)
         if (!prefs.getBoolean("set_notif", true)) return
+        val now = System.currentTimeMillis()
         val quietUntil = prefs.getLong("quiet_until", 0L)
-        if (quietUntil > System.currentTimeMillis()) return
+        if (quietUntil > now) return
+
         val muted = prefs.getStringSet("muted_chats", emptySet()).orEmpty()
-        if (conversationId in muted) return
+        if (conversationId in muted) {
+            val muteUntil = prefs.getLong("mute_until_$conversationId", 0L)
+            if (muteUntil in 1L..now) {
+                // Timed mute has expired — clean it up so notifications resume automatically.
+                prefs.edit()
+                    .putStringSet("muted_chats", muted - conversationId)
+                    .remove("mute_until_$conversationId")
+                    .apply()
+            } else {
+                return
+            }
+        }
+
+        val noticeLevel = prefs.getString("notice_$conversationId", "default") ?: "default"
+        if (noticeLevel == "off") return
+        if (noticeLevel == "mentions") {
+            val me = selfName?.trim().orEmpty()
+            if (me.isEmpty() || !body.contains(me, ignoreCase = true)) return
+        }
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val ok = ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
                 PackageManager.PERMISSION_GRANTED
@@ -50,7 +73,10 @@ object MessageNotifier {
             openIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val sound = prefs.getBoolean("set_sound", true)
+        val perChatSound = prefs.getString("chat_sound_$conversationId", null)
+            ?: prefs.getString("sound_$conversationId", "default")
+            ?: "default"
+        val sound = prefs.getBoolean("set_sound", true) && perChatSound != "none"
         val vibrate = prefs.getBoolean("set_vibrate", true)
 
         val builder = NotificationCompat.Builder(context, CHANNEL_ID)

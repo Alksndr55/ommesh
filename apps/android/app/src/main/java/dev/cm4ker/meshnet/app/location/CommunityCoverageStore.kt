@@ -1,6 +1,9 @@
 package dev.cm4ker.meshnet.app.location
 
 import android.content.Context
+import dev.cm4ker.meshnet.core.domainCoverageCellPolygon
+import dev.cm4ker.meshnet.core.domainCoveragePickLevelIndex
+import dev.cm4ker.meshnet.core.domainParseCoverageJson
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -11,12 +14,7 @@ import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
-import kotlin.math.PI
-import kotlin.math.abs
-import kotlin.math.cos
-import kotlin.math.pow
-import kotlin.math.sin
-import kotlin.math.sqrt
+import kotlin.math.roundToInt
 
 /**
  * 1-to-1 port of `apps/web/src/lib/coverage/community.ts`, `layer.ts`, and `tiles.ts`.
@@ -85,9 +83,6 @@ object CommunityCoverageStore {
     private const val KEY_FETCHED = "coverage_fetched_at"
     private const val CACHE_FILE = "community_coverage.json"
     private const val FRESH_MS = 10L * 60_000L
-    private const val MIN_CELL_DP = 24.0
-    private const val M_PER_DEG = 111_320.0
-    private val SQRT3 = sqrt(3.0)
 
     private val _state = MutableStateFlow(CoverageLayerState())
     val state: StateFlow<CoverageLayerState> = _state.asStateFlow()
@@ -207,12 +202,12 @@ object CommunityCoverageStore {
 
     fun pickLevel(coverage: CommunityCoverage, mapZoom: Double, lat: Double): CommunityLevel? {
         if (coverage.levels.isEmpty()) return null
-        val metresPerDp = (156_543.033_92 * cos(lat * PI / 180.0)) / 2.0.pow(mapZoom)
-        val dpPerMetre = 1.0 / metresPerDp.coerceAtLeast(1e-6)
-        for (lvl in coverage.levels) {
-            if (lvl.cellM * dpPerMetre >= MIN_CELL_DP) return lvl
-        }
-        return coverage.levels.last()
+        val idx = domainCoveragePickLevelIndex(
+            coverage.levels.map { it.cellM.toDouble() },
+            mapZoom,
+            lat
+        )?.toInt() ?: return null
+        return coverage.levels.getOrNull(idx)
     }
 
     fun findCell(coverage: CommunityCoverage?, cellId: String): CommunityCell? {
@@ -226,21 +221,18 @@ object CommunityCoverageStore {
 
     /** Returns the 6 vertices (lat, lon) of a flat-top hexagon of width `cellM` across its flats. */
     fun hexVertices(lat: Double, lon: Double, cellM: Int): List<LatLon> {
-        val sideDeg = (cellM / SQRT3) / M_PER_DEG
-        val dLon = sideDeg / cos(lat * PI / 180.0).coerceAtLeast(0.05)
-        return List(6) { k ->
-            val a = k * PI / 3.0
-            LatLon(lat + sideDeg * sin(a), lon + dLon * cos(a))
-        }
+        val coords = domainCoverageCellPolygon(lat, lon, cellM.toDouble())
+        return List(coords.size / 2) { k -> LatLon(coords[k * 2], coords[k * 2 + 1]) }
     }
 
     fun parseCoverage(jsonText: String): CommunityCoverage? {
-        val root = runCatching { JSONObject(jsonText) }.getOrNull() ?: return null
+        val normalized = domainParseCoverageJson(jsonText) ?: return null
+        val root = runCatching { JSONObject(normalized) }.getOrNull() ?: return null
         val rawLevels = root.optJSONArray("levels") ?: return null
         val levels = ArrayList<CommunityLevel>(rawLevels.length())
         for (i in 0 until rawLevels.length()) {
             val lObj = rawLevels.optJSONObject(i) ?: continue
-            val cellM = lObj.optInt("cellM", 0)
+            val cellM = lObj.optDouble("cellM", 0.0).roundToInt()
             val rawCells = lObj.optJSONArray("cells") ?: continue
             if (cellM <= 0) continue
             val cells = ArrayList<CommunityCell>(rawCells.length())
@@ -248,7 +240,6 @@ object CommunityCoverageStore {
                 val cObj = rawCells.optJSONObject(j) ?: continue
                 val lat = cObj.optDouble("lat", Double.NaN)
                 val lon = cObj.optDouble("lon", Double.NaN)
-                if (!lat.isFinite() || !lon.isFinite() || abs(lat) > 90.0 || abs(lon) > 180.0) continue
                 val tone = when (cObj.optString("tone")) {
                     "good" -> CoverageTone.GOOD
                     "fair" -> CoverageTone.FAIR
@@ -256,35 +247,26 @@ object CommunityCoverageStore {
                     "none" -> CoverageTone.NONE
                     else -> continue
                 }
-                val n = cObj.optInt("n", 0)
-                val ok = cObj.optInt("ok", 0)
-                val snr = if (cObj.isNull("snr")) null else cObj.optDouble("snr").takeIf { it.isFinite() }
-                val best = if (cObj.isNull("best")) null else cObj.optDouble("best").takeIf { it.isFinite() }
-                val firstAt = cObj.optLong("firstAt", 0L)
-                val lastAt = cObj.optLong("lastAt", 0L)
-                val nodes = parseNodes(cObj.optJSONArray("nodes"))
-                val senders = parseSenders(cObj.optJSONArray("senders"))
                 cells.add(
                     CommunityCell(
                         id = "$cellM:$lat,$lon",
                         cellM = cellM,
                         lat = lat,
                         lon = lon,
-                        n = n,
-                        ok = ok,
-                        snr = snr,
-                        best = best,
+                        n = cObj.optInt("n", 0),
+                        ok = cObj.optInt("ok", 0),
+                        snr = if (cObj.isNull("snr")) null else cObj.optDouble("snr").takeIf { it.isFinite() },
+                        best = if (cObj.isNull("best")) null else cObj.optDouble("best").takeIf { it.isFinite() },
                         tone = tone,
-                        firstAtMs = firstAt,
-                        lastAtMs = lastAt,
-                        nodes = nodes,
-                        senders = senders
+                        firstAtMs = cObj.optLong("firstAt", 0L),
+                        lastAtMs = cObj.optLong("lastAt", 0L),
+                        nodes = parseNodes(cObj.optJSONArray("nodes")),
+                        senders = parseSenders(cObj.optJSONArray("senders"))
                     )
                 )
             }
             levels.add(CommunityLevel(cellM = cellM, cells = cells))
         }
-        levels.sortBy { it.cellM }
         return CommunityCoverage(
             days = root.optInt("days", 90),
             from = root.optLong("from", 0L),
@@ -298,13 +280,18 @@ object CommunityCoverageStore {
         if (arr == null) return emptyList()
         val out = ArrayList<CommunityNodeEntry>(arr.length())
         for (i in 0 until arr.length()) {
-            val item = arr.optJSONArray(i) ?: continue
-            if (item.length() < 3) continue
-            val key = item.optString(0, "")
-            val name = item.optString(1, "")
-            val n = item.optInt(2, 0)
-            val best = if (item.length() > 3 && !item.isNull(3)) item.optDouble(3).takeIf { it.isFinite() } else null
-            out.add(CommunityNodeEntry(key, name, n, best))
+            val o = arr.optJSONObject(i) ?: continue
+            val best = if (!o.isNull("best")) o.optDouble("best").takeIf { it.isFinite() }
+            else if (!o.isNull("snr")) o.optDouble("snr").takeIf { it.isFinite() }
+            else null
+            out.add(
+                CommunityNodeEntry(
+                    key = o.optString("key", ""),
+                    name = if (o.isNull("name")) "" else o.optString("name", ""),
+                    n = o.optInt("n", 0),
+                    bestSnr = best
+                )
+            )
         }
         return out
     }
@@ -313,9 +300,14 @@ object CommunityCoverageStore {
         if (arr == null) return emptyList()
         val out = ArrayList<CommunitySenderEntry>(arr.length())
         for (i in 0 until arr.length()) {
-            val item = arr.optJSONArray(i) ?: continue
-            if (item.length() < 3) continue
-            out.add(CommunitySenderEntry(item.optString(0, ""), item.optString(1, ""), item.optInt(2, 0)))
+            val o = arr.optJSONObject(i) ?: continue
+            out.add(
+                CommunitySenderEntry(
+                    key = o.optString("key", ""),
+                    name = o.optString("name", ""),
+                    n = o.optInt("n", 0)
+                )
+            )
         }
         return out
     }

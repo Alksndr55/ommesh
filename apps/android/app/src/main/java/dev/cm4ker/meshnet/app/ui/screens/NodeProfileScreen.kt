@@ -1,9 +1,6 @@
 package dev.cm4ker.meshnet.app.ui.screens
 
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Context
-import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -42,12 +39,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.cm4ker.meshnet.app.location.toLinkRadio
 import dev.cm4ker.meshnet.app.model.ContactRecord
 import dev.cm4ker.meshnet.app.model.SelfInfo
 import dev.cm4ker.meshnet.app.model.SessionSnapshot
 import dev.cm4ker.meshnet.app.routing.MeasuredLeg
 import dev.cm4ker.meshnet.app.routing.RoutingEngine
 import dev.cm4ker.meshnet.app.ui.components.LosEnd
+import dev.cm4ker.meshnet.app.ui.components.MuteDurationSheet
 import dev.cm4ker.meshnet.app.ui.components.OmmeshAvatar
 import dev.cm4ker.meshnet.app.ui.components.OmmeshButton
 import dev.cm4ker.meshnet.app.ui.components.OmmeshButtonVariant
@@ -57,15 +56,16 @@ import dev.cm4ker.meshnet.app.ui.components.OmmeshIcons
 import dev.cm4ker.meshnet.app.ui.components.OmmeshLinkRow
 import dev.cm4ker.meshnet.app.ui.components.OmmeshRowDivider
 import dev.cm4ker.meshnet.app.ui.components.OmmeshScreenHead
-import dev.cm4ker.meshnet.app.ui.components.OmmeshSwitch
+import dev.cm4ker.meshnet.app.ui.components.OmmeshTextInput
 import dev.cm4ker.meshnet.app.ui.components.RouteRow
-import dev.cm4ker.meshnet.app.ui.components.bearingCompassRu
-import dev.cm4ker.meshnet.app.ui.components.distanceKm
+import dev.cm4ker.meshnet.app.ui.components.copyToClipboard
 import dev.cm4ker.meshnet.app.ui.components.formatAgo
-import dev.cm4ker.meshnet.app.ui.components.formatDistanceRu
+import dev.cm4ker.meshnet.app.ui.components.formatDistanceBearingRu
 import dev.cm4ker.meshnet.app.ui.components.hasValidPosition
 import dev.cm4ker.meshnet.app.ui.components.nodeKindRu
+import dev.cm4ker.meshnet.app.ui.components.openExternalMaps
 import dev.cm4ker.meshnet.app.ui.components.routeLabelRu
+import dev.cm4ker.meshnet.app.ui.components.sharePlainText
 import dev.cm4ker.meshnet.app.ui.theme.LocalOmmeshColors
 import java.util.Locale
 
@@ -95,6 +95,12 @@ fun NodeProfileScreen(
     onOpenSpan: (() -> Unit)? = null,
     onOpenNeighbours: (() -> Unit)? = null,
     onSendLogin: ((String) -> Unit)? = null,
+    onLogout: (() -> Unit)? = null,
+    onSendTelemetryReq: (() -> Unit)? = null,
+    onSendStatusReq: (() -> Unit)? = null,
+    onSetFavourite: ((Boolean) -> Unit)? = null,
+    onRenameContact: ((String) -> Unit)? = null,
+    onShareContactOverRadio: (() -> Unit)? = null,
     onSendCli: ((String) -> Unit)? = null,
     onOpenConsole: (() -> Unit)? = null,
     onResetPath: () -> Unit,
@@ -107,6 +113,7 @@ fun NodeProfileScreen(
     var keyCopied by remember { mutableStateOf(false) }
     var nameCopied by remember { mutableStateOf(false) }
     var confirmRemove by remember { mutableStateOf(false) }
+    var renameOpen by remember { mutableStateOf(false) }
     var moreMenuOpen by remember { mutableStateOf(false) }
     var muteSheetOpen by remember { mutableStateOf(false) }
     var soundSheetOpen by remember { mutableStateOf(false) }
@@ -115,12 +122,8 @@ fun NodeProfileScreen(
     var signInOpen by remember { mutableStateOf(false) }
     val isNode = contact.type == 2 || contact.type == 3 || contact.type == 4
     val signedIn = login?.ok == true
-    var localFav by remember(contact.publicKey, contact.flags) {
-        mutableStateOf(
-            if (prefs.contains("fav_${contact.publicKey}")) prefs.getBoolean("fav_${contact.publicKey}", false)
-            else (contact.flags and 1) != 0
-        )
-    }
+    val isFav = (contact.flags and 1) != 0
+    val remoteTelem = snapshot?.telemetry?.get(contact.publicKey.lowercase())
     var soundChoice by remember(contact.conversationId) {
         mutableStateOf(prefs.getString("chat_sound_${contact.conversationId}", "default") ?: "default")
     }
@@ -146,11 +149,7 @@ fun NodeProfileScreen(
     val placed = hasValidPosition(contact.lat, contact.lon)
     val selfHasPos = selfInfo != null && hasValidPosition(selfInfo.lat, selfInfo.lon)
     val whereLine = when {
-        placed && selfHasPos -> {
-            val d = distanceKm(selfInfo!!.lat, selfInfo.lon, contact.lat, contact.lon)
-            val dir = bearingCompassRu(selfInfo.lat, selfInfo.lon, contact.lat, contact.lon)
-            "${formatDistanceRu(d)} $dir от вас"
-        }
+        placed && selfHasPos -> "${formatDistanceBearingRu(selfInfo!!.lat, selfInfo.lon, contact.lat, contact.lon)} от вас"
         placed -> String.format(Locale.US, "%.4f, %.4f", contact.lat, contact.lon)
         else -> "Без координат"
     }
@@ -173,28 +172,11 @@ fun NodeProfileScreen(
         else -> "Выключены"
     }
 
-    fun openExternalMaps() {
-        val uri = Uri.parse(
-            String.format(
-                Locale.US,
-                "geo:%.5f,%.5f?q=%.5f,%.5f(%s)",
-                contact.lat,
-                contact.lon,
-                contact.lat,
-                contact.lon,
-                Uri.encode(displayName)
-            )
-        )
-        runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, uri)) }
-    }
+    fun openMaps() = openExternalMaps(context, contact.lat, contact.lon, displayName)
 
-    fun shareContact() {
+    fun shareContactLink() {
         val shareText = "meshcore://contact?public_key=${contact.publicKey}&name=${Uri.encode(displayName)}"
-        val intent = Intent(Intent.ACTION_SEND).apply {
-            type = "text/plain"
-            putExtra(Intent.EXTRA_TEXT, shareText)
-        }
-        runCatching { context.startActivity(Intent.createChooser(intent, "Поделиться контактом")) }
+        sharePlainText(context, shareText, "Поделиться контактом")
     }
 
     Column(
@@ -208,14 +190,12 @@ fun NodeProfileScreen(
                 onBack = onBack,
                 actions = {
                     dev.cm4ker.meshnet.app.ui.components.OmmeshIconButton(
-                        onClick = {
-                            localFav = !localFav
-                            prefs.edit().putBoolean("fav_${contact.publicKey}", localFav).apply()
-                        }
+                        onClick = { onSetFavourite?.invoke(!isFav) },
+                        enabled = onSetFavourite != null && online
                     ) {
                         OmmeshIcon(
-                            if (localFav) OmmeshIcons.StarFilled else OmmeshIcons.Star,
-                            tint = if (localFav) c.warning else c.textMuted,
+                            if (isFav) OmmeshIcons.StarFilled else OmmeshIcons.Star,
+                            tint = if (isFav) c.warning else c.textMuted,
                             size = 19.dp
                         )
                     }
@@ -255,8 +235,7 @@ fun NodeProfileScreen(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(4.dp))
                                 .clickable {
-                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                    cm?.setPrimaryClip(ClipData.newPlainText("name", displayName))
+                                    copyToClipboard(context, "name", displayName)
                                     nameCopied = true
                                 }
                         )
@@ -284,14 +263,12 @@ fun NodeProfileScreen(
                         }
                     }
                     dev.cm4ker.meshnet.app.ui.components.OmmeshIconButton(
-                        onClick = {
-                            localFav = !localFav
-                            prefs.edit().putBoolean("fav_${contact.publicKey}", localFav).apply()
-                        }
+                        onClick = { onSetFavourite?.invoke(!isFav) },
+                        enabled = onSetFavourite != null && online
                     ) {
                         OmmeshIcon(
-                            if (localFav) OmmeshIcons.StarFilled else OmmeshIcons.Star,
-                            tint = if (localFav) c.warning else c.textMuted,
+                            if (isFav) OmmeshIcons.StarFilled else OmmeshIcons.Star,
+                            tint = if (isFav) c.warning else c.textMuted,
                             size = 19.dp
                         )
                     }
@@ -317,8 +294,7 @@ fun NodeProfileScreen(
                             .padding(top = 4.dp)
                             .clip(RoundedCornerShape(4.dp))
                             .clickable {
-                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                cm?.setPrimaryClip(ClipData.newPlainText("name", displayName))
+                                copyToClipboard(context, "name", displayName)
                                 nameCopied = true
                             }
                             .padding(horizontal = 6.dp, vertical = 2.dp)
@@ -372,7 +348,7 @@ fun NodeProfileScreen(
                         icon = OmmeshIcons.Location,
                         label = "На карте",
                         primary = !isConversation && !(isNode && onSendLogin != null && !signedIn),
-                        onClick = { if (onShowOnMap != null) onShowOnMap() else openExternalMaps() },
+                        onClick = { if (onShowOnMap != null) onShowOnMap() else openMaps() },
                         modifier = Modifier.weight(1f)
                     )
                 }
@@ -428,7 +404,7 @@ fun NodeProfileScreen(
                 }
             }
 
-            // P5 + P6: Remote node management (Console, Status, Neighbours, Clock, Advert)
+            // P5 + P6: Remote node management (Console, Status, Telemetry, Neighbours, Clock, Logout)
             if (isNode && onOpenConsole != null) {
                 OmmeshGroup(
                     title = "УПРАВЛЕНИЕ УЗЛОМ",
@@ -440,34 +416,62 @@ fun NodeProfileScreen(
                         hint = "Команды, подсказки и история ответов",
                         onClick = onOpenConsole
                     )
-                    if (onSendCli != null) {
+                    if (onSendStatusReq != null || onSendCli != null) {
                         OmmeshRowDivider()
                         OmmeshLinkRow(
                             icon = OmmeshIcons.Radio,
-                            label = "Запросить статус (stats)",
+                            label = "Запросить статус",
                             showChevron = false,
                             onClick = {
-                                onSendCli("stats")
-                                onOpenConsole()
+                                if (onSendStatusReq != null) {
+                                    onSendStatusReq()
+                                } else {
+                                    onSendCli?.invoke("stats")
+                                    onOpenConsole()
+                                }
                             }
                         )
-                        if (contact.type == 2) {
-                            OmmeshRowDivider()
-                            OmmeshLinkRow(
-                                icon = OmmeshIcons.Users,
-                                label = "Соседи репитера",
-                                hint = if (onOpenNeighbours != null) "Список и граф на карте" else null,
-                                showChevron = onOpenNeighbours != null,
-                                onClick = {
-                                    if (onOpenNeighbours != null) {
-                                        onOpenNeighbours()
-                                    } else {
-                                        onSendCli("neighbors")
-                                        onOpenConsole()
-                                    }
+                    }
+                    if (onSendTelemetryReq != null) {
+                        val telemHint = remember(remoteTelem) {
+                            remoteTelem?.readings?.takeIf { it.isNotEmpty() }?.take(3)?.mapNotNull { r ->
+                                when (r.type) {
+                                    "voltage" -> r.value?.let { String.format(Locale.US, "%.2f В", it) }
+                                    "temperature" -> r.value?.let { String.format(Locale.US, "%.1f °C", it) }
+                                    "humidity" -> r.value?.let { String.format(Locale.US, "%.0f%%", it) }
+                                    "barometer" -> r.value?.let { String.format(Locale.US, "%.0f гПа", it) }
+                                    else -> null
                                 }
-                            )
+                            }?.joinToString(" · ")?.ifBlank { null }
                         }
+                        OmmeshRowDivider()
+                        OmmeshLinkRow(
+                            icon = OmmeshIcons.Gauge,
+                            label = "Запросить показания",
+                            hint = telemHint,
+                            value = remoteTelem?.atMs?.takeIf { it > 0L }?.let { formatAgo(it / 1000L) },
+                            showChevron = false,
+                            onClick = if (online) onSendTelemetryReq else null
+                        )
+                    }
+                    if (contact.type == 2 && (onOpenNeighbours != null || onSendCli != null)) {
+                        OmmeshRowDivider()
+                        OmmeshLinkRow(
+                            icon = OmmeshIcons.Users,
+                            label = "Соседи репитера",
+                            hint = if (onOpenNeighbours != null) "Список и граф на карте" else null,
+                            showChevron = onOpenNeighbours != null,
+                            onClick = {
+                                if (onOpenNeighbours != null) {
+                                    onOpenNeighbours()
+                                } else {
+                                    onSendCli?.invoke("neighbors")
+                                    onOpenConsole()
+                                }
+                            }
+                        )
+                    }
+                    if (onSendCli != null) {
                         OmmeshRowDivider()
                         OmmeshLinkRow(
                             icon = OmmeshIcons.Clock,
@@ -477,6 +481,16 @@ fun NodeProfileScreen(
                                 onSendCli("clock")
                                 onOpenConsole()
                             }
+                        )
+                    }
+                    if (signedIn && onLogout != null) {
+                        OmmeshRowDivider()
+                        OmmeshLinkRow(
+                            icon = OmmeshIcons.Power,
+                            label = "Выйти с узла",
+                            danger = true,
+                            showChevron = false,
+                            onClick = onLogout
                         )
                     }
                 }
@@ -502,7 +516,7 @@ fun NodeProfileScreen(
                         icon = OmmeshIcons.Location,
                         label = "Координаты",
                         value = String.format(Locale.US, "%.4f, %.4f", contact.lat, contact.lon),
-                        onClick = { openExternalMaps() }
+                        onClick = { openMaps() }
                     )
                     if (selfHasPos) {
                         OmmeshRowDivider()
@@ -529,8 +543,7 @@ fun NodeProfileScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clickable {
-                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                            cm?.setPrimaryClip(ClipData.newPlainText("pubkey", contact.publicKey))
+                            copyToClipboard(context, "pubkey", contact.publicKey)
                             keyCopied = true
                         }
                         .padding(horizontal = 12.dp, vertical = 12.dp),
@@ -587,22 +600,45 @@ fun NodeProfileScreen(
                     label = "Скопировать ключ",
                     showChevron = false,
                     onClick = {
-                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                        cm?.setPrimaryClip(ClipData.newPlainText("pubkey", contact.publicKey))
+                        copyToClipboard(context, "pubkey", contact.publicKey)
                         keyCopied = true
                         moreMenuOpen = false
                     }
                 )
+                if (onRenameContact != null) {
+                    HorizontalDivider(color = c.border)
+                    OmmeshLinkRow(
+                        icon = OmmeshIcons.TextIcon,
+                        label = "Переименовать",
+                        showChevron = false,
+                        onClick = {
+                            moreMenuOpen = false
+                            renameOpen = true
+                        }
+                    )
+                }
                 HorizontalDivider(color = c.border)
                 OmmeshLinkRow(
                     icon = OmmeshIcons.Share,
-                    label = "Поделиться контактом",
+                    label = "Поделиться ссылкой контакта",
                     showChevron = false,
                     onClick = {
                         moreMenuOpen = false
-                        shareContact()
+                        shareContactLink()
                     }
                 )
+                if (onShareContactOverRadio != null && online) {
+                    HorizontalDivider(color = c.border)
+                    OmmeshLinkRow(
+                        icon = OmmeshIcons.Radio,
+                        label = "Передать контакт в эфир",
+                        showChevron = false,
+                        onClick = {
+                            moreMenuOpen = false
+                            onShareContactOverRadio()
+                        }
+                    )
+                }
                 if (placed) {
                     HorizontalDivider(color = c.border)
                     OmmeshLinkRow(
@@ -611,7 +647,7 @@ fun NodeProfileScreen(
                         showChevron = false,
                         onClick = {
                             moreMenuOpen = false
-                            openExternalMaps()
+                            openMaps()
                         }
                     )
                 }
@@ -641,61 +677,22 @@ fun NodeProfileScreen(
     }
 
     if (muteSheetOpen) {
-        ModalBottomSheet(
-            onDismissRequest = { muteSheetOpen = false },
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-            containerColor = c.elevated,
-            dragHandle = null
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .padding(vertical = 12.dp)
-            ) {
-                Text(
-                    text = "Уведомления · $displayName",
-                    color = c.textMuted,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
-                )
-                if (muted) {
-                    HorizontalDivider(color = c.border)
-                    OmmeshLinkRow(
-                        icon = OmmeshIcons.Bell,
-                        label = "Включить уведомления",
-                        showChevron = false,
-                        onClick = {
-                            muteUntil = 0L
-                            prefs.edit().remove("mute_until_${contact.conversationId}").apply()
-                            onToggleMute()
-                            muteSheetOpen = false
-                        }
-                    )
-                }
-                listOf(
-                    "Без звука на 1 час" to 3_600_000L,
-                    "Без звука на 8 часов" to 28_800_000L,
-                    "Без звука на 2 дня" to 172_800_000L,
-                    "Выключить навсегда" to Long.MAX_VALUE / 2
-                ).forEach { (lbl, dur) ->
-                    HorizontalDivider(color = c.border)
-                    OmmeshLinkRow(
-                        icon = OmmeshIcons.BellOff,
-                        label = lbl,
-                        showChevron = false,
-                        onClick = {
-                            val until = if (dur >= Long.MAX_VALUE / 2) dur else System.currentTimeMillis() + dur
-                            muteUntil = until
-                            prefs.edit().putLong("mute_until_${contact.conversationId}", until).apply()
-                            if (!muted) onToggleMute()
-                            muteSheetOpen = false
-                        }
-                    )
-                }
-            }
-        }
+        MuteDurationSheet(
+            title = "Уведомления · $displayName",
+            muted = muted,
+            onUnmute = {
+                muteUntil = 0L
+                prefs.edit().remove("mute_until_${contact.conversationId}").apply()
+                onToggleMute()
+            },
+            onMuteForMs = { dur ->
+                val until = if (dur >= Long.MAX_VALUE / 2) dur else System.currentTimeMillis() + dur
+                muteUntil = until
+                prefs.edit().putLong("mute_until_${contact.conversationId}", until).apply()
+                if (!muted) onToggleMute()
+            },
+            onDismiss = { muteSheetOpen = false }
+        )
     }
 
     if (soundSheetOpen) {
@@ -746,13 +743,7 @@ fun NodeProfileScreen(
         dev.cm4ker.meshnet.app.ui.components.LosViewSheet(
             from = activeCustomLos.first,
             to = activeCustomLos.second,
-            radio = dev.cm4ker.meshnet.app.location.LinkRadio(
-                frequencyKhz = if (selfInfo.frequencyKhz > 0) selfInfo.frequencyKhz.toDouble() else 869_525.0,
-                bandwidthHz = if (selfInfo.bandwidthHz > 0) selfInfo.bandwidthHz.toDouble() else 250_000.0,
-                spreadingFactor = if (selfInfo.spreadingFactor in 5..12) selfInfo.spreadingFactor else 11,
-                codingRate = if (selfInfo.codingRate in 5..8) selfInfo.codingRate else 5,
-                txPowerDbm = if (selfInfo.txPower > 0) selfInfo.txPower.toDouble() else 22.0
-            ),
+            radio = selfInfo.toLinkRadio(),
             onDismiss = { customLosPair = null }
         )
     }
@@ -773,14 +764,47 @@ fun NodeProfileScreen(
                 key = contact.publicKey,
                 defaultHeightM = if (contact.type == 2) 15.0 else 2.0
             ),
-            radio = dev.cm4ker.meshnet.app.location.LinkRadio(
-                frequencyKhz = if (selfInfo.frequencyKhz > 0) selfInfo.frequencyKhz.toDouble() else 869_525.0,
-                bandwidthHz = if (selfInfo.bandwidthHz > 0) selfInfo.bandwidthHz.toDouble() else 250_000.0,
-                spreadingFactor = if (selfInfo.spreadingFactor in 5..12) selfInfo.spreadingFactor else 11,
-                codingRate = if (selfInfo.codingRate in 5..8) selfInfo.codingRate else 5,
-                txPowerDbm = if (selfInfo.txPower > 0) selfInfo.txPower.toDouble() else 22.0
-            ),
+            radio = selfInfo.toLinkRadio(),
             onDismiss = { losOpen = false }
+        )
+    }
+
+    if (renameOpen && onRenameContact != null) {
+        var nextName by remember(contact.publicKey, contact.name) { mutableStateOf(contact.name) }
+        AlertDialog(
+            onDismissRequest = { renameOpen = false },
+            containerColor = c.elevated,
+            titleContentColor = c.text,
+            textContentColor = c.textMuted,
+            title = { Text("Переименовать контакт", fontSize = 15.sp, fontWeight = FontWeight.SemiBold) },
+            text = {
+                OmmeshTextInput(
+                    value = nextName,
+                    onValueChange = { if (it.toByteArray(Charsets.UTF_8).size <= 31) nextName = it },
+                    placeholder = "Имя контакта",
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                OmmeshButton(
+                    onClick = {
+                        val trimmed = nextName.trim()
+                        if (trimmed.isNotEmpty() && trimmed != contact.name) {
+                            onRenameContact(trimmed)
+                        }
+                        renameOpen = false
+                    },
+                    variant = OmmeshButtonVariant.PRIMARY,
+                    enabled = nextName.trim().isNotEmpty()
+                ) {
+                    Text("Сохранить", color = c.accentContrast, fontSize = 13.sp)
+                }
+            },
+            dismissButton = {
+                OmmeshButton(onClick = { renameOpen = false }) {
+                    Text("Отмена", color = c.text, fontSize = 13.sp)
+                }
+            }
         )
     }
 

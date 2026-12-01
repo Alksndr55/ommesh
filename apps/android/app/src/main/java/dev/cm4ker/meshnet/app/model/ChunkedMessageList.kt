@@ -101,6 +101,26 @@ class ChunkedMessageList private constructor(
         return this
     }
 
+    fun removeById(targetId: String): ChunkedMessageList {
+        if (size == 0) return this
+        var found = -1
+        for (i in size - 1 downTo 0) {
+            if ((chunks[i ushr SHIFT][i and MASK] as MessageRecord).id == targetId) {
+                found = i
+                break
+            }
+        }
+        if (found < 0) return this
+        if (size == 1) return EMPTY
+        val rebuilt = ArrayList<MessageRecord>(size - 1)
+        for (i in 0 until size) {
+            if (i != found) {
+                rebuilt.add(chunks[i ushr SHIFT][i and MASK] as MessageRecord)
+            }
+        }
+        return EMPTY.appendAll(rebuilt)
+    }
+
     companion object {
         private const val SHIFT = 8
         private const val CHUNK_SIZE = 1 shl SHIFT // 256

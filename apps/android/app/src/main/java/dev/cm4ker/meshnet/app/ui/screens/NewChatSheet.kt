@@ -1,6 +1,5 @@
 package dev.cm4ker.meshnet.app.ui.screens
 
-import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import androidx.compose.foundation.background
@@ -39,6 +38,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.cm4ker.meshnet.app.model.SessionSnapshot
+import dev.cm4ker.meshnet.app.text.SharedDomainText
 import dev.cm4ker.meshnet.app.ui.components.OmmeshAvatar
 import dev.cm4ker.meshnet.app.ui.components.OmmeshButton
 import dev.cm4ker.meshnet.app.ui.components.OmmeshButtonSize
@@ -51,65 +51,20 @@ import dev.cm4ker.meshnet.app.ui.components.OmmeshLinkRow
 import dev.cm4ker.meshnet.app.ui.components.OmmeshRowDivider
 import dev.cm4ker.meshnet.app.ui.components.OmmeshSearchField
 import dev.cm4ker.meshnet.app.ui.components.OmmeshTextInput
+import dev.cm4ker.meshnet.app.ui.components.copyToClipboard
 import dev.cm4ker.meshnet.app.ui.components.nodeKindRu
 import dev.cm4ker.meshnet.app.ui.components.routeLabelRu
 import dev.cm4ker.meshnet.app.ui.theme.LocalOmmeshColors
-import java.security.MessageDigest
 import java.security.SecureRandom
 
 private enum class NewChatStep {
     MENU, PEOPLE, KEY, PUBLIC, JOIN, CREATE
 }
 
-private fun sha256HashtagHex(rawName: String): String {
-    val clean = rawName.trim().let { if (it.startsWith("#")) it else "#$it" }
-    val digest = MessageDigest.getInstance("SHA-256").digest(clean.toByteArray(Charsets.UTF_8))
-    return digest.take(16).joinToString("") { "%02x".format(it) }
-}
-
 private fun randomSecretHex(): String {
     val bytes = ByteArray(16)
     SecureRandom().nextBytes(bytes)
     return bytes.joinToString("") { "%02x".format(it) }
-}
-
-private fun isHex32(s: String): Boolean {
-    val t = s.trim()
-    return t.length == 32 && t.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
-}
-
-private fun isHex64(s: String): Boolean {
-    val t = s.trim()
-    return t.length == 64 && t.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
-}
-
-private data class ParsedKeyInput(
-    val keyHex: String,
-    val label: String? = null
-)
-
-private val HEX64_RE = Regex("""\b([0-9a-fA-F]{64})\b""")
-private val HEX32_RE = Regex("""\b([0-9a-fA-F]{32})\b""")
-
-private fun parseKeyOrLink(raw: String): ParsedKeyInput {
-    val t = raw.trim()
-    if (isHex64(t) || isHex32(t)) return ParsedKeyInput(t.lowercase())
-    if (t.startsWith("meshcore://", ignoreCase = true) || t.contains("public_key=", ignoreCase = true) || t.contains("secret=", ignoreCase = true)) {
-        val uri = runCatching { android.net.Uri.parse(t) }.getOrNull()
-        val qpKey = uri?.getQueryParameter("public_key")
-            ?: uri?.getQueryParameter("pubkey")
-            ?: uri?.getQueryParameter("key")
-            ?: uri?.getQueryParameter("secret")
-        val qpName = uri?.getQueryParameter("name")?.trim()?.ifBlank { null }
-        if (!qpKey.isNullOrBlank() && (isHex64(qpKey) || isHex32(qpKey))) {
-            return ParsedKeyInput(qpKey.trim().lowercase(), qpName)
-        }
-        val m64 = HEX64_RE.find(t)
-        if (m64 != null) return ParsedKeyInput(m64.groupValues[1].lowercase(), qpName)
-        val m32 = HEX32_RE.find(t)
-        if (m32 != null) return ParsedKeyInput(m32.groupValues[1].lowercase(), qpName)
-    }
-    return ParsedKeyInput(t)
 }
 
 /**
@@ -122,13 +77,15 @@ fun NewChatSheet(
     snapshot: SessionSnapshot,
     onDismiss: () -> Unit,
     onOpenConversation: (String) -> Unit,
-    onCreateChannel: (Int, String, String?) -> Unit
+    onCreateChannel: (Int, String, String?) -> Unit,
+    onAddContactByKey: (String, String, Int) -> Unit = { _, _, _ -> }
 ) {
     val c = LocalOmmeshColors.current
     val context = LocalContext.current
     var step by remember { mutableStateOf(NewChatStep.MENU) }
     var peopleQuery by remember { mutableStateOf("") }
     var sharedSecret by remember { mutableStateOf("") }
+    var sharedChannelName by remember { mutableStateOf("") }
 
     val usedSlots = remember(snapshot.channels) { snapshot.channels.map { it.index }.toSet() }
     val maxCh = snapshot.deviceInfo?.maxChannels ?: 8
@@ -229,6 +186,7 @@ fun NewChatSheet(
                             hint = "По названию и ключу, которые вам прислали",
                             onClick = {
                                 sharedSecret = ""
+                                sharedChannelName = ""
                                 step = NewChatStep.JOIN
                             }
                         )
@@ -302,13 +260,20 @@ fun NewChatSheet(
 
                 NewChatStep.KEY -> {
                     var keyText by remember { mutableStateOf("") }
-                    val parsed = remember(keyText) { parseKeyOrLink(keyText) }
-                    val clean = parsed.keyHex
-                    val isOwn = snapshot.selfInfo?.publicKey?.equals(clean, ignoreCase = true) == true
-                    val isChanKey = isHex32(clean)
-                    val isNodeKey = isHex64(clean)
-                    val known = remember(clean, snapshot.contacts) {
+                    var contactName by remember { mutableStateOf("") }
+                    val parsed = remember(keyText) { SharedDomainText.parsePastedKey(keyText) }
+                    val clean = parsed?.keyHex.orEmpty()
+                    val isOwn = clean.isNotEmpty() && snapshot.selfInfo?.publicKey?.equals(clean, ignoreCase = true) == true
+                    val isChanKey = parsed?.isChannelSecret == true
+                    val isNodeKey = parsed != null && !parsed.isChannelSecret
+                    val known = remember(clean, isNodeKey, snapshot.contacts) {
                         if (isNodeKey) snapshot.contacts.find { it.publicKey.equals(clean, ignoreCase = true) } else null
+                    }
+                    LaunchedEffect(parsed?.name) {
+                        val parsedName = parsed?.name
+                        if (!parsedName.isNullOrBlank() && contactName.isBlank()) {
+                            contactName = parsedName
+                        }
                     }
                     Column(
                         modifier = Modifier
@@ -339,20 +304,29 @@ fun NewChatSheet(
                             placeholder = "64 hex-символа или ссылка meshcore://",
                             modifier = Modifier.fillMaxWidth()
                         )
-                        if (parsed.label != null && isNodeKey && !isOwn) {
+                        if (isNodeKey && !isOwn && known == null) {
+                            OmmeshTextInput(
+                                value = contactName,
+                                onValueChange = { if (it.toByteArray(Charsets.UTF_8).size <= 31) contactName = it },
+                                placeholder = "Имя контакта (необязательно)",
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                        if (parsed?.name != null && isNodeKey && !isOwn) {
                             Text(
-                                text = "Из ссылки: ${parsed.label} · ${clean.take(12)}…",
+                                text = "Из ссылки: ${parsed.name} · ${clean.take(12)}…",
                                 color = c.accent,
                                 fontSize = 12.sp
                             )
                         }
+                        val hasInput = keyText.trim().isNotEmpty()
                         val hintText = when {
                             isOwn -> "Это ключ вашего радио."
                             isChanKey -> "Это ключ закрытого канала, а не человека."
-                            clean.isNotEmpty() && !isNodeKey -> "Не похоже на ключ: открытый ключ — 64 знака 0–9 и a–f."
+                            hasInput && !isNodeKey -> "Не похоже на ключ: открытый ключ — 64 знака 0–9 и a–f."
                             else -> "Открытый ключ — 64 знака 0–9 и a–f."
                         }
-                        val isErr = isOwn || (clean.isNotEmpty() && !isNodeKey && !isChanKey)
+                        val isErr = isOwn || (hasInput && !isNodeKey && !isChanKey)
                         Text(
                             text = hintText,
                             color = if (isErr) c.danger else c.textFaint,
@@ -361,7 +335,8 @@ fun NewChatSheet(
                         if (isChanKey) {
                             OmmeshButton(
                                 onClick = {
-                                    sharedSecret = clean.lowercase()
+                                    sharedSecret = clean
+                                    sharedChannelName = parsed?.name.orEmpty()
                                     step = NewChatStep.JOIN
                                 },
                                 variant = OmmeshButtonVariant.PRIMARY,
@@ -384,14 +359,18 @@ fun NewChatSheet(
                         } else if (isNodeKey && !isOwn) {
                             OmmeshButton(
                                 onClick = {
+                                    val chosenName = contactName.trim().ifBlank { parsed?.name?.trim().orEmpty() }
+                                        .ifBlank { clean.take(8).uppercase() }
+                                    val kind = parsed?.kind ?: 1
+                                    onAddContactByKey(clean, chosenName, kind)
                                     onDismiss()
-                                    onOpenConversation("c:${clean.lowercase()}")
+                                    onOpenConversation("c:$clean")
                                 },
                                 variant = OmmeshButtonVariant.PRIMARY,
                                 size = OmmeshButtonSize.LG,
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                Text("Открыть чат", color = c.accentContrast, fontSize = 14.sp)
+                                Text("Добавить и открыть чат", color = c.accentContrast, fontSize = 14.sp)
                             }
                         }
                     }
@@ -401,7 +380,9 @@ fun NewChatSheet(
                     var name by remember { mutableStateOf("") }
                     val clean = name.trim().removePrefix("#")
                     val fullName = if (clean.isNotEmpty()) "#$clean" else ""
-                    val derivedKey = remember(fullName) { if (fullName.isNotEmpty()) sha256HashtagHex(fullName) else "" }
+                    val derivedKey = remember(fullName) {
+                        if (fullName.isNotEmpty()) SharedDomainText.hashtagChannelSecretHex(fullName) else ""
+                    }
                     val existing = remember(derivedKey, snapshot.channels) {
                         if (derivedKey.isNotEmpty()) snapshot.channels.find { it.secret.equals(derivedKey, ignoreCase = true) } else null
                     }
@@ -466,9 +447,15 @@ fun NewChatSheet(
                 }
 
                 NewChatStep.JOIN -> {
-                    var name by remember { mutableStateOf("") }
+                    var name by remember(sharedChannelName) { mutableStateOf(sharedChannelName) }
                     var secret by remember(sharedSecret) { mutableStateOf(sharedSecret) }
-                    val validKey = isHex32(secret)
+                    val parsedJoin = remember(secret) { SharedDomainText.parsePastedKey(secret) }
+                    val cleanSecret = if (parsedJoin?.isChannelSecret == true) parsedJoin.keyHex else ""
+                    val validKey = cleanSecret.length == 32
+                    LaunchedEffect(parsedJoin?.name) {
+                        val pn = parsedJoin?.name
+                        if (!pn.isNullOrBlank() && name.isBlank()) name = pn
+                    }
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -495,7 +482,7 @@ fun NewChatSheet(
                         OmmeshButton(
                             onClick = {
                                 if (freeSlot != null && name.trim().isNotEmpty() && validKey) {
-                                    onCreateChannel(freeSlot, name.trim(), secret.trim().lowercase())
+                                    onCreateChannel(freeSlot, name.trim(), cleanSecret)
                                     onDismiss()
                                     onOpenConversation("ch:$freeSlot")
                                 }
@@ -532,8 +519,7 @@ fun NewChatSheet(
                                 .clip(RoundedCornerShape(6.dp))
                                 .background(c.panel)
                                 .clickable {
-                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                    cm?.setPrimaryClip(ClipData.newPlainText("channel-key", secret))
+                                    copyToClipboard(context, "channel-key", secret)
                                     copied = true
                                 }
                                 .padding(10.dp),

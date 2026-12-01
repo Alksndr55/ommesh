@@ -12,10 +12,9 @@ import androidx.compose.ui.text.style.TextDecoration
 import dev.cm4ker.meshnet.core.domainFormatParseJson
 import dev.cm4ker.meshnet.core.domainFormatPlainText
 import org.json.JSONArray
-import org.json.JSONObject
 
 /**
- * 1-to-1 port of `apps/web/src/lib/textFormat.ts`:
+ * Thin Compose renderer over Rust `meshcore-domain::format` (`domain_ffi.rs`).
  * Supports `**bold**`, `__italic__`, `~~strike~~`, `` `code` ``, ```block```, `||spoiler||`,
  * `$$math$$`, `@[mentions]`, and `https://...` URLs.
  */
@@ -30,19 +29,7 @@ sealed interface FormatNode {
 object TextFormat {
     const val HIDDEN = "▒▒▒"
 
-    private val MARKS = listOf(
-        "```" to FormatKind.BLOCK,
-        "`" to FormatKind.CODE,
-        "**" to FormatKind.BOLD,
-        "__" to FormatKind.ITALIC,
-        "~~" to FormatKind.STRIKE,
-        "||" to FormatKind.SPOILER,
-        "$$" to FormatKind.MATH
-    )
-    private val LITERAL = setOf(FormatKind.CODE, FormatKind.BLOCK, FormatKind.MATH)
-    private val LOOSE = setOf(FormatKind.BLOCK, FormatKind.MATH)
     private val ANY_MARK = Regex("\\*\\*|__|~~|\\|\\||`|\\$\\$")
-    private val GUARDED = Regex("@\\[[^\\]\\n]{1,32}\\]|https?://\\S+|geo:-?\\d{1,3}(?:\\.\\d+)?,-?\\d{1,3}(?:\\.\\d+)?(?:;[A-Za-z-]+=[^;\\s]*)*", RegexOption.IGNORE_CASE)
     private val INLINE_TOKEN = Regex("(@\\[([^\\]\\n]{1,32})\\])|(https?://[^\\s<>\"'\\])]+)", RegexOption.IGNORE_CASE)
 
     fun hasFormattingOrTokens(text: String): Boolean {
@@ -69,79 +56,6 @@ object TextFormat {
         return false
     }
 
-    private fun protectedRanges(text: String): List<IntRange> =
-        GUARDED.findAll(text).map { it.range }.toList()
-
-    private data class Span(val start: Int, val inner: Int, val close: Int, val end: Int, val kind: FormatKind)
-
-    private fun firstSpan(text: String, from: Int, to: Int, guarded: List<IntRange>): Span? {
-        fun clear(at: Int, len: Int): Boolean = guarded.none { it.first < at + len && at <= it.last }
-        fun inRun(kind: FormatKind, at: Int, n: Int): Boolean =
-            (kind == FormatKind.CODE && ((at > 0 && text[at - 1] == '`') || (at + 1 < text.length && text[at + 1] == '`'))) ||
-                (kind == FormatKind.MATH && ((at > 0 && text[at - 1] == '$') || (at + n < text.length && text[at + n] == '$')))
-
-        var best: Span? = null
-        for ((mark, kind) in MARKS) {
-            val n = mark.length
-            var i = text.indexOf(mark, from)
-            while (i != -1 && i + n <= to && (best == null || i < best.start)) {
-                if (!inRun(kind, i, n) && clear(i, n)) {
-                    val inner = i + n
-                    val openOk = kind in LOOSE || (inner < text.length && !text[inner].isWhitespace())
-                    if (openOk) {
-                        var close = -1
-                        var j = text.indexOf(mark, inner + 1)
-                        while (j != -1 && j + n <= to) {
-                            if (!inRun(kind, j, n) && clear(j, n)) {
-                                val closeOk = kind in LOOSE || !text[j - 1].isWhitespace()
-                                if (closeOk) {
-                                    close = j
-                                    break
-                                }
-                            }
-                            j = text.indexOf(mark, j + 1)
-                        }
-                        if (close != -1) {
-                            val slice = text.substring(inner, close)
-                            val valid = when {
-                                kind == FormatKind.CODE && slice.contains('\n') -> false
-                                kind in LOOSE && slice.isBlank() -> false
-                                else -> true
-                            }
-                            if (valid) {
-                                best = Span(i, inner, close, close + n, kind)
-                                break
-                            }
-                        }
-                    }
-                }
-                i = text.indexOf(mark, i + 1)
-            }
-        }
-        return best
-    }
-
-    private fun parseRange(text: String, from: Int, to: Int, guarded: List<IntRange>): List<FormatNode> {
-        val out = ArrayList<FormatNode>()
-        var at = from
-        while (at < to) {
-            val span = firstSpan(text, at, to, guarded)
-            if (span == null) {
-                out.add(FormatNode.Text(text.substring(at, to)))
-                break
-            }
-            if (span.start > at) out.add(FormatNode.Text(text.substring(at, span.start)))
-            val children = if (span.kind in LITERAL) {
-                listOf(FormatNode.Text(text.substring(span.inner, span.close)))
-            } else {
-                parseRange(text, span.inner, span.close, guarded)
-            }
-            out.add(FormatNode.Styled(span.kind, children))
-            at = span.end
-        }
-        return out
-    }
-
     private fun decodeNodesJson(arr: JSONArray): List<FormatNode> {
         val out = ArrayList<FormatNode>(arr.length())
         for (i in 0 until arr.length()) {
@@ -162,38 +76,12 @@ object TextFormat {
 
     fun parse(text: String): List<FormatNode> {
         if (!ANY_MARK.containsMatchIn(text)) return listOf(FormatNode.Text(text))
-        return try {
-            decodeNodesJson(JSONArray(domainFormatParseJson(text)))
-        } catch (_: UnsatisfiedLinkError) {
-            parseRange(text, 0, text.length, protectedRanges(text))
-        } catch (_: NoClassDefFoundError) {
-            parseRange(text, 0, text.length, protectedRanges(text))
-        }
-    }
-
-    private fun plainOf(nodes: List<FormatNode>): String = buildString {
-        for (node in nodes) {
-            when (node) {
-                is FormatNode.Text -> append(node.text)
-                is FormatNode.Styled -> when (node.kind) {
-                    FormatKind.SPOILER -> append(HIDDEN)
-                    FormatKind.MATH -> append(plainOf(node.children).trim())
-                    FormatKind.BLOCK -> append(plainOf(node.children).removePrefix("\n").removeSuffix("\n"))
-                    else -> append(plainOf(node.children))
-                }
-            }
-        }
+        return decodeNodesJson(JSONArray(domainFormatParseJson(text)))
     }
 
     fun plainText(text: String): String {
         if (!ANY_MARK.containsMatchIn(text)) return text
-        return try {
-            domainFormatPlainText(text)
-        } catch (_: UnsatisfiedLinkError) {
-            plainOf(parse(text))
-        } catch (_: NoClassDefFoundError) {
-            plainOf(parse(text))
-        }
+        return domainFormatPlainText(text)
     }
 
     /** Appends formatted body (bold/italic/strike/code/block/spoiler/math + @mentions + URLs) into an AnnotatedString.Builder. */

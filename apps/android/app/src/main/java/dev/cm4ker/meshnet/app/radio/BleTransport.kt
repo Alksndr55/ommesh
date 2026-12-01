@@ -370,7 +370,7 @@ class BleTransport(
         }
 
         @Deprecated("Deprecated in API 33")
-        @Suppress("DEPRECATION")
+        @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
         override fun onCharacteristicChanged(
             g: BluetoothGatt,
             characteristic: BluetoothGattCharacteristic

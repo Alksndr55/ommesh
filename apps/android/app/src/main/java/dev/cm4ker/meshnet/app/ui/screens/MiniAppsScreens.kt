@@ -515,6 +515,7 @@ fun MiniAppHostScreen(
     onSendPeerData: (String, Int, ByteArray, PeerDataSendOptions, (Result<PeerDataSendOutcome>) -> Unit) -> Unit = { _, _, _, _, cb ->
         cb(Result.failure(IllegalStateException("peerData unavailable")))
     },
+    onCancelPeerData: (String, Int, String?) -> Unit = { _, _, _ -> },
     onPeerDataRouteStatus: (String) -> PeerDataRouteStatus? = { null },
     onUninstall: () -> Unit,
     onBack: () -> Unit
@@ -525,10 +526,23 @@ fun MiniAppHostScreen(
 
     val latestSnapshot by rememberUpdatedState(snapshot)
     val latestOnSendPeerData by rememberUpdatedState(onSendPeerData)
+    val latestOnCancelPeerData by rememberUpdatedState(onCancelPeerData)
     val latestOnRouteStatus by rememberUpdatedState(onPeerDataRouteStatus)
     val latestOnBack by rememberUpdatedState(onBack)
 
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        onDispose {
+            webViewRef?.let { wv ->
+                runCatching {
+                    wv.stopLoading()
+                    wv.removeJavascriptInterface("OmmeshNative")
+                    wv.destroy()
+                }
+            }
+            webViewRef = null
+        }
+    }
     var pendingPickReqId by remember { mutableStateOf<Int?>(null) }
     var pickerQuery by remember { mutableStateOf("") }
 
@@ -842,6 +856,12 @@ fun MiniAppHostScreen(
                       return Promise.resolve(raw ? JSON.parse(raw) : null);
                     } catch(e){ return Promise.resolve(null); }
                   },
+                  cancel: function(peerPrefix, replaceKey){
+                    try {
+                      if (window.OmmeshNative) window.OmmeshNative.cancelPeerData(String(peerPrefix || ""), replaceKey ? String(replaceKey) : "");
+                    } catch(e){}
+                    return Promise.resolve();
+                  },
                   onPacket: function(fn){
                     onPkt.add(fn);
                     if (pktQueue.length) {
@@ -957,6 +977,15 @@ fun MiniAppHostScreen(
                             @JavascriptInterface
                             fun listPeers(): String =
                                 buildGrantedPeersJson(ctx, pkg.id, latestSnapshot, latestOnRouteStatus).toString()
+
+                            @JavascriptInterface
+                            fun cancelPeerData(peerPrefix: String, replaceKey: String) {
+                                mainHandler.post {
+                                    if (!pkg.permissions.contains("peerData") || pkg.appId == 0) return@post
+                                    val clean = peerPrefix.trim().lowercase().take(12)
+                                    latestOnCancelPeerData(clean, pkg.appId, replaceKey.ifBlank { null })
+                                }
+                            }
 
                             @JavascriptInterface
                             fun routeStatus(peerPrefix: String): String {

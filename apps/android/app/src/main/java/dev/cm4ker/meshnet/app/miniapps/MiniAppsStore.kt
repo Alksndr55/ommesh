@@ -14,7 +14,6 @@ import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
-import java.security.MessageDigest
 
 data class MiniAppCatalogItem(
     val id: String,
@@ -64,15 +63,7 @@ object MiniAppsStore {
     val state: StateFlow<MiniAppsState> = _state.asStateFlow()
     private var loaded = false
 
-    fun sha256Hex(bytes: ByteArray): String = try {
-        domainOmappSha256Hex(bytes)
-    } catch (_: UnsatisfiedLinkError) {
-        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
-        digest.joinToString("") { "%02x".format(it) }
-    } catch (_: NoClassDefFoundError) {
-        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
-        digest.joinToString("") { "%02x".format(it) }
-    }
+    fun sha256Hex(bytes: ByteArray): String = domainOmappSha256Hex(bytes)
 
     fun pickLocalized(obj: JSONObject, key: String): String {
         val raw = obj.opt(key) ?: return ""
@@ -84,13 +75,7 @@ object MiniAppsStore {
     }
 
     fun parseCatalogJson(raw: String): List<MiniAppCatalogItem> {
-        val normalized = try {
-            domainOmappParseCatalogJson(raw) ?: return emptyList()
-        } catch (_: UnsatisfiedLinkError) {
-            raw
-        } catch (_: NoClassDefFoundError) {
-            raw
-        }
+        val normalized = domainOmappParseCatalogJson(raw) ?: return emptyList()
         val root = JSONObject(normalized)
         val arr = root.optJSONArray("apps") ?: return emptyList()
         val out = ArrayList<MiniAppCatalogItem>(arr.length())
@@ -125,13 +110,8 @@ object MiniAppsStore {
     fun decodeOmapp(raw: String): MiniAppPackage {
         val bytes = raw.toByteArray(Charsets.UTF_8)
         require(bytes.size <= MAX_OMAPP_BYTES) { "Пакет больше ${MAX_OMAPP_BYTES / 1024} КБ" }
-        val validated = try {
-            domainOmappDecodeJson(bytes) ?: error("Неверный формат или manifest .omapp")
-        } catch (_: UnsatisfiedLinkError) {
-            raw
-        } catch (_: NoClassDefFoundError) {
-            raw
-        }
+        val validated = domainOmappDecodeJson(bytes)
+            ?: error("Неверный формат или manifest .omapp")
         val root = JSONObject(validated)
         require(root.optString("format") == "omapp-v1") { "Неизвестный формат .omapp" }
         val m = root.optJSONObject("manifest") ?: error("Нет manifest")

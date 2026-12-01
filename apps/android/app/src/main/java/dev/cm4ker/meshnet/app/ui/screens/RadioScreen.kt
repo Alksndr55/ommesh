@@ -1,8 +1,7 @@
 package dev.cm4ker.meshnet.app.ui.screens
 
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Context
+import android.content.SharedPreferences
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -39,6 +38,7 @@ import dev.cm4ker.meshnet.app.ui.components.pluralRu
 import java.text.SimpleDateFormat
 import java.util.Date
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -64,6 +64,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.cm4ker.meshnet.app.BuildConfig
+import dev.cm4ker.meshnet.app.model.DomainHelpers
 import dev.cm4ker.meshnet.app.model.LppReadingRecord
 import dev.cm4ker.meshnet.app.model.SessionSnapshot
 import dev.cm4ker.meshnet.app.model.SessionStatus
@@ -85,8 +86,11 @@ import dev.cm4ker.meshnet.app.ui.components.OmmeshSwitch
 import dev.cm4ker.meshnet.app.ui.components.OmmeshTextInput
 import dev.cm4ker.meshnet.app.location.PhoneLocationStore
 import dev.cm4ker.meshnet.app.ui.components.RegionSheet
+import dev.cm4ker.meshnet.app.ui.components.copyToClipboard
 import dev.cm4ker.meshnet.app.ui.components.formatAgo
 import dev.cm4ker.meshnet.app.ui.components.hasValidPosition
+import dev.cm4ker.meshnet.app.ui.components.readBatteryChemistry
+import dev.cm4ker.meshnet.app.ui.components.sharePlainText
 import dev.cm4ker.meshnet.app.ui.theme.AllOmmeshThemes
 import dev.cm4ker.meshnet.app.ui.theme.LocalOmmeshColors
 import dev.cm4ker.meshnet.app.ui.theme.findOmmeshTheme
@@ -161,10 +165,14 @@ fun RadioScreen(
     onSetDefaultFloodScope: (String?) -> Unit = {},
     onSetRoutingDefaults: (Int?, Boolean) -> Unit = { _, _ -> },
     onSetPosition: (Double, Double) -> Unit = { _, _ -> },
+    onSetDevicePin: (Int) -> Unit = {},
+    onResync: () -> Unit = {},
     onRemoveContact: (String) -> Unit = {},
     onRunOwnCli: (String) -> Unit = {},
     onClearConsole: (String) -> Unit = {},
     onRebootRadio: () -> Unit = {},
+    onExportHistoryJson: ((String?) -> Unit) -> Unit = { it(null) },
+    onRestoreBackupJson: (String, (Boolean) -> Unit) -> Unit = { _, cb -> cb(false) },
     onDisconnect: () -> Unit,
     paritySubPage: SettingsSubPage? = null,
     paritySeq: Int = 0
@@ -197,7 +205,8 @@ fun RadioScreen(
                 selfName = snapshot.selfInfo?.name.orEmpty(),
                 entries = if (selfKey.isNotEmpty()) snapshot.consoles[selfKey].orEmpty() else emptyList(),
                 online = snapshot.status == SessionStatus.READY,
-                isRs = fwVer.contains("-rs", ignoreCase = true) || fwVer.contains("-rust", ignoreCase = true),
+                isRs = snapshot.mcrs != null || fwVer.contains("-rs", ignoreCase = true) || fwVer.contains("-rust", ignoreCase = true),
+                mcrs = snapshot.mcrs,
                 onSendCommand = onRunOwnCli,
                 onClearHistory = { if (selfKey.isNotEmpty()) onClearConsole(selfKey) },
                 onBack = goBack
@@ -227,8 +236,12 @@ fun RadioScreen(
             onSetDefaultFloodScope = onSetDefaultFloodScope,
             onSetRoutingDefaults = onSetRoutingDefaults,
             onSetPosition = onSetPosition,
+            onSetDevicePin = onSetDevicePin,
+            onResync = onResync,
             onRemoveContact = onRemoveContact,
             onRebootRadio = onRebootRadio,
+            onExportHistoryJson = onExportHistoryJson,
+            onRestoreBackupJson = onRestoreBackupJson,
             onDisconnect = onDisconnect,
             onOpenSubPage = { subPage = it },
             onBack = goBack
@@ -241,16 +254,34 @@ fun RadioScreen(
     val batt = snapshot.battery
     val online = snapshot.status == SessionStatus.READY
     val themeName = remember(themeId) { findOmmeshTheme(themeId).displayName }
+    val radioContext = LocalContext.current
+    val radioPrefs = remember(radioContext) {
+        radioContext.getSharedPreferences("ommesh_prefs", Context.MODE_PRIVATE)
+    }
+    var batteryChem by remember(radioPrefs, self?.publicKey) {
+        mutableStateOf(readBatteryChemistry(radioPrefs, self?.publicKey))
+    }
+    DisposableEffect(radioPrefs, self?.publicKey) {
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { p, key ->
+            if (key == null || key == "battery_chemistry" || key.startsWith("battery_type_")) {
+                batteryChem = readBatteryChemistry(p, self?.publicKey)
+            }
+        }
+        radioPrefs.registerOnSharedPreferenceChangeListener(listener)
+        onDispose { radioPrefs.unregisterOnSharedPreferenceChangeListener(listener) }
+    }
+    val battPct = batt?.percent(batteryChem)
 
     val freqSummary = remember(self) {
         if (self == null) null
         else {
-            val preset = RADIO_PRESETS.find { p ->
-                self.frequencyKhz == p.freqKhz.toLong() &&
-                    self.bandwidthHz == p.bwHz.toLong() &&
-                    self.spreadingFactor == p.sf &&
-                    self.codingRate == p.cr
-            }?.label ?: String.format(Locale.US, "%.3f · SF%d", self.frequencyKhz / 1000.0, self.spreadingFactor)
+            val preset = DomainHelpers.presetLabel(
+                frequencyKhz = self.frequencyKhz,
+                bandwidthHz = self.bandwidthHz,
+                spreadingFactor = self.spreadingFactor,
+                codingRate = self.codingRate,
+                ru = true
+            )
             "$preset · ${self.txPower} дБм"
         }
     }
@@ -278,13 +309,20 @@ fun RadioScreen(
     val radioEntries = listOf(
         SettingsEntry("name", "Имя", self?.name, OmmeshIcons.Person, page = SettingsSubPage.NAME),
         SettingsEntry("freq", "Частота и мощность", freqSummary, OmmeshIcons.Radio, page = SettingsSubPage.FREQUENCY),
-        SettingsEntry("readings", "Показания", batt?.let { "${it.percent}%" }, OmmeshIcons.Gauge, page = SettingsSubPage.READINGS),
+        SettingsEntry(
+            "readings",
+            "Показания",
+            batt?.let { b ->
+                battPct?.let { "$it%" } ?: String.format(Locale.US, "%.2f В", b.batteryMv / 1000.0)
+            },
+            OmmeshIcons.Gauge,
+            page = SettingsSubPage.READINGS
+        ),
         SettingsEntry("contacts", "Контакты", contactsSummary, OmmeshIcons.Users, page = SettingsSubPage.CONTACTS),
         SettingsEntry("privacy", "Приватность", privacySummary, OmmeshIcons.Shield, page = SettingsSubPage.PRIVACY),
         SettingsEntry("advanced", "Дополнительно", null, OmmeshIcons.Sliders, page = SettingsSubPage.ADVANCED)
     )
 
-    val radioContext = LocalContext.current
     remember(radioContext) { AttachmentsEngine.load(radioContext) }
     val attachSettings by AttachmentsEngine.settings.collectAsState()
     val attachmentsSummary = remember(attachSettings) {
@@ -483,18 +521,27 @@ fun RadioScreen(
                                 .padding(horizontal = 4.dp, vertical = 2.dp)
                         ) {
                             if (batt != null) {
-                                val low = batt.percent <= 20
-                                Text(
-                                    text = "${batt.percent}%",
-                                    color = if (low) c.warning else c.text,
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                                Text(
-                                    text = String.format(Locale.US, "%.2f В", batt.batteryMv / 1000.0),
-                                    color = c.textFaint,
-                                    fontSize = 11.sp
-                                )
+                                if (battPct != null) {
+                                    val low = battPct <= 20
+                                    Text(
+                                        text = "$battPct%",
+                                        color = if (low) c.warning else c.text,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Text(
+                                        text = String.format(Locale.US, "%.2f В", batt.batteryMv / 1000.0),
+                                        color = c.textFaint,
+                                        fontSize = 11.sp
+                                    )
+                                } else {
+                                    Text(
+                                        text = String.format(Locale.US, "%.2f В", batt.batteryMv / 1000.0),
+                                        color = c.text,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
                             } else {
                                 Text("—", color = c.textMuted, fontSize = 14.sp, fontWeight = FontWeight.Bold)
                             }
@@ -667,8 +714,12 @@ private fun SettingsSubPageView(
     onSetDefaultFloodScope: (String?) -> Unit,
     onSetRoutingDefaults: (Int?, Boolean) -> Unit,
     onSetPosition: (Double, Double) -> Unit,
+    onSetDevicePin: (Int) -> Unit,
+    onResync: () -> Unit,
     onRemoveContact: (String) -> Unit,
     onRebootRadio: () -> Unit,
+    onExportHistoryJson: ((String?) -> Unit) -> Unit,
+    onRestoreBackupJson: (String, (Boolean) -> Unit) -> Unit,
     onDisconnect: () -> Unit,
     onOpenSubPage: (SettingsSubPage) -> Unit,
     onBack: () -> Unit
@@ -728,8 +779,7 @@ private fun SettingsSubPageView(
                                 value = self.publicKey.take(16).uppercase() + "…",
                                 showChevron = false,
                                 onClick = {
-                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                    cm.setPrimaryClip(ClipData.newPlainText("pubkey", self.publicKey))
+                                    copyToClipboard(context, "pubkey", self.publicKey)
                                 }
                             )
                         }
@@ -764,7 +814,7 @@ private fun SettingsSubPageView(
                 }
 
                 SettingsSubPage.CONTACTS -> {
-                    val prefs = remember { context.getSharedPreferences("ommesh_prefs", Context.MODE_PRIVATE) }
+                    val prefs = remember(context) { context.getSharedPreferences("ommesh_prefs", Context.MODE_PRIVATE) }
                     var autoAdd by rememberSaveable { mutableStateOf(prefs.getBoolean("auto_add_contacts", true)) }
                     var staleDays by rememberSaveable { mutableStateOf(14) }
                     var selectedForCleanup by remember { mutableStateOf<Set<String>>(emptySet()) }
@@ -1013,6 +1063,10 @@ private fun SettingsSubPageView(
 
                 SettingsSubPage.ADVANCED -> {
                     var copiedKey by remember { mutableStateOf(false) }
+                    var pinDialogOpen by remember { mutableStateOf(false) }
+                    var pinDraft by remember { mutableStateOf("") }
+                    var pinSavedNote by remember { mutableStateOf<String?>(null) }
+                    val online = snapshot.status == SessionStatus.READY
                     if ((dev?.firmwareVerCode ?: 0) >= 14) {
                         OmmeshGroup {
                             OmmeshLinkRow(
@@ -1030,7 +1084,17 @@ private fun SettingsSubPageView(
                             OmmeshLinkRow(label = "Прошивка", value = dev.firmwareVersion, showChevron = false)
                             OmmeshRowDivider()
                             OmmeshLinkRow(label = "Дата сборки", value = dev.buildDate, showChevron = false)
+                            OmmeshRowDivider()
                         }
+                        OmmeshLinkRow(
+                            icon = OmmeshIcons.Lock,
+                            label = "PIN-код Bluetooth",
+                            hint = pinSavedNote ?: "6 цифр для сопряжения или 0 для сброса",
+                            onClick = if (online) ({
+                                pinDraft = ""
+                                pinDialogOpen = true
+                            }) else null
+                        )
                     }
                     if (self != null && self.publicKey.isNotBlank()) {
                         OmmeshGroup(title = "КЛЮЧ РАДИО") {
@@ -1040,8 +1104,7 @@ private fun SettingsSubPageView(
                                 hint = self.publicKey.take(24) + "…",
                                 showChevron = false,
                                 onClick = {
-                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                    cm.setPrimaryClip(ClipData.newPlainText("pubkey", self.publicKey))
+                                    copyToClipboard(context, "pubkey", self.publicKey)
                                     copiedKey = true
                                 }
                             )
@@ -1053,19 +1116,63 @@ private fun SettingsSubPageView(
                                 showChevron = false,
                                 onClick = {
                                     val uri = "meshcore://contact?public_key=${self.publicKey}&name=${android.net.Uri.encode(self.name)}"
-                                    val intent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
-                                        type = "text/plain"
-                                        putExtra(android.content.Intent.EXTRA_TEXT, uri)
-                                    }
-                                    runCatching { context.startActivity(android.content.Intent.createChooser(intent, "Поделиться контактом")) }
+                                    sharePlainText(context, uri, "Поделиться контактом")
                                 }
                             )
                         }
                     }
+                    if (pinDialogOpen) {
+                        val trimmedPin = pinDraft.trim()
+                        val pinValue = trimmedPin.toIntOrNull()
+                        val pinValid = pinValue != null && (pinValue == 0 || pinValue in 100_000..999_999)
+                        AlertDialog(
+                            onDismissRequest = { pinDialogOpen = false },
+                            containerColor = c.elevated,
+                            title = { Text("PIN-код Bluetooth", color = c.text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+                            text = {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text(
+                                        "Введите 6 цифр нового PIN-кода или 0, чтобы вернуть заводской (123456).",
+                                        color = c.textMuted,
+                                        fontSize = 13.sp,
+                                        lineHeight = 18.sp
+                                    )
+                                    OmmeshTextInput(
+                                        value = pinDraft,
+                                        onValueChange = { next ->
+                                            if (next.length <= 6 && next.all { it.isDigit() }) pinDraft = next
+                                        },
+                                        placeholder = "123456 или 0",
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
+                            },
+                            confirmButton = {
+                                OmmeshButton(
+                                    onClick = {
+                                        val v = pinValue ?: return@OmmeshButton
+                                        onSetDevicePin(v)
+                                        pinSavedNote = if (v == 0) "Запрошен сброс PIN на заводской" else "Новый PIN отправлен в радио"
+                                        pinDialogOpen = false
+                                    },
+                                    enabled = pinValid,
+                                    variant = OmmeshButtonVariant.PRIMARY
+                                ) {
+                                    Text("Сохранить", color = c.accentContrast, fontSize = 13.sp)
+                                }
+                            },
+                            dismissButton = {
+                                OmmeshButton(onClick = { pinDialogOpen = false }, variant = OmmeshButtonVariant.GHOST) {
+                                    Text("Отмена", color = c.textMuted, fontSize = 13.sp)
+                                }
+                            }
+                        )
+                    }
                 }
 
                 SettingsSubPage.APPEARANCE -> {
-                    val prefs = remember { context.getSharedPreferences("ommesh_prefs", Context.MODE_PRIVATE) }
+                    val prefs = remember(context) { context.getSharedPreferences("ommesh_prefs", Context.MODE_PRIVATE) }
                     var pressureUnit by rememberSaveable {
                         mutableStateOf(prefs.getString("unit_pressure", "мм рт. ст.") ?: "мм рт. ст.")
                     }
@@ -1329,7 +1436,7 @@ private fun SettingsSubPageView(
                                 if (largeEmoji) {
                                     Column {
                                         Text("Ridge", color = c.accent, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
-                                        Text("👍", fontSize = (38f * scale).sp)
+                                        Text("👍", fontSize = 38.sp)
                                         Text("18:05", color = c.textFaint, fontSize = metaSp)
                                     }
                                 } else {
@@ -1450,16 +1557,25 @@ private fun SettingsSubPageView(
                 }
 
                 SettingsSubPage.CONNECTION -> {
+                    val online = snapshot.status == SessionStatus.READY
                     OmmeshGroup(title = "АКТИВНОЕ ПОДКЛЮЧЕНИЕ") {
                         OmmeshLinkRow(label = "Транспорт", value = transportLabel ?: "—", showChevron = false)
                         OmmeshRowDivider()
                         OmmeshLinkRow(
                             label = "Статус",
-                            value = if (snapshot.status == SessionStatus.READY) "Подключено" else snapshot.status.name,
+                            value = if (online) "Подключено" else snapshot.status.name,
                             showChevron = false
                         )
                     }
                     OmmeshGroup {
+                        OmmeshLinkRow(
+                            icon = OmmeshIcons.Refresh,
+                            label = "Пересинхронизировать",
+                            hint = "Заново загрузить контакты, каналы и очередь сообщений",
+                            showChevron = false,
+                            onClick = if (online) onResync else null
+                        )
+                        OmmeshRowDivider()
                         OmmeshLinkRow(
                             icon = OmmeshIcons.Power,
                             label = "Отключить радио",
@@ -1471,7 +1587,7 @@ private fun SettingsSubPageView(
                 }
 
                 SettingsSubPage.NOTIFICATIONS -> {
-                    val prefs = remember { context.getSharedPreferences("ommesh_prefs", Context.MODE_PRIVATE) }
+                    val prefs = remember(context) { context.getSharedPreferences("ommesh_prefs", Context.MODE_PRIVATE) }
                     val quietUntil = prefs.getLong("quiet_until", 0L)
                     val quietActive = quietUntil > System.currentTimeMillis()
                     val quietLabel = when {
@@ -1529,7 +1645,7 @@ private fun SettingsSubPageView(
                 }
 
                 SettingsSubPage.QUIET -> {
-                    val prefs = remember { context.getSharedPreferences("ommesh_prefs", Context.MODE_PRIVATE) }
+                    val prefs = remember(context) { context.getSharedPreferences("ommesh_prefs", Context.MODE_PRIVATE) }
                     var quietUntil by remember { mutableStateOf(prefs.getLong("quiet_until", 0L)) }
                     val now = System.currentTimeMillis()
                     val isForever = quietUntil >= Long.MAX_VALUE / 2
@@ -1570,7 +1686,7 @@ private fun SettingsSubPageView(
                 }
 
                 SettingsSubPage.MESSAGES -> {
-                    val prefs = remember { context.getSharedPreferences("ommesh_prefs", Context.MODE_PRIVATE) }
+                    val prefs = remember(context) { context.getSharedPreferences("ommesh_prefs", Context.MODE_PRIVATE) }
                     var homoglyphLevel by rememberSaveable {
                         mutableStateOf(
                             prefs.getString("homoglyphs_level", if (appSettings.homoglyphsEnabled) "exact" else "off")
@@ -1578,7 +1694,7 @@ private fun SettingsSubPageView(
                         )
                     }
                     var readCyrillic by rememberSaveable {
-                        mutableStateOf(prefs.getBoolean("read_cyrillic", false))
+                        mutableStateOf(prefs.getBoolean("read_cyrillic", true))
                     }
                     var previewMode by rememberSaveable {
                         mutableStateOf(
@@ -1876,68 +1992,20 @@ private fun SettingsSubPageView(
                         contract = androidx.activity.result.contract.ActivityResultContracts.CreateDocument("application/json")
                     ) { uri ->
                         if (uri == null) return@rememberLauncherForActivityResult
-                        runCatching {
-                            val root = org.json.JSONObject().apply {
-                                put("app", "ommesh-native")
-                                put("version", BuildConfig.VERSION_NAME)
-                                put("exportedAt", System.currentTimeMillis())
-                                put("themeId", themeId)
-                                put("chatBackdropEnabled", chatBackdropEnabled)
-                                put(
-                                    "settings",
-                                    org.json.JSONObject().apply {
-                                        put("notificationsEnabled", appSettings.notificationsEnabled)
-                                        put("notifySound", appSettings.notifySound)
-                                        put("notifyVibrate", appSettings.notifyVibrate)
-                                        put("homoglyphsEnabled", appSettings.homoglyphsEnabled)
-                                        put("linkPreviewsEnabled", appSettings.linkPreviewsEnabled)
-                                        put("followSystemTheme", appSettings.followSystemTheme)
-                                        put("textScaleIdx", appSettings.textScaleIdx)
-                                        put("largeEmoji", appSettings.largeEmoji)
-                                    }
-                                )
-                                if (self != null) {
-                                    put("nodeName", self.name)
-                                    put("publicKey", self.publicKey)
-                                }
-                                put(
-                                    "channels",
-                                    org.json.JSONArray().apply {
-                                        snapshot.channels.forEach { ch ->
-                                            put(
-                                                org.json.JSONObject().apply {
-                                                    put("index", ch.index)
-                                                    put("name", ch.name)
-                                                    put("secret", ch.secret)
-                                                }
-                                            )
-                                        }
-                                    }
-                                )
-                                put(
-                                    "contacts",
-                                    org.json.JSONArray().apply {
-                                        snapshot.contacts.forEach { ct ->
-                                            put(
-                                                org.json.JSONObject().apply {
-                                                    put("name", ct.name)
-                                                    put("publicKey", ct.publicKey)
-                                                    put("type", ct.type)
-                                                    put("lat", ct.lat)
-                                                    put("lon", ct.lon)
-                                                }
-                                            )
-                                        }
-                                    }
-                                )
+                        onExportHistoryJson { historyJson ->
+                            if (historyJson.isNullOrBlank()) {
+                                backupStatus = "Нет данных радио для экспорта" to true
+                                return@onExportHistoryJson
                             }
-                            context.contentResolver.openOutputStream(uri)?.use { out ->
-                                out.write(root.toString(2).toByteArray(Charsets.UTF_8))
-                            } ?: error("Cannot open output stream")
-                        }.onSuccess {
-                            backupStatus = "Резервная копия сохранена" to false
-                        }.onFailure { err ->
-                            backupStatus = "Ошибка сохранения: ${err.message}" to true
+                            runCatching {
+                                context.contentResolver.openOutputStream(uri)?.use { out ->
+                                    out.write(historyJson.toByteArray(Charsets.UTF_8))
+                                } ?: error("Cannot open output stream")
+                            }.onSuccess {
+                                backupStatus = "История сохранена (ommesh-history v1)" to false
+                            }.onFailure { err ->
+                                backupStatus = "Ошибка сохранения: ${err.message}" to true
+                            }
                         }
                     }
 
@@ -1945,35 +2013,61 @@ private fun SettingsSubPageView(
                         contract = androidx.activity.result.contract.ActivityResultContracts.OpenDocument()
                     ) { uri ->
                         if (uri == null) return@rememberLauncherForActivityResult
-                        runCatching {
-                            val raw = context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                        val readRes = runCatching {
+                            context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
                                 ?: error("Cannot read file")
-                            val root = org.json.JSONObject(raw)
-                            root.optString("themeId", "").ifBlank { null }?.let { onSelectTheme(it) }
-                            if (root.has("chatBackdropEnabled")) {
-                                onToggleChatBackdrop(root.optBoolean("chatBackdropEnabled", true))
-                            }
-                            root.optJSONObject("settings")?.let { s ->
-                                onUpdateSettings(
-                                    appSettings.copy(
-                                        notificationsEnabled = s.optBoolean("notificationsEnabled", appSettings.notificationsEnabled),
-                                        notifySound = s.optBoolean("notifySound", appSettings.notifySound),
-                                        notifyVibrate = s.optBoolean("notifyVibrate", appSettings.notifyVibrate),
-                                        homoglyphsEnabled = s.optBoolean("homoglyphsEnabled", appSettings.homoglyphsEnabled),
-                                        linkPreviewsEnabled = s.optBoolean("linkPreviewsEnabled", appSettings.linkPreviewsEnabled),
-                                        followSystemTheme = s.optBoolean("followSystemTheme", appSettings.followSystemTheme),
-                                        textScaleIdx = s.optInt("textScaleIdx", appSettings.textScaleIdx).coerceIn(0, 3),
-                                        largeEmoji = s.optBoolean("largeEmoji", appSettings.largeEmoji)
-                                    )
-                                )
-                            }
-                            val chCount = root.optJSONArray("channels")?.length() ?: 0
-                            val ctCount = root.optJSONArray("contacts")?.length() ?: 0
-                            "Настройки восстановлены (в файле: $chCount кан., $ctCount конт.)"
-                        }.onSuccess { msg ->
-                            backupStatus = msg to false
-                        }.onFailure { err ->
+                        }
+                        val raw = readRes.getOrElse { err ->
                             backupStatus = "Не удалось прочитать файл: ${err.message}" to true
+                            return@rememberLauncherForActivityResult
+                        }
+                        val root = runCatching { org.json.JSONObject(raw) }.getOrNull()
+                        if (root == null) {
+                            backupStatus = "Файл не является корректным JSON" to true
+                            return@rememberLauncherForActivityResult
+                        }
+                        var restoredPrefs = false
+                        root.optString("themeId", "").ifBlank { null }?.let {
+                            onSelectTheme(it)
+                            restoredPrefs = true
+                        }
+                        if (root.has("chatBackdropEnabled")) {
+                            onToggleChatBackdrop(root.optBoolean("chatBackdropEnabled", true))
+                            restoredPrefs = true
+                        }
+                        root.optJSONObject("settings")?.let { s ->
+                            onUpdateSettings(
+                                appSettings.copy(
+                                    notificationsEnabled = s.optBoolean("notificationsEnabled", appSettings.notificationsEnabled),
+                                    notifySound = s.optBoolean("notifySound", appSettings.notifySound),
+                                    notifyVibrate = s.optBoolean("notifyVibrate", appSettings.notifyVibrate),
+                                    homoglyphsEnabled = s.optBoolean("homoglyphsEnabled", appSettings.homoglyphsEnabled),
+                                    linkPreviewsEnabled = s.optBoolean("linkPreviewsEnabled", appSettings.linkPreviewsEnabled),
+                                    followSystemTheme = s.optBoolean("followSystemTheme", appSettings.followSystemTheme),
+                                    textScaleIdx = s.optInt("textScaleIdx", appSettings.textScaleIdx).coerceIn(0, 3),
+                                    largeEmoji = s.optBoolean("largeEmoji", appSettings.largeEmoji)
+                                )
+                            )
+                            restoredPrefs = true
+                        }
+                        val isHistoryDoc = root.optString("format") == "ommesh-history" ||
+                            root.has("conversations") ||
+                            root.has("messages") ||
+                            root.has("snapshot")
+                        if (isHistoryDoc) {
+                            onRestoreBackupJson(raw) { ok ->
+                                backupStatus = if (ok) {
+                                    "История сообщений восстановлена" to false
+                                } else if (restoredPrefs) {
+                                    "Настройки применены (история от другого радио или пуста)" to false
+                                } else {
+                                    "Не удалось восстановить историю (проверьте, что копия от этого радио)" to true
+                                }
+                            }
+                        } else if (restoredPrefs) {
+                            backupStatus = "Настройки оформления восстановлены" to false
+                        } else {
+                            backupStatus = "Неизвестный формат резервной копии" to true
                         }
                     }
 
@@ -1987,19 +2081,18 @@ private fun SettingsSubPageView(
                     OmmeshGroup(title = "РЕЗЕРВНАЯ КОПИЯ") {
                         OmmeshLinkRow(
                             icon = OmmeshIcons.Share,
-                            label = "Сохранить копию в JSON",
-                            hint = "Настройки, тема, список каналов и контактов (без S3-секрета)",
+                            label = "Сохранить историю в JSON",
+                            hint = "Формат ommesh-history v1 — совместим с веб- и десктоп-версией",
                             showChevron = false,
-                            onClick = {
-                                val stamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date())
-                                exportLauncher.launch("ommesh-backup-$stamp.json")
-                            }
+                            onClick = if (self != null) ({
+                                exportLauncher.launch(DomainHelpers.historyFileName(self.name))
+                            }) else null
                         )
                         OmmeshRowDivider()
                         OmmeshLinkRow(
                             icon = OmmeshIcons.Refresh,
                             label = "Восстановить из JSON",
-                            hint = "Применить сохранённые настройки и оформление из файла",
+                            hint = "Импортировать историю сообщений или сохранённые настройки",
                             showChevron = false,
                             onClick = { importLauncher.launch(arrayOf("application/json", "text/plain")) }
                         )
@@ -2015,8 +2108,7 @@ private fun SettingsSubPageView(
                                     appendLine("Contacts: ${snapshot.contacts.size}, Channels: ${snapshot.channels.size}")
                                     snapshot.channels.forEach { appendLine("  #${it.index}: ${it.name}") }
                                 }
-                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                cm.setPrimaryClip(ClipData.newPlainText("ommesh-backup", summary))
+                                copyToClipboard(context, "ommesh-backup", summary)
                                 backupStatus = "Сводка скопирована" to false
                             }
                         )
@@ -2032,6 +2124,7 @@ private fun SettingsSubPageView(
                 }
 
                 SettingsSubPage.AIR -> {
+                    val timeFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
                     OmmeshGroup(title = "ПРИЁМ И ПЕРЕДАЧА") {
                         OmmeshLinkRow(
                             label = "Режим",
@@ -2062,6 +2155,65 @@ private fun SettingsSubPageView(
                             onClick = { onSendAdvert(true) }
                         )
                     }
+                    OmmeshGroup(title = "В ЭФИРЕ (${snapshot.airPackets.size})") {
+                        if (snapshot.airPackets.isEmpty()) {
+                            Text(
+                                text = "Сырые пакеты появятся здесь по мере приёма из эфира.",
+                                color = c.textMuted,
+                                fontSize = 13.sp,
+                                modifier = Modifier.padding(12.dp)
+                            )
+                        } else {
+                            snapshot.airPackets.asReversed().take(50).forEachIndexed { idx, pkt ->
+                                if (idx > 0) OmmeshRowDivider()
+                                val routeTag = if (pkt.flood) "flood" else "direct"
+                                val hopsTag = if (pkt.hops == 0) "напрямую" else pluralRu(pkt.hops, "хоп", "хопа", "хопов")
+                                val snrStr = String.format(Locale.US, "%+.1f дБ", pkt.snr)
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(
+                                            text = "${timeFmt.format(Date(pkt.atMs))} · $routeTag · $hopsTag",
+                                            color = c.text,
+                                            fontSize = 12.5.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = "тип 0x${pkt.payloadType.toString(16).uppercase()} · ${pkt.size} Б" +
+                                                (if (pkt.pathHashes.isNotEmpty()) " · ${pkt.pathHashes.joinToString("→")}" else ""),
+                                            color = c.textFaint,
+                                            fontSize = 11.5.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Column(horizontalAlignment = Alignment.End) {
+                                        Text(
+                                            text = snrStr,
+                                            color = if (pkt.snr >= 0.0) c.success else c.warning,
+                                            fontSize = 12.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                        Text(
+                                            text = "${pkt.rssi} дБм",
+                                            color = c.textFaint,
+                                            fontSize = 11.sp,
+                                            fontFamily = FontFamily.Monospace
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
 
                 SettingsSubPage.LOG -> {
@@ -2074,8 +2226,7 @@ private fun SettingsSubPageView(
                             showChevron = false,
                             onClick = {
                                 val dump = logs.joinToString("\n") { "[${fmt.format(Date(it.timestampMs))}] ${it.line}" }
-                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                cm.setPrimaryClip(ClipData.newPlainText("ommesh-log", dump))
+                                copyToClipboard(context, "ommesh-log", dump)
                             }
                         )
                         OmmeshRowDivider()
@@ -2291,38 +2442,7 @@ private fun SettingsSwitchRow(
     }
 }
 
-private data class RadioPresetSpec(
-    val id: String,
-    val label: String,
-    val freqKhz: Int,
-    val bwHz: Int,
-    val sf: Int,
-    val cr: Int
-)
-
-private val RADIO_PRESETS = listOf(
-    RadioPresetSpec("eu-uk", "EU/UK", 869_525, 250_000, 11, 5),
-    RadioPresetSpec("eu-narrow", "EU узкий", 869_618, 62_500, 8, 8),
-    RadioPresetSpec("us", "US", 910_525, 62_500, 7, 5),
-    RadioPresetSpec("anz", "ANZ", 915_800, 250_000, 10, 5),
-    RadioPresetSpec("oms", "OMS", 868_731, 62_500, 7, 7)
-)
-
-private val BANDWIDTH_OPTIONS = listOf(
-    "7.8" to 7_800,
-    "10.4" to 10_400,
-    "15.6" to 15_600,
-    "20.8" to 20_800,
-    "31.25" to 31_250,
-    "41.7" to 41_700,
-    "62.5" to 62_500,
-    "125" to 125_000,
-    "250" to 250_000,
-    "500" to 500_000
-)
-
 private fun formatBwOption(bwHz: Long): String {
-    BANDWIDTH_OPTIONS.firstOrNull { it.second.toLong() == bwHz }?.let { return it.first }
     val khz = bwHz / 1000.0
     return if (khz % 1.0 == 0.0) khz.toInt().toString() else String.format(Locale.US, "%.2f", khz).trimEnd('0').trimEnd('.')
 }
@@ -2346,6 +2466,10 @@ private fun FrequencySubPage(
     onSetDefaultFloodScope: (String?) -> Unit
 ) {
     val c = LocalOmmeshColors.current
+    val presets = remember { DomainHelpers.radioPresets }
+    val bandwidthOptions = remember {
+        DomainHelpers.loraBandwidthsHz.map { hz -> formatBwOption(hz) to hz.toInt() }
+    }
     val initialFreq = String.format(Locale.US, "%.3f", self.frequencyKhz / 1000.0)
     val initialBw = formatBwOption(self.bandwidthHz)
     val initialSf = self.spreadingFactor
@@ -2368,7 +2492,7 @@ private fun FrequencySubPage(
 
     val parsedFreq = freqText.replace(',', '.').toDoubleOrNull()
     val freqKhz = parsedFreq?.let { kotlin.math.round(it * 1000.0).toInt() } ?: -1
-    val bwHz = BANDWIDTH_OPTIONS.firstOrNull { it.first == bwLabel }?.second
+    val bwHz = bandwidthOptions.firstOrNull { it.first == bwLabel }?.second
         ?: bwLabel.replace(',', '.').toDoubleOrNull()?.let { kotlin.math.round(it * 1000.0).toInt() }
         ?: self.bandwidthHz.toInt()
     val parsedTx = txText.trim().toIntOrNull()
@@ -2394,31 +2518,34 @@ private fun FrequencySubPage(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            RADIO_PRESETS.forEach { p ->
-                val active = freqKhz == p.freqKhz && bwHz == p.bwHz && sf == p.sf && cr == p.cr
+            presets.forEach { p ->
+                val active = freqKhz.toLong() == p.frequencyKhz &&
+                    bwHz.toLong() == p.bandwidthHz &&
+                    sf == p.spreadingFactor &&
+                    cr == p.codingRate
                 Row(
                     modifier = Modifier
                         .clip(RoundedCornerShape(999.dp))
                         .background(if (active) c.accentSubtle else c.bg)
                         .border(1.dp, if (active) c.accent else c.borderStrong, RoundedCornerShape(999.dp))
                         .clickable(enabled = online) {
-                            freqText = String.format(Locale.US, "%.3f", p.freqKhz / 1000.0)
-                            bwLabel = formatBwOption(p.bwHz.toLong())
-                            sf = p.sf
-                            cr = p.cr
+                            freqText = String.format(Locale.US, "%.3f", p.frequencyKhz / 1000.0)
+                            bwLabel = formatBwOption(p.bandwidthHz)
+                            sf = p.spreadingFactor
+                            cr = p.codingRate
                         }
                         .padding(horizontal = 11.dp, vertical = 6.dp),
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = p.label,
+                        text = p.nameRu,
                         color = if (active) c.accent else c.text,
                         fontSize = 12.5.sp,
                         fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium
                     )
                     Text(
-                        text = String.format(Locale.US, "%.3f", p.freqKhz / 1000.0),
+                        text = String.format(Locale.US, "%.3f", p.frequencyKhz / 1000.0),
                         color = c.textMuted,
                         fontSize = 12.sp,
                         fontFamily = FontFamily.Monospace
@@ -2591,7 +2718,7 @@ private fun FrequencySubPage(
                 )
                 OmmeshGroup {
                     when (activePicker) {
-                        "bw" -> BANDWIDTH_OPTIONS.forEachIndexed { idx, (lbl, _) ->
+                        "bw" -> bandwidthOptions.forEachIndexed { idx, (lbl, _) ->
                             if (idx > 0) OmmeshRowDivider()
                             OmmeshLinkRow(
                                 label = "$lbl кГц",
@@ -2679,7 +2806,7 @@ private fun FrequencySubPage(
                                 if (dev?.repeatEnabled != null) repeat else null
                             )
                         }
-                        if (txChanged && parsedTx != null) {
+                        if (txChanged) {
                             onSetTxPower(parsedTx)
                         }
                         if (hashChanged) {
@@ -2746,27 +2873,6 @@ private val BATTERY_TYPE_OPTIONS = listOf(
     BatteryCurveOption("none", "Без батареи", "Показывать только напряжение")
 )
 
-private fun batteryPercentForCurve(mv: Int, type: String): Int? {
-    if (type == "none") return null
-    if (type == "linear") return (((mv - 3000) * 100) / 1200).coerceIn(0, 100)
-    val curve = when (type) {
-        "lifepo4" -> intArrayOf(3400, 3350, 3320, 3290, 3270, 3260, 3250, 3230, 3200, 3120, 3000)
-        "naion" -> intArrayOf(3950, 3830, 3670, 3530, 3380, 3220, 3020, 2780, 2510, 2200, 1800)
-        "lto2s" -> intArrayOf(5400, 5120, 5000, 4920, 4840, 4780, 4720, 4660, 4580, 4440, 3600)
-        else -> intArrayOf(4190, 4050, 3990, 3890, 3800, 3720, 3650, 3580, 3530, 3420, 3100)
-    }
-    if (mv >= curve[0]) return 100
-    val step = 100.0 / (curve.size - 1)
-    for (i in 1 until curve.size) {
-        val low = curve[i]
-        if (mv < low) continue
-        val high = curve[i - 1]
-        val frac = (mv - low).toDouble() / (high - low).toDouble()
-        return kotlin.math.round(100.0 - i * step + frac * step).toInt().coerceIn(0, 100)
-    }
-    return 0
-}
-
 private fun formatDurationRu(secs: Long): String {
     val s = secs.coerceAtLeast(0L)
     val d = s / 86_400
@@ -2812,16 +2918,10 @@ private fun OwnReadingsSubPage(
     val prefs = remember(context) { context.getSharedPreferences("ommesh_prefs", Context.MODE_PRIVATE) }
     val battKey = "battery_type_${self.publicKey.lowercase()}"
     var batteryType by rememberSaveable(battKey) {
-        val saved = prefs.getString(battKey, null) ?: prefs.getString("battery_chemistry", "liion") ?: "liion"
-        mutableStateOf(
-            when (saved) {
-                "li-ion" -> "liion"
-                "na-ion" -> "naion"
-                "lto" -> "lto2s"
-                else -> saved
-            }
-        )
+        mutableStateOf(readBatteryChemistry(prefs, self.publicKey))
     }
+    val pressureUnit = remember(prefs) { prefs.getString("unit_pressure", "мм рт. ст.") ?: "мм рт. ст." }
+    val tempUnit = remember(prefs) { prefs.getString("unit_temp", "°C") ?: "°C" }
     var pickingBattery by remember { mutableStateOf(false) }
 
     // Ask the radio for battery, stats and own telemetry as the page opens and every 30s while open.
@@ -2842,7 +2942,7 @@ private fun OwnReadingsSubPage(
 
     val topTiles = buildList {
         if (batteryMv != null && batteryMv > 0) {
-            val pct = batteryPercentForCurve(batteryMv, batteryType)
+            val pct = DomainHelpers.batteryPercent(batteryType, batteryMv)
             val voltStr = String.format(Locale.US, "%.2f В", batteryMv / 1000.0)
             val typeLabel = BATTERY_TYPE_OPTIONS.firstOrNull { it.id == batteryType }?.label ?: "Li-ion"
             if (pct == null) {
@@ -2957,9 +3057,13 @@ private fun OwnReadingsSubPage(
                             Text(setTitle, color = c.text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                             Text("канал $ch", color = c.textFaint, fontSize = 11.5.sp)
                         }
-                        val chTiles = buildChannelReadingTiles(ch, list) { coords ->
-                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            cm.setPrimaryClip(ClipData.newPlainText("coords", coords))
+                        val chTiles = buildChannelReadingTiles(
+                            channel = ch,
+                            readings = list,
+                            pressureUnit = pressureUnit,
+                            tempUnit = tempUnit
+                        ) { coords ->
+                            copyToClipboard(context, "coords", coords)
                         }
                         ReadingTileGrid(tiles = chTiles)
                     }
@@ -3022,7 +3126,7 @@ private fun OwnReadingsSubPage(
                     )
                     BATTERY_TYPE_OPTIONS.forEach { opt ->
                         OmmeshRowDivider()
-                        val pct = batteryPercentForCurve(batteryMv, opt.id)
+                        val pct = DomainHelpers.batteryPercent(opt.id, batteryMv)
                         val rightText = buildString {
                             if (pct != null) append("$pct %")
                             if (batteryType == opt.id) {
@@ -3054,8 +3158,12 @@ private fun OwnReadingsSubPage(
 private fun buildChannelReadingTiles(
     channel: Int,
     readings: List<LppReadingRecord>,
+    pressureUnit: String,
+    tempUnit: String,
     onCopyCoords: (String) -> Unit
 ): List<ReadingTileModel> {
+    val useFahrenheit = tempUnit == "°F"
+    val useMmHg = pressureUnit == "мм рт. ст."
     val out = ArrayList<ReadingTileModel>(readings.size + 1)
     val volts = readings.firstOrNull { it.type == "voltage" }?.value
     val amps = readings.firstOrNull { it.type == "current" }?.value
@@ -3072,24 +3180,30 @@ private fun buildChannelReadingTiles(
     }
     readings.forEachIndexed { idx, r ->
         val tile = when (r.type) {
-            "temperature" -> ReadingTileModel(
-                id = "ch$channel:temp:$idx",
-                label = if (channel == 1) "Плата" else "Температура",
-                value = r.value?.let { String.format(Locale.US, "%.1f", it) } ?: "—",
-                unit = "°C"
-            )
+            "temperature" -> {
+                val v = r.value?.let { if (useFahrenheit) it * 9.0 / 5.0 + 32.0 else it }
+                ReadingTileModel(
+                    id = "ch$channel:temp:$idx",
+                    label = if (channel == 1) "Плата" else "Температура",
+                    value = v?.let { String.format(Locale.US, "%.1f", it) } ?: "—",
+                    unit = if (useFahrenheit) "°F" else "°C"
+                )
+            }
             "humidity" -> ReadingTileModel(
                 id = "ch$channel:hum:$idx",
                 label = "Влажность",
                 value = r.value?.let { String.format(Locale.US, "%.1f", it) } ?: "—",
                 unit = "%"
             )
-            "barometer" -> ReadingTileModel(
-                id = "ch$channel:baro:$idx",
-                label = "Давление",
-                value = r.value?.let { String.format(Locale.US, "%.1f", it) } ?: "—",
-                unit = "гПа"
-            )
+            "barometer" -> {
+                val v = r.value?.let { if (useMmHg) it * 0.750062 else it }
+                ReadingTileModel(
+                    id = "ch$channel:baro:$idx",
+                    label = "Давление",
+                    value = v?.let { String.format(Locale.US, "%.1f", it) } ?: "—",
+                    unit = if (useMmHg) "мм рт. ст." else "гПа"
+                )
+            }
             "voltage" -> ReadingTileModel(
                 id = "ch$channel:v:$idx",
                 label = "Напряжение",
