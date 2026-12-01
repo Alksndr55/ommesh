@@ -3,11 +3,24 @@
 //! and community coverage parsing) to native mobile shells (Android/iOS) so Desktop GPUI and
 //! Android share one canonical Rust implementation.
 
-use meshcore_domain::{battery, cli, composer, coverage, format, history, los, omapp, presets, text};
+use meshcore_domain::{
+    battery, cli, composer, coverage, format, history, los, node_order, omapp, place, presets, text,
+};
+use serde::{Deserialize, Serialize};
 
 #[uniffi::export]
 pub fn domain_battery_percent(chemistry: String, mv: u16) -> Option<u8> {
     battery::BatteryChemistry::from_code(&chemistry).percent(mv)
+}
+
+#[uniffi::export]
+pub fn domain_radio_presets_json() -> String {
+    serde_json::to_string(&presets::RADIO_PRESETS).unwrap_or_else(|_| "[]".to_string())
+}
+
+#[uniffi::export]
+pub fn domain_lora_bandwidths_hz() -> Vec<u32> {
+    presets::BANDWIDTHS_HZ.to_vec()
 }
 
 #[uniffi::export]
@@ -271,4 +284,334 @@ pub fn domain_omapp_decode_json(bytes: Vec<u8>) -> Option<String> {
 #[uniffi::export]
 pub fn domain_history_file_name(radio_name: String, now_ms: i64, tz_offset_min: i32) -> String {
     history::history_file_name(&radio_name, now_ms, tz_offset_min)
+}
+
+// ---- Extended Place (`meshcore_domain::place`) ----
+
+#[uniffi::export]
+pub fn domain_place_of_mark_json(mark: String) -> Option<String> {
+    place::place_of_mark(&mark).and_then(|p| serde_json::to_string(&p).ok())
+}
+
+#[uniffi::export]
+pub fn domain_find_places_utf16_json(input: String) -> String {
+    serde_json::to_string(&place::find_places_utf16(&input)).unwrap_or_else(|_| "[]".to_string())
+}
+
+#[uniffi::export]
+pub fn domain_place_message_json(input: String, from_utf16: u32) -> Option<String> {
+    place::place_message(&input, from_utf16 as usize).and_then(|p| serde_json::to_string(&p).ok())
+}
+
+#[uniffi::export]
+pub fn domain_text_with_places(input: String, fallback_label: String) -> String {
+    place::text_with_places(&input, &fallback_label)
+}
+
+#[uniffi::export]
+pub fn domain_rough_point_json(lat: f64, lon: f64) -> String {
+    serde_json::to_string(&place::rough_point(lat, lon))
+        .unwrap_or_else(|_| "{\"lat\":0,\"lon\":0}".to_string())
+}
+
+#[uniffi::export]
+pub fn domain_place_text(lat: f64, lon: f64, rough: bool, accuracy: Option<f64>) -> String {
+    place::place_text(lat, lon, rough, accuracy)
+}
+
+#[uniffi::export]
+pub fn domain_point_from_text_json(input: String) -> Option<String> {
+    place::point_from_text(&input).and_then(|p| serde_json::to_string(&p).ok())
+}
+
+#[uniffi::export]
+pub fn domain_tile_metres_per_pixel(lat: f64, zoom: f64) -> f64 {
+    place::tile_metres_per_pixel(lat, zoom)
+}
+
+#[uniffi::export]
+pub fn domain_zoom_to_fit(lat: f64, metres: f64, px: f64) -> u8 {
+    place::zoom_to_fit(lat, metres, px)
+}
+
+// ---- Extended LOS & Geo (`meshcore_domain::los`) ----
+
+#[uniffi::export]
+pub fn domain_distance_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    los::distance_m(lat1, lon1, lat2, lon2)
+}
+
+#[uniffi::export]
+pub fn domain_bearing_deg(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    los::bearing_deg(lat1, lon1, lat2, lon2)
+}
+
+#[uniffi::export]
+pub fn domain_snr_limit(sf: u8) -> f64 {
+    los::snr_limit(sf)
+}
+
+#[uniffi::export]
+pub fn domain_terrarium_mercator_pixel(lat: f64, lon: f64) -> Vec<f64> {
+    let (x, y) = los::terrarium_mercator_pixel(lat, lon);
+    vec![x, y]
+}
+
+#[uniffi::export]
+pub fn domain_terrarium_decode_argb(pixels: Vec<i32>) -> Vec<f32> {
+    pixels
+        .into_iter()
+        .map(|c| {
+            let r = ((c >> 16) & 0xFF) as u8;
+            let g = ((c >> 8) & 0xFF) as u8;
+            let b = (c & 0xFF) as u8;
+            los::terrarium_elevation_m(r, g, b)
+        })
+        .collect()
+}
+
+// ---- Extended Coverage (`meshcore_domain::coverage`) ----
+
+#[uniffi::export]
+pub fn domain_coverage_pick_level_index(cell_ms: Vec<f64>, map_zoom: f64, lat: f64) -> Option<u32> {
+    coverage::pick_level_index(&cell_ms, map_zoom, lat).map(|i| i as u32)
+}
+
+#[uniffi::export]
+pub fn domain_coverage_cell_polygon(lat: f64, lon: f64, cell_m: f64) -> Vec<f64> {
+    let ring = coverage::cell_polygon(lat, lon, cell_m);
+    let mut out = Vec::with_capacity(12);
+    for (rlat, rlon) in ring {
+        out.push(rlat);
+        out.push(rlon);
+    }
+    out
+}
+
+// ---- Extended Text (`meshcore_domain::text`) ----
+
+#[uniffi::export]
+pub fn domain_extract_web_links(input: String) -> Vec<String> {
+    text::extract_web_links(&input)
+}
+
+#[uniffi::export]
+pub fn domain_longest_link(input: String) -> Option<String> {
+    text::longest_link(&input)
+}
+
+#[uniffi::export]
+pub fn domain_emoji_only_count(input: String) -> Option<u32> {
+    text::emoji_only_count(&input).map(|n| n as u32)
+}
+
+#[uniffi::export]
+pub fn domain_first_emoji_grapheme(name: String) -> Option<String> {
+    text::first_emoji_grapheme(&name)
+}
+
+// ---- Extended Composer (`meshcore_domain::composer`) ----
+
+#[uniffi::export]
+pub fn domain_composer_header_bytes(is_channel: bool, path_bytes: u32) -> u32 {
+    let kind = if is_channel {
+        composer::HeaderKind::Channel
+    } else {
+        composer::HeaderKind::Direct
+    };
+    composer::header_bytes(kind, path_bytes as usize) as u32
+}
+
+#[uniffi::export]
+pub fn domain_composer_path_bytes(out_path_len: i32) -> u32 {
+    if out_path_len < 0 || out_path_len == 0xFF {
+        0
+    } else {
+        composer::path_bytes(out_path_len as u8) as u32
+    }
+}
+
+#[uniffi::export]
+pub fn domain_composer_ceiling_of(kind: String) -> u32 {
+    let k = match kind.as_str() {
+        "channel" => composer::ComposerTarget::Channel,
+        "room" => composer::ComposerTarget::Room,
+        _ => composer::ComposerTarget::Direct,
+    };
+    composer::ceiling_of(k) as u32
+}
+
+#[uniffi::export]
+pub fn domain_composer_block_edges(ceiling: u32) -> Vec<u32> {
+    composer::block_edges(ceiling as usize)
+        .into_iter()
+        .map(|v| v as u32)
+        .collect()
+}
+
+#[uniffi::export]
+#[allow(clippy::too_many_arguments)]
+pub fn domain_composer_cost_of_json(
+    input: String,
+    pack_on: bool,
+    pack_near: bool,
+    pack_cursive: bool,
+    prefix: String,
+    ceiling: u32,
+    header: u32,
+    spreading_factor: Option<u8>,
+    bandwidth_hz: Option<u32>,
+    coding_rate: Option<u8>,
+) -> String {
+    let radio = match (spreading_factor, bandwidth_hz, coding_rate) {
+        (Some(sf), Some(bw), Some(cr)) if (5..=12).contains(&sf) && bw > 0 && (5..=8).contains(&cr) => {
+            Some(composer::RadioShape {
+                spreading_factor: sf,
+                bandwidth_hz: bw,
+                coding_rate: cr,
+            })
+        }
+        _ => None,
+    };
+    let cost = composer::cost_of(
+        &input,
+        pack_on,
+        pack_near,
+        pack_cursive,
+        &prefix,
+        ceiling as usize,
+        header as usize,
+        radio,
+    );
+    serde_json::to_string(&cost).unwrap_or_else(|_| "{}".to_string())
+}
+
+// ---- Extended CLI (`meshcore_domain::cli`) ----
+
+#[uniffi::export]
+pub fn domain_cli_commands_for_json(
+    target: String,
+    mcrs_json: Option<String>,
+    is_rs: bool,
+) -> String {
+    let t = if target == "radio" {
+        cli::CliTarget::Radio
+    } else {
+        cli::CliTarget::Node
+    };
+    let mcrs = mcrs_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<meshcore_protocol::mcrs::McrsInfo>(s).ok());
+    let ctx = if mcrs.is_some() || is_rs {
+        Some(cli::CliContext { mcrs, is_rs })
+    } else {
+        None
+    };
+    serde_json::to_string(&cli::commands_for(t, ctx.as_ref())).unwrap_or_else(|_| "[]".to_string())
+}
+
+#[uniffi::export]
+pub fn domain_cli_is_dangerous(command: String) -> bool {
+    cli::is_dangerous_command(&command)
+}
+
+// ---- Node Filtering & Sorting (`meshcore_domain::node_order`) ----
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OwnedNodeSortItem {
+    public_key: String,
+    name: String,
+    kind: u8,
+    flags: u8,
+    last_advert: u32,
+    lat: f64,
+    lon: f64,
+    out_path_len: u8,
+    #[serde(default)]
+    logged_in: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NodeOrderResultDto {
+    indices: Vec<usize>,
+    hidden_silent: usize,
+}
+
+#[uniffi::export]
+#[allow(clippy::too_many_arguments)]
+pub fn domain_filter_and_sort_nodes_json(
+    items_json: String,
+    filter: String,
+    sort: String,
+    favourites_first: bool,
+    query: String,
+    silent_days: Option<u32>,
+    now_secs: u32,
+    self_lat: Option<f64>,
+    self_lon: Option<f64>,
+) -> String {
+    let owned: Vec<OwnedNodeSortItem> = serde_json::from_str(&items_json).unwrap_or_default();
+    let borrowed: Vec<node_order::NodeSortItem<'_>> = owned
+        .iter()
+        .map(|it| node_order::NodeSortItem {
+            public_key: &it.public_key,
+            name: &it.name,
+            kind: it.kind,
+            flags: it.flags,
+            last_advert: it.last_advert,
+            lat: it.lat,
+            lon: it.lon,
+            out_path_len: it.out_path_len,
+            logged_in: it.logged_in,
+        })
+        .collect();
+    let f = match filter.as_str() {
+        "people" => node_order::NodeFilter::People,
+        "repeaters" => node_order::NodeFilter::Repeaters,
+        "rooms" => node_order::NodeFilter::Rooms,
+        "sensors" => node_order::NodeFilter::Sensors,
+        "favourites" => node_order::NodeFilter::Favourites,
+        "yours" => node_order::NodeFilter::Yours,
+        _ => node_order::NodeFilter::All,
+    };
+    let s = match sort.as_str() {
+        "name" => node_order::NodeSort::Name,
+        "nearest" => node_order::NodeSort::Nearest,
+        "relays" => node_order::NodeSort::Relays,
+        _ => node_order::NodeSort::Heard,
+    };
+    let self_pos = match (self_lat, self_lon) {
+        (Some(lat), Some(lon)) => Some((lat, lon)),
+        _ => None,
+    };
+    let (indices, hidden_silent) = node_order::filter_and_sort_nodes(
+        &borrowed,
+        f,
+        s,
+        favourites_first,
+        &query,
+        silent_days,
+        now_secs,
+        self_pos,
+    );
+    serde_json::to_string(&NodeOrderResultDto {
+        indices,
+        hidden_silent,
+    })
+    .unwrap_or_else(|_| "{\"indices\":[],\"hiddenSilent\":0}".to_string())
+}
+
+// ---- Protocol Helpers (`meshcore_protocol`) ----
+
+#[uniffi::export]
+pub fn domain_channel_hashtag_secret_hex(name: String) -> String {
+    let secret = meshcore_protocol::group::hashtag_secret(name.trim());
+    meshcore_protocol::bytes::to_hex(&secret)
+}
+
+#[uniffi::export]
+pub fn domain_frame_for_stream(payload: Vec<u8>) -> Option<Vec<u8>> {
+    meshcore_protocol::framing::frame_for_stream(&payload).ok()
 }

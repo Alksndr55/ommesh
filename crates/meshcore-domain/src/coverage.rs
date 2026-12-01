@@ -35,6 +35,16 @@ pub struct CoverageNodeStat {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CoverageSenderStat {
+    pub key: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub n: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CoverageCell {
     pub lat: f64,
     pub lon: f64,
@@ -46,7 +56,7 @@ pub struct CoverageCell {
     pub last_at: Option<u64>,
     pub tone: CellTone,
     pub nodes: Vec<CoverageNodeStat>,
-    pub senders: Vec<String>,
+    pub senders: Vec<CoverageSenderStat>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -78,6 +88,19 @@ impl CommunityCoverage {
             .find(|l| l.cell_m >= min_m && !l.cells.is_empty())
             .or_else(|| sorted.last().copied())
     }
+}
+
+/// Picks the index into a slice of cell widths (sorted ascending, metres) for a map zoom and latitude.
+pub fn pick_level_index(cell_ms: &[f64], map_zoom: f64, lat: f64) -> Option<usize> {
+    if cell_ms.is_empty() {
+        return None;
+    }
+    let metres_per_px = crate::place::tile_metres_per_pixel(lat, map_zoom).max(1e-6);
+    let min_m = metres_per_px * MIN_CELL_PX;
+    cell_ms
+        .iter()
+        .position(|&m| m >= min_m)
+        .or(Some(cell_ms.len() - 1))
 }
 
 /// Side length of a hexagon that is `cell_m` across its flats (`apps/web/src/lib/coverage/tiles.ts`).
@@ -121,6 +144,62 @@ struct RawLevel {
 }
 
 #[derive(Deserialize)]
+#[serde(untagged)]
+enum RawNodeEntry {
+    Tuple4(String, String, u32, Option<f64>),
+    Tuple3(String, String, u32),
+    Object(CoverageNodeStat),
+}
+
+impl RawNodeEntry {
+    fn into_stat(self) -> CoverageNodeStat {
+        match self {
+            RawNodeEntry::Tuple4(key, name, n, best) => CoverageNodeStat {
+                key,
+                name: Some(name),
+                n,
+                snr: None,
+                best: best.filter(|v| v.is_finite()),
+            },
+            RawNodeEntry::Tuple3(key, name, n) => CoverageNodeStat {
+                key,
+                name: Some(name),
+                n,
+                snr: None,
+                best: None,
+            },
+            RawNodeEntry::Object(mut stat) => {
+                stat.snr = stat.snr.filter(|v| v.is_finite());
+                stat.best = stat.best.filter(|v| v.is_finite());
+                stat
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawSenderEntry {
+    Tuple3(String, String, u32),
+    Object(CoverageSenderStat),
+    Name(String),
+}
+
+impl RawSenderEntry {
+    fn into_stat(self) -> CoverageSenderStat {
+        match self {
+            RawSenderEntry::Tuple3(key, name, n) => CoverageSenderStat { key, name, n },
+            RawSenderEntry::Object(stat) => stat,
+            RawSenderEntry::Name(name) => CoverageSenderStat {
+                key: String::new(),
+                name,
+                n: 1,
+            },
+        }
+    }
+}
+
+#[derive(Deserialize)]
 struct RawCell {
     lat: f64,
     lon: f64,
@@ -139,14 +218,14 @@ struct RawCell {
     #[serde(default)]
     tone: String,
     #[serde(default)]
-    nodes: Vec<CoverageNodeStat>,
+    nodes: Vec<RawNodeEntry>,
     #[serde(default)]
-    senders: Vec<String>,
+    senders: Vec<RawSenderEntry>,
 }
 
 pub fn parse_coverage_json(raw: &str) -> Option<CommunityCoverage> {
     let parsed: RawCoverage = serde_json::from_str(raw).ok()?;
-    let levels: Vec<CoverageLevel> = parsed
+    let mut levels: Vec<CoverageLevel> = parsed
         .levels
         .into_iter()
         .filter(|l| l.cell_m.is_finite() && l.cell_m > 0.0)
@@ -155,33 +234,43 @@ pub fn parse_coverage_json(raw: &str) -> Option<CommunityCoverage> {
             cells: l
                 .cells
                 .into_iter()
-                .filter(|c| {
-                    c.lat.is_finite()
-                        && c.lon.is_finite()
-                        && c.lat.abs() <= 90.0
-                        && c.lon.abs() <= 180.0
-                })
-                .map(|c| CoverageCell {
-                    lat: c.lat,
-                    lon: c.lon,
-                    n: c.n,
-                    ok: c.ok,
-                    snr: c.snr.filter(|v| v.is_finite()),
-                    best: c.best.filter(|v| v.is_finite()),
-                    first_at: c.first_at,
-                    last_at: c.last_at,
-                    tone: match c.tone.as_str() {
+                .filter_map(|c| {
+                    if !c.lat.is_finite()
+                        || !c.lon.is_finite()
+                        || c.lat.abs() > 90.0
+                        || c.lon.abs() > 180.0
+                    {
+                        return None;
+                    }
+                    let tone = match c.tone.as_str() {
                         "good" => CellTone::Good,
                         "fair" => CellTone::Fair,
                         "weak" => CellTone::Weak,
-                        _ => CellTone::None,
-                    },
-                    nodes: c.nodes,
-                    senders: c.senders,
+                        "none" => CellTone::None,
+                        _ => return None,
+                    };
+                    Some(CoverageCell {
+                        lat: c.lat,
+                        lon: c.lon,
+                        n: c.n,
+                        ok: c.ok,
+                        snr: c.snr.filter(|v| v.is_finite()),
+                        best: c.best.filter(|v| v.is_finite()),
+                        first_at: c.first_at,
+                        last_at: c.last_at,
+                        tone,
+                        nodes: c.nodes.into_iter().map(RawNodeEntry::into_stat).collect(),
+                        senders: c
+                            .senders
+                            .into_iter()
+                            .map(RawSenderEntry::into_stat)
+                            .collect(),
+                    })
                 })
                 .collect(),
         })
         .collect();
+    levels.sort_by(|a, b| a.cell_m.total_cmp(&b.cell_m));
     Some(CommunityCoverage {
         samples: parsed.samples,
         days: parsed.days,
@@ -227,9 +316,57 @@ mod tests {
         let cell = &cov.levels[0].cells[0];
         assert_eq!(cell.best, Some(8.5));
         assert_eq!(cell.nodes.len(), 1);
+        assert_eq!(cell.senders[0].name, "Omsk-1");
         let poly = cell_polygon(cell.lat, cell.lon, 500.0);
         assert_eq!(poly.len(), 6);
         assert!((poly[0].0 - cell.lat).abs() < 1e-9);
         assert!(poly[0].1 > cell.lon);
+    }
+
+    #[test]
+    fn parses_live_tuple_format_and_sorts_levels() {
+        let json = r#"{
+            "samples": 120,
+            "days": 90,
+            "from": 1700000000000,
+            "to": 1700500000000,
+            "levels": [
+                {
+                    "cellM": 2000,
+                    "cells": []
+                },
+                {
+                    "cellM": 250,
+                    "cells": [
+                        {
+                            "lat": 54.99,
+                            "lon": 73.37,
+                            "n": 5,
+                            "ok": 4,
+                            "snr": 3.5,
+                            "best": 7.0,
+                            "firstAt": 1700000000000,
+                            "lastAt": 1700500000000,
+                            "tone": "good",
+                            "nodes": [["aa11bb22", "Marksa", 4, 7.0], ["cc33dd44", "PMK-3", 2, null]],
+                            "senders": [["11223344", "Alice", 5]]
+                        }
+                    ]
+                }
+            ]
+        }"#;
+        let cov = parse_coverage_json(json).expect("valid");
+        assert_eq!(cov.levels[0].cell_m, 250.0);
+        assert_eq!(cov.levels[1].cell_m, 2000.0);
+        let cell = &cov.levels[0].cells[0];
+        assert_eq!(cell.nodes.len(), 2);
+        assert_eq!(cell.nodes[0].key, "aa11bb22");
+        assert_eq!(cell.nodes[0].name.as_deref(), Some("Marksa"));
+        assert_eq!(cell.nodes[0].best, Some(7.0));
+        assert_eq!(cell.nodes[1].best, None);
+        assert_eq!(cell.senders[0].key, "11223344");
+        assert_eq!(cell.senders[0].name, "Alice");
+        assert_eq!(cell.senders[0].n, 5);
+        assert_eq!(pick_level_index(&[250.0, 2000.0], 14.0, 55.0), Some(0));
     }
 }

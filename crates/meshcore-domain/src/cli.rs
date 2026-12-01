@@ -856,6 +856,51 @@ pub fn mask_sensitive_command(command: &str) -> String {
     command.to_string()
 }
 
+/// Returns true when a console command reboots, shuts down, reflashes, or mutates
+/// critical radio/auth/security settings and should require explicit user confirmation.
+pub fn is_dangerous_command(command: &str) -> bool {
+    let lower = command.trim_start().to_ascii_lowercase();
+    for exact in [
+        "reboot",
+        "clkreboot",
+        "erase",
+        "start ota",
+        "poweroff",
+        "shutdown",
+        "fw update",
+        "fw install",
+        "fw rollback",
+        "fw wifi",
+        "fw ble",
+    ] {
+        if lower == exact
+            || lower
+                .strip_prefix(exact)
+                .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+        {
+            return true;
+        }
+    }
+    for prefix in [
+        "set radio ",
+        "set pin ",
+        "password ",
+        "set prv.key",
+        "set guest.password",
+        "setperm ",
+        "set wifi.ssid ",
+        "set wifi.pwd ",
+        "set fw.root ",
+        "set fw.owner ",
+        "set room ",
+    ] {
+        if lower.starts_with(prefix) {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

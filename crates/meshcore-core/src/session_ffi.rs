@@ -219,6 +219,8 @@ pub enum SessionAction {
     RoutingChanged,
     MessageAdded { message: FfiMessage },
     MessageUpdated { message: FfiMessage },
+    MessageDeleted { conversation: String, message_id: String },
+    MessagesReloaded,
     ConversationCleared { conversation: String },
     UnreadChanged { conversation: String, count: u32 },
     PeerDataReceived { packet: FfiPeerDataPacket },
@@ -374,6 +376,8 @@ impl SessionInner {
         if let Some(err_line) = self.flush_pending_db() {
             actions.push(SessionAction::Log { line: err_line });
         }
+        actions.push(SessionAction::MetaChanged);
+        actions.push(SessionAction::MessagesReloaded);
         actions
     }
 
@@ -439,7 +443,14 @@ impl SessionInner {
                         });
                     }
                 }
-                SessionEffect::MessageDeleted { message_id, .. } => {
+                SessionEffect::MessageDeleted {
+                    conversation,
+                    message_id,
+                } => {
+                    actions.push(SessionAction::MessageDeleted {
+                        conversation,
+                        message_id: message_id.clone(),
+                    });
                     self.emit_storage_op(StorageOp::DeleteMessages {
                         ids: vec![message_id],
                     });

@@ -1333,7 +1333,7 @@ pub fn parse_pasted_key(raw: &str) -> Option<PastedKey> {
         for pair in query.split('&') {
             if let Some((k, v)) = pair.split_once('=') {
                 match k {
-                    "key" | "pk" | "pub" | "k" => {
+                    "key" | "pk" | "pub" | "k" | "public_key" | "pubkey" => {
                         let cand = v.trim();
                         if cand.len() == 64 && cand.bytes().all(|b| b.is_ascii_hexdigit()) {
                             key = cand.to_ascii_lowercase();
@@ -1370,6 +1370,12 @@ pub fn parse_pasted_key(raw: &str) -> Option<PastedKey> {
             public_key: hex_only.to_ascii_lowercase(),
             name: None,
             kind: None,
+        });
+    }
+    if trimmed.len() == 32 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some(PastedKey::Channel {
+            name: String::new(),
+            secret_hex: trimmed.to_ascii_lowercase(),
         });
     }
     None
