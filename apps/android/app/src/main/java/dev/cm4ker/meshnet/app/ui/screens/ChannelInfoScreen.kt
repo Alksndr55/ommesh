@@ -70,6 +70,7 @@ import dev.cm4ker.meshnet.app.ui.components.OmmeshRowDivider
 import dev.cm4ker.meshnet.app.ui.components.OmmeshScreenHead
 import dev.cm4ker.meshnet.app.ui.components.OmmeshSearchField
 import dev.cm4ker.meshnet.app.ui.components.OmmeshSheetGrab
+import dev.cm4ker.meshnet.app.ui.components.OmmeshSwitch
 import dev.cm4ker.meshnet.app.ui.components.OmmeshTextInput
 import dev.cm4ker.meshnet.app.ui.components.OmmeshToastBanner
 import dev.cm4ker.meshnet.app.ui.components.RegionSheet
@@ -158,7 +159,7 @@ fun ChannelInfoScreen(
     onStartRegionSurvey: () -> Unit = {},
     onClearRegionSurvey: () -> Unit = {},
     onRenameChannel: (Int, String, String) -> Unit,
-    onRemoveChannel: (Int) -> Unit,
+    onRemoveChannel: (Int, Boolean) -> Unit,
     onOpenContactProfile: (String) -> Unit = {},
     onOpenDirectChat: (String) -> Unit = {},
     onMentionInChannel: (String) -> Unit = {},
@@ -524,28 +525,79 @@ fun ChannelInfoScreen(
     }
 
     if (confirmRemove) {
-        val fallbackName = i18n("chats.channel.fallbackName", "index" to channel.index)
-        val removeName = if (keyless) displayTitle else channel.name.ifBlank { fallbackName }
-        OmmeshConfirmDialog(
-            title = if (keyless) {
-                i18n("chats.list.dropTitle", "name" to removeName)
-            } else {
-                i18n("chats.channel.removeTitle", "name" to removeName)
-            },
-            body = i18n(if (keyless) "chats.list.dropBody" else "chats.channel.removeBody"),
-            confirmLabel = i18n(if (keyless) "common.delete" else "chats.channel.removeConfirm"),
-            confirmVariant = OmmeshButtonVariant.DANGER,
-            onConfirm = {
-                confirmRemove = false
-                if (keyless && onDeleteConversation != null) {
-                    onDeleteConversation()
-                } else {
-                    onRemoveChannel(channel.index)
-                }
-            },
-            onDismiss = { confirmRemove = false }
-        )
+        if (keyless) {
+            OmmeshConfirmDialog(
+                title = i18n("chats.list.dropTitle", "name" to displayTitle),
+                body = i18n("chats.list.dropBody"),
+                confirmLabel = i18n("common.delete"),
+                confirmVariant = OmmeshButtonVariant.DANGER,
+                onConfirm = {
+                    confirmRemove = false
+                    onDeleteConversation?.invoke()
+                },
+                onDismiss = { confirmRemove = false }
+            )
+        } else {
+            RemoveChannelConfirmDialog(
+                channel = channel,
+                hasMessages = messages.isNotEmpty(),
+                onConfirm = { dropMessages ->
+                    confirmRemove = false
+                    onRemoveChannel(channel.index, dropMessages)
+                },
+                onDismiss = { confirmRemove = false }
+            )
+        }
     }
+}
+
+/**
+ * Confirmation to take a channel off the radio, shared by `ChatsScreen` and
+ * `ChannelInfoScreen` (#147). Mirrors `RemoveChannelConfirm` in
+ * `apps/web/src/components/ChannelView.tsx`.
+ */
+@Composable
+fun RemoveChannelConfirmDialog(
+    channel: ChannelRecord,
+    hasMessages: Boolean,
+    onConfirm: (dropMessages: Boolean) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val c = LocalOmmeshColors.current
+    var dropMessages by remember(channel.index) { mutableStateOf(true) }
+    val fallbackName = i18n("chats.channel.fallbackName", "index" to channel.index)
+    val removeName = channel.name.ifBlank { fallbackName }
+    OmmeshConfirmDialog(
+        title = i18n("chats.channel.removeTitle", "name" to removeName),
+        body = i18n("chats.channel.removeBody"),
+        bodyContent = if (hasMessages) {
+            {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { dropMessages = !dropMessages }
+                        .padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text(
+                        text = i18n("chats.channel.removeMessages"),
+                        color = c.text,
+                        fontSize = 14.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                    OmmeshSwitch(
+                        checked = dropMessages,
+                        onCheckedChange = { dropMessages = it }
+                    )
+                }
+            }
+        } else null,
+        confirmLabel = i18n("chats.channel.removeConfirm"),
+        confirmVariant = OmmeshButtonVariant.DANGER,
+        onConfirm = { onConfirm(hasMessages && dropMessages) },
+        onDismiss = onDismiss
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

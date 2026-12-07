@@ -1,12 +1,14 @@
 import { useEffect, useMemo, useState } from "react";
-import { channelConversation, fromHex, KEYLESS_CONVERSATION, KEYLESS_INDEX, regionSupport } from "@meshnet/meshcore";
+import { channelConversation, fromHex, KEYLESS_CONVERSATION, KEYLESS_INDEX, regionSupport, type ChannelRecord } from "@meshnet/meshcore";
 import { channelAccess } from "../lib/channels.js";
+import { getPins, pinnedAt, setPinned } from "../lib/chatPins.js";
 import { messagesIn } from "../lib/conversations.js";
 import { openConversation, openWriters } from "../lib/nav.js";
 import { session, useSession } from "../lib/session.js";
 import { act, toast } from "../lib/toast.js";
 import { writersIn, type Writer } from "../lib/writers.js";
 import { Confirm } from "../ui/Dialog.js";
+import { Toggle } from "../ui/Field.js";
 import { ActionRow, Block, Group, LinkRow } from "../ui/List.js";
 import { Avatar } from "./Avatar.js";
 import { ChatNotices } from "./ChatNotices.js";
@@ -107,19 +109,64 @@ export function ChannelView({ index, chrome }: { index: number; chrome: Chrome }
         )}
       </div>
       <RegionSheet open={regionOpen} onClose={() => setRegionOpen(false)} target={{ kind: "channel", index: channel.index }} />
-      <Confirm
-        open={removing}
-        title={t("chats.channel.removeTitle", { name: channel.name || t("chats.channel.fallbackName", { index: channel.index }) })}
-        body={<p>{t("chats.channel.removeBody")}</p>}
-        confirmLabel={t("chats.channel.removeConfirm")}
-        danger
-        onCancel={() => setRemoving(false)}
-        onConfirm={async () => {
-          setRemoving(false);
-          if (await act(() => session.clearChannel(channel.index), t("chats.channel.removed"))) openConversation(null);
-        }}
-      />
+      <RemoveChannelConfirm channel={removing ? channel : null} onClose={() => setRemoving(false)} onRemoved={() => openConversation(null)} />
     </div>
+  );
+}
+
+/**
+ * Confirmation to take a channel off the radio, shared by the chat list and
+ * the channel's own page (#147). When this device holds messages for it, a
+ * checked-by-default toggle lets the reader drop them in the same step so the
+ * chat leaves the list at once, or keep them on the device to read.
+ */
+export function RemoveChannelConfirm({
+  channel,
+  onClose,
+  onRemoved,
+}: {
+  channel: ChannelRecord | null;
+  onClose: () => void;
+  onRemoved?: (conversation: string) => void;
+}) {
+  const state = useSession();
+  const conversation = channel ? channelConversation(channel.index) : null;
+  const hasMessages = conversation !== null && state.messages.some((m) => m.conversation === conversation);
+  const [dropMessages, setDropMessages] = useState(true);
+
+  useEffect(() => {
+    if (channel) setDropMessages(true);
+  }, [channel]);
+
+  const name = channel ? channel.name || t("chats.channel.fallbackName", { index: channel.index }) : "";
+  return (
+    <Confirm
+      open={channel !== null}
+      title={t("chats.channel.removeTitle", { name })}
+      body={
+        <>
+          <p>{t("chats.channel.removeBody")}</p>
+          {hasMessages ? <Toggle label={t("chats.channel.removeMessages")} checked={dropMessages} onChange={setDropMessages} /> : null}
+        </>
+      }
+      confirmLabel={t("chats.channel.removeConfirm")}
+      danger
+      onCancel={onClose}
+      onConfirm={async () => {
+        if (!channel || !conversation) return;
+        const drop = hasMessages && dropMessages;
+        const radio = state.self?.key ?? "";
+        const channels = state.channels;
+        const ok = await act(() => session.clearChannel(channel.index), t("chats.channel.removed"));
+        if (ok) {
+          if (drop) session.deleteConversation(conversation);
+          const pins = getPins(radio, channels);
+          if (pinnedAt(pins, { id: conversation, channel }) !== null) setPinned(radio, channels, { id: conversation, channel }, false);
+        }
+        onClose();
+        if (ok) onRemoved?.(conversation);
+      }}
+    />
   );
 }
 

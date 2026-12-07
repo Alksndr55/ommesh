@@ -1,5 +1,5 @@
 import { Fragment, memo, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
-import { isFavourite, parseConversation, TxtType, type MessageRecord } from "@meshnet/meshcore";
+import { isFavourite, parseConversation, TxtType, type ChannelRecord, type MessageRecord } from "@meshnet/meshcore";
 import { hasBlocks, isHidden, useBlocks } from "../lib/blocked.js";
 import { chatAccess } from "../lib/channels.js";
 import { CHAT_ORDERS, changed, chatGroups, chatsInOrder, getChatOrder, setChatOrder, useChatOrder } from "../lib/chatOrder.js";
@@ -24,6 +24,7 @@ import { Confirm, Dialog } from "../ui/Dialog.js";
 import { SearchField } from "../ui/Field.js";
 import { showMenu, type MenuItem } from "../ui/Menu.js";
 import { Avatar } from "./Avatar.js";
+import { RemoveChannelConfirm } from "./ChannelView.js";
 import { copyName } from "./HeroName.js";
 import { BellIcon, BellOffIcon, CheckIcon, CloseIcon, ChevronDownIcon, CopyIcon, HashIcon, HeartFilledIcon, PersonIcon, MoonIcon, PinIcon, PinOffIcon, PlusIcon, SortIcon, StarFilledIcon, TrashIcon } from "./Icons.js";
 import { marked } from "./Marked.js";
@@ -55,6 +56,8 @@ export function ChatList({ selected }: { selected: string | null }) {
   };
   const [adding, setAdding] = useState(false);
   const [deleting, setDeleting] = useState<ConversationSummary | null>(null);
+  const [removingChannel, setRemovingChannel] = useState<ChannelRecord | null>(null);
+  const online = state.status === "ready";
   const sideways = useSideways();
   const order = useChatOrder();
   const blocks = useBlocks();
@@ -87,7 +90,20 @@ export function ChatList({ selected }: { selected: string | null }) {
   };
   const chatRow = (row: ConversationSummary) => {
     const pinned = pinnedAt(pins, row) !== null;
-    return <ChatRow key={row.id} row={row} radio={radio} selected={selected === row.id} pinned={pinned} onPin={() => pin(row, !pinned)} onDelete={() => setDeleting(row)} />;
+    const channel = row.channel && row.channel.index !== 0 ? row.channel : null;
+    return (
+      <ChatRow
+        key={row.id}
+        row={row}
+        radio={radio}
+        online={online}
+        selected={selected === row.id}
+        pinned={pinned}
+        onPin={() => pin(row, !pinned)}
+        onDelete={() => setDeleting(row)}
+        onRemoveChannel={channel ? () => setRemovingChannel(channel) : null}
+      />
+    );
   };
 
   const field = (
@@ -198,6 +214,13 @@ export function ChatList({ selected }: { selected: string | null }) {
             toast(staysListed(deleting) ? t("chats.list.cleared") : t("chats.list.deleted"));
           }
           setDeleting(null);
+        }}
+      />
+      <RemoveChannelConfirm
+        channel={removingChannel}
+        onClose={() => setRemovingChannel(null)}
+        onRemoved={(conversation) => {
+          if (selected === conversation) openConversation(null);
         }}
       />
     </div>
@@ -405,7 +428,25 @@ const FoundRow = memo(function FoundRow({ message, row, query }: { message: Mess
   );
 });
 
-function ChatRow({ row, radio, selected, pinned, onPin, onDelete }: { row: ConversationSummary; radio: string; selected: boolean; pinned: boolean; onPin: () => void; onDelete: () => void }) {
+function ChatRow({
+  row,
+  radio,
+  online,
+  selected,
+  pinned,
+  onPin,
+  onDelete,
+  onRemoveChannel,
+}: {
+  row: ConversationSummary;
+  radio: string;
+  online: boolean;
+  selected: boolean;
+  pinned: boolean;
+  onPin: () => void;
+  onDelete: () => void;
+  onRemoveChannel: (() => void) | null;
+}) {
   const target = parseConversation(row.id);
   const draft = useDraft(radio, row.id);
   const press = usePress((at) => {
@@ -423,7 +464,13 @@ function ChatRow({ row, radio, selected, pinned, onPin, onDelete }: { row: Conve
           ? { label: t("chats.row.unmute"), icon: <BellIcon size={17} />, onSelect: () => setChatLevel(row.id, null) }
           : { label: t("chats.row.mute"), icon: <BellOffIcon size={17} />, onSelect: () => openMuteMenu(row.id, at) },
         pinned ? { label: t("chats.row.unpin"), icon: <PinOffIcon size={17} />, onSelect: onPin } : { label: t("chats.row.pin"), icon: <PinIcon size={17} />, onSelect: onPin },
-        { label: staysListed(row) ? t("chats.row.clearMessages") : t("chats.row.deleteChat"), icon: <TrashIcon size={17} />, danger: true, onSelect: onDelete },
+        {
+          label: staysListed(row) ? t("chats.row.clearMessages") : t("chats.row.deleteChat"),
+          icon: staysListed(row) && onRemoveChannel ? <CloseIcon size={17} /> : <TrashIcon size={17} />,
+          danger: true,
+          onSelect: onDelete,
+        },
+        onRemoveChannel ? { label: t("chats.channel.remove"), icon: <TrashIcon size={17} />, danger: true, disabled: !online, onSelect: onRemoveChannel } : null,
     ];
     showMenu(items.filter((x): x is MenuItem => x !== null), { title: row.title, at });
   });

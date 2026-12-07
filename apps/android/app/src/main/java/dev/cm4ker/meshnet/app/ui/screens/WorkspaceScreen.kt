@@ -935,8 +935,15 @@ fun WorkspaceScreen(
                 onStartRegionSurvey = onStartRegionSurvey,
                 onClearRegionSurvey = onClearRegionSurvey,
                 onRenameChannel = { idx, newName, secret -> onSetChannel(idx, newName, secret) },
-                onRemoveChannel = { idx ->
+                onRemoveChannel = { idx, dropMessages ->
                     onSetChannel(idx, "", "00000000000000000000000000000000")
+                    val convId = "ch:$idx"
+                    if (dropMessages) {
+                        onDeleteConversation(convId)
+                    }
+                    if (convId in effectivePinnedIds) {
+                        effectiveTogglePin(convId)
+                    }
                     openChannelInfoIdx = null
                     activeConversation = null
                     jumpMessageId = null
@@ -1205,6 +1212,18 @@ fun WorkspaceScreen(
                 }
             },
             onDeleteConversation = onDeleteConversation,
+            onRemoveChannel = { idx, dropMessages ->
+                onSetChannel(idx, "", "00000000000000000000000000000000")
+                val convId = "ch:$idx"
+                if (dropMessages) {
+                    onDeleteConversation(convId)
+                }
+                if (activeConversation == convId) {
+                    activeConversation = null
+                    jumpMessageId = null
+                    findSender = null
+                }
+            },
             onCreateChannel = onSetChannel,
             onAddContactByKey = onAddContactByKey,
             onOpenConversation = { convId ->

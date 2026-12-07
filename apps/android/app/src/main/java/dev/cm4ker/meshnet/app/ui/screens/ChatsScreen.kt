@@ -51,6 +51,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -66,6 +67,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.cm4ker.meshnet.app.location.PlaceFormat
+import dev.cm4ker.meshnet.app.model.ChannelRecord
 import dev.cm4ker.meshnet.app.model.MessageDirection
 import dev.cm4ker.meshnet.app.model.MessageRecord
 import dev.cm4ker.meshnet.app.model.SessionSnapshot
@@ -423,6 +425,7 @@ fun ChatsScreen(
     onToggleMute: (String) -> Unit,
     onMarkRead: (String) -> Unit = {},
     onDeleteConversation: (String) -> Unit = {},
+    onRemoveChannel: (Int, Boolean) -> Unit = { _, _ -> },
     onCreateChannel: (Int, String, String?) -> Unit = { _, _, _ -> },
     onAddContactByKey: (String, String, Int) -> Unit = { _, _, _ -> },
     onOpenConversation: (String) -> Unit,
@@ -463,6 +466,8 @@ fun ChatsScreen(
     var menuTarget by remember { mutableStateOf<ChatListItem?>(null) }
     var muteTarget by remember { mutableStateOf<ChatListItem?>(null) }
     var deleteTarget by remember { mutableStateOf<ChatListItem?>(null) }
+    var removeChannelTarget by remember { mutableStateOf<ChannelRecord?>(null) }
+    val online = snapshot.status == SessionStatus.READY
     var toastMsg by remember { mutableStateOf<String?>(null) }
     var quietMenuOpen by remember { mutableStateOf(false) }
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
@@ -1263,9 +1268,12 @@ fun ChatsScreen(
                         }
                     )
                 }
+                val removableChannel = if (target.staysListed) {
+                    snapshot.channels.find { it.conversationId == target.conversationId && it.index != 0 }
+                } else null
                 HorizontalDivider(color = c.border)
                 ChatMenuSheetRow(
-                    icon = OmmeshIcons.Trash,
+                    icon = if (target.staysListed && removableChannel != null) OmmeshIcons.Close else OmmeshIcons.Trash,
                     label = if (target.staysListed) i18n("chats.row.clearMessages") else i18n("chats.row.deleteChat"),
                     danger = true,
                     onClick = {
@@ -1273,6 +1281,19 @@ fun ChatsScreen(
                         deleteTarget = target
                     }
                 )
+                if (removableChannel != null) {
+                    HorizontalDivider(color = c.border)
+                    ChatMenuSheetRow(
+                        icon = OmmeshIcons.Trash,
+                        label = i18n("chats.channel.remove"),
+                        danger = true,
+                        enabled = online,
+                        onClick = {
+                            menuTarget = null
+                            removeChannelTarget = removableChannel
+                        }
+                    )
+                }
             }
         }
     }
@@ -1401,6 +1422,26 @@ fun ChatsScreen(
                     Text(i18n("common.cancel"), color = c.text, fontSize = 13.sp)
                 }
             }
+        )
+    }
+
+    // Confirm remove channel from radio (+ optional local message deletion, #147)
+    val chToRemove = removeChannelTarget
+    if (chToRemove != null) {
+        val convId = chToRemove.conversationId
+        val hasMessages = snapshot.messages[convId].orEmpty().isNotEmpty()
+        RemoveChannelConfirmDialog(
+            channel = chToRemove,
+            hasMessages = hasMessages,
+            onConfirm = { dropMessages ->
+                onRemoveChannel(chToRemove.index, dropMessages)
+                if (convId in pinnedIds) {
+                    onTogglePin(convId)
+                }
+                toastMsg = OmmeshI18n.t("chats.channel.removed", lang = lang)
+                removeChannelTarget = null
+            },
+            onDismiss = { removeChannelTarget = null }
         )
     }
 
@@ -1548,6 +1589,7 @@ private fun ChatMenuSheetRow(
     icon: ImageVector,
     label: String,
     danger: Boolean = false,
+    enabled: Boolean = true,
     onClick: () -> Unit
 ) {
     val c = LocalOmmeshColors.current
@@ -1555,7 +1597,8 @@ private fun ChatMenuSheetRow(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 48.dp)
-            .clickable(onClick = onClick)
+            .alpha(if (enabled) 1f else 0.45f)
+            .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp)
