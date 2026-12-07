@@ -1,8 +1,13 @@
 package dev.cm4ker.meshnet.app.routing
 
+import dev.cm4ker.meshnet.app.location.CommunityCell
+import dev.cm4ker.meshnet.app.location.CommunityCoverageStore
 import dev.cm4ker.meshnet.app.location.LatLon
+import dev.cm4ker.meshnet.app.location.SurveyRecord
+import dev.cm4ker.meshnet.app.location.replyScore
 import dev.cm4ker.meshnet.app.model.ContactRecord
 import dev.cm4ker.meshnet.app.model.SessionSnapshot
+import dev.cm4ker.meshnet.app.text.OmmeshI18n
 import dev.cm4ker.meshnet.app.ui.components.LosEnd
 import dev.cm4ker.meshnet.app.ui.components.hasValidPosition
 import org.json.JSONArray
@@ -16,9 +21,15 @@ import kotlin.math.sqrt
 
 const val NEIGHBOUR_STALE_S = 86_400L
 
-enum class NeighbourSort(val label: String, val short: String) {
-    SIGNAL("Сначала с лучшим сигналом", "По сигналу"),
-    HEARD("Сначала недавно слышные", "Недавние")
+enum class NeighbourSort(
+    private val labelKey: String,
+    private val shortKey: String
+) {
+    SIGNAL("tools.nb.sortSignal", "tools.nb.sortSignalShort"),
+    HEARD("tools.nb.sortHeard", "tools.nb.sortHeardShort");
+
+    val label: String get() = OmmeshI18n.t(labelKey)
+    val short: String get() = OmmeshI18n.t(shortKey)
 }
 
 data class NeighbourRow(
@@ -97,14 +108,19 @@ fun heardInList(
     return n.snr to (n.heardSecsAgo + sinceS)
 }
 
-fun passesNeighbourFilter(row: NeighbourRow, filter: NeighbourFilter?): Boolean {
+fun withinNeighbourDistance(row: NeighbourRow, filter: NeighbourFilter?): Boolean {
     if (filter == null) return true
-    if (filter.minSnr != null && row.snr < filter.minSnr) return false
-    if (filter.recent && row.stale) return false
     val km = row.km ?: return true
     if (km < filter.fromKm) return false
     if (filter.toKm != null && km > filter.toKm) return false
     return true
+}
+
+fun passesNeighbourFilter(row: NeighbourRow, filter: NeighbourFilter?): Boolean {
+    if (filter == null) return true
+    if (filter.minSnr != null && row.snr < filter.minSnr) return false
+    if (filter.recent && row.stale) return false
+    return withinNeighbourDistance(row, filter)
 }
 
 private val ROUND_KM = listOf(1.0, 2.0, 5.0, 10.0, 20.0, 30.0, 50.0, 100.0, 150.0, 200.0, 300.0, 500.0)
@@ -125,6 +141,32 @@ fun placeToKm(place: Float, maxKm: Double): Double {
         else -> km.roundToInt().toDouble()
     }
 }
+
+/** Distances written under the distance slider (`apps/web/src/lib/neighbours.ts#kmTicks`). */
+fun kmTicks(maxKm: Double): List<Double> {
+    if (maxKm <= 0.0) return listOf(0.0)
+    val ticks = mutableListOf(0.0)
+    val candidates = ROUND_KM.filter { it < maxKm } + maxKm
+    for (k in candidates) {
+        val prev = kmToPlace(ticks.last(), maxKm)
+        val cur = kmToPlace(k, maxKm)
+        if (cur - prev >= 0.1f && (k == maxKm || 1f - cur >= 0.1f)) {
+            ticks.add(k)
+        }
+    }
+    return ticks
+}
+
+/** A slider-picked distance without superfluous decimals: `500 m` / `500 м`, `2.5 km` / `2.5 км`, `20 km` / `20 км`. */
+fun formatRoundDistance(km: Double, lang: String = OmmeshI18n.currentLang): String {
+    if (km < 1.0) return OmmeshI18n.t("common.meters", "value" to (km * 1000.0).roundToInt(), lang = lang)
+    val v = if (km < 10.0) (km * 10.0).roundToInt() / 10.0 else km.roundToInt().toDouble()
+    val shown = if (v == v.toLong().toDouble()) v.toLong().toString() else v.toString()
+    return OmmeshI18n.t("common.kilometers", "value" to shown, lang = lang)
+}
+
+/** A slider-picked distance without superfluous decimals: `500 м`, `2.5 км`, `20 км`. */
+fun formatRoundDistanceRu(km: Double): String = formatRoundDistance(km, lang = OmmeshI18n.LANG_RU)
 
 // ---- Map Overlay View Models (geometry computed in Rust `meshcore-domain::routing::overlay`) ----
 
@@ -176,11 +218,13 @@ data class MapTail(
 
 data class MapOverlay(
     val lines: List<OverlayLine> = emptyList(),
+    val pins: List<LatLon> = emptyList(),
     val numbers: Map<String, Int> = emptyMap(),
     val handles: List<MapHandle> = emptyList(),
     val pulse: LatLon? = null,
     val rings: List<MapRing> = emptyList(),
-    val tail: MapTail? = null
+    val tail: MapTail? = null,
+    val heard: Set<String> = emptySet()
 )
 
 val EMPTY_OVERLAY = MapOverlay()
@@ -188,7 +232,7 @@ val EMPTY_OVERLAY = MapOverlay()
 fun selfLosEnd(snapshot: SessionSnapshot): LosEnd? {
     val s = snapshot.selfInfo ?: return null
     if (!hasValidPosition(s.lat, s.lon)) return null
-    return LosEnd(name = s.name.ifBlank { "Вы" }, lat = s.lat, lon = s.lon, key = "self", defaultHeightM = 1.5)
+    return LosEnd(name = s.name.ifBlank { OmmeshI18n.t("tools.you") }, lat = s.lat, lon = s.lon, key = "self", defaultHeightM = 1.5)
 }
 
 fun contactLosEnd(c: ContactRecord): LosEnd? {
@@ -201,6 +245,106 @@ fun contactLosEnd(c: ContactRecord): LosEnd? {
         key = c.publicKey.lowercase(),
         defaultHeightM = h
     )
+}
+
+/**
+ * 1-to-1 port of `apps/web/src/lib/mapOverlay.ts#hearsOverlay`:
+ * Draws a tappable line from this radio to each answering repeater on the map,
+ * coloured by how well it heard us (`snrIn`), opening Line of Sight on tap.
+ */
+fun hearsOverlay(snapshot: SessionSnapshot): MapOverlay {
+    val me = selfLosEnd(snapshot) ?: return EMPTY_OVERLAY
+    if (snapshot.discoveredNodes.isEmpty()) return EMPTY_OVERLAY
+    val contactsByKey = snapshot.contacts.associateBy { it.publicKey.lowercase() }
+    val lines = ArrayList<OverlayLine>(snapshot.discoveredNodes.size)
+    for (reply in snapshot.discoveredNodes) {
+        val c = contactsByKey[reply.keyHex.lowercase()] ?: continue
+        val end = contactLosEnd(c) ?: continue
+        val tone = when (snrQuality(reply.snrIn)) {
+            SignalQuality.GOOD -> LineTone.GOOD
+            SignalQuality.FAIR -> LineTone.FAIR
+            SignalQuality.WEAK -> LineTone.WEAK
+        }
+        lines.add(
+            OverlayLine(
+                from = me,
+                to = end,
+                tone = tone,
+                tappable = true,
+                measured = MeasuredLeg(outSnr = reply.snrIn, backSnr = reply.snrOut)
+            )
+        )
+    }
+    return MapOverlay(lines = lines)
+}
+
+/**
+ * 1-to-1 port of `apps/web/src/lib/mapOverlay.ts#surveyOverlay`:
+ * Draws lines from an inspected survey point to each answering repeater (using its saved
+ * node position + pin when no longer on the map) and highlights their map labels via [MapOverlay.heard].
+ */
+fun surveyOverlay(survey: SurveyRecord?, pointIndex: Int?, snapshot: SessionSnapshot): MapOverlay {
+    val p = if (survey != null && pointIndex != null) survey.points.getOrNull(pointIndex) else null
+    if (survey == null || p == null) return EMPTY_OVERLAY
+    val from = LosEnd(name = OmmeshI18n.t("tools.thisSpot"), lat = p.lat, lon = p.lon, key = "", defaultHeightM = 1.5)
+    val contactsByKey = snapshot.contacts.associateBy { it.publicKey.lowercase() }
+    val lines = ArrayList<OverlayLine>(p.replies.size)
+    val pins = ArrayList<LatLon>()
+    val heard = LinkedHashSet<String>(p.replies.size)
+    for (reply in p.replies) {
+        val k = reply.key.lowercase()
+        heard.add(k)
+        val c = contactsByKey[k]
+        val node = survey.nodes[k]
+        val tone = when (snrQuality(replyScore(reply))) {
+            SignalQuality.GOOD -> LineTone.GOOD
+            SignalQuality.FAIR -> LineTone.FAIR
+            SignalQuality.WEAK -> LineTone.WEAK
+        }
+        val end = c?.let { contactLosEnd(it) }
+        if (end != null) {
+            lines.add(OverlayLine(from = from, to = end, tone = tone, tappable = false))
+        } else if (node != null && node.lat != null && node.lon != null && hasValidPosition(node.lat, node.lon)) {
+            lines.add(
+                OverlayLine(
+                    from = from,
+                    to = LosEnd(name = node.name.ifBlank { k.take(8) }, lat = node.lat, lon = node.lon, key = k, defaultHeightM = 10.0),
+                    tone = tone,
+                    tappable = false
+                )
+            )
+            pins.add(LatLon(node.lat, node.lon))
+        }
+    }
+    return MapOverlay(lines = lines, pins = pins, heard = heard)
+}
+
+/**
+ * 1-to-1 port of `apps/web/src/lib/mapOverlay.ts#coverageOverlay`:
+ * Draws lines from a tapped community coverage cell to each answering repeater present on the map,
+ * coloured by its best SNR in the cell, and emphasizes their labels via [MapOverlay.heard].
+ */
+fun coverageOverlay(cell: CommunityCell?, snapshot: SessionSnapshot): MapOverlay {
+    if (cell == null) return EMPTY_OVERLAY
+    val from = LosEnd(name = OmmeshI18n.t("tools.thisSpot"), lat = cell.lat, lon = cell.lon, key = "", defaultHeightM = 1.5)
+    val lines = ArrayList<OverlayLine>(cell.nodes.size)
+    val heard = LinkedHashSet<String>(cell.nodes.size)
+    for (entry in cell.nodes) {
+        val contact = CommunityCoverageStore.contactForCoverageNode(snapshot.contacts, entry.key) ?: continue
+        heard.add(contact.publicKey.lowercase())
+        val end = contactLosEnd(contact) ?: continue
+        val tone = if (entry.bestSnr != null) {
+            when (snrQuality(entry.bestSnr)) {
+                SignalQuality.GOOD -> LineTone.GOOD
+                SignalQuality.FAIR -> LineTone.FAIR
+                SignalQuality.WEAK -> LineTone.WEAK
+            }
+        } else {
+            LineTone.FAIR
+        }
+        lines.add(OverlayLine(from = from, to = end, tone = tone, tappable = false))
+    }
+    return MapOverlay(lines = lines, heard = heard)
 }
 
 private fun parseLosEnd(o: JSONObject?): LosEnd? {

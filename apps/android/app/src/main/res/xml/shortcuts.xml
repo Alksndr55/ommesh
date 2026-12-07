@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Direct Share targets published dynamically by DirectShareManager (up to 4 pinned/recent chats).
+     Shares to one of these targets arrive at MainActivity's ACTION_SEND filter with
+     ShortcutManagerCompat.EXTRA_SHORTCUT_ID set to the conversation ID. -->
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <share-target android:targetClass="dev.cm4ker.meshnet.app.MainActivity">
+        <data android:mimeType="text/plain" />
+        <category android:name="dev.cm4ker.meshnet.app.SHARE_TARGET" />
+    </share-target>
+</shortcuts>

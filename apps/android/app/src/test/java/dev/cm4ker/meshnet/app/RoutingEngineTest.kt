@@ -1,24 +1,36 @@
 package dev.cm4ker.meshnet.app
 
 import dev.cm4ker.meshnet.app.model.ContactRecord
+import dev.cm4ker.meshnet.app.model.DiscoverHitRecord
 import dev.cm4ker.meshnet.app.model.RoutePolicyRecord
 import dev.cm4ker.meshnet.app.model.RoutingConfigRecord
+import dev.cm4ker.meshnet.app.model.SelfInfo
+import dev.cm4ker.meshnet.app.model.SessionSnapshot
+import dev.cm4ker.meshnet.app.model.WhoHearsState
 import dev.cm4ker.meshnet.app.routing.HandleKind
 import dev.cm4ker.meshnet.app.routing.LineMark
 import dev.cm4ker.meshnet.app.routing.LineTone
 import dev.cm4ker.meshnet.app.routing.LinkGraph
 import dev.cm4ker.meshnet.app.routing.MeshRoutingTool
 import dev.cm4ker.meshnet.app.routing.NeighbourFilter
+import dev.cm4ker.meshnet.app.routing.NeighbourRow
 import dev.cm4ker.meshnet.app.routing.NeighbourSort
 import dev.cm4ker.meshnet.app.routing.PingStage
 import dev.cm4ker.meshnet.app.routing.PingWay
 import dev.cm4ker.meshnet.app.routing.RouteMode
 import dev.cm4ker.meshnet.app.routing.RouteSubtitleTone
+import dev.cm4ker.meshnet.app.routing.RoutingBackend
+import dev.cm4ker.meshnet.app.routing.RoutingEngine
 import dev.cm4ker.meshnet.app.routing.RoutingUiState
 import dev.cm4ker.meshnet.app.routing.contactHops
 import dev.cm4ker.meshnet.app.routing.contactRoute
 import dev.cm4ker.meshnet.app.routing.currentRouteMode
 import dev.cm4ker.meshnet.app.routing.encodeRoute
+import dev.cm4ker.meshnet.app.routing.formatRoundDistance
+import dev.cm4ker.meshnet.app.routing.formatRoundDistanceRu
+import dev.cm4ker.meshnet.app.text.OmmeshI18n
+import dev.cm4ker.meshnet.app.routing.hearsOverlay
+import dev.cm4ker.meshnet.app.routing.kmTicks
 import dev.cm4ker.meshnet.app.routing.lostInARow
 import dev.cm4ker.meshnet.app.routing.newestWay
 import dev.cm4ker.meshnet.app.routing.parseMapOverlayJson
@@ -27,6 +39,7 @@ import dev.cm4ker.meshnet.app.routing.passesNeighbourFilter
 import dev.cm4ker.meshnet.app.routing.routeSubtitleRu
 import dev.cm4ker.meshnet.app.routing.traceLegs
 import dev.cm4ker.meshnet.app.routing.wayChoices
+import dev.cm4ker.meshnet.app.routing.withinNeighbourDistance
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -103,6 +116,7 @@ class RoutingEngineTest {
 
     @Test
     fun routeSubtitleAndModes_reflectFloodPinManualAndExpiration() {
+        OmmeshI18n.setLanguageOverride(OmmeshI18n.LANG_RU)
         val now = 1_700_000_000_000L
         val bob = contact("aa", "Боб", type = 1, outPathLen = 2, outPath = "1122", pathSince = now - 60_000L)
         val cfgAuto = RoutingConfigRecord(resetAfterMin = 15, nodesToo = false)
@@ -230,5 +244,227 @@ class RoutingEngineTest {
 
         assertEquals(2, lostInARow(listOf(true, false, false)))
         assertEquals(PingWay.FLOOD, newestWay(100L, 200L, 300L, 50L))
+    }
+
+    @Test
+    fun whoHears_snapshotParsing_rateLimit_andOverlay_matchWeb() {
+        val repGood = contact("aa", "Marksa", type = 2, outPathLen = 0, lat = 54.935, lon = 73.389)
+        val repWeak = contact("bb", "Arena", type = 2, outPathLen = 0, lat = 54.995, lon = 73.299)
+        val strangerKey = "cc".repeat(32)
+        val metaJson = """
+            {
+              "status": "ready",
+              "discoveredNodes": [
+                {"keyHex": "${repGood.publicKey}", "nodeType": 2, "snrIn": 6.5, "snrOut": 7.5, "rssi": -82, "atMs": 1000500},
+                {"keyHex": "${repWeak.publicKey}", "nodeType": 2, "snrIn": -6.25, "snrOut": -4.5, "rssi": -108, "atMs": 1000800},
+                {"keyHex": "$strangerKey", "nodeType": 2, "snrIn": -8.5, "snrOut": -7.0, "rssi": -112, "atMs": 1001100}
+              ],
+              "whoHears": {
+                "listening": false,
+                "startedAtMs": 1000000,
+                "atMs": 1000000,
+                "asks": [900000, 930000, 960000, 1000000]
+              }
+            }
+        """.trimIndent()
+        val parsed = SessionSnapshot.fromMetaJson(metaJson)
+        assertEquals(3, parsed.discoveredNodes.size)
+        assertEquals(6.5, parsed.discoveredNodes[0].snrIn, 1e-6)
+        assertEquals(7.5, parsed.discoveredNodes[0].snrOut, 1e-6)
+        assertFalse(parsed.whoHears.listening)
+        assertEquals(1_000_000L, parsed.whoHears.atMs)
+
+        // Rate limit: 4 asks inside 120s window -> 0 left until 900_000 + 120_000 = 1_020_000
+        val (left0, nextAt0) = parsed.whoHears.asksLeft(1_010_000L)
+        assertEquals(0, left0)
+        assertEquals(1_020_000L, nextAt0)
+        // Once the first ask slides out of the 120s window -> 1 ask left
+        val (left1, nextAt1) = parsed.whoHears.asksLeft(1_020_001L)
+        assertEquals(1, left1)
+        assertNull(nextAt1)
+
+        // hearsOverlay draws quality-colored tappable lines only to placed contacts that answered
+        val snap = parsed.copy(
+            selfInfo = SelfInfo(1, 22, 22, "11".repeat(32), 55.0, 73.368, 869525, 250000, 11, 5, "Me"),
+            contacts = listOf(repGood, repWeak)
+        )
+        val ov = hearsOverlay(snap)
+        assertEquals(2, ov.lines.size)
+        assertEquals(LineTone.GOOD, ov.lines[0].tone)
+        assertEquals(LineTone.WEAK, ov.lines[1].tone)
+        assertTrue(ov.lines[0].tappable)
+        assertEquals(6.5, ov.lines[0].measured?.outSnr ?: 0.0, 1e-6)
+        assertEquals(7.5, ov.lines[0].measured?.backSnr ?: 0.0, 1e-6)
+    }
+
+    @Test
+    fun neighbourSliderScale_andDistanceFormatting_matchWeb() {
+        // Exact kmTicks parity with apps/web/src/lib/neighbours.ts#kmTicks
+        // At max=50km, 2km (0.200) is within 0.1 of 1km (0.141) on the sqrt rail and is skipped.
+        assertEquals(listOf(0.0, 1.0, 5.0, 10.0, 20.0, 30.0, 50.0), kmTicks(50.0))
+        assertEquals(listOf(0.0, 1.0, 2.0, 5.0, 10.0), kmTicks(10.0))
+        assertEquals(listOf(0.0, 1.0), kmTicks(1.0))
+
+        // Exact formatRoundDistanceRu parity with apps/web/src/lib/geo.ts#formatRoundDistance
+        assertEquals("500 м", formatRoundDistanceRu(0.5))
+        assertEquals("2.5 км", formatRoundDistanceRu(2.5))
+        assertEquals("5 км", formatRoundDistanceRu(5.0))
+        assertEquals("20 км", formatRoundDistanceRu(20.0))
+
+        val row = NeighbourRow("aa01", 5.0, 60.0, null, placed = true, km = 8.0, stale = false)
+        assertTrue(withinNeighbourDistance(row, NeighbourFilter(fromKm = 2.0, toKm = 10.0)))
+        assertFalse(withinNeighbourDistance(row, NeighbourFilter(fromKm = 10.0, toKm = null)))
+        assertFalse(withinNeighbourDistance(row, NeighbourFilter(fromKm = 0.0, toKm = 5.0)))
+    }
+
+    @Test
+    fun routingUiState_parsesHasPreviousTool_andComputesStepBackStaysInTool() {
+        val keyA = "aa".repeat(32)
+        val keyB = "bb".repeat(32)
+
+        // Root neighbours list -> pressing Back leaves tools and returns to the node it was opened from.
+        val rootList = RoutingUiState.fromJson(
+            """{"activeTool": {"kind": "neighbours", "key": "$keyA"}, "hasPreviousTool": false}"""
+        )
+        assertFalse(rootList.hasPreviousTool)
+        assertFalse(rootList.stepBackStaysInTool())
+
+        // Neighbour link card -> pressing Back steps back to the neighbours list (stays in tool).
+        val linkCard = RoutingUiState.fromJson(
+            """{"activeTool": {"kind": "neighbours", "key": "$keyA", "link": "$keyB"}, "hasPreviousTool": false}"""
+        )
+        assertFalse(linkCard.hasPreviousTool)
+        assertTrue(linkCard.stepBackStaysInTool())
+
+        // Nested neighbours list (opened from link card or Route) -> pressing Back pops previous tool.
+        val nestedList = RoutingUiState.fromJson(
+            """{"activeTool": {"kind": "neighbours", "key": "$keyB"}, "hasPreviousTool": true}"""
+        )
+        assertTrue(nestedList.hasPreviousTool)
+        assertTrue(nestedList.stepBackStaysInTool())
+
+        // Span opened from Route -> pressing Back pops back to Route; root Route -> returns to profile.
+        val spanFromRoute = RoutingUiState.fromJson(
+            """{"activeTool": {"kind": "span", "from": "$keyA"}, "hasPreviousTool": true}"""
+        )
+        assertTrue(spanFromRoute.stepBackStaysInTool())
+
+        val rootRoute = RoutingUiState.fromJson(
+            """{"activeTool": {"kind": "route", "key": "$keyA"}, "hasPreviousTool": false}"""
+        )
+        assertFalse(rootRoute.stepBackStaysInTool())
+
+        assertFalse(RoutingUiState().stepBackStaysInTool())
+    }
+
+    @Test
+    fun messagePingParsesTryNoAndTriesAndSavingRouteStateTransitions() {
+        val keyA = "aa".repeat(32)
+        val stateJson = """
+            {
+              "messagePings": {
+                "$keyA": {
+                  "key": "$keyA",
+                  "running": true,
+                  "ok": false,
+                  "ms": 180,
+                  "tryNo": 2,
+                  "tries": 5,
+                  "at": 1730000000000
+                }
+              }
+            }
+        """.trimIndent()
+        val ui = RoutingUiState.fromJson(stateJson)
+        val mp = ui.messagePings[keyA]!!
+        assertEquals(2, mp.tryNo)
+        assertEquals(5, mp.tries)
+        assertTrue(mp.running)
+        assertEquals(180L, mp.ms)
+
+        // Verify RoutingEngine passes active OmmeshI18n language to routingOverlayJson (no hardcoded ru = true)
+        var capturedRu: Boolean? = null
+        val fakeBackend = object : RoutingBackend {
+            override fun routingOpenRoute(key: String, draft: List<String>?) {}
+            override fun routingEditRoute(key: String, draft: List<String>) {}
+            override fun routingCancelRouteEdit() {}
+            override fun routingOpenSpan(from: String, to: String?) {}
+            override fun routingOpenNeighbours(key: String, link: String?) {}
+            override fun routingSetNeighbourLink(link: String?) {}
+            override fun routingSetNeighbourFilterJson(filterJson: String) {}
+            override fun routingSetNeighbourSort(order: String) {}
+            override fun routingCloseTool() {}
+            override fun routingCloseAllTools() {}
+            override fun routingSetRoute(key: String, hashes: List<String>, learnedAt: Long?) {}
+            override fun routingForgetRoute(key: String) {}
+            override fun routingSetWay(key: String, way: String) {}
+            override fun routingForgetWay(key: String) {}
+            override fun routingStopPing(key: String) {}
+            override fun routingClearPing(key: String) {}
+            override fun routingSettlePing(key: String, relays: List<String>) {}
+            override fun routingSettleDirect(key: String) {}
+            override fun routingPingOnce(key: String, direct: Boolean) {}
+            override fun routingPing(key: String, via: List<String>?) {}
+            override fun routingFindWayRound(key: String) {}
+            override fun routingKeepLooking(key: String) {}
+            override fun routingUndoFound(key: String) {}
+            override fun routingDiscover(key: String) {}
+            override fun routingUndoDiscovery(key: String) {}
+            override fun routingForgetDiscovery(key: String) {}
+            override fun routingPingByMessage(key: String) {}
+            override fun routingFetchAllNeighbours(key: String, force: Boolean) {}
+            override fun setFloodPinned(publicKeyHex: String, flood: Boolean) {}
+            override fun useLearnedRoutes(publicKeyHex: String) {}
+            override fun setRouteReset(publicKeyHex: String, minutes: Int?, followDefault: Boolean) {}
+            override fun setRoutingDefaults(resetAfterMin: Int?, nodesToo: Boolean) {}
+            override fun routingOverlayJson(selectedProfileKey: String?, nowMs: Long, ru: Boolean): String {
+                capturedRu = ru
+                return "{}"
+            }
+            override fun routingRelayChoicesJson(
+                prev: String,
+                target: String,
+                taken: List<String>,
+                query: String,
+                sizeBytes: Int,
+                nowMs: Long
+            ): String = "{}"
+            override fun routingNeighbourRowsJson(hubKey: String, nowMs: Long, order: String): String = "[]"
+        }
+
+        val engine = RoutingEngine(fakeBackend)
+        val prevLang = OmmeshI18n.currentLang
+        try {
+            OmmeshI18n.setLanguageOverride(OmmeshI18n.LANG_EN)
+            engine.computeOverlay(selectedProfileKey = null, nowMs = 1_000L)
+            assertEquals(false, capturedRu)
+            assertEquals("500 m", formatRoundDistance(0.5))
+            assertEquals("5 km", formatRoundDistance(5.0))
+
+            OmmeshI18n.setLanguageOverride(OmmeshI18n.LANG_RU)
+            engine.computeOverlay(selectedProfileKey = null, nowMs = 1_000L)
+            assertEquals(true, capturedRu)
+            assertEquals("500 м", formatRoundDistance(0.5))
+        } finally {
+            OmmeshI18n.setLanguageOverride(prevLang)
+        }
+
+        // savingRoute & lastRouteError lifecycle
+        engine.setRoute(keyA, listOf("aa11"))
+        assertTrue(engine.state.value.savingRoute)
+        assertNull(engine.state.value.lastRouteError)
+
+        engine.setRouteSaveResult(saving = false, error = "Radio offline")
+        assertFalse(engine.state.value.savingRoute)
+        assertEquals("Radio offline", engine.state.value.lastRouteError)
+
+        engine.clearRouteError()
+        assertNull(engine.state.value.lastRouteError)
+
+        engine.forgetRoute(keyA)
+        assertTrue(engine.state.value.savingRoute)
+        engine.publishFromRustJson("{}")
+        assertFalse(engine.state.value.savingRoute)
+        assertNull(engine.state.value.lastRouteError)
     }
 }

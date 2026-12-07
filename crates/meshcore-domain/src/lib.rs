@@ -12,6 +12,7 @@
 //! - [`storage`]: sans-IO unified storage protocol, delta coalescing buffer, and chunked IndexedDB save planner
 //! - [`history`]: `ommesh-history` v1 format reader/validator, writer, and import planner
 
+pub mod backup;
 pub mod battery;
 pub mod cli;
 pub mod composer;

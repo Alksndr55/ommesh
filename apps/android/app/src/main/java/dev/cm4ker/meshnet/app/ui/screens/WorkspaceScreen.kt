@@ -1,13 +1,22 @@
 package dev.cm4ker.meshnet.app.ui.screens
 
+import android.app.Activity
+import android.content.Context
 import android.os.Build
 import android.view.RoundedCorner
+import android.view.WindowManager
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
@@ -21,27 +30,50 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.cm4ker.meshnet.app.BuildConfig
 import dev.cm4ker.meshnet.app.location.LatLon
+import dev.cm4ker.meshnet.app.location.SurveyStore
+import dev.cm4ker.meshnet.app.location.SurveyToolState
+import dev.cm4ker.meshnet.app.location.SurveyView
+import dev.cm4ker.meshnet.app.miniapps.MiniAppsStore
 import dev.cm4ker.meshnet.app.model.ChunkedMessageList
+import dev.cm4ker.meshnet.app.model.LinkReconnectState
+import dev.cm4ker.meshnet.app.model.MessageDirection
 import dev.cm4ker.meshnet.app.model.PeerDataDelivery
 import dev.cm4ker.meshnet.app.model.PeerDataPacket
 import dev.cm4ker.meshnet.app.model.PeerDataRouteStatus
@@ -50,22 +82,53 @@ import dev.cm4ker.meshnet.app.model.PeerDataSendOutcome
 import dev.cm4ker.meshnet.app.model.SessionSnapshot
 import dev.cm4ker.meshnet.app.model.SessionStatus
 import dev.cm4ker.meshnet.app.routing.RoutingEngine
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.emptyFlow
+import dev.cm4ker.meshnet.app.session.AppSettingsStore
+import dev.cm4ker.meshnet.app.session.DraftsStore
+import dev.cm4ker.meshnet.app.session.UpdateChecker
 import dev.cm4ker.meshnet.app.session.LogEntry
+import dev.cm4ker.meshnet.app.session.OmmeshController
+import dev.cm4ker.meshnet.app.text.LocalOmmeshLang
+import dev.cm4ker.meshnet.app.text.OmmeshI18n
+import dev.cm4ker.meshnet.app.text.i18n
+import dev.cm4ker.meshnet.app.ui.components.LocalTopBannerPresent
+import dev.cm4ker.meshnet.app.ui.components.OmmeshAvatar
 import dev.cm4ker.meshnet.app.ui.components.OmmeshBadge
+import dev.cm4ker.meshnet.app.ui.components.OmmeshButton
+import dev.cm4ker.meshnet.app.ui.components.OmmeshButtonSize
+import dev.cm4ker.meshnet.app.ui.components.OmmeshButtonVariant
 import dev.cm4ker.meshnet.app.ui.components.OmmeshChatTabIcon
 import dev.cm4ker.meshnet.app.ui.components.OmmeshIcon
 import dev.cm4ker.meshnet.app.ui.components.OmmeshIcons
+import dev.cm4ker.meshnet.app.ui.components.OmmeshReactionBadge
+import dev.cm4ker.meshnet.app.ui.components.OmmeshSheetGrab
+import dev.cm4ker.meshnet.app.ui.components.OmmeshSpinner
+import dev.cm4ker.meshnet.app.ui.components.SurveyStrip
 import dev.cm4ker.meshnet.app.ui.components.channelAccessOf
+import dev.cm4ker.meshnet.app.ui.components.sheetShape
 import dev.cm4ker.meshnet.app.ui.theme.LocalOmmeshColors
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.emptyFlow
+import java.util.Locale
 
-enum class WorkspaceTab(val title: String) {
-    CHATS("Чаты"),
-    MESH("Сеть"),
-    APPS("Приложения"),
-    SETTINGS("Настройки")
+private const val PREF_BLANK_RADIO_DISMISSED = "blank_radio_dismissed"
+
+enum class WorkspaceTab(val titleKey: String) {
+    CHATS("connect.tabs.chats"),
+    MESH("connect.tabs.mesh"),
+    APPS("connect.tabs.apps"),
+    SETTINGS("connect.tabs.settings");
+
+    val title: String get() = OmmeshI18n.t(titleKey)
+}
+
+enum class NodeSubPageKind {
+    NEIGHBOURS,
+    SETTINGS,
+    ACCESS,
+    CONSOLE,
+    HISTORY,
+    SENSOR_PUSH
 }
 
 data class ParityRoute(
@@ -73,14 +136,122 @@ data class ParityRoute(
     val tab: WorkspaceTab,
     val conversation: String? = null,
     val settingsSubPage: SettingsSubPage? = null,
-    val consoleNodeKey: String? = null
+    val consoleNodeKey: String? = null,
+    val profileNodeKey: String? = null,
+    val nodeSubPage: NodeSubPageKind? = null
 )
+
+/** Screen state remembered when opening a map routing tool so Back returns to the node or chat it came from. */
+internal data class ToolReturnTarget(
+    val tab: WorkspaceTab,
+    val conversation: String? = null,
+    val channelInfoIdx: Int? = null,
+    val profileKey: String? = null
+)
+
+private val ToolReturnTargetSaver = listSaver<ToolReturnTarget?, Any?>(
+    save = { target ->
+        if (target == null) emptyList()
+        else listOf(target.tab.name, target.conversation, target.channelInfoIdx, target.profileKey)
+    },
+    restore = { list ->
+        if (list.size < 4) null
+        else ToolReturnTarget(
+            tab = WorkspaceTab.valueOf(list[0] as String),
+            conversation = list[1] as String?,
+            channelInfoIdx = list[2] as Int?,
+            profileKey = list[3] as String?
+        )
+    }
+)
+
+private fun mapRadioPageSlug(slug: String): SettingsSubPage? = when (slug.trim().lowercase(Locale.ROOT)) {
+    "name" -> SettingsSubPage.NAME
+    "frequency" -> SettingsSubPage.FREQUENCY
+    "readings" -> SettingsSubPage.READINGS
+    "privacy" -> SettingsSubPage.PRIVACY
+    "trusted" -> SettingsSubPage.TRUSTED
+    "remote" -> SettingsSubPage.REMOTE
+    "contacts" -> SettingsSubPage.CONTACTS
+    "removed" -> SettingsSubPage.REMOVED
+    "advanced" -> SettingsSubPage.ADVANCED
+    "console" -> SettingsSubPage.CONSOLE
+    "key" -> SettingsSubPage.KEY
+    "pin" -> SettingsSubPage.PIN
+    "wifi" -> SettingsSubPage.WIFI
+    "notifications" -> SettingsSubPage.NOTIFICATIONS
+    "quiet" -> SettingsSubPage.QUIET
+    "sound" -> SettingsSubPage.SOUND
+    "messages" -> SettingsSubPage.MESSAGES
+    "blocked" -> SettingsSubPage.BLOCKED
+    "attachments" -> SettingsSubPage.ATTACHMENTS
+    "attachments-server", "attachmentsserver" -> SettingsSubPage.ATTACHMENTS_SERVER
+    "history" -> SettingsSubPage.HISTORY
+    "backup" -> SettingsSubPage.BACKUP
+    "restore" -> SettingsSubPage.RESTORE
+    "appearance" -> SettingsSubPage.APPEARANCE
+    "background" -> SettingsSubPage.BACKGROUND
+    "connection" -> SettingsSubPage.CONNECTION
+    "air" -> SettingsSubPage.AIR
+    "log" -> SettingsSubPage.LOG
+    "power" -> SettingsSubPage.POWER
+    "about" -> SettingsSubPage.ABOUT
+    "people" -> SettingsSubPage.PEOPLE
+    "news" -> SettingsSubPage.NEWS
+    "report" -> SettingsSubPage.REPORT
+    else -> null
+}
+
+private fun computeNextUnreadChat(
+    snapshot: SessionSnapshot,
+    currentConvId: String,
+    pinnedIds: Set<String>,
+    mutedIds: Set<String>,
+    lang: String
+): Triple<String, String, Int>? {
+    val candidates = snapshot.unread.entries.filter { (id, count) ->
+        count > 0 && id != currentConvId
+    }
+    if (candidates.isEmpty()) return null
+    val best = candidates.sortedWith(
+        compareByDescending<Map.Entry<String, Int>> { it.key !in mutedIds }
+            .thenByDescending { it.key in pinnedIds }
+            .thenByDescending { entry ->
+                snapshot.messages[entry.key]?.lastOrNull()?.let { maxOf(it.receivedAt, it.timestamp * 1000L) } ?: 0L
+            }
+    ).firstOrNull() ?: return null
+
+    val convId = best.key
+    val title = when {
+        convId.startsWith("ch:") -> {
+            val idx = convId.removePrefix("ch:").toIntOrNull() ?: 0
+            val ch = snapshot.channels.find { it.index == idx }
+            ch?.name?.ifBlank { null }
+                ?: OmmeshI18n.t("chats.conversation.channel", "index" to idx, lang = lang)
+        }
+        convId.startsWith("c:") -> {
+            val key = convId.removePrefix("c:")
+            val contact = snapshot.contacts.find { it.publicKey.equals(key, ignoreCase = true) }
+                ?: snapshot.removedContacts[key.lowercase(Locale.ROOT)]?.contact
+            contact?.name?.ifBlank { null } ?: key.take(10)
+        }
+        convId.startsWith("p:") -> {
+            val prefix = convId.removePrefix("p:")
+            snapshot.messages[convId]?.lastOrNull { !it.senderName.isNullOrBlank() }?.senderName
+                ?: OmmeshI18n.t("chats.conversation.unknown", "prefix" to prefix.take(12), lang = lang)
+        }
+        else -> convId
+    }
+    return Triple(convId, title, best.value)
+}
 
 @Composable
 fun WorkspaceScreen(
     snapshot: SessionSnapshot,
+    controller: OmmeshController? = null,
     messagesFlowProvider: ((String) -> StateFlow<ChunkedMessageList>)? = null,
     routingEngine: RoutingEngine? = null,
+    openRunningSurveyRequest: Int = 0,
     transportLabel: String?,
     themeId: String,
     chatBackdropEnabled: Boolean,
@@ -110,10 +281,14 @@ fun WorkspaceScreen(
     onSetTxPower: (Int) -> Unit = {},
     onSetPathHashMode: (Int) -> Unit = {},
     onSetDefaultFloodScope: (String?) -> Unit = {},
+    onSetChannelRegion: (Int, String?) -> Unit = { _, _ -> },
+    onStartRegionSurvey: () -> Unit = {},
+    onClearRegionSurvey: () -> Unit = {},
     onSetPosition: (Double, Double) -> Unit = { _, _ -> },
     onSetDevicePin: (Int) -> Unit = {},
     onResync: () -> Unit = {},
     onAddContactByKey: (String, String, Int) -> Unit = { _, _, _ -> },
+    onAddHeardContact: (String, Int) -> Unit = { _, _ -> },
     onSetContactFavourite: (String, Boolean) -> Unit = { _, _ -> },
     onRenameContact: (String, String) -> Unit = { _, _ -> },
     onShareContactOverRadio: (String) -> Unit = {},
@@ -122,6 +297,17 @@ fun WorkspaceScreen(
     onSetChannel: (Int, String, String?) -> Unit = { _, _, _ -> },
     onDeleteConversation: (String) -> Unit = {},
     onSendLogin: (String, String) -> Unit = { _, _ -> },
+    onRelearnReturnPath: (String, String) -> Unit = { _, _ -> },
+    onPlaceContact: (String, Double, Double) -> Unit = { _, _, _ -> },
+    onRequestNeighboursOrdered: (String, Int, Int, Int) -> Unit = { _, _, _, _ -> },
+    onRequestAccessList: (String) -> Unit = {},
+    onRequestOwnerInfo: (String) -> Unit = {},
+    onRequestNodeMcrs: (String) -> Unit = {},
+    onResetNodeClock: (String) -> Unit = {},
+    onForgetNode: (String) -> Unit = {},
+    onRestartReadingLine: (String, String, (String?) -> Unit) -> Unit = { _, _, cb -> cb(null) },
+    onClearNodeReadings: (String, (String?) -> Unit) -> Unit = { _, cb -> cb(null) },
+    onRestoreNodeReadings: (String) -> Unit = {},
     onLogout: (String) -> Unit = {},
     onSendTelemetryReq: (String?) -> Unit = {},
     onSendStatusReq: (String) -> Unit = {},
@@ -144,125 +330,480 @@ fun WorkspaceScreen(
     parityRoute: ParityRoute? = null,
     openConversationRequest: Pair<Int, String>? = null,
     incomingShare: Pair<Int, String>? = null,
-    onConsumeIncomingShare: () -> Unit = {}
+    onConsumeIncomingShare: () -> Unit = {},
+    linkState: LinkReconnectState = LinkReconnectState(),
+    availableUpdate: UpdateReleaseInfo? = null,
+    unseenNews: String? = null,
+    onDismissNews: () -> Unit = {},
+    onDismissUpdate: () -> Unit = {},
+    deepLinkProfile: Pair<Int, String>? = null,
+    deepLinkMiniApp: Triple<Int, String, String?>? = null
 ) {
     val c = LocalOmmeshColors.current
+    val lang = LocalOmmeshLang.current
+    val wsContext = LocalContext.current
+    val sp = remember(wsContext) { wsContext.getSharedPreferences(AppSettingsStore.PREFS_NAME, Context.MODE_PRIVATE) }
+
+    remember(wsContext) {
+        AppSettingsStore.currentOrLoad(wsContext)
+        DraftsStore.init(wsContext)
+        MiniAppsStore.ensureLoaded(wsContext)
+    }
+
+    val appPrefs by AppSettingsStore.prefs.collectAsState()
+    val miniAppState by MiniAppsStore.state.collectAsState()
+    val radioKey = snapshot.selfInfo?.publicKey.orEmpty()
+    val effectiveRadioKey = radioKey.ifBlank { "local" }
+
+    LaunchedEffect(effectiveRadioKey) {
+        DraftsStore.setActiveRadio(effectiveRadioKey)
+        if (radioKey.isNotEmpty()) {
+            MiniAppsStore.setActiveRadioKey(wsContext, radioKey)
+        }
+    }
+
+    val isAppForeground = controller?.isAppForeground?.collectAsState()?.value ?: true
+    val drafts by DraftsStore.activeDrafts.collectAsState()
+    val effectivePinnedIds = remember(appPrefs.pinnedByRadio, radioKey, pinnedIds) {
+        if (radioKey.isNotEmpty()) appPrefs.pinnedChats(radioKey) else pinnedIds
+    }
+    val appsBadgeCount = miniAppState.totalActivitiesCount + miniAppState.availableUpdatesCount
+    val hasUnreadReactions = remember(snapshot.unreadReactionCounts, snapshot.unreadReactions) {
+        snapshot.unreadReactionCounts.values.sum() > 0 || snapshot.unreadReactions.isNotEmpty()
+    }
+
+    var dismissedBlankRadios by remember(sp) {
+        mutableStateOf(sp.getStringSet(PREF_BLANK_RADIO_DISMISSED, emptySet())?.toSet().orEmpty())
+    }
+    val showBlankRadioStrip = remember(
+        snapshot.status,
+        radioKey,
+        dismissedBlankRadios,
+        snapshot.contacts.size,
+        snapshot.channels.size,
+        snapshot.messages
+    ) {
+        snapshot.status == SessionStatus.READY &&
+            radioKey.isNotEmpty() &&
+            radioKey !in dismissedBlankRadios &&
+            snapshot.contacts.isEmpty() &&
+            snapshot.channels.size <= 1 &&
+            snapshot.messages.values.none { list -> list.any { it.direction == MessageDirection.OUT } }
+    }
+
     var tab by rememberSaveable { mutableStateOf(WorkspaceTab.CHATS) }
     var activeConversation by rememberSaveable { mutableStateOf<String?>(null) }
+    var jumpMessageId by rememberSaveable { mutableStateOf<String?>(null) }
+    var findSender by rememberSaveable { mutableStateOf<String?>(null) }
+    var convReloadSeq by remember { mutableIntStateOf(0) }
     var openChannelInfoIdx by rememberSaveable { mutableStateOf<Int?>(null) }
     var openProfileKey by rememberSaveable { mutableStateOf<String?>(null) }
     var openConsoleKey by rememberSaveable { mutableStateOf<String?>(null) }
+    var openNodeSubPage by rememberSaveable { mutableStateOf<NodeSubPageKind?>(null) }
     var openMiniAppId by rememberSaveable { mutableStateOf<String?>(null) }
-    var drafts by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    var openMiniAppActivityId by rememberSaveable { mutableStateOf<String?>(null) }
     var internalSubPageReq by remember { mutableStateOf<Pair<Int, SettingsSubPage>?>(null) }
     var mapFocusTarget by remember { mutableStateOf<Pair<Int, LatLon>?>(null) }
-    val showApps = snapshot.supportsMiniApps
+    var surveyTool by remember { mutableStateOf<SurveyToolState?>(null) }
+    var toolReturnTarget by rememberSaveable(stateSaver = ToolReturnTargetSaver) { mutableStateOf(null) }
+    val routingState = routingEngine?.state?.collectAsState()?.value
+    val activeRoutingTool = routingState?.activeTool
+    var prevActiveRoutingTool by remember { mutableStateOf(activeRoutingTool) }
+    var suppressNextAutoReturn by remember { mutableStateOf(false) }
 
-    androidx.compose.runtime.LaunchedEffect(showApps) {
-        if (!showApps) {
-            openMiniAppId = null
-            if (tab == WorkspaceTab.APPS) {
-                tab = WorkspaceTab.CHATS
+    fun openSettingsSubPage(page: SettingsSubPage) {
+        openConsoleKey = null
+        openNodeSubPage = null
+        openChannelInfoIdx = null
+        openProfileKey = null
+        openMiniAppId = null
+        openMiniAppActivityId = null
+        activeConversation = null
+        jumpMessageId = null
+        findSender = null
+        tab = WorkspaceTab.SETTINGS
+        val nextSeq = (internalSubPageReq?.first ?: 0) + 1
+        internalSubPageReq = nextSeq to page
+    }
+
+    fun handleOpenSection(target: String) {
+        val clean = target.trim().lowercase(Locale.ROOT)
+        openConsoleKey = null
+        openNodeSubPage = null
+        openChannelInfoIdx = null
+        openProfileKey = null
+        openMiniAppId = null
+        openMiniAppActivityId = null
+        activeConversation = null
+        jumpMessageId = null
+        findSender = null
+        when {
+            clean == "chats" -> tab = WorkspaceTab.CHATS
+            clean == "mesh" -> tab = WorkspaceTab.MESH
+            clean == "apps" -> tab = WorkspaceTab.APPS
+            clean.startsWith("radio/") -> {
+                val mapped = mapRadioPageSlug(clean.removePrefix("radio/"))
+                tab = WorkspaceTab.SETTINGS
+                if (mapped != null) {
+                    val nextSeq = (internalSubPageReq?.first ?: 0) + 1
+                    internalSubPageReq = nextSeq to mapped
+                }
             }
         }
     }
 
-    androidx.compose.runtime.LaunchedEffect(parityRoute?.seq) {
+    fun effectiveTogglePin(convId: String) {
+        if (radioKey.isNotEmpty()) {
+            val chName = if (convId.startsWith("ch:")) {
+                val idx = convId.removePrefix("ch:").toIntOrNull()
+                snapshot.channels.find { it.index == idx }?.name
+            } else null
+            AppSettingsStore.togglePinChat(radioKey, convId, channelName = chName)
+        } else {
+            onTogglePin(convId)
+        }
+    }
+
+    fun captureToolReturnTarget(
+        fromTab: WorkspaceTab = tab,
+        conversation: String? = activeConversation,
+        channelInfoIdx: Int? = openChannelInfoIdx,
+        profileKey: String? = openProfileKey
+    ) {
+        toolReturnTarget = ToolReturnTarget(
+            tab = fromTab,
+            conversation = conversation,
+            channelInfoIdx = channelInfoIdx,
+            profileKey = profileKey
+        )
+    }
+
+    fun clearToolReturnTarget() {
+        toolReturnTarget = null
+        suppressNextAutoReturn = false
+    }
+
+    fun restoreToolReturnTarget() {
+        val target = toolReturnTarget ?: return
+        toolReturnTarget = null
+        suppressNextAutoReturn = false
+        tab = target.tab
+        activeConversation = target.conversation
+        openChannelInfoIdx = target.channelInfoIdx
+        openProfileKey = target.profileKey
+    }
+
+    fun launchRootRoutingTool(
+        profileKey: String? = openProfileKey,
+        openTool: (RoutingEngine) -> Unit
+    ) {
+        val engine = routingEngine ?: return
+        captureToolReturnTarget(profileKey = profileKey)
+        if (engine.state.value.activeTool != null) {
+            suppressNextAutoReturn = true
+            engine.closeAllTools()
+        } else {
+            suppressNextAutoReturn = false
+        }
+        activeConversation = null
+        openChannelInfoIdx = null
+        openProfileKey = null
+        tab = WorkspaceTab.MESH
+        openTool(engine)
+    }
+
+    fun stepBackRoutingTool() {
+        val engine = routingEngine ?: return
+        val staysInTool = engine.state.value.stepBackStaysInTool()
+        engine.closeTool()
+        if (!staysInTool) {
+            restoreToolReturnTarget()
+        }
+    }
+
+    fun closeAllRoutingToolsAndReturn() {
+        routingEngine?.closeAllTools()
+        restoreToolReturnTarget()
+    }
+
+    fun dismissRoutingTools() {
+        clearToolReturnTarget()
+        routingEngine?.closeAllTools()
+    }
+
+    LaunchedEffect(activeRoutingTool) {
+        val wasOpen = prevActiveRoutingTool != null
+        prevActiveRoutingTool = activeRoutingTool
+        if (wasOpen && activeRoutingTool == null && toolReturnTarget != null && !suppressNextAutoReturn) {
+            restoreToolReturnTarget()
+        }
+        if (activeRoutingTool != null) {
+            suppressNextAutoReturn = false
+        }
+    }
+
+    val surveyState by SurveyStore.state.collectAsState()
+    val runningSurvey = remember(surveyState.run?.id, surveyState.list) {
+        surveyState.run?.let { r -> surveyState.list.firstOrNull { it.id == r.id } }
+    }
+
+    // Keep screen awake while a coverage survey is running (matches WakeLock in survey.ts).
+    DisposableEffect(wsContext, runningSurvey != null) {
+        val window = (wsContext as? Activity)?.window
+        if (runningSurvey != null) {
+            window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        onDispose {
+            if (runningSurvey != null) {
+                window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+        }
+    }
+
+    fun openRunningSurveyNow() {
+        val run = surveyState.run ?: return
+        openChannelInfoIdx = null
+        openMiniAppId = null
+        openMiniAppActivityId = null
+        openProfileKey = null
+        openConsoleKey = null
+        openNodeSubPage = null
+        activeConversation = null
+        jumpMessageId = null
+        findSender = null
+        dismissRoutingTools()
+        tab = WorkspaceTab.MESH
+        surveyTool = SurveyToolState(view = SurveyView.RUN, id = run.id)
+    }
+
+    LaunchedEffect(openRunningSurveyRequest) {
+        if (openRunningSurveyRequest > 0 && surveyState.run != null) {
+            openRunningSurveyNow()
+        }
+    }
+
+    LaunchedEffect(parityRoute?.seq) {
         if (parityRoute != null) {
             tab = parityRoute.tab
             activeConversation = parityRoute.conversation
+            jumpMessageId = null
+            findSender = null
+            openProfileKey = parityRoute.profileNodeKey
             openConsoleKey = parityRoute.consoleNodeKey
+            openNodeSubPage = when {
+                parityRoute.nodeSubPage != null -> parityRoute.nodeSubPage
+                parityRoute.consoleNodeKey != null -> NodeSubPageKind.CONSOLE
+                else -> null
+            }
+            openMiniAppId = null
+            openMiniAppActivityId = null
         }
     }
 
-    androidx.compose.runtime.LaunchedEffect(openConversationRequest?.first) {
+    LaunchedEffect(openConversationRequest?.first) {
         val conv = openConversationRequest?.second
         if (!conv.isNullOrBlank()) {
+            openConsoleKey = null
+            openNodeSubPage = null
+            openChannelInfoIdx = null
+            openProfileKey = null
+            openMiniAppId = null
+            openMiniAppActivityId = null
+            jumpMessageId = null
+            findSender = null
             tab = WorkspaceTab.CHATS
             activeConversation = conv
+            convReloadSeq += 1
         }
     }
 
-    DisposableEffect(activeConversation) {
-        onFocusConversation(activeConversation)
-        onDispose {
-            if (activeConversation != null) onFocusConversation(null)
-        }
-    }
-
-    val chInfoIdx = openChannelInfoIdx
-    if (chInfoIdx != null) {
-        val ch = snapshot.channels.find { it.index == chInfoIdx }
-        if (ch != null) {
-            BackHandler { openChannelInfoIdx = null }
-            ChannelInfoScreen(
-                channel = ch,
-                messages = snapshot.messages[ch.conversationId].orEmpty(),
-                contacts = snapshot.contacts,
-                selfName = snapshot.selfInfo?.name,
-                muted = ch.conversationId in mutedIds,
-                onToggleMute = { onToggleMute(ch.conversationId) },
-                onRenameChannel = { idx, newName, secret -> onSetChannel(idx, newName, secret) },
-                onRemoveChannel = { idx ->
-                    onSetChannel(idx, "", "00000000000000000000000000000000")
-                    openChannelInfoIdx = null
-                    activeConversation = null
-                },
-                onOpenContactProfile = { key ->
-                    openChannelInfoIdx = null
-                    openProfileKey = key
-                },
-                onOpenDirectChat = { key ->
-                    openChannelInfoIdx = null
-                    activeConversation = "c:$key"
-                },
-                onMentionInChannel = { name ->
-                    val conv = ch.conversationId
-                    val tag = "@[$name] "
-                    val cur = drafts[conv].orEmpty()
-                    if (!cur.startsWith(tag)) {
-                        drafts = drafts + (conv to (tag + cur))
-                    }
-                    openChannelInfoIdx = null
-                    activeConversation = conv
-                },
-                onBack = { openChannelInfoIdx = null }
-            )
-            return
-        } else {
+    LaunchedEffect(deepLinkProfile?.first) {
+        val key = deepLinkProfile?.second
+        if (!key.isNullOrBlank()) {
+            openConsoleKey = null
+            openNodeSubPage = null
             openChannelInfoIdx = null
+            openMiniAppId = null
+            openMiniAppActivityId = null
+            openProfileKey = key
         }
     }
 
-    val miniAppId = openMiniAppId
-    if (miniAppId != null && showApps) {
-        val ctx = androidx.compose.ui.platform.LocalContext.current
-        remember(ctx) { dev.cm4ker.meshnet.app.miniapps.MiniAppsStore.ensureLoaded(ctx) }
-        val pkg = dev.cm4ker.meshnet.app.miniapps.MiniAppsStore.state.value.installed[miniAppId]
-        if (pkg != null) {
-            BackHandler { openMiniAppId = null }
-            MiniAppHostScreen(
-                pkg = pkg,
-                snapshot = snapshot,
-                textScale = appSettings.textScale(),
-                peerDataPackets = peerDataPackets,
-                peerDataDeliveries = peerDataDeliveries,
-                onSendPeerData = onSendPeerData,
-                onCancelPeerData = onCancelPeerData,
-                onPeerDataRouteStatus = onPeerDataRouteStatus,
-                onUninstall = { dev.cm4ker.meshnet.app.miniapps.MiniAppsStore.uninstall(ctx, pkg.id) },
-                onBack = { openMiniAppId = null }
-            )
-            return
+    LaunchedEffect(deepLinkMiniApp?.first) {
+        val req = deepLinkMiniApp ?: return@LaunchedEffect
+        val rawId = req.second
+        val actId = req.third
+        MiniAppsStore.ensureLoaded(wsContext)
+        val installed = MiniAppsStore.state.value.installed[rawId]
+            ?: rawId.toIntOrNull()?.let { MiniAppsStore.findInstalledByAppId(it) }
+        openConsoleKey = null
+        openNodeSubPage = null
+        openChannelInfoIdx = null
+        openProfileKey = null
+        activeConversation = null
+        jumpMessageId = null
+        findSender = null
+        tab = WorkspaceTab.APPS
+        if (installed != null) {
+            MiniAppsStore.setPendingOpenActivity(installed.id, actId)
+            openMiniAppActivityId = actId
+            openMiniAppId = installed.id
         } else {
+            openMiniAppActivityId = null
             openMiniAppId = null
         }
     }
 
-    val profileKey = openProfileKey
-    val profileOverMesh = tab == WorkspaceTab.MESH && activeConversation == null && openConsoleKey == null
-    if (profileKey != null && openConsoleKey == null && !profileOverMesh) {
+    val showingSurveyRun = tab == WorkspaceTab.MESH &&
+        openChannelInfoIdx == null &&
+        openMiniAppId == null &&
+        openProfileKey == null &&
+        openConsoleKey == null &&
+        activeConversation == null &&
+        surveyTool?.view == SurveyView.RUN &&
+        surveyTool?.point == null
+    val showSurveyStrip = runningSurvey != null && !showingSurveyRun
+    val showOfflineBanner = linkState.dropped && snapshot.status != SessionStatus.READY
+
+    fun selectTab(nextTab: WorkspaceTab) {
+        openConsoleKey = null
+        openNodeSubPage = null
+        openChannelInfoIdx = null
+        if (nextTab != WorkspaceTab.MESH) {
+            openProfileKey = null
+        }
+        if (nextTab != WorkspaceTab.APPS) {
+            openMiniAppId = null
+            openMiniAppActivityId = null
+        }
+        if (nextTab != WorkspaceTab.CHATS) {
+            activeConversation = null
+            jumpMessageId = null
+            findSender = null
+        }
+        tab = nextTab
+    }
+
+    // ---- Shared screen slots reused across Portrait, Sideways Landscape, and Wide 2-Pane ----
+
+    val renderNodeSubPage: @Composable (consoleKey: String, hasBottomBar: Boolean) -> Unit = { consoleKey, hasBottomBar ->
+        val pageContact = snapshot.contacts.find { it.publicKey.equals(consoleKey, ignoreCase = true) }
+            ?: snapshot.removedContacts[consoleKey.lowercase(Locale.ROOT)]?.contact
+        if (pageContact != null) {
+            BackHandler {
+                openConsoleKey = null
+                openNodeSubPage = null
+            }
+            when (openNodeSubPage ?: NodeSubPageKind.CONSOLE) {
+                NodeSubPageKind.NEIGHBOURS -> NodeNeighboursScreen(
+                    contact = pageContact,
+                    snapshot = snapshot,
+                    onRequestNeighbours = { cnt, off, ord ->
+                        onRequestNeighboursOrdered(pageContact.publicKey, cnt, off, ord)
+                    },
+                    onSendCli = { cmd -> onSendCli(pageContact.publicKey, cmd) },
+                    onOpenOnMap = {
+                        val pk = pageContact.publicKey
+                        openConsoleKey = null
+                        openNodeSubPage = null
+                        launchRootRoutingTool(profileKey = pk) { it.openNeighbours(pk) }
+                    },
+                    onOpenProfile = { targetKey ->
+                        openConsoleKey = null
+                        openNodeSubPage = null
+                        openProfileKey = targetKey
+                    },
+                    onBack = {
+                        openConsoleKey = null
+                        openNodeSubPage = null
+                    }
+                )
+                NodeSubPageKind.SETTINGS -> NodeSettingsScreen(
+                    contact = pageContact,
+                    snapshot = snapshot,
+                    onSendCli = { cmd -> onSendCli(pageContact.publicKey, cmd) },
+                    onPlaceContact = { lat, lon ->
+                        onPlaceContact(pageContact.publicKey, lat, lon)
+                    },
+                    onBack = {
+                        openConsoleKey = null
+                        openNodeSubPage = null
+                    }
+                )
+                NodeSubPageKind.ACCESS -> NodeAccessScreen(
+                    contact = pageContact,
+                    snapshot = snapshot,
+                    onRequestAccessList = { onRequestAccessList(pageContact.publicKey) },
+                    onSendCli = { cmd -> onSendCli(pageContact.publicKey, cmd) },
+                    onBack = {
+                        openConsoleKey = null
+                        openNodeSubPage = null
+                    }
+                )
+                NodeSubPageKind.HISTORY -> NodeHistoryScreen(
+                    contact = pageContact,
+                    snapshot = snapshot,
+                    onRequestSensorSeries = { windowSecs ->
+                        controller?.requestSensorSeries(pageContact.publicKey, windowSecs)
+                    },
+                    onBack = {
+                        openConsoleKey = null
+                        openNodeSubPage = null
+                    }
+                )
+                NodeSubPageKind.SENSOR_PUSH -> NodeSensorPushScreen(
+                    contact = pageContact,
+                    snapshot = snapshot,
+                    onWatchSensor = { thresholdsJson ->
+                        controller?.watchSensor(pageContact.publicKey, thresholdsJson)
+                    },
+                    onUnwatchSensor = {
+                        controller?.unwatchSensor(pageContact.publicKey)
+                    },
+                    onRequestTelemetry = {
+                        onSendTelemetryReq(pageContact.publicKey)
+                    },
+                    onOpenConsole = {
+                        openNodeSubPage = NodeSubPageKind.CONSOLE
+                    },
+                    onBack = {
+                        openConsoleKey = null
+                        openNodeSubPage = null
+                    }
+                )
+                NodeSubPageKind.CONSOLE -> {
+                    val lowerKey = pageContact.publicKey.lowercase(Locale.ROOT)
+                    NodeConsoleScreen(
+                        contact = pageContact,
+                        entries = snapshot.consoles[lowerKey].orEmpty(),
+                        online = snapshot.status == SessionStatus.READY,
+                        isRs = snapshot.nodeMcrs[lowerKey] != null,
+                        hasBottomBar = hasBottomBar,
+                        onSendCommand = { cmd -> onSendCli(pageContact.publicKey, cmd) },
+                        onClearHistory = { onClearConsole(pageContact.publicKey) },
+                        onBack = {
+                            openConsoleKey = null
+                            openNodeSubPage = null
+                        },
+                        remoteActive = snapshot.remoteActive,
+                        contacts = snapshot.contacts,
+                        login = snapshot.logins[lowerKey],
+                        onSendLogin = { pwd -> onSendLogin(pageContact.publicKey, pwd) },
+                        onRelearnReturnPath = { pwd -> onRelearnReturnPath(pageContact.publicKey, pwd) }
+                    )
+                }
+            }
+        } else {
+            LaunchedEffect(consoleKey) {
+                openConsoleKey = null
+                openNodeSubPage = null
+            }
+        }
+    }
+
+    val renderProfileDetail: @Composable (profileKey: String) -> Unit = { profileKey ->
         val contact = snapshot.contacts.find { it.publicKey.equals(profileKey, ignoreCase = true) }
+            ?: snapshot.removedContacts[profileKey.lowercase(Locale.ROOT)]?.contact
         if (contact != null) {
             BackHandler { openProfileKey = null }
             NodeProfileScreen(
@@ -270,108 +811,273 @@ fun WorkspaceScreen(
                 selfInfo = snapshot.selfInfo,
                 snapshot = snapshot,
                 routingEngine = routingEngine,
-                login = snapshot.logins[contact.publicKey.lowercase()],
+                login = snapshot.logins[contact.publicKey.lowercase(Locale.ROOT)],
                 online = snapshot.status == SessionStatus.READY,
                 muted = contact.conversationId in mutedIds,
                 onToggleMute = { onToggleMute(contact.conversationId) },
                 onOpenChat = {
                     val conv = contact.conversationId
+                    openChannelInfoIdx = null
                     openProfileKey = null
+                    jumpMessageId = null
+                    findSender = null
+                    tab = WorkspaceTab.CHATS
                     activeConversation = conv
                 },
                 onShowOnMap = {
+                    dismissRoutingTools()
+                    openChannelInfoIdx = null
                     activeConversation = null
+                    jumpMessageId = null
+                    findSender = null
                     tab = WorkspaceTab.MESH
-                    // Keep openProfileKey set so it opens directly as a PullSheet over the live Mesh map!
                 },
-                onOpenRoute = routingEngine?.let { engine ->
+                onOpenRoute = routingEngine?.let {
                     {
                         val pk = contact.publicKey
-                        activeConversation = null
-                        openProfileKey = null
-                        tab = WorkspaceTab.MESH
-                        engine.openRoute(pk)
+                        launchRootRoutingTool(profileKey = pk) { it.openRoute(pk) }
                     }
                 },
-                onOpenSpan = routingEngine?.let { engine ->
+                onOpenSpan = routingEngine?.let {
                     {
                         val pk = contact.publicKey
-                        activeConversation = null
-                        openProfileKey = null
-                        tab = WorkspaceTab.MESH
-                        engine.openSpan(pk)
+                        launchRootRoutingTool(profileKey = pk) { it.openSpan(pk) }
                     }
                 },
-                onOpenNeighbours = routingEngine?.let { engine ->
-                    {
-                        val pk = contact.publicKey
-                        activeConversation = null
-                        openProfileKey = null
-                        tab = WorkspaceTab.MESH
-                        engine.openNeighbours(pk)
-                    }
+                onOpenNeighbours = {
+                    openConsoleKey = contact.publicKey
+                    openNodeSubPage = NodeSubPageKind.NEIGHBOURS
+                },
+                onOpenSettings = {
+                    openConsoleKey = contact.publicKey
+                    openNodeSubPage = NodeSubPageKind.SETTINGS
+                },
+                onOpenAccess = {
+                    openConsoleKey = contact.publicKey
+                    openNodeSubPage = NodeSubPageKind.ACCESS
+                },
+                onOpenHistory = {
+                    openConsoleKey = contact.publicKey
+                    openNodeSubPage = NodeSubPageKind.HISTORY
+                },
+                onOpenSensorPush = {
+                    openConsoleKey = contact.publicKey
+                    openNodeSubPage = NodeSubPageKind.SENSOR_PUSH
+                },
+                onRequestSensorSeries = { windowSecs ->
+                    controller?.requestSensorSeries(contact.publicKey, windowSecs)
+                },
+                onWatchSensor = { thresholdsJson ->
+                    controller?.watchSensor(contact.publicKey, thresholdsJson)
+                },
+                onUnwatchSensor = {
+                    controller?.unwatchSensor(contact.publicKey)
+                },
+                onRestoreContact = {
+                    controller?.restoreContact(contact.publicKey)
                 },
                 onSendLogin = { pwd -> onSendLogin(contact.publicKey, pwd) },
+                onRelearnReturnPath = { pwd -> onRelearnReturnPath(contact.publicKey, pwd) },
                 onLogout = { onLogout(contact.publicKey) },
                 onSendTelemetryReq = { onSendTelemetryReq(contact.publicKey) },
                 onSendStatusReq = { onSendStatusReq(contact.publicKey) },
+                onRequestOwnerInfo = { onRequestOwnerInfo(contact.publicKey) },
+                onRequestNodeMcrs = { onRequestNodeMcrs(contact.publicKey) },
+                onResetNodeClock = { onResetNodeClock(contact.publicKey) },
+                onForgetNode = { onForgetNode(contact.publicKey) },
+                onRestartReadingLine = { line, cb ->
+                    onRestartReadingLine(contact.publicKey, line, cb)
+                },
+                onClearNodeReadings = { cb ->
+                    onClearNodeReadings(contact.publicKey, cb)
+                },
+                onRestoreNodeReadings = onRestoreNodeReadings,
                 onSetFavourite = { fav -> onSetContactFavourite(contact.publicKey, fav) },
                 onRenameContact = { name -> onRenameContact(contact.publicKey, name) },
                 onShareContactOverRadio = { onShareContactOverRadio(contact.publicKey) },
                 onSendCli = { cmd -> onSendCli(contact.publicKey, cmd) },
-                onOpenConsole = { openConsoleKey = contact.publicKey },
+                onOpenConsole = {
+                    openConsoleKey = contact.publicKey
+                    openNodeSubPage = NodeSubPageKind.CONSOLE
+                },
                 onResetPath = { onResetContactPath(contact.publicKey) },
                 onRemoveContact = {
                     onRemoveContact(contact.publicKey)
                     openProfileKey = null
-                    if (activeConversation == contact.conversationId) activeConversation = null
+                    if (activeConversation == contact.conversationId) {
+                        activeConversation = null
+                        jumpMessageId = null
+                        findSender = null
+                    }
                 },
                 onBack = { openProfileKey = null }
             )
-            return
         } else {
-            openProfileKey = null
+            LaunchedEffect(profileKey) {
+                openProfileKey = null
+            }
         }
     }
 
-    val openConv = activeConversation
-    if (openConv != null) {
-        BackHandler { activeConversation = null }
+    val renderChannelInfoDetail: @Composable (chInfoIdx: Int) -> Unit = { chInfoIdx ->
+        val ch = snapshot.channels.find { it.index == chInfoIdx }
+        if (ch != null) {
+            BackHandler { openChannelInfoIdx = null }
+            ChannelInfoScreen(
+                channel = ch,
+                snapshot = snapshot,
+                messages = snapshot.messages[ch.conversationId].orEmpty(),
+                contacts = snapshot.contacts,
+                selfName = snapshot.selfInfo?.name,
+                muted = ch.conversationId in mutedIds,
+                onToggleMute = { onToggleMute(ch.conversationId) },
+                onSetChannelRegion = onSetChannelRegion,
+                onStartRegionSurvey = onStartRegionSurvey,
+                onClearRegionSurvey = onClearRegionSurvey,
+                onRenameChannel = { idx, newName, secret -> onSetChannel(idx, newName, secret) },
+                onRemoveChannel = { idx ->
+                    onSetChannel(idx, "", "00000000000000000000000000000000")
+                    openChannelInfoIdx = null
+                    activeConversation = null
+                    jumpMessageId = null
+                    findSender = null
+                },
+                onOpenContactProfile = { key ->
+                    openProfileKey = key
+                },
+                onOpenDirectChat = { key ->
+                    openChannelInfoIdx = null
+                    jumpMessageId = null
+                    findSender = null
+                    activeConversation = "c:$key"
+                },
+                onMentionInChannel = { name ->
+                    val conv = ch.conversationId
+                    val tag = "@[$name] "
+                    val cur = DraftsStore.get(effectiveRadioKey, conv)
+                    if (!cur.startsWith(tag)) {
+                        DraftsStore.set(effectiveRadioKey, conv, tag + cur)
+                    }
+                    openChannelInfoIdx = null
+                    jumpMessageId = null
+                    findSender = null
+                    activeConversation = conv
+                    convReloadSeq += 1
+                },
+                onBack = { openChannelInfoIdx = null },
+                onFilterSender = { name, mine ->
+                    val selfName = snapshot.selfInfo?.name?.takeIf { it.isNotBlank() }
+                    findSender = if (mine) (selfName ?: name) else name
+                    jumpMessageId = null
+                    openChannelInfoIdx = null
+                    activeConversation = ch.conversationId
+                },
+                onDeleteConversation = {
+                    onDeleteConversation(ch.conversationId)
+                    openChannelInfoIdx = null
+                    if (activeConversation == ch.conversationId) {
+                        activeConversation = null
+                        jumpMessageId = null
+                        findSender = null
+                    }
+                }
+            )
+        } else {
+            LaunchedEffect(chInfoIdx) {
+                openChannelInfoIdx = null
+            }
+        }
+    }
+
+    val renderMiniAppDetail: @Composable (miniAppId: String) -> Unit = { miniAppId ->
+        val pkg = miniAppState.installed[miniAppId]
+        if (pkg != null) {
+            BackHandler {
+                openMiniAppId = null
+                openMiniAppActivityId = null
+            }
+            MiniAppHostScreen(
+                pkg = pkg,
+                snapshot = snapshot,
+                textScale = appPrefs.textScale(),
+                peerDataPackets = peerDataPackets,
+                peerDataDeliveries = peerDataDeliveries,
+                onSendPeerData = onSendPeerData,
+                onCancelPeerData = onCancelPeerData,
+                onPeerDataRouteStatus = onPeerDataRouteStatus,
+                onUninstall = {
+                    MiniAppsStore.uninstall(wsContext, pkg.id)
+                    openMiniAppId = null
+                    openMiniAppActivityId = null
+                },
+                onBack = {
+                    openMiniAppId = null
+                    openMiniAppActivityId = null
+                },
+                radioKey = radioKey,
+                initialActivityId = openMiniAppActivityId
+            )
+        } else {
+            LaunchedEffect(miniAppId) {
+                openMiniAppId = null
+                openMiniAppActivityId = null
+            }
+        }
+    }
+
+    val renderConversationDetail: @Composable (openConv: String) -> Unit = { openConv ->
+        BackHandler {
+            activeConversation = null
+            jumpMessageId = null
+            findSender = null
+        }
         val convMessagesFlow = remember(openConv, messagesFlowProvider) {
             messagesFlowProvider?.invoke(openConv)
         }
-        ConversationScreen(
-            conversationId = openConv,
+        val nextUnreadChat = remember(
+            snapshot.unread,
+            snapshot.channels,
+            snapshot.contacts,
+            snapshot.removedContacts,
+            snapshot.messages,
+            openConv,
+            effectivePinnedIds,
+            mutedIds,
+            lang
+        ) {
+            computeNextUnreadChat(snapshot, openConv, effectivePinnedIds, mutedIds, lang)
+        }
+        key(openConv, convReloadSeq, jumpMessageId) {
+            ConversationScreen(
+                conversationId = openConv,
             snapshot = snapshot,
             messagesFlow = convMessagesFlow,
+            isAppForeground = isAppForeground,
             backdropEnabled = chatBackdropEnabled,
             largeEmoji = appSettings.largeEmoji,
             homoglyphsEnabled = appSettings.homoglyphsEnabled,
             linkPreviewsEnabled = appSettings.linkPreviewsEnabled,
             initialDraft = drafts[openConv].orEmpty(),
             onDraftChange = { next ->
-                drafts = if (next.isBlank()) drafts - openConv else drafts + (openConv to next)
+                DraftsStore.set(effectiveRadioKey, openConv, next)
             },
             onOpenChannelInfo = { idx -> openChannelInfoIdx = idx },
             onOpenContactProfile = { key -> openProfileKey = key },
-            onOpenContactRoute = routingEngine?.let { engine ->
+            onOpenContactRoute = routingEngine?.let {
                 { key ->
-                    activeConversation = null
-                    openProfileKey = null
-                    tab = WorkspaceTab.MESH
-                    engine.openRoute(key)
+                    launchRootRoutingTool(profileKey = null) { it.openRoute(key) }
                 }
             },
             onOpenAttachmentsSettings = {
-                activeConversation = null
-                tab = WorkspaceTab.SETTINGS
-                val nextSeq = (internalSubPageReq?.first ?: 0) + 1
-                internalSubPageReq = nextSeq to SettingsSubPage.ATTACHMENTS
+                openSettingsSubPage(SettingsSubPage.ATTACHMENTS)
             },
             onShowOnMeshMap = { lat, lon ->
                 val nextSeq = (mapFocusTarget?.first ?: 0) + 1
                 mapFocusTarget = nextSeq to LatLon(lat, lon)
+                dismissRoutingTools()
                 activeConversation = null
+                jumpMessageId = null
+                findSender = null
                 openProfileKey = null
                 tab = WorkspaceTab.MESH
             },
@@ -380,7 +1086,11 @@ fun WorkspaceScreen(
             onClearUnreadReactions = { onClearUnreadReactions(openConv) },
             onDeleteMessage = { msgId -> onDeleteMessage(openConv, msgId) },
             onRetryMessage = { msgId, flood -> onRetryMessage(openConv, msgId, flood) },
-            onBack = { activeConversation = null },
+            onBack = {
+                activeConversation = null
+                jumpMessageId = null
+                findSender = null
+            },
             onSend = { text ->
                 when {
                     openConv.startsWith("ch:") -> {
@@ -394,223 +1104,944 @@ fun WorkspaceScreen(
                         onSendDirect(openConv.removePrefix("p:"), text)
                     }
                 }
+            },
+            initialJumpMessageId = jumpMessageId,
+            initialFindSender = findSender,
+            onSendOptions = { text, flood, original ->
+                when {
+                    openConv.startsWith("ch:") -> {
+                        val idx = openConv.removePrefix("ch:").toIntOrNull() ?: 0
+                        if (controller != null) {
+                            controller.sendChannelOptions(idx, text, original)
+                        } else {
+                            onSendChannel(idx, text)
+                        }
+                    }
+                    openConv.startsWith("c:") -> {
+                        val key = openConv.removePrefix("c:")
+                        if (controller != null) {
+                            controller.sendDirectOptions(key, text, flood, original)
+                        } else {
+                            onSendDirect(key, text)
+                        }
+                    }
+                    openConv.startsWith("p:") -> {
+                        val key = openConv.removePrefix("p:")
+                        if (controller != null) {
+                            controller.sendDirectOptions(key, text, flood, original)
+                        } else {
+                            onSendDirect(key, text)
+                        }
+                    }
+                }
+            },
+            onDiscardQueued = { msgId -> controller?.discardQueuedMessage(openConv, msgId) },
+            onCancelRetry = { msgId -> controller?.cancelMessageRetry(openConv, msgId) },
+            onSetViewing = { conv, atBottom ->
+                if (controller != null) {
+                    controller.setViewing(conv, atBottom)
+                } else {
+                    onFocusConversation(conv)
+                }
+            },
+            onMarkReadUpTo = { msgId -> controller?.markReadUpTo(openConv, msgId) },
+            onMarkReactionsRead = { msgIds -> controller?.markReactionsRead(openConv, msgIds) },
+            onRetryReaction = { msgId, emoji -> controller?.retryReaction(openConv, msgId, emoji) },
+            onRestoreRemovedContact = { pubKey -> controller?.restoreContact(pubKey) },
+            onAddContactFromBanner = { prefixHex ->
+                val known = snapshot.contacts.firstOrNull {
+                    it.publicKey.startsWith(prefixHex, ignoreCase = true)
+                }
+                if (known != null) {
+                    onAddHeardContact(known.publicKey, known.type)
+                } else {
+                    val discovered = snapshot.discoveredNodes.firstOrNull {
+                        it.keyHex.startsWith(prefixHex, ignoreCase = true)
+                    }
+                    if (discovered != null) {
+                        onAddHeardContact(discovered.keyHex, discovered.nodeType)
+                    } else {
+                        onAddHeardContact(prefixHex, 1)
+                    }
+                }
+            },
+            onDeleteConversation = {
+                onDeleteConversation(openConv)
+                activeConversation = null
+                jumpMessageId = null
+                findSender = null
+            },
+            onOpenNextUnread = { nextId ->
+                jumpMessageId = null
+                findSender = null
+                activeConversation = nextId
+            },
+            nextUnreadChat = nextUnreadChat,
+            onBlockSenderGlobal = { blockId ->
+                AppSettingsStore.blockSender(blockId, blockId.substringAfter(':'))
+            },
+            onRequestTelemetry = { onSendTelemetryReq(null) },
+            onUpdateTextScaleIdx = { idx ->
+                AppSettingsStore.setTextScaleIdx(idx, followSystem = false)
             }
         )
-        return
+        }
     }
 
-    Column(
+    val renderChatsRoot: @Composable () -> Unit = {
+        ChatsScreen(
+            snapshot = snapshot,
+            pinnedIds = effectivePinnedIds,
+            mutedIds = mutedIds,
+            drafts = drafts,
+            onTogglePin = { effectiveTogglePin(it) },
+            onToggleMute = onToggleMute,
+            onMarkRead = { convId ->
+                if (controller != null) {
+                    controller.markRead(convId)
+                } else {
+                    onFocusConversation(convId)
+                    onFocusConversation(null)
+                }
+            },
+            onDeleteConversation = onDeleteConversation,
+            onCreateChannel = onSetChannel,
+            onAddContactByKey = onAddContactByKey,
+            onOpenConversation = { convId ->
+                openConsoleKey = null
+                openNodeSubPage = null
+                openChannelInfoIdx = null
+                openProfileKey = null
+                jumpMessageId = null
+                findSender = null
+                activeConversation = convId
+            },
+            onOpenProfile = { openProfileKey = it },
+            onOpenChannelInfo = { openChannelInfoIdx = it },
+            onOpenSettings = { tab = WorkspaceTab.SETTINGS },
+            onOpenConversationAtMessage = { convId, msgId ->
+                openConsoleKey = null
+                openNodeSubPage = null
+                openChannelInfoIdx = null
+                openProfileKey = null
+                jumpMessageId = msgId
+                findSender = null
+                activeConversation = convId
+            },
+            onOpenQuietSettings = { openSettingsSubPage(SettingsSubPage.QUIET) },
+            onOpenNews = {
+                onDismissNews()
+                openSettingsSubPage(SettingsSubPage.NEWS)
+            },
+            onOpenUpdate = {
+                val hasNews = availableUpdate?.hasNews == true || availableUpdate?.news != null
+                if (hasNews) {
+                    openSettingsSubPage(SettingsSubPage.NEWS)
+                } else {
+                    openExternalUrl(wsContext, UpdateChecker.newestApkUrl(BuildConfig.VERSION_NAME))
+                }
+            },
+            onOpenRestore = { openSettingsSubPage(SettingsSubPage.RESTORE) },
+            onOpenNodeProfile = { key -> openProfileKey = key },
+            onAddContactByKeyFull = { key, name, kind, lat, lon ->
+                onAddContactByKey(key, name, kind)
+                if (lat != null && lon != null && (lat != 0.0 || lon != 0.0)) {
+                    onPlaceContact(key, lat, lon)
+                }
+            },
+            availableUpdate = availableUpdate,
+            unseenNews = unseenNews,
+            onDismissNews = onDismissNews,
+            onDismissUpdate = onDismissUpdate,
+            blockedSenders = appPrefs.globalBlockedSenders,
+            showBlankRadioStrip = showBlankRadioStrip,
+            onDismissBlankRadio = {
+                if (radioKey.isNotEmpty()) {
+                    val next = dismissedBlankRadios + radioKey
+                    dismissedBlankRadios = next
+                    sp.edit().putStringSet(PREF_BLANK_RADIO_DISMISSED, next).apply()
+                }
+            }
+        )
+    }
+
+    val renderMeshRoot: @Composable (inlineProfileKey: String?) -> Unit = { inlineProfileKey ->
+        NodesScreen(
+            snapshot = snapshot,
+            controller = controller,
+            routingEngine = routingEngine,
+            surveyTool = surveyTool,
+            onSurveyToolChange = { surveyTool = it },
+            selectedProfileKey = inlineProfileKey,
+            onSelectProfile = { openProfileKey = it },
+            onCaptureToolReturnProfile = { pk ->
+                captureToolReturnTarget(
+                    fromTab = WorkspaceTab.MESH,
+                    conversation = null,
+                    channelInfoIdx = null,
+                    profileKey = pk
+                )
+            },
+            onStepBackRoutingTool = { stepBackRoutingTool() },
+            onCloseAllRoutingToolsAndReturn = { closeAllRoutingToolsAndReturn() },
+            onDismissRoutingTools = { dismissRoutingTools() },
+            focusTarget = mapFocusTarget,
+            mutedIds = mutedIds,
+            onToggleMute = onToggleMute,
+            onSendLogin = onSendLogin,
+            onRelearnReturnPath = onRelearnReturnPath,
+            onLogout = onLogout,
+            onSendTelemetryReq = onSendTelemetryReq,
+            onSendStatusReq = onSendStatusReq,
+            onRequestOwnerInfo = onRequestOwnerInfo,
+            onRequestNodeMcrs = onRequestNodeMcrs,
+            onResetNodeClock = onResetNodeClock,
+            onForgetNode = onForgetNode,
+            onRestartReadingLine = onRestartReadingLine,
+            onClearNodeReadings = onClearNodeReadings,
+            onRestoreNodeReadings = onRestoreNodeReadings,
+            onSetContactFavourite = onSetContactFavourite,
+            onRenameContact = onRenameContact,
+            onShareContactOverRadio = onShareContactOverRadio,
+            onSendNodeDiscover = onSendNodeDiscover,
+            onStopNodeDiscover = onStopNodeDiscover,
+            onAddHeardContact = onAddHeardContact,
+            onSendCli = onSendCli,
+            onOpenConsole = {
+                openConsoleKey = it
+                openNodeSubPage = NodeSubPageKind.CONSOLE
+            },
+            onOpenNodePage = { pk, kind ->
+                openConsoleKey = pk
+                openNodeSubPage = kind
+            },
+            onOpenConversation = { convId ->
+                jumpMessageId = null
+                findSender = null
+                activeConversation = convId
+            },
+            onResetContactPath = onResetContactPath,
+            onRemoveContact = onRemoveContact,
+            onSetPosition = onSetPosition,
+            onSendAdvert = onSendAdvert
+        )
+    }
+
+    val renderAppsRoot: @Composable () -> Unit = {
+        MiniAppsScreen(
+            onOpenApp = { id ->
+                openMiniAppActivityId = null
+                openMiniAppId = id
+            },
+            snapshot = snapshot,
+            onOpenAppActivity = { id, actId ->
+                openMiniAppActivityId = actId
+                openMiniAppId = id
+            }
+        )
+    }
+
+    val renderSettingsRoot: @Composable () -> Unit = {
+        RadioScreen(
+            snapshot = snapshot,
+            transportLabel = transportLabel,
+            themeId = themeId,
+            chatBackdropEnabled = chatBackdropEnabled,
+            appSettings = appSettings,
+            logs = logs,
+            onSelectTheme = onSelectTheme,
+            onToggleChatBackdrop = onToggleChatBackdrop,
+            onUpdateSettings = onUpdateSettings,
+            onClearLogs = onClearLogs,
+            onResetAppSettings = onResetAppSettings,
+            onSendAdvert = onSendAdvert,
+            onRefreshBattery = onRefreshBattery,
+            onRefreshOwnReadings = onRefreshOwnReadings,
+            onSetNodeName = onSetNodeName,
+            onSetRadioParams = onSetRadioParams,
+            onSetTxPower = onSetTxPower,
+            onSetPathHashMode = onSetPathHashMode,
+            onSetDefaultFloodScope = onSetDefaultFloodScope,
+            onStartRegionSurvey = onStartRegionSurvey,
+            onClearRegionSurvey = onClearRegionSurvey,
+            onSetRoutingDefaults = { mins, nodesToo ->
+                routingEngine?.setRoutingDefaults(mins, nodesToo)
+            },
+            onSetPosition = onSetPosition,
+            onSetDevicePin = onSetDevicePin,
+            onResync = onResync,
+            onRemoveContact = onRemoveContact,
+            onRunOwnCli = onRunOwnCli,
+            onClearConsole = onClearConsole,
+            onRebootRadio = onRebootRadio,
+            onExportHistoryJson = onExportHistoryJson,
+            onRestoreBackupJson = onRestoreBackupJson,
+            onDisconnect = onDisconnect,
+            paritySubPage = internalSubPageReq?.second ?: parityRoute?.settingsSubPage,
+            paritySeq = (parityRoute?.seq ?: 0) * 1000 + (internalSubPageReq?.first ?: 0),
+            controller = controller,
+            onOpenSection = ::handleOpenSection
+        )
+    }
+
+    val hasTopBanner = showOfflineBanner || showSurveyStrip
+
+    val renderTopBanners: @Composable () -> Unit = {
+        if (showOfflineBanner) {
+            OfflineReconnectBanner(
+                linkState = linkState,
+                onTryNow = { controller?.reconnectNow() },
+                onDisconnect = onDisconnect
+            )
+            HorizontalDivider(color = c.border, thickness = 1.dp)
+        }
+        if (showSurveyStrip) {
+            CompositionLocalProvider(LocalTopBannerPresent provides showOfflineBanner) {
+                SurveyStrip(
+                    survey = runningSurvey!!,
+                    onClick = { openRunningSurveyNow() }
+                )
+            }
+            HorizontalDivider(color = c.border, thickness = 1.dp)
+        }
+    }
+
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .background(c.bg)
     ) {
-        // Content — each section draws its own exact Ommesh header/layout
-        Box(modifier = Modifier.weight(1f)) {
-            val consoleContact = openConsoleKey?.let { key ->
-                snapshot.contacts.find { it.publicKey.equals(key, ignoreCase = true) }
-            }
-            if (consoleContact != null) {
-                BackHandler { openConsoleKey = null }
-                NodeConsoleScreen(
-                    contact = consoleContact,
-                    entries = snapshot.consoles[consoleContact.publicKey.lowercase()].orEmpty(),
-                    online = snapshot.status == SessionStatus.READY,
-                    onSendCommand = { cmd -> onSendCli(consoleContact.publicKey, cmd) },
-                    onClearHistory = { onClearConsole(consoleContact.publicKey) },
-                    onBack = { openConsoleKey = null }
-                )
-            } else when (tab) {
-                WorkspaceTab.CHATS -> ChatsScreen(
-                    snapshot = snapshot,
-                    pinnedIds = pinnedIds,
-                    mutedIds = mutedIds,
-                    drafts = drafts,
-                    onTogglePin = onTogglePin,
-                    onToggleMute = onToggleMute,
-                    onMarkRead = { convId ->
-                        onFocusConversation(convId)
-                        onFocusConversation(null)
-                    },
-                    onDeleteConversation = onDeleteConversation,
-                    onCreateChannel = onSetChannel,
-                    onAddContactByKey = onAddContactByKey,
-                    onOpenConversation = { activeConversation = it },
-                    onOpenProfile = { openProfileKey = it },
-                    onOpenChannelInfo = { openChannelInfoIdx = it },
-                    onOpenSettings = { tab = WorkspaceTab.SETTINGS }
-                )
-                WorkspaceTab.MESH -> NodesScreen(
-                    snapshot = snapshot,
-                    routingEngine = routingEngine,
-                    selectedProfileKey = openProfileKey,
-                    onSelectProfile = { openProfileKey = it },
-                    focusTarget = mapFocusTarget,
-                    mutedIds = mutedIds,
-                    onToggleMute = onToggleMute,
-                    onSendLogin = onSendLogin,
-                    onLogout = onLogout,
-                    onSendTelemetryReq = onSendTelemetryReq,
-                    onSendStatusReq = onSendStatusReq,
-                    onSetContactFavourite = onSetContactFavourite,
-                    onRenameContact = onRenameContact,
-                    onShareContactOverRadio = onShareContactOverRadio,
-                    onSendNodeDiscover = onSendNodeDiscover,
-                    onStopNodeDiscover = onStopNodeDiscover,
-                    onSendCli = onSendCli,
-                    onOpenConsole = { openConsoleKey = it },
-                    onOpenConversation = { activeConversation = it },
-                    onResetContactPath = onResetContactPath,
-                    onRemoveContact = onRemoveContact,
-                    onSetPosition = onSetPosition,
-                    onSendAdvert = onSendAdvert
-                )
-                WorkspaceTab.APPS -> if (showApps) {
-                    MiniAppsScreen(
-                        onOpenApp = { openMiniAppId = it }
-                    )
-                } else {
-                    ChatsScreen(
-                        snapshot = snapshot,
-                        pinnedIds = pinnedIds,
-                        mutedIds = mutedIds,
-                        drafts = drafts,
-                        onTogglePin = onTogglePin,
-                        onToggleMute = onToggleMute,
-                        onMarkRead = { convId ->
-                            onFocusConversation(convId)
-                            onFocusConversation(null)
-                        },
-                        onDeleteConversation = onDeleteConversation,
-                        onCreateChannel = onSetChannel,
-                        onAddContactByKey = onAddContactByKey,
-                        onOpenConversation = { activeConversation = it },
-                        onOpenProfile = { openProfileKey = it },
-                        onOpenChannelInfo = { openChannelInfoIdx = it },
-                        onOpenSettings = { tab = WorkspaceTab.SETTINGS }
-                    )
-                }
-                WorkspaceTab.SETTINGS -> RadioScreen(
-                    snapshot = snapshot,
-                    transportLabel = transportLabel,
-                    themeId = themeId,
-                    chatBackdropEnabled = chatBackdropEnabled,
-                    appSettings = appSettings,
-                    logs = logs,
-                    onSelectTheme = onSelectTheme,
-                    onToggleChatBackdrop = onToggleChatBackdrop,
-                    onUpdateSettings = onUpdateSettings,
-                    onClearLogs = onClearLogs,
-                    onResetAppSettings = onResetAppSettings,
-                    onSendAdvert = onSendAdvert,
-                    onRefreshBattery = onRefreshBattery,
-                    onRefreshOwnReadings = onRefreshOwnReadings,
-                    onSetNodeName = onSetNodeName,
-                    onSetRadioParams = onSetRadioParams,
-                    onSetTxPower = onSetTxPower,
-                    onSetPathHashMode = onSetPathHashMode,
-                    onSetDefaultFloodScope = onSetDefaultFloodScope,
-                    onSetRoutingDefaults = { mins, nodesToo ->
-                        routingEngine?.setRoutingDefaults(mins, nodesToo)
-                    },
-                    onSetPosition = onSetPosition,
-                    onSetDevicePin = onSetDevicePin,
-                    onResync = onResync,
-                    onRemoveContact = onRemoveContact,
-                    onRunOwnCli = onRunOwnCli,
-                    onClearConsole = onClearConsole,
-                    onRebootRadio = onRebootRadio,
-                    onExportHistoryJson = onExportHistoryJson,
-                    onRestoreBackupJson = onRestoreBackupJson,
-                    onDisconnect = onDisconnect,
-                    paritySubPage = internalSubPageReq?.second ?: parityRoute?.settingsSubPage,
-                    paritySeq = (parityRoute?.seq ?: 0) * 1000 + (internalSubPageReq?.first ?: 0)
-                )
-            }
-        }
+        val isWide = maxWidth >= 840.dp
+        val isSideways = !isWide && maxWidth >= 560.dp && maxHeight < 500.dp
 
-        // Exact Ommesh `.tabbar` (workspace.css: --chrome bg, 1px --border top, 52px border-box total)
-        // + rounded display corner clearance when OEM gesture bar is hidden (`navBottom == 0`, e.g. ColorOS/Realme)
-        val (cornerBottomPad, cornerHorizPad) = rememberBottomCornerClearance()
-        HorizontalDivider(color = c.border, thickness = 1.dp)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(c.chrome)
-                .navigationBarsPadding()
-                .padding(start = cornerHorizPad, end = cornerHorizPad, bottom = cornerBottomPad)
-                .height(51.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            TabBarItem(
-                label = WorkspaceTab.CHATS.title,
-                selected = tab == WorkspaceTab.CHATS,
-                badgeCount = snapshot.totalUnread,
-                showErrorDot = false,
-                onClick = { openProfileKey = null; tab = WorkspaceTab.CHATS },
-                modifier = Modifier.weight(1f)
-            ) { tint, selected ->
-                OmmeshChatTabIcon(
-                    tint = tint,
-                    apexColor = c.success,
-                    active = selected,
-                    size = 22.dp
+        val consoleKey = openConsoleKey
+        val profileKey = openProfileKey
+        val chInfoIdx = openChannelInfoIdx
+        val miniAppId = openMiniAppId
+        val activeConv = activeConversation
+
+        val isNodePage = consoleKey != null
+        val isFullProfile = !isNodePage && profileKey != null &&
+            !(tab == WorkspaceTab.MESH && activeConv == null && chInfoIdx == null)
+        val isChannelInfo = !isNodePage && !isFullProfile && chInfoIdx != null
+        val isMiniApp = !isNodePage && !isFullProfile && !isChannelInfo && miniAppId != null
+        val isConversation = !isNodePage && !isFullProfile && !isChannelInfo && !isMiniApp && activeConv != null
+        val showBottomTabs = !isMiniApp && !isConversation
+
+        if (isWide) {
+            // ---- WIDE TABLET / FOLDABLE (>= 840dp): 68dp Nav Rail + 360dp Master + Detail ----
+            Row(modifier = Modifier.fillMaxSize()) {
+                WorkspaceNavRail(
+                    width = 68.dp,
+                    compact = false,
+                    selectedTab = tab,
+                    unreadCount = snapshot.totalUnread,
+                    hasUnreadReactions = hasUnreadReactions,
+                    appsBadgeCount = appsBadgeCount,
+                    surveyRunningAway = runningSurvey != null && tab != WorkspaceTab.MESH,
+                    offlineDot = snapshot.status != SessionStatus.READY,
+                    onSelectTab = ::selectTab
                 )
-            }
-            TabBarItem(
-                label = WorkspaceTab.MESH.title,
-                selected = tab == WorkspaceTab.MESH,
-                badgeCount = 0,
-                showErrorDot = false,
-                onClick = { tab = WorkspaceTab.MESH },
-                modifier = Modifier.weight(1f)
-            ) { tint, _ ->
-                OmmeshIcon(OmmeshIcons.Nodes, tint = tint, size = 22.dp)
-            }
-            if (showApps) {
-                TabBarItem(
-                    label = WorkspaceTab.APPS.title,
-                    selected = tab == WorkspaceTab.APPS,
-                    badgeCount = 0,
-                    showErrorDot = false,
-                    onClick = { openProfileKey = null; tab = WorkspaceTab.APPS },
-                    modifier = Modifier.weight(1f)
-                ) { tint, _ ->
-                    OmmeshIcon(OmmeshIcons.Apps, tint = tint, size = 22.dp)
+                Box(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .width(1.dp)
+                        .background(c.border)
+                )
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                ) {
+                    renderTopBanners()
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                    ) {
+                        CompositionLocalProvider(LocalTopBannerPresent provides hasTopBanner) {
+                            when (tab) {
+                            WorkspaceTab.CHATS -> Row(modifier = Modifier.fillMaxSize()) {
+                                Box(
+                                    modifier = Modifier
+                                        .width(360.dp)
+                                        .fillMaxHeight()
+                                ) {
+                                    renderChatsRoot()
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxHeight()
+                                        .width(1.dp)
+                                        .background(c.border)
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxHeight()
+                                ) {
+                                    when {
+                                        consoleKey != null -> renderNodeSubPage(consoleKey, false)
+                                        profileKey != null -> renderProfileDetail(profileKey)
+                                        chInfoIdx != null -> renderChannelInfoDetail(chInfoIdx)
+                                        activeConv != null -> renderConversationDetail(activeConv)
+                                        else -> WorkspaceEmptyPane(
+                                            text = i18n("connect.empty.pickChat"),
+                                            icon = {
+                                                OmmeshChatTabIcon(
+                                                    tint = c.textFaint,
+                                                    apexColor = c.success,
+                                                    active = false,
+                                                    size = 36.dp
+                                                )
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                            WorkspaceTab.MESH -> {
+                                val hasMeshDetail = consoleKey != null || profileKey != null ||
+                                    chInfoIdx != null || activeConv != null
+                                if (hasMeshDetail) {
+                                    Row(modifier = Modifier.fillMaxSize()) {
+                                        Box(
+                                            modifier = Modifier
+                                                .width(360.dp)
+                                                .fillMaxHeight()
+                                        ) {
+                                            renderMeshRoot(null)
+                                        }
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxHeight()
+                                                .width(1.dp)
+                                                .background(c.border)
+                                        )
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .fillMaxHeight()
+                                        ) {
+                                            when {
+                                                consoleKey != null -> renderNodeSubPage(consoleKey, false)
+                                                profileKey != null -> renderProfileDetail(profileKey)
+                                                chInfoIdx != null -> renderChannelInfoDetail(chInfoIdx)
+                                                activeConv != null -> renderConversationDetail(activeConv)
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    renderMeshRoot(null)
+                                }
+                            }
+                            WorkspaceTab.APPS -> Row(modifier = Modifier.fillMaxSize()) {
+                                Box(
+                                    modifier = Modifier
+                                        .width(360.dp)
+                                        .fillMaxHeight()
+                                ) {
+                                    renderAppsRoot()
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxHeight()
+                                        .width(1.dp)
+                                        .background(c.border)
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxHeight()
+                                ) {
+                                    if (miniAppId != null) {
+                                        renderMiniAppDetail(miniAppId)
+                                    } else {
+                                        WorkspaceEmptyPane(
+                                            text = i18n("apps.title"),
+                                            icon = {
+                                                OmmeshIcon(
+                                                    imageVector = OmmeshIcons.Apps,
+                                                    tint = c.textFaint,
+                                                    size = 36.dp
+                                                )
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                            WorkspaceTab.SETTINGS -> {
+                                val hasOverlayDetail = consoleKey != null || profileKey != null ||
+                                    chInfoIdx != null || activeConv != null
+                                if (hasOverlayDetail) {
+                                    Row(modifier = Modifier.fillMaxSize()) {
+                                        Box(
+                                            modifier = Modifier
+                                                .width(360.dp)
+                                                .fillMaxHeight()
+                                        ) {
+                                            renderSettingsRoot()
+                                        }
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxHeight()
+                                                .width(1.dp)
+                                                .background(c.border)
+                                        )
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .fillMaxHeight()
+                                        ) {
+                                            when {
+                                                consoleKey != null -> renderNodeSubPage(consoleKey, false)
+                                                profileKey != null -> renderProfileDetail(profileKey)
+                                                chInfoIdx != null -> renderChannelInfoDetail(chInfoIdx)
+                                                activeConv != null -> renderConversationDetail(activeConv)
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    renderSettingsRoot()
+                                }
+                            }
+                        }
+                        }
+                    }
                 }
             }
-            TabBarItem(
-                label = WorkspaceTab.SETTINGS.title,
-                selected = tab == WorkspaceTab.SETTINGS,
-                badgeCount = 0,
-                showErrorDot = snapshot.status != SessionStatus.READY,
-                onClick = { openProfileKey = null; tab = WorkspaceTab.SETTINGS },
-                modifier = Modifier.weight(1f)
-            ) { tint, _ ->
-                OmmeshIcon(OmmeshIcons.Settings, tint = tint, size = 22.dp)
+        } else if (isSideways) {
+            // ---- SIDEWAYS PHONE LANDSCAPE (560dp..839dp wide & <500dp tall): 58dp Rail + Single Pane ----
+            Row(modifier = Modifier.fillMaxSize()) {
+                if (showBottomTabs) {
+                    WorkspaceNavRail(
+                        width = 58.dp,
+                        compact = true,
+                        selectedTab = tab,
+                        unreadCount = snapshot.totalUnread,
+                        hasUnreadReactions = hasUnreadReactions,
+                        appsBadgeCount = appsBadgeCount,
+                        surveyRunningAway = runningSurvey != null && tab != WorkspaceTab.MESH,
+                        offlineDot = snapshot.status != SessionStatus.READY,
+                        onSelectTab = ::selectTab
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .width(1.dp)
+                            .background(c.border)
+                    )
+                }
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                ) {
+                    renderTopBanners()
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                    ) {
+                        CompositionLocalProvider(LocalTopBannerPresent provides hasTopBanner) {
+                            when {
+                                consoleKey != null -> renderNodeSubPage(consoleKey, false)
+                                isFullProfile && profileKey != null -> renderProfileDetail(profileKey)
+                                chInfoIdx != null -> renderChannelInfoDetail(chInfoIdx)
+                                miniAppId != null -> renderMiniAppDetail(miniAppId)
+                                activeConv != null -> renderConversationDetail(activeConv)
+                                else -> when (tab) {
+                                    WorkspaceTab.CHATS -> renderChatsRoot()
+                                    WorkspaceTab.MESH -> renderMeshRoot(profileKey)
+                                    WorkspaceTab.APPS -> renderAppsRoot()
+                                    WorkspaceTab.SETTINGS -> renderSettingsRoot()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            // ---- PHONE PORTRAIT: Single Pane + Bottom Tab Bar ----
+            Column(modifier = Modifier.fillMaxSize()) {
+                renderTopBanners()
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                ) {
+                    CompositionLocalProvider(LocalTopBannerPresent provides hasTopBanner) {
+                        when {
+                            consoleKey != null -> renderNodeSubPage(consoleKey, showBottomTabs)
+                            isFullProfile && profileKey != null -> renderProfileDetail(profileKey)
+                            chInfoIdx != null -> renderChannelInfoDetail(chInfoIdx)
+                            miniAppId != null -> renderMiniAppDetail(miniAppId)
+                            activeConv != null -> renderConversationDetail(activeConv)
+                            else -> when (tab) {
+                                WorkspaceTab.CHATS -> renderChatsRoot()
+                                WorkspaceTab.MESH -> renderMeshRoot(profileKey)
+                                WorkspaceTab.APPS -> renderAppsRoot()
+                                WorkspaceTab.SETTINGS -> renderSettingsRoot()
+                            }
+                        }
+                    }
+                }
+
+                // Exact Ommesh `.tabbar` (workspace.css: --chrome bg, 1px --border top, 52px border-box total)
+                if (showBottomTabs) {
+                    val (cornerBottomPad, cornerHorizPad) = rememberBottomCornerClearance()
+                    HorizontalDivider(color = c.border, thickness = 1.dp)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(c.chrome)
+                            .navigationBarsPadding()
+                            .padding(start = cornerHorizPad, end = cornerHorizPad, bottom = cornerBottomPad)
+                            .height(51.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        TabBarItem(
+                            label = i18n(WorkspaceTab.CHATS.titleKey),
+                            selected = tab == WorkspaceTab.CHATS,
+                            badgeCount = snapshot.totalUnread,
+                            showReactionBadge = snapshot.totalUnread == 0 && hasUnreadReactions,
+                            showErrorDot = false,
+                            onClick = { selectTab(WorkspaceTab.CHATS) },
+                            modifier = Modifier.weight(1f)
+                        ) { tint, selected ->
+                            OmmeshChatTabIcon(
+                                tint = tint,
+                                apexColor = c.success,
+                                active = selected,
+                                size = 22.dp
+                            )
+                        }
+                        TabBarItem(
+                            label = i18n(WorkspaceTab.MESH.titleKey),
+                            selected = tab == WorkspaceTab.MESH,
+                            badgeCount = 0,
+                            showErrorDot = runningSurvey != null && tab != WorkspaceTab.MESH,
+                            pulsingDot = runningSurvey != null && tab != WorkspaceTab.MESH,
+                            onClick = { selectTab(WorkspaceTab.MESH) },
+                            modifier = Modifier.weight(1f)
+                        ) { tint, _ ->
+                            OmmeshIcon(OmmeshIcons.Nodes, tint = tint, size = 22.dp)
+                        }
+                        TabBarItem(
+                            label = i18n(WorkspaceTab.APPS.titleKey),
+                            selected = tab == WorkspaceTab.APPS,
+                            badgeCount = appsBadgeCount,
+                            showErrorDot = false,
+                            onClick = { selectTab(WorkspaceTab.APPS) },
+                            modifier = Modifier.weight(1f)
+                        ) { tint, _ ->
+                            OmmeshIcon(OmmeshIcons.Apps, tint = tint, size = 22.dp)
+                        }
+                        TabBarItem(
+                            label = i18n(WorkspaceTab.SETTINGS.titleKey),
+                            selected = tab == WorkspaceTab.SETTINGS,
+                            badgeCount = 0,
+                            showErrorDot = snapshot.status != SessionStatus.READY,
+                            onClick = { selectTab(WorkspaceTab.SETTINGS) },
+                            modifier = Modifier.weight(1f)
+                        ) { tint, _ ->
+                            OmmeshIcon(OmmeshIcons.Settings, tint = tint, size = 22.dp)
+                        }
+                    }
+                }
             }
         }
     }
 
-    // A2: Incoming Android ACTION_SEND text/coords target chat picker
+    // Incoming Android ACTION_SEND text/coords target chat picker
     val shareReq = incomingShare
     if (shareReq != null) {
         ShareTargetSheet(
             sharedText = shareReq.second,
             snapshot = snapshot,
             onPickConversation = { convId ->
-                val cur = drafts[convId].orEmpty().trim()
+                val cur = DraftsStore.get(effectiveRadioKey, convId).trim()
                 val next = if (cur.isEmpty()) shareReq.second else "$cur ${shareReq.second}"
-                drafts = drafts + (convId to next)
+                DraftsStore.set(effectiveRadioKey, convId, next)
                 onConsumeIncomingShare()
+                openConsoleKey = null
+                openNodeSubPage = null
+                openChannelInfoIdx = null
+                openProfileKey = null
+                openMiniAppId = null
+                openMiniAppActivityId = null
+                jumpMessageId = null
+                findSender = null
                 tab = WorkspaceTab.CHATS
                 activeConversation = convId
+                convReloadSeq += 1
             },
             onDismiss = onConsumeIncomingShare
         )
     }
 }
 
-@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+@Composable
+private fun OfflineReconnectBanner(
+    linkState: LinkReconnectState,
+    onTryNow: () -> Unit,
+    onDisconnect: () -> Unit
+) {
+    val c = LocalOmmeshColors.current
+    val statusText = when {
+        linkState.btOff -> i18n("connect.error.bluetoothOff")
+        linkState.needsPairing -> linkState.lastError?.takeIf { it.isNotBlank() }?.let {
+            i18n("connect.status.disconnectedWith", "error" to it)
+        } ?: i18n("connect.pair.cardTitle")
+        linkState.reconnecting -> if (linkState.attempt > 0) {
+            i18n("connect.status.reconnectingAttempt", "attempt" to linkState.attempt)
+        } else {
+            i18n("connect.status.reconnecting")
+        }
+        else -> linkState.lastError?.takeIf { it.isNotBlank() }?.let {
+            i18n("connect.status.disconnectedWith", "error" to it)
+        } ?: i18n("connect.status.disconnected")
+    }
+    val retryEnabled = !linkState.reconnecting || linkState.btOff || linkState.nextRetryAtMs != null
+    val retryLabel = if (!linkState.reconnecting && !linkState.btOff && !linkState.needsPairing) {
+        i18n("connect.status.reconnect")
+    } else {
+        i18n("connect.status.tryNow")
+    }
+
+    val topBannerPresent = LocalTopBannerPresent.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(c.chrome)
+            .let { m -> if (topBannerPresent) m else m.statusBarsPadding() }
+            .padding(horizontal = 12.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        when {
+            linkState.reconnecting && !linkState.btOff -> OmmeshSpinner(size = 14.dp, color = c.accent)
+            linkState.btOff -> OmmeshIcon(OmmeshIcons.Bluetooth, tint = c.warning, size = 15.dp)
+            linkState.needsPairing -> OmmeshIcon(OmmeshIcons.Lock, tint = c.warning, size = 15.dp)
+            else -> OmmeshIcon(OmmeshIcons.Alert, tint = c.danger, size = 15.dp)
+        }
+        Text(
+            text = statusText,
+            color = c.text,
+            fontSize = 12.5.sp,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
+        OmmeshButton(
+            onClick = onTryNow,
+            size = OmmeshButtonSize.SM,
+            enabled = retryEnabled
+        ) {
+            Text(
+                text = retryLabel,
+                color = c.text,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1
+            )
+        }
+        OmmeshButton(
+            onClick = onDisconnect,
+            variant = OmmeshButtonVariant.DANGER,
+            size = OmmeshButtonSize.SM
+        ) {
+            Text(
+                text = i18n("radio.connection.disconnect"),
+                color = c.danger,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@Composable
+private fun WorkspaceNavRail(
+    width: Dp,
+    compact: Boolean,
+    selectedTab: WorkspaceTab,
+    unreadCount: Int,
+    hasUnreadReactions: Boolean,
+    appsBadgeCount: Int,
+    surveyRunningAway: Boolean,
+    offlineDot: Boolean,
+    onSelectTab: (WorkspaceTab) -> Unit
+) {
+    val c = LocalOmmeshColors.current
+    val iconSize = if (compact) 20.dp else 22.dp
+    Column(
+        modifier = Modifier
+            .width(width)
+            .fillMaxHeight()
+            .background(c.chrome)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .padding(horizontal = 4.dp, vertical = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        NavRailItem(
+            label = i18n(WorkspaceTab.CHATS.titleKey),
+            selected = selectedTab == WorkspaceTab.CHATS,
+            compact = compact,
+            badgeCount = unreadCount,
+            showReactionBadge = unreadCount == 0 && hasUnreadReactions,
+            showErrorDot = false,
+            onClick = { onSelectTab(WorkspaceTab.CHATS) }
+        ) { tint, selected ->
+            OmmeshChatTabIcon(
+                tint = tint,
+                apexColor = c.success,
+                active = selected,
+                size = iconSize
+            )
+        }
+        NavRailItem(
+            label = i18n(WorkspaceTab.MESH.titleKey),
+            selected = selectedTab == WorkspaceTab.MESH,
+            compact = compact,
+            badgeCount = 0,
+            showErrorDot = surveyRunningAway,
+            pulsingDot = surveyRunningAway,
+            onClick = { onSelectTab(WorkspaceTab.MESH) }
+        ) { tint, _ ->
+            OmmeshIcon(OmmeshIcons.Nodes, tint = tint, size = iconSize)
+        }
+        NavRailItem(
+            label = i18n(WorkspaceTab.APPS.titleKey),
+            selected = selectedTab == WorkspaceTab.APPS,
+            compact = compact,
+            badgeCount = appsBadgeCount,
+            showErrorDot = false,
+            onClick = { onSelectTab(WorkspaceTab.APPS) }
+        ) { tint, _ ->
+            OmmeshIcon(OmmeshIcons.Apps, tint = tint, size = iconSize)
+        }
+        NavRailItem(
+            label = i18n(WorkspaceTab.SETTINGS.titleKey),
+            selected = selectedTab == WorkspaceTab.SETTINGS,
+            compact = compact,
+            badgeCount = 0,
+            showErrorDot = offlineDot,
+            onClick = { onSelectTab(WorkspaceTab.SETTINGS) }
+        ) { tint, _ ->
+            OmmeshIcon(OmmeshIcons.Settings, tint = tint, size = iconSize)
+        }
+    }
+}
+
+@Composable
+private fun NavRailItem(
+    label: String,
+    selected: Boolean,
+    compact: Boolean,
+    badgeCount: Int,
+    showReactionBadge: Boolean = false,
+    showErrorDot: Boolean,
+    pulsingDot: Boolean = false,
+    onClick: () -> Unit,
+    icon: @Composable (tint: Color, selected: Boolean) -> Unit
+) {
+    val c = LocalOmmeshColors.current
+    val tint = if (selected) c.accent else c.textMuted
+    val itemShape = c.shape(8.dp)
+    val dotAlpha = if (pulsingDot) {
+        rememberInfiniteTransition(label = "railRecDot").animateFloat(
+            initialValue = 1f,
+            targetValue = 0.3f,
+            animationSpec = infiniteRepeatable(tween(900), RepeatMode.Reverse),
+            label = "railRecDotAlpha"
+        ).value
+    } else 1f
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(itemShape)
+            .background(if (selected) c.selected else Color.Transparent)
+            .clickable(onClick = onClick)
+            .padding(vertical = if (compact) 7.dp else 9.dp, horizontal = 2.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                icon(tint, selected)
+                if (badgeCount > 0) {
+                    OmmeshBadge(
+                        count = badgeCount,
+                        compact = true,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .offset(x = 10.dp, y = (-4).dp)
+                    )
+                } else if (showReactionBadge) {
+                    OmmeshReactionBadge(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .offset(x = 8.dp, y = (-4).dp)
+                    )
+                } else if (showErrorDot) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .offset(x = 4.dp, y = (-2).dp)
+                            .size(8.dp)
+                            .alpha(dotAlpha)
+                            .clip(c.shape(999.dp))
+                            .background(c.danger)
+                    )
+                }
+            }
+            Text(
+                text = label,
+                color = tint,
+                fontSize = if (compact) 9.5.sp else 10.5.sp,
+                lineHeight = if (compact) 11.sp else 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+private fun WorkspaceEmptyPane(
+    text: String,
+    icon: @Composable () -> Unit
+) {
+    val c = LocalOmmeshColors.current
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(c.bg)
+            .padding(24.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            icon()
+            Text(
+                text = text,
+                color = c.textMuted,
+                fontSize = 14.sp,
+                textAlign = TextAlign.Center
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ShareTargetSheet(
     sharedText: String,
@@ -619,34 +2050,38 @@ private fun ShareTargetSheet(
     onDismiss: () -> Unit
 ) {
     val c = LocalOmmeshColors.current
-    val targets = remember(snapshot.channels, snapshot.contacts) {
+    val lang = LocalOmmeshLang.current
+    val targets = remember(snapshot.channels, snapshot.contacts, lang) {
         buildList {
             snapshot.channels.forEach { ch ->
                 val access = channelAccessOf(ch.index, ch.name)
-                add(Triple(ch.conversationId, ch.name.ifBlank { "Канал ${ch.index}" }, Pair(0, access)))
+                val fallback = OmmeshI18n.t("chats.conversation.channel", "index" to ch.index, lang = lang)
+                add(Triple(ch.conversationId, ch.name.ifBlank { fallback }, Pair(0, access)))
             }
             snapshot.contacts.filter { it.type == 1 || it.type == 3 }.forEach { ct ->
                 add(Triple(ct.conversationId, ct.name.ifBlank { ct.publicKey.take(10) }, Pair(ct.type, null)))
             }
         }
     }
-    androidx.compose.material3.ModalBottomSheet(
+    ModalBottomSheet(
         onDismissRequest = onDismiss,
-        sheetState = androidx.compose.material3.rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         containerColor = c.elevated,
+        shape = c.sheetShape(),
         dragHandle = null
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
-                .padding(vertical = 12.dp)
+                .padding(bottom = 12.dp)
         ) {
+            OmmeshSheetGrab()
             Text(
-                text = "Отправить в чат",
+                text = i18n("chats.list.shareTo"),
                 color = c.text,
                 fontSize = 15.sp,
-                fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+                fontWeight = FontWeight.SemiBold,
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
             )
             Text(
@@ -654,11 +2089,11 @@ private fun ShareTargetSheet(
                 color = c.textMuted,
                 fontSize = 12.sp,
                 maxLines = 2,
-                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
             )
             HorizontalDivider(color = c.border, modifier = Modifier.padding(top = 6.dp))
-            androidx.compose.foundation.lazy.LazyColumn(
+            LazyColumn(
                 modifier = Modifier.heightIn(max = 360.dp)
             ) {
                 items(targets.size, key = { targets[it].first }) { idx ->
@@ -671,7 +2106,7 @@ private fun ShareTargetSheet(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        dev.cm4ker.meshnet.app.ui.components.OmmeshAvatar(
+                        OmmeshAvatar(
                             name = label,
                             size = 36.dp,
                             nodeType = meta.first,
@@ -682,7 +2117,7 @@ private fun ShareTargetSheet(
                             color = c.text,
                             fontSize = 14.sp,
                             maxLines = 1,
-                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
@@ -696,13 +2131,23 @@ private fun TabBarItem(
     label: String,
     selected: Boolean,
     badgeCount: Int,
+    showReactionBadge: Boolean = false,
     showErrorDot: Boolean,
+    pulsingDot: Boolean = false,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
-    icon: @Composable (tint: androidx.compose.ui.graphics.Color, selected: Boolean) -> Unit
+    icon: @Composable (tint: Color, selected: Boolean) -> Unit
 ) {
     val c = LocalOmmeshColors.current
     val tint = if (selected) c.accent else c.textMuted
+    val dotAlpha = if (pulsingDot) {
+        rememberInfiniteTransition(label = "tabRecDot").animateFloat(
+            initialValue = 1f,
+            targetValue = 0.3f,
+            animationSpec = infiniteRepeatable(tween(900), RepeatMode.Reverse),
+            label = "tabRecDotAlpha"
+        ).value
+    } else 1f
 
     Box(
         modifier = modifier
@@ -728,13 +2173,20 @@ private fun TabBarItem(
                             .align(Alignment.TopEnd)
                             .offset(x = 12.dp, y = (-4).dp)
                     )
+                } else if (showReactionBadge) {
+                    OmmeshReactionBadge(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .offset(x = 10.dp, y = (-4).dp)
+                    )
                 } else if (showErrorDot) {
                     Box(
                         modifier = Modifier
                             .align(Alignment.TopEnd)
                             .offset(x = 4.dp, y = (-2).dp)
                             .size(8.dp)
-                            .clip(CircleShape)
+                            .alpha(dotAlpha)
+                            .clip(c.shape(999.dp))
                             .background(c.danger)
                     )
                 }
@@ -755,7 +2207,7 @@ private fun TabBarItem(
  * On devices with a 3-button bar (`navBottom >= 24dp`), `navigationBarsPadding()` already clears
  * the curved glass corners. On gesture-nav devices with hidden guide bars (e.g. ColorOS/Realme
  * where both `navigationBars.bottom` and `RoundedCorner.radius` are reported as 0 despite large
- * curved OLED corners), keeps corner-edge labels like "Чаты" and "Настройки" clear of the bezel.
+ * curved OLED corners), keeps corner-edge labels clear of the bezel.
  */
 @Composable
 internal fun rememberBottomCornerClearance(): Pair<Dp, Dp> {

@@ -121,7 +121,7 @@ export function RegionSheet({ open, onClose, target }: { open: boolean; onClose:
             survey.answered === 0 ? (
               <p className="group-note">{t(survey.asked === 0 ? "radio.region.nobodyNear" : "radio.region.nobodyAnswered")}</p>
             ) : (
-              <Group title={t("radio.region.found")} note={found.length === 0 ? t("radio.region.noneFound") : undefined}>
+              <Group title={t("radio.region.found")} note={found.length === 0 ? t("radio.region.noneFound") : undefined} className={found.length > 0 ? "region-found" : undefined}>
                 {found.map((r) => (
                   <ChoiceRow key={r.name} label={r.name} value={t("radio.region.repeaters", { count: r.repeaters })} checked={text === r.name} onSelect={() => pick(r.name)} />
                 ))}

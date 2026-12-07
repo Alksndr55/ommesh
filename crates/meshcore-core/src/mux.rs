@@ -615,11 +615,13 @@ impl Mux {
         self.events.push(Event::KeptPeerData(frame.to_vec()));
     }
 
-    /// A text or a channel datagram the radio took from one client, told to the others.
+    /// A text, channel datagram, or channel slot change the radio took from one client, told to the others.
     fn mirror(&mut self, command: &[u8], answer: &[u8], sender: Client) {
         let taken = match command[0] {
             CMD_SEND_TXT_MSG => answer[0] == RESP_SENT,
-            CMD_SEND_CHANNEL_TXT_MSG | CMD_SEND_CHANNEL_DATA => answer[0] == RESP_OK,
+            CMD_SEND_CHANNEL_TXT_MSG | CMD_SEND_CHANNEL_DATA | CMD_SET_CHANNEL => {
+                answer[0] == RESP_OK
+            }
             CMD_MCRS if command.get(1) == Some(&MCRS_SUB_SEND_PEER_DATA) => {
                 answer[0] == RESP_MCRS && answer.get(1) == Some(&MCRS_SUB_SEND_PEER_DATA)
             }
@@ -1827,5 +1829,34 @@ mod tests {
         assert_eq!(rig.radio, v(&[&[CMD_MCRS, 0], &[5]]));
         assert_eq!(rig.page, v(&[&[RESP_MCRS, 1, 9], &[RESP_MCRS, 0, 1]]));
         assert_eq!(rig.computer, v(&[&[RESP_MCRS, 1, 9]]));
+    }
+
+    #[test]
+    fn set_channel_is_mirrored_to_the_other_client_when_accepted() {
+        let mut rig = Rig::new();
+        rig.attach(Page)
+            .attach(Computer)
+            .up()
+            .radio_says(NO_MORE)
+            .clear();
+
+        let mut cmd = vec![CMD_SET_CHANNEL, 12];
+        cmd.extend_from_slice(b"#test_test");
+        cmd.resize(2 + 32, 0);
+        cmd.extend_from_slice(&[0x42; 16]);
+        let expected_mirror = [&[PUSH_MIRROR, cmd.len() as u8][..], &cmd, OK].concat();
+
+        rig.client_says(Computer, &cmd).radio_says(OK);
+        assert_eq!(rig.computer, vec![OK.to_vec()]);
+        assert_eq!(
+            rig.page,
+            vec![expected_mirror],
+            "phone learns about channel added by computer at once"
+        );
+
+        // A refused setChannel must not be mirrored.
+        rig.clear();
+        rig.client_says(Computer, &cmd).radio_says(&[RESP_ERR, 1]);
+        assert!(rig.page.is_empty(), "error answers are never mirrored");
     }
 }

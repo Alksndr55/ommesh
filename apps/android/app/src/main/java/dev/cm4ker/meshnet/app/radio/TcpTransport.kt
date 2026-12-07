@@ -2,11 +2,13 @@ package dev.cm4ker.meshnet.app.radio
 
 import android.os.Handler
 import android.os.Looper
+import dev.cm4ker.meshnet.app.text.OmmeshI18n
 import dev.cm4ker.meshnet.core.domainFrameForStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 
@@ -18,7 +20,13 @@ class TcpTransport(
     private val host: String,
     private val port: Int
 ) : RadioTransport {
-    override val label: String = "TCP $host:$port"
+    private val normalizedHost: String = normalizeHost(host)
+
+    override val label: String = formatLabel(normalizedHost, port)
+
+    @Volatile
+    override var lastError: Throwable? = null
+        private set
 
     private val main = Handler(Looper.getMainLooper())
     private val reader = Executors.newSingleThreadExecutor()
@@ -32,14 +40,19 @@ class TcpTransport(
         onFrame: (ByteArray) -> Unit,
         onClosed: (String?) -> Unit
     ) {
-        if (host.isBlank()) {
+        lastError = null
+        if (normalizedHost.isBlank()) {
             closed = true
-            main.post { onClosed("TCP host is empty") }
+            val err = TransportException(OmmeshI18n.t("connect.error.typeAddress"))
+            lastError = err
+            main.post { onClosed(err.message) }
             return
         }
         if (port !in 1..65535) {
             closed = true
-            main.post { onClosed("Invalid TCP port: $port") }
+            val err = TransportException(OmmeshI18n.t("connect.error.notAddress", "address" to "$host:$port"))
+            lastError = err
+            main.post { onClosed(err.message) }
             return
         }
         reader.execute {
@@ -47,7 +60,7 @@ class TcpTransport(
                 val sock = Socket()
                 sock.tcpNoDelay = true
                 sock.keepAlive = true
-                sock.connect(InetSocketAddress(host, port), 5000)
+                sock.connect(InetSocketAddress(normalizedHost, port), CONNECT_TIMEOUT_MS)
                 if (closed) {
                     runCatching { sock.close() }
                     return@execute
@@ -59,12 +72,30 @@ class TcpTransport(
                 readLoop(sock.getInputStream(), onFrame)
                 if (!closed) {
                     closed = true
-                    main.post { onClosed("TCP connection closed") }
+                    val msg = OmmeshI18n.t("connect.error.connectionClosed")
+                    lastError = TransportException(msg)
+                    main.post { onClosed(msg) }
+                }
+            } catch (e: SocketTimeoutException) {
+                if (!closed) {
+                    closed = true
+                    val err = TransportTimeoutException(
+                        OmmeshI18n.t(
+                            "connect.error.noAnswer",
+                            "what" to label,
+                            "seconds" to (CONNECT_TIMEOUT_MS / 1000)
+                        )
+                    )
+                    lastError = err
+                    main.post { onClosed(err.message) }
                 }
             } catch (e: Exception) {
                 if (!closed) {
                     closed = true
-                    main.post { onClosed(e.message ?: "TCP error") }
+                    val msg = e.message?.takeIf { it.isNotBlank() }
+                        ?: OmmeshI18n.t("connect.error.linkDropped")
+                    lastError = TransportException(msg, e)
+                    main.post { onClosed(msg) }
                 }
             }
         }
@@ -86,24 +117,28 @@ class TcpTransport(
 
     override fun writeFrame(frame: ByteArray, onResult: (ok: Boolean, error: String?) -> Unit) {
         if (closed || writer.isShutdown) {
-            main.post { onResult(false, "TCP transport closed") }
+            main.post { onResult(false, OmmeshI18n.t("connect.error.connectionClosed")) }
             return
         }
         try {
             writer.execute {
                 try {
-                    val out = output ?: throw IllegalStateException("Not connected")
+                    val out = output ?: throw IllegalStateException(OmmeshI18n.t("common.error.notConnected"))
                     val packet = domainFrameForStream(frame)
-                        ?: throw IllegalArgumentException("Frame too large (${frame.size} bytes)")
+                        ?: throw IllegalArgumentException(
+                            OmmeshI18n.t("common.error.tooLong", "bytes" to frame.size, "max" to 512)
+                        )
                     out.write(packet)
                     out.flush()
                     main.post { onResult(true, null) }
                 } catch (e: Exception) {
-                    main.post { onResult(false, e.message ?: "TCP write failed") }
+                    val msg = e.message?.takeIf { it.isNotBlank() }
+                        ?: OmmeshI18n.t("connect.error.linkDropped")
+                    main.post { onResult(false, msg) }
                 }
             }
         } catch (_: RejectedExecutionException) {
-            main.post { onResult(false, "TCP transport closed") }
+            main.post { onResult(false, OmmeshI18n.t("connect.error.connectionClosed")) }
         }
     }
 
@@ -112,6 +147,58 @@ class TcpTransport(
         runCatching { socket?.close() }
         reader.shutdownNow()
         writer.shutdownNow()
+    }
+
+    companion object {
+        const val DEFAULT_TCP_PORT = 5000
+        const val CONNECT_TIMEOUT_MS = 10_000
+
+        /**
+         * Strips surrounding brackets from IPv6 literals like `[::1]` or `[fe80::1]`
+         * so [InetSocketAddress] resolves both bracketed and bare IPv6 hosts cleanly.
+         */
+        fun normalizeHost(rawHost: String): String {
+            val trimmed = rawHost.trim()
+            return if (trimmed.length > 2 && trimmed.startsWith("[") && trimmed.endsWith("]")) {
+                trimmed.substring(1, trimmed.length - 1).trim()
+            } else {
+                trimmed
+            }
+        }
+
+        /** Formats a human-readable TCP label, bracketing IPv6 literals. */
+        fun formatLabel(host: String, port: Int): String {
+            val clean = normalizeHost(host)
+            val shown = if (clean.contains(':')) "[$clean]" else clean
+            return "TCP $shown:$port"
+        }
+
+        /**
+         * Parses `host`, `host:port`, `fe80::1`, `[fe80::1]`, or `[fe80::1]:5001` into `(host, port)`,
+         * matching `apps/web/src/transports/tcp.ts::parseAddress`.
+         */
+        fun parseAddress(text: String, defaultPort: Int = DEFAULT_TCP_PORT): Pair<String, Int>? {
+            val value = text.trim()
+            if (value.isEmpty()) return null
+            val bracketed = Regex("""^\[([^\]]+)](?::(\d+))?$""").matchEntire(value)
+            if (bracketed != null) {
+                val h = bracketed.groupValues[1].trim()
+                if (h.isEmpty()) return null
+                val p = bracketed.groupValues[2].ifEmpty { null }?.toIntOrNull() ?: defaultPort
+                return if (p in 1..65535) h to p else null
+            }
+            val colonCount = value.count { it == ':' }
+            if (colonCount == 1) {
+                val idx = value.indexOf(':')
+                val h = value.substring(0, idx).trim()
+                val portStr = value.substring(idx + 1).trim()
+                if (h.isEmpty() || portStr.isEmpty() || !portStr.all { it.isDigit() }) return null
+                val p = portStr.toIntOrNull() ?: return null
+                return if (p in 1..65535) h to p else null
+            }
+            // No colon = bare IPv4/hostname; multiple colons = bare IPv6 without port.
+            return if (defaultPort in 1..65535) value to defaultPort else null
+        }
     }
 }
 

@@ -1,6 +1,7 @@
 package dev.cm4ker.meshnet.app.routing
 
 import dev.cm4ker.meshnet.app.model.ContactRecord
+import dev.cm4ker.meshnet.app.text.OmmeshI18n
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -97,7 +98,9 @@ data class MessagePingState(
     val running: Boolean = false,
     val ok: Boolean = false,
     val ms: Long? = null,
-    val error: String? = null
+    val error: String? = null,
+    val tryNo: Int = 0,
+    val tries: Int = 0
 )
 
 data class NeighbourFetchState(
@@ -114,8 +117,17 @@ data class RoutingUiState(
     val ways: Map<String, PingWay> = emptyMap(),
     val neighbourFetches: Map<String, NeighbourFetchState> = emptyMap(),
     val neighbourSort: NeighbourSort = NeighbourSort.SIGNAL,
-    val activeTool: MeshRoutingTool? = null
+    val activeTool: MeshRoutingTool? = null,
+    val hasPreviousTool: Boolean = false,
+    val savingRoute: Boolean = false,
+    val lastRouteError: String? = null
 ) {
+    /** Whether one Back step stays inside the routing tools instead of closing them completely. */
+    fun stepBackStaysInTool(): Boolean {
+        val tool = activeTool ?: return false
+        return (tool is MeshRoutingTool.Neighbours && tool.link != null) || hasPreviousTool
+    }
+
     companion object {
         fun fromJson(raw: String): RoutingUiState {
             val root = runCatching { JSONObject(raw) }.getOrNull() ?: return RoutingUiState()
@@ -169,6 +181,7 @@ data class RoutingUiState(
                 NeighbourSort.valueOf(root.optString("neighbourSort", "SIGNAL"))
             }.getOrDefault(NeighbourSort.SIGNAL)
             val tool = parseTool(root.optJSONObject("activeTool"))
+            val hasPreviousTool = root.optBoolean("hasPreviousTool", false)
             return RoutingUiState(
                 pings = pings,
                 discoveries = discoveries,
@@ -176,7 +189,8 @@ data class RoutingUiState(
                 ways = ways,
                 neighbourFetches = fetches,
                 neighbourSort = sort,
-                activeTool = tool
+                activeTool = tool,
+                hasPreviousTool = hasPreviousTool
             )
         }
     }
@@ -277,13 +291,24 @@ class RoutingEngine(private val backend: RoutingBackend) {
 
     /** Called by [dev.cm4ker.meshnet.app.session.OmmeshController] on `SessionAction.RoutingChanged`. */
     fun publishFromRustJson(json: String) {
-        _state.value = RoutingUiState.fromJson(json)
+        val parsed = RoutingUiState.fromJson(json)
+        _state.value = parsed.copy(savingRoute = false, lastRouteError = null)
+    }
+
+    fun setRouteSaveResult(saving: Boolean, error: String? = null) {
+        _state.value = _state.value.copy(savingRoute = saving, lastRouteError = error)
+    }
+
+    fun clearRouteError() {
+        if (_state.value.lastRouteError != null) {
+            _state.value = _state.value.copy(lastRouteError = null)
+        }
     }
 
     // ---- Queries computed in Rust ----
 
     fun computeOverlay(selectedProfileKey: String?, nowMs: Long = System.currentTimeMillis()): MapOverlay {
-        val json = backend.routingOverlayJson(selectedProfileKey, nowMs, ru = true)
+        val json = backend.routingOverlayJson(selectedProfileKey, nowMs, ru = OmmeshI18n.isRu)
         return parseMapOverlayJson(json)
     }
 
@@ -324,13 +349,25 @@ class RoutingEngine(private val backend: RoutingBackend) {
     fun closeAllTools() = backend.routingCloseAllTools()
 
     fun setRoute(key: String, hashes: List<String>, learnedAt: Long? = null): Boolean {
+        _state.value = _state.value.copy(savingRoute = true, lastRouteError = null)
         backend.routingSetRoute(key, hashes, learnedAt)
         return true
     }
 
-    fun forgetRoute(key: String) = backend.routingForgetRoute(key)
-    fun setFloodPinned(key: String, flood: Boolean) = backend.setFloodPinned(key, flood)
-    fun useLearnedRoutes(key: String) = backend.useLearnedRoutes(key)
+    fun forgetRoute(key: String) {
+        _state.value = _state.value.copy(savingRoute = true, lastRouteError = null)
+        backend.routingForgetRoute(key)
+    }
+
+    fun setFloodPinned(key: String, flood: Boolean) {
+        _state.value = _state.value.copy(savingRoute = true, lastRouteError = null)
+        backend.setFloodPinned(key, flood)
+    }
+
+    fun useLearnedRoutes(key: String) {
+        _state.value = _state.value.copy(savingRoute = true, lastRouteError = null)
+        backend.useLearnedRoutes(key)
+    }
     fun setRouteReset(key: String, minutes: Int?, followDefault: Boolean) =
         backend.setRouteReset(key, minutes, followDefault)
     fun setRoutingDefaults(resetAfterMin: Int?, nodesToo: Boolean) =
@@ -476,7 +513,9 @@ private fun parseMessagePingState(o: JSONObject?): MessagePingState? {
         running = o.optBoolean("running", false),
         ok = o.optBoolean("ok", false),
         ms = if (o.has("ms") && !o.isNull("ms")) o.optLong("ms") else null,
-        error = o.optString("error").takeIf { it.isNotEmpty() && !o.isNull("error") }
+        error = o.optString("error").takeIf { it.isNotEmpty() && !o.isNull("error") },
+        tryNo = o.optInt("tryNo", 0),
+        tries = o.optInt("tries", 0)
     )
 }
 

@@ -1,6 +1,5 @@
 package dev.cm4ker.meshnet.app.ui.screens
 
-import android.content.Context
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -8,27 +7,27 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -41,173 +40,196 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.cm4ker.meshnet.app.model.ChannelRecord
 import dev.cm4ker.meshnet.app.model.ContactRecord
+import dev.cm4ker.meshnet.app.model.DomainHelpers
 import dev.cm4ker.meshnet.app.model.MessageDirection
 import dev.cm4ker.meshnet.app.model.MessageRecord
+import dev.cm4ker.meshnet.app.model.SessionSnapshot
+import dev.cm4ker.meshnet.app.model.SessionStatus
+import dev.cm4ker.meshnet.app.session.AppSettingsStore
+import dev.cm4ker.meshnet.app.text.LocalOmmeshLang
+import dev.cm4ker.meshnet.app.text.OmmeshI18n
+import dev.cm4ker.meshnet.app.text.i18n
 import dev.cm4ker.meshnet.app.ui.components.ChannelAccess
 import dev.cm4ker.meshnet.app.ui.components.OmmeshAvatar
 import dev.cm4ker.meshnet.app.ui.components.OmmeshButton
 import dev.cm4ker.meshnet.app.ui.components.OmmeshButtonVariant
+import dev.cm4ker.meshnet.app.ui.components.OmmeshChatTabIcon
+import dev.cm4ker.meshnet.app.ui.components.OmmeshConfirmDialog
 import dev.cm4ker.meshnet.app.ui.components.OmmeshGroup
+import dev.cm4ker.meshnet.app.ui.components.OmmeshHeroName
 import dev.cm4ker.meshnet.app.ui.components.OmmeshIcon
 import dev.cm4ker.meshnet.app.ui.components.OmmeshIcons
 import dev.cm4ker.meshnet.app.ui.components.OmmeshLinkRow
 import dev.cm4ker.meshnet.app.ui.components.OmmeshRowDivider
 import dev.cm4ker.meshnet.app.ui.components.OmmeshScreenHead
 import dev.cm4ker.meshnet.app.ui.components.OmmeshSearchField
+import dev.cm4ker.meshnet.app.ui.components.OmmeshSheetGrab
 import dev.cm4ker.meshnet.app.ui.components.OmmeshTextInput
 import dev.cm4ker.meshnet.app.ui.components.OmmeshToastBanner
+import dev.cm4ker.meshnet.app.ui.components.RegionSheet
+import dev.cm4ker.meshnet.app.ui.components.RegionTarget
 import dev.cm4ker.meshnet.app.ui.components.channelAccessOf
 import dev.cm4ker.meshnet.app.ui.components.copyToClipboard
-import dev.cm4ker.meshnet.app.ui.components.formatAgo
+import dev.cm4ker.meshnet.app.ui.components.formatAgoPhrase
 import dev.cm4ker.meshnet.app.ui.components.nodeKindRu
-import dev.cm4ker.meshnet.app.ui.components.pluralRu
 import dev.cm4ker.meshnet.app.ui.components.routeLabelRu
+import dev.cm4ker.meshnet.app.ui.components.sheetShape
 import dev.cm4ker.meshnet.app.ui.theme.LocalOmmeshColors
 import kotlinx.coroutines.delay
+
+private const val KEYLESS_CHANNEL_INDEX_ANDROID = 255
+private const val KEYLESS_CHANNEL_INDEX_WEB = -1
 
 private data class ChannelWriterSummary(
     val name: String,
     val mine: Boolean,
     val count: Int,
     val lastAtSec: Long,
-    val lastHops: Int?
+    val lastMsg: MessageRecord
 )
 
-private val NOTICE_LEVELS = listOf(
-    "default" to "По умолчанию (Все)",
-    "all" to "Все",
-    "mentions" to "Упоминания",
-    "off" to "Выкл"
-)
+internal fun isKeylessChannel(channel: ChannelRecord): Boolean =
+    channel.index == KEYLESS_CHANNEL_INDEX_ANDROID ||
+        channel.index == KEYLESS_CHANNEL_INDEX_WEB ||
+        (channel.secret.isNotEmpty() && channel.secret.all { it == '0' } && channel.name.isBlank())
 
-private val SOUND_OPTIONS = listOf(
-    "default" to "По умолчанию (Чирп)",
-    "chirp" to "Чирп",
-    "ack" to "Принято",
-    "hop" to "Хоп",
-    "sonar" to "Сонар",
-    "none" to "Без звука"
-)
+/** Exact port of `wayOf` (`apps/web/src/components/ChannelWriters.tsx:77-84`). */
+internal fun writerWayOf(
+    lastMsg: MessageRecord,
+    contacts: List<ContactRecord>,
+    lang: String = OmmeshI18n.currentLang
+): String? {
+    val hops = lastMsg.hops ?: return null
+    if (hops == 0) return OmmeshI18n.t("chats.chat.direct", lang = lang)
+    val count = OmmeshI18n.t("chats.chat.hops", count = hops, lang = lang)
+    val firstEcho = lastMsg.echoes.firstOrNull { it.path.isNotEmpty() || it.pathHex.length >= 2 || !it.byName.isNullOrBlank() }
+    val firstHash = firstEcho?.path?.firstOrNull()?.takeIf { it.isNotBlank() }
+        ?: firstEcho?.pathHex?.take(2)?.takeIf { it.length == 2 }
+    val relayName = when {
+        firstHash != null -> {
+            val low = firstHash.lowercase()
+            contacts.firstOrNull { it.publicKey.lowercase().startsWith(low) }?.name?.ifBlank { null }
+                ?: firstEcho?.byName?.ifBlank { null }
+                ?: firstHash.uppercase()
+        }
+        !firstEcho?.byName.isNullOrBlank() -> firstEcho!!.byName!!
+        else -> null
+    }
+    return if (relayName != null) {
+        OmmeshI18n.t("chats.writers.via", "hops" to count, "name" to relayName, lang = lang)
+    } else {
+        count
+    }
+}
 
-private val BG_OPTIONS = listOf(
-    "default" to "По умолчанию",
-    "doodles" to "Рисунки",
-    "none" to "Без фона"
-)
+/** Exact port of `nodeLine` (`apps/web/src/components/ChannelWriters.tsx:140-143`). */
+private fun writerNodeLine(contact: ContactRecord, lang: String): String {
+    val heardMs = computeHeardAtMs(contact)
+    val heard = if (heardMs != null) {
+        OmmeshI18n.t("chats.chat.heardAgo", "time" to formatAgoPhrase(heardMs), lang = lang)
+    } else {
+        OmmeshI18n.t("chats.chat.neverHeard", lang = lang)
+    }
+    val hops = routeLabelRu(contact.outPathLen) ?: OmmeshI18n.t("chats.chat.flood", lang = lang)
+    return listOf(nodeKindRu(contact.type), heard, hops).joinToString(" · ")
+}
 
 /**
- * Full-screen `ChannelView` + `ChatNotices` + `ChannelWriters` matching
+ * Full-screen `ChannelView` + `KeylessView` + `ChatNotices` + `ChannelWriters` matching
  * `apps/web/src/components/ChannelView.tsx`, `ChatNotices.tsx`, and `ChannelWriters.tsx`.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ChannelInfoScreen(
     channel: ChannelRecord,
+    snapshot: SessionSnapshot,
     messages: List<MessageRecord>,
     contacts: List<ContactRecord> = emptyList(),
     selfName: String? = null,
     muted: Boolean,
     onToggleMute: () -> Unit,
+    onSetChannelRegion: (Int, String?) -> Unit = { _, _ -> },
+    onStartRegionSurvey: () -> Unit = {},
+    onClearRegionSurvey: () -> Unit = {},
     onRenameChannel: (Int, String, String) -> Unit,
     onRemoveChannel: (Int) -> Unit,
     onOpenContactProfile: (String) -> Unit = {},
     onOpenDirectChat: (String) -> Unit = {},
     onMentionInChannel: (String) -> Unit = {},
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    onFilterSender: ((name: String, mine: Boolean) -> Unit)? = null,
+    onDeleteConversation: (() -> Unit)? = null
 ) {
     val c = LocalOmmeshColors.current
+    val lang = LocalOmmeshLang.current
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
-    val prefs = remember(context) { context.getSharedPreferences("ommesh_prefs", Context.MODE_PRIVATE) }
     val convId = channel.conversationId
+    val online = snapshot.status == SessionStatus.READY
+    val keyless = isKeylessChannel(channel)
 
     var nameDraft by remember(channel.name) { mutableStateOf(channel.name) }
     var writersOpen by remember { mutableStateOf(false) }
     var confirmRemove by remember { mutableStateOf(false) }
     var toastMsg by remember { mutableStateOf<String?>(null) }
 
-    var noticeLevel by remember(convId, muted) {
-        mutableStateOf(
-            prefs.getString("notice_$convId", null) ?: if (muted) "off" else "default"
-        )
-    }
-    var soundId by remember(convId) {
-        val raw = prefs.getString("chat_sound_$convId", null)
-            ?: prefs.getString("sound_$convId", "default")
-            ?: "default"
-        mutableStateOf(if (raw == "roger") "ack" else raw)
-    }
-    var bgId by remember(convId) {
-        mutableStateOf(prefs.getString("bg_$convId", "default") ?: "default")
-    }
-    var pickerKind by remember { mutableStateOf<String?>(null) }
-
     LaunchedEffect(toastMsg) {
         if (toastMsg != null) {
-            delay(2_000)
+            delay(2_200)
             toastMsg = null
         }
     }
 
-    val access = channelAccessOf(channel.index, channel.name)
-    val displayTitle = channel.name.ifBlank { "Канал ${channel.index}" }
+    val access = if (keyless) ChannelAccess.KEYLESS else channelAccessOf(channel.index, channel.name)
+    val displayTitle = when {
+        keyless -> i18n("chats.conversation.keyless")
+        channel.name.isNotBlank() -> channel.name
+        else -> i18n("chats.conversation.channel", "index" to channel.index)
+    }
 
-    val writers = remember(messages, selfName) {
+    val writers = remember(messages, selfName, lang) {
         val grouped = LinkedHashMap<Pair<Boolean, String>, ChannelWriterSummary>()
+        val fallbackSelf = OmmeshI18n.t("chats.details.you", lang = lang)
         for (m in messages) {
             val mine = m.direction == MessageDirection.OUT
-            val who = if (mine) (selfName?.ifBlank { null } ?: "Вы") else (m.senderName?.ifBlank { null } ?: continue)
+            val who = if (mine) (selfName?.ifBlank { null } ?: fallbackSelf) else (m.senderName?.ifBlank { null } ?: continue)
             val key = mine to who
             val prev = grouped[key]
             val ts = m.timestamp
             if (prev == null) {
-                grouped[key] = ChannelWriterSummary(name = who, mine = mine, count = 1, lastAtSec = ts, lastHops = m.hops)
+                grouped[key] = ChannelWriterSummary(name = who, mine = mine, count = 1, lastAtSec = ts, lastMsg = m)
             } else {
                 grouped[key] = prev.copy(
                     count = prev.count + 1,
                     lastAtSec = maxOf(prev.lastAtSec, ts),
-                    lastHops = if (ts >= prev.lastAtSec) m.hops else prev.lastHops
+                    lastMsg = if (ts >= prev.lastAtSec) m else prev.lastMsg
                 )
             }
         }
         grouped.values.sortedByDescending { it.lastAtSec }
     }
 
-    if (writersOpen) {
-        BackHandler { writersOpen = false }
-        ChannelWritersScreen(
-            writers = writers,
-            contacts = contacts,
-            onOpenProfile = { key ->
-                writersOpen = false
-                onOpenContactProfile(key)
-            },
-            onOpenDirect = { key ->
-                writersOpen = false
-                onOpenDirectChat(key)
-            },
-            onMention = { name ->
-                writersOpen = false
-                onMentionInChannel(name)
-            },
-            onBack = { writersOpen = false }
-        )
-        return
+    val hasBottomBar = workspaceHasBottomBar()
+    val scrollState = rememberScrollState()
+    LaunchedEffect(convId) {
+        scrollState.scrollTo(0)
     }
 
     fun commitRename() {
+        if (!online) return
         val next = nameDraft.trim()
         if (next.isEmpty() || next == channel.name) {
             nameDraft = channel.name
             return
         }
         onRenameChannel(channel.index, next, channel.secret)
-        toastMsg = "Переименовано"
+        toastMsg = OmmeshI18n.t("chats.channel.renamed", lang = lang)
     }
 
     Box(
@@ -215,205 +237,278 @@ fun ChannelInfoScreen(
             .fillMaxSize()
             .background(c.bg)
     ) {
-        Column(modifier = Modifier.fillMaxSize()) {
-            OmmeshScreenHead(title = "Канал", onBack = onBack)
+        if (writersOpen) {
+            BackHandler { writersOpen = false }
+            ChannelWritersScreen(
+                writers = writers,
+                contacts = contacts,
+                hasBottomBar = hasBottomBar,
+                onOpenProfile = { key ->
+                    writersOpen = false
+                    onOpenContactProfile(key)
+                },
+                onOpenDirect = { key ->
+                    writersOpen = false
+                    onOpenDirectChat(key)
+                },
+                onMention = { name ->
+                    writersOpen = false
+                    onMentionInChannel(name)
+                },
+                onFilterSender = if (onFilterSender != null) {
+                    { name, mine ->
+                        writersOpen = false
+                        onFilterSender(name, mine)
+                    }
+                } else null,
+                onShowToast = { toastMsg = it },
+                onBack = { writersOpen = false }
+            )
+        } else {
+            Column(modifier = Modifier.fillMaxSize()) {
+                OmmeshScreenHead(
+                    title = i18n(if (keyless) "chats.keyless.head" else "chats.channel.title"),
+                    onBack = onBack
+                )
 
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .verticalScroll(rememberScrollState())
-                    .navigationBarsPadding()
-                    .padding(vertical = 20.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp)
-            ) {
-                // Centered 68dp Hero (matches .hero in ChannelView.tsx)
                 Column(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                        .fillMaxSize()
+                        .verticalScroll(scrollState)
+                        .let { m -> if (!hasBottomBar) m.navigationBarsPadding() else m }
+                        .padding(top = 20.dp, bottom = 28.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp)
                 ) {
-                    OmmeshAvatar(name = displayTitle, size = 68.dp, channel = access)
-                    Text(
-                        text = displayTitle,
-                        color = c.text,
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(4.dp))
-                            .clickable {
-                                copyToClipboard(context, "channel", displayTitle)
-                                toastMsg = "Скопировано"
-                            }
-                            .padding(horizontal = 6.dp, vertical = 2.dp)
-                    )
-                    Text(
-                        text = "Канал ${channel.index} в радио",
-                        color = c.textMuted,
-                        fontSize = 12.5.sp
-                    )
-                }
-
-                // Exact `ChatNotices` group: Уведомления / Звук / Фон (ChatNotices.tsx)
-                OmmeshGroup {
-                    val noticeLabel = NOTICE_LEVELS.firstOrNull { it.first == noticeLevel }?.second ?: "По умолчанию (Все)"
-                    OmmeshLinkRow(
-                        icon = if (noticeLevel == "off") OmmeshIcons.BellOff else OmmeshIcons.Bell,
-                        label = "Уведомления",
-                        hint = if (noticeLevel == "mentions") "Только когда кто-то пишет ваше имя." else null,
-                        value = noticeLabel,
-                        onClick = { pickerKind = "notice" }
-                    )
-                    if (noticeLevel != "off") {
-                        OmmeshRowDivider()
-                        val soundLabel = SOUND_OPTIONS.firstOrNull { it.first == soundId }?.second ?: "По умолчанию (Чирп)"
-                        OmmeshLinkRow(
-                            icon = OmmeshIcons.Speaker,
-                            label = "Звук",
-                            value = soundLabel,
-                            onClick = { pickerKind = "sound" }
-                        )
-                    }
-                    OmmeshRowDivider()
-                    val bgLabel = BG_OPTIONS.firstOrNull { it.first == bgId }?.second ?: "По умолчанию"
-                    OmmeshLinkRow(
-                        icon = OmmeshIcons.Picture,
-                        label = "Фон",
-                        value = bgLabel,
-                        onClick = { pickerKind = "bg" }
-                    )
-                    OmmeshRowDivider()
-                    var regionTag by remember(channel.conversationId) {
-                        mutableStateOf(prefs.getString("region_${channel.conversationId}", "") ?: "")
-                    }
-                    var regionSheetOpen by remember { mutableStateOf(false) }
-                    OmmeshLinkRow(
-                        icon = OmmeshIcons.Location,
-                        label = "Регион",
-                        value = regionTag.ifBlank { "Вся сеть" },
-                        onClick = { regionSheetOpen = true }
-                    )
-                    if (regionSheetOpen) {
-                        dev.cm4ker.meshnet.app.ui.components.RegionSheet(
-                            title = "Регион канала",
-                            prefKey = "region_${channel.conversationId}",
-                            currentRegion = regionTag,
-                            onSelect = { regionTag = it },
-                            onDismiss = { regionSheetOpen = false }
-                        )
-                    }
-                }
-
-                // Writers row with overlapping 22dp mini-avatars -> opens full ChannelWriters screen
-                if (writers.isNotEmpty()) {
-                    OmmeshGroup {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 48.dp)
-                                .clickable { writersOpen = true }
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text("Кто писал", color = c.text, fontSize = 14.sp)
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Row {
-                                    writers.take(3).forEachIndexed { idx, w ->
-                                        Box(modifier = Modifier.offset(x = (-idx * 5).dp)) {
-                                            OmmeshAvatar(name = w.name, size = 22.dp)
-                                        }
-                                    }
-                                }
-                                Text("${writers.size}", color = c.textMuted, fontSize = 13.5.sp)
-                                OmmeshIcon(OmmeshIcons.ChevronRight, tint = c.textFaint, size = 14.dp)
-                            }
-                        }
-                    }
-                }
-
-                // Editable channel name
-                OmmeshGroup(title = "НАЗВАНИЕ") {
+                    // Centered 68dp Hero (matches .hero in ChannelView.tsx / KeylessView)
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                            .padding(horizontal = 16.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        val canSave = nameDraft.trim().isNotEmpty() && nameDraft.trim() != channel.name
-                        OmmeshTextInput(
-                            value = nameDraft,
-                            onValueChange = { if (it.toByteArray(Charsets.UTF_8).size <= 31) nameDraft = it },
-                            placeholder = "Название канала",
-                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                            keyboardActions = KeyboardActions(onDone = {
-                                focusManager.clearFocus()
-                                commitRename()
-                            }),
-                            modifier = Modifier.fillMaxWidth()
+                        OmmeshAvatar(name = displayTitle, size = 68.dp, channel = access)
+                        if (keyless) {
+                            Text(
+                                text = displayTitle,
+                                color = c.text,
+                                fontSize = 22.sp,
+                                lineHeight = 28.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                letterSpacing = (-0.22).sp,
+                                textAlign = TextAlign.Center
+                            )
+                        } else {
+                            OmmeshHeroName(
+                                name = displayTitle,
+                                centered = true,
+                                onCopy = { copied ->
+                                    copyToClipboard(context, "channel", copied)
+                                    toastMsg = OmmeshI18n.t("common.copied", lang = lang)
+                                }
+                            )
+                        }
+                        Text(
+                            text = if (keyless) {
+                                i18n("chats.keyless.subtitle")
+                            } else {
+                                i18n("chats.channel.slot", "index" to channel.index)
+                            },
+                            color = c.textMuted,
+                            fontSize = 12.5.sp,
+                            textAlign = TextAlign.Center
                         )
-                        if (canSave) {
-                            OmmeshButton(
-                                onClick = {
-                                    focusManager.clearFocus()
-                                    commitRename()
-                                },
-                                variant = OmmeshButtonVariant.PRIMARY,
-                                modifier = Modifier.fillMaxWidth()
+                    }
+
+                    if (keyless) {
+                        Text(
+                            text = i18n("chats.keyless.about"),
+                            color = c.textFaint,
+                            fontSize = 12.5.sp,
+                            lineHeight = 17.sp,
+                            modifier = Modifier.padding(horizontal = 24.dp)
+                        )
+                    }
+
+                    // Shared ChatNotices + Sound + 9 Chat Backgrounds (`ChatNotices.tsx`)
+                    ChatNoticesGroup(
+                        convId = convId,
+                        displayName = displayTitle,
+                        kind = "channel",
+                        mutedFallback = muted,
+                        onSyncLegacyMute = { nextMuted ->
+                            if (nextMuted != muted) onToggleMute()
+                        }
+                    )
+
+                    // Channel's own flood region (not shown for keyless)
+                    if (!keyless && DomainHelpers.regionSupport(snapshot.deviceInfo).channel) {
+                        var regionSheetOpen by remember { mutableStateOf(false) }
+                        val ownRegion = snapshot.channelRegions[channel.secret.lowercase()]
+                        OmmeshGroup {
+                            OmmeshLinkRow(
+                                icon = OmmeshIcons.Map,
+                                label = i18n("chats.channel.region"),
+                                value = DomainHelpers.regionLabelRu(
+                                    region = ownRegion,
+                                    radio = snapshot.floodRegion,
+                                    channel = true
+                                ),
+                                onClick = { regionSheetOpen = true }
+                            )
+                        }
+                        if (regionSheetOpen) {
+                            RegionSheet(
+                                snapshot = snapshot,
+                                target = RegionTarget.Channel(channel.index),
+                                onSetRadioRegion = {},
+                                onSetChannelRegion = onSetChannelRegion,
+                                onAskRegions = onStartRegionSurvey,
+                                onClearSurvey = onClearRegionSurvey,
+                                onDismiss = { regionSheetOpen = false }
+                            )
+                        }
+                    }
+
+                    // Writers row with overlapping 22dp mini-avatars & 2dp separator rings -> opens ChannelWriters
+                    if (writers.isNotEmpty()) {
+                        val preview = writers.take(3)
+                        OmmeshGroup {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .clickable { writersOpen = true }
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
                             ) {
-                                Text("Сохранить", color = c.accentContrast, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                                Text(i18n("chats.channel.writers"), color = c.text, fontSize = 14.sp)
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.CenterStart) {
+                                        preview.forEachIndexed { idx, w ->
+                                            Box(
+                                                modifier = Modifier
+                                                    .padding(start = (idx * 16).dp)
+                                                    .size(26.dp)
+                                                    .clip(c.shape(999.dp))
+                                                    .background(c.panel),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                OmmeshAvatar(name = w.name, size = 22.dp)
+                                            }
+                                        }
+                                    }
+                                    Text(
+                                        text = "${writers.size}",
+                                        color = c.textMuted,
+                                        fontSize = 13.5.sp,
+                                        style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum")
+                                    )
+                                    OmmeshIcon(OmmeshIcons.ChevronRight, tint = c.textFaint, size = 14.dp)
+                                }
                             }
                         }
                     }
-                }
 
-                // Channel secret key (copyable)
-                OmmeshGroup(
-                    title = "КЛЮЧ",
-                    note = "Канал читает каждый, у кого есть этот ключ. Отправьте его тем, кого хотите позвать."
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable {
-                                copyToClipboard(context, "channel-key", channel.secret)
-                                toastMsg = "Ключ скопирован"
+                    if (keyless) {
+                        OmmeshGroup {
+                            OmmeshLinkRow(
+                                icon = OmmeshIcons.Trash,
+                                label = i18n("chats.row.deleteChat"),
+                                danger = true,
+                                showChevron = false,
+                                onClick = { confirmRemove = true }
+                            )
+                        }
+                    } else {
+                        // Editable channel name (gated on `online`)
+                        OmmeshGroup(title = i18n("chats.channel.name")) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                val canSave = online && nameDraft.trim().isNotEmpty() && nameDraft.trim() != channel.name
+                                OmmeshTextInput(
+                                    value = nameDraft,
+                                    onValueChange = { if (it.toByteArray(Charsets.UTF_8).size <= 31) nameDraft = it },
+                                    placeholder = i18n("chats.channel.nameLabel"),
+                                    enabled = online,
+                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                                    keyboardActions = KeyboardActions(onDone = {
+                                        focusManager.clearFocus()
+                                        commitRename()
+                                    }),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                if (canSave) {
+                                    OmmeshButton(
+                                        onClick = {
+                                            focusManager.clearFocus()
+                                            commitRename()
+                                        },
+                                        variant = OmmeshButtonVariant.PRIMARY,
+                                        enabled = online,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text(i18n("common.save"), color = c.accentContrast, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                                    }
+                                }
                             }
-                            .padding(horizontal = 12.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Text(
-                            text = channel.secret,
-                            color = c.text,
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 12.sp,
-                            modifier = Modifier.weight(1f)
-                        )
-                        OmmeshIcon(OmmeshIcons.Copy, tint = c.textFaint, size = 15.dp)
-                    }
-                }
+                        }
 
-                if (channel.index == 0) {
-                    Text(
-                        text = "Первый канал остаётся в радио.",
-                        color = c.textFaint,
-                        fontSize = 12.sp,
-                        modifier = Modifier.padding(horizontal = 24.dp)
-                    )
-                } else {
-                    OmmeshGroup {
-                        OmmeshLinkRow(
-                            icon = OmmeshIcons.Trash,
-                            label = "Удалить канал",
-                            danger = true,
-                            showChevron = false,
-                            onClick = { confirmRemove = true }
-                        )
+                        // Channel secret key (copyable)
+                        OmmeshGroup(
+                            title = i18n("chats.channel.key"),
+                            note = i18n("chats.channel.keyNote")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .clickable {
+                                        copyToClipboard(context, "channel-key", channel.secret)
+                                        toastMsg = OmmeshI18n.t("chats.channel.keyCopied", lang = lang)
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Text(
+                                    text = channel.secret,
+                                    color = c.text,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 12.sp,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                OmmeshIcon(OmmeshIcons.Copy, tint = c.textFaint, size = 15.dp)
+                            }
+                        }
+
+                        if (channel.index == 0) {
+                            Text(
+                                text = i18n("chats.channel.firstStays"),
+                                color = c.textFaint,
+                                fontSize = 12.sp,
+                                modifier = Modifier.padding(horizontal = 24.dp)
+                            )
+                        } else {
+                            OmmeshGroup {
+                                OmmeshLinkRow(
+                                    icon = OmmeshIcons.Trash,
+                                    label = i18n("chats.channel.remove"),
+                                    danger = true,
+                                    showChevron = false,
+                                    disabled = !online,
+                                    onClick = { confirmRemove = true }
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -423,122 +518,32 @@ fun ChannelInfoScreen(
             text = toastMsg,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .navigationBarsPadding()
+                .let { m -> if (!hasBottomBar) m.navigationBarsPadding() else m }
                 .padding(bottom = 18.dp)
         )
     }
 
-    // Select picker bottom sheet (Уведомления / Звук / Фон)
-    val activePicker = pickerKind
-    if (activePicker != null) {
-        val (sheetTitle, options, current) = when (activePicker) {
-            "notice" -> Triple("Уведомления", NOTICE_LEVELS, noticeLevel)
-            "sound" -> Triple("Звук", SOUND_OPTIONS, soundId)
-            else -> Triple("Фон", BG_OPTIONS, bgId)
-        }
-        ModalBottomSheet(
-            onDismissRequest = { pickerKind = null },
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-            containerColor = c.elevated,
-            dragHandle = {
-                Box(
-                    modifier = Modifier
-                        .padding(top = 10.dp, bottom = 4.dp)
-                        .width(36.dp)
-                        .heightIn(min = 4.dp)
-                        .clip(RoundedCornerShape(2.dp))
-                        .background(c.borderStrong)
-                )
-            }
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .padding(bottom = 18.dp)
-            ) {
-                Text(
-                    text = sheetTitle,
-                    color = c.textMuted,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
-                )
-                options.forEach { (id, label) ->
-                    val selected = id == current
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp)
-                            .clickable {
-                                when (activePicker) {
-                                    "notice" -> {
-                                        val wasOff = noticeLevel == "off"
-                                        val nowOff = id == "off"
-                                        noticeLevel = id
-                                        prefs.edit().putString("notice_$convId", id).apply()
-                                        if (wasOff != nowOff) onToggleMute()
-                                    }
-                                    "sound" -> {
-                                        soundId = id
-                                        prefs.edit().putString("chat_sound_$convId", id).apply()
-                                    }
-                                    else -> {
-                                        bgId = id
-                                        prefs.edit().putString("bg_$convId", id).apply()
-                                    }
-                                }
-                                pickerKind = null
-                            }
-                            .padding(horizontal = 16.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = label,
-                            color = if (selected) c.accent else c.text,
-                            fontSize = 15.sp,
-                            fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal
-                        )
-                        if (selected) {
-                            OmmeshIcon(OmmeshIcons.Check, tint = c.accent, size = 18.dp)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     if (confirmRemove) {
-        AlertDialog(
-            onDismissRequest = { confirmRemove = false },
-            containerColor = c.elevated,
-            titleContentColor = c.text,
-            textContentColor = c.textMuted,
-            title = { Text("Удалить $displayTitle?", fontSize = 15.sp, fontWeight = FontWeight.SemiBold) },
-            text = {
-                Text(
-                    text = "Радио перестанет его слушать. Сообщения останутся на этом устройстве.",
-                    fontSize = 13.sp,
-                    lineHeight = 18.sp
-                )
+        val fallbackName = i18n("chats.channel.fallbackName", "index" to channel.index)
+        val removeName = if (keyless) displayTitle else channel.name.ifBlank { fallbackName }
+        OmmeshConfirmDialog(
+            title = if (keyless) {
+                i18n("chats.list.dropTitle", "name" to removeName)
+            } else {
+                i18n("chats.channel.removeTitle", "name" to removeName)
             },
-            confirmButton = {
-                OmmeshButton(
-                    onClick = {
-                        confirmRemove = false
-                        onRemoveChannel(channel.index)
-                    },
-                    variant = OmmeshButtonVariant.DANGER
-                ) {
-                    Text("Удалить", color = c.danger, fontSize = 13.sp)
+            body = i18n(if (keyless) "chats.list.dropBody" else "chats.channel.removeBody"),
+            confirmLabel = i18n(if (keyless) "common.delete" else "chats.channel.removeConfirm"),
+            confirmVariant = OmmeshButtonVariant.DANGER,
+            onConfirm = {
+                confirmRemove = false
+                if (keyless && onDeleteConversation != null) {
+                    onDeleteConversation()
+                } else {
+                    onRemoveChannel(channel.index)
                 }
             },
-            dismissButton = {
-                OmmeshButton(onClick = { confirmRemove = false }) {
-                    Text("Отмена", color = c.text, fontSize = 13.sp)
-                }
-            }
+            onDismiss = { confirmRemove = false }
         )
     }
 }
@@ -548,13 +553,18 @@ fun ChannelInfoScreen(
 private fun ChannelWritersScreen(
     writers: List<ChannelWriterSummary>,
     contacts: List<ContactRecord>,
+    hasBottomBar: Boolean,
     onOpenProfile: (String) -> Unit,
     onOpenDirect: (String) -> Unit,
     onMention: (String) -> Unit,
+    onFilterSender: ((name: String, mine: Boolean) -> Unit)?,
+    onShowToast: (String) -> Unit,
     onBack: () -> Unit
 ) {
     val c = LocalOmmeshColors.current
+    val lang = LocalOmmeshLang.current
     val context = LocalContext.current
+    val appPrefs by AppSettingsStore.prefs.collectAsState()
     var query by remember { mutableStateOf("") }
     var menuWriter by remember { mutableStateOf<ChannelWriterSummary?>(null) }
     var pickMatches by remember { mutableStateOf<Pair<String, List<ContactRecord>>?>(null) }
@@ -569,175 +579,255 @@ private fun ChannelWritersScreen(
             .fillMaxSize()
             .background(c.bg)
     ) {
-        OmmeshScreenHead(title = "Кто писал", onBack = onBack)
+        OmmeshScreenHead(title = i18n("chats.writers.title"), onBack = onBack)
 
-        Box(
+        Column(
             modifier = Modifier
+                .weight(1f)
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 8.dp)
+                .verticalScroll(rememberScrollState())
+                .let { m -> if (!hasBottomBar) m.navigationBarsPadding() else m }
+                .padding(top = 10.dp, bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            OmmeshSearchField(
-                value = query,
-                onValueChange = { query = it },
-                placeholder = "Найти по имени",
-                trailingNote = if (q.isNotEmpty()) "${shown.size} из ${writers.size}" else pluralRu(writers.size, "человек", "человека", "человек"),
-                noteHighlighted = q.isNotEmpty(),
-                modifier = Modifier.fillMaxWidth()
-            )
-        }
-
-        if (shown.isEmpty()) {
             Box(
                 modifier = Modifier
-                    .weight(1f)
                     .fillMaxWidth()
-                    .padding(24.dp),
-                contentAlignment = Alignment.TopCenter
+                    .padding(horizontal = 12.dp)
             ) {
-                Text(
-                    text = if (writers.isEmpty()) "Здесь ещё никто не писал." else "Никого с таким именем.",
-                    color = c.textMuted,
-                    fontSize = 13.5.sp
+                OmmeshSearchField(
+                    value = query,
+                    onValueChange = { query = it },
+                    placeholder = i18n("chats.writers.find"),
+                    trailingNote = if (q.isNotEmpty()) {
+                        i18n("chats.writers.shown", "shown" to shown.size, "count" to writers.size)
+                    } else {
+                        i18n("chats.writers.count", count = writers.size)
+                    },
+                    noteHighlighted = q.isNotEmpty(),
+                    modifier = Modifier.fillMaxWidth()
                 )
             }
-        } else {
-            LazyColumn(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-            ) {
-                items(shown, key = { "${it.mine}:${it.name}" }) { w ->
-                    val sub = buildString {
-                        if (w.mine) append("вы · ")
-                        if (w.lastAtSec > 0) {
-                            append(formatAgo(w.lastAtSec))
-                            append(" · ")
+
+            if (shown.isEmpty()) {
+                Text(
+                    text = i18n(if (writers.isEmpty()) "chats.writers.none" else "chats.writers.noMatch"),
+                    color = c.textFaint,
+                    fontSize = 12.5.sp,
+                    lineHeight = 17.sp,
+                    modifier = Modifier.padding(horizontal = 24.dp, vertical = 4.dp)
+                )
+            } else {
+                OmmeshGroup(note = if (writers.isNotEmpty()) i18n("chats.writers.note") else null) {
+                    shown.forEachIndexed { idx, w ->
+                        if (idx > 0) OmmeshRowDivider()
+                        val blockId = if (!w.mine) AppSettingsStore.channelBlockId(w.name) else null
+                        val blocked = blockId != null && blockId in appPrefs.globalBlockedSenders
+                        val parts = buildList {
+                            if (w.mine) add(OmmeshI18n.t("chats.writers.you", lang = lang))
+                            if (blocked) add(OmmeshI18n.t("chats.writers.blocked", lang = lang))
+                            if (w.lastAtSec > 0L) add(formatAgoPhrase(w.lastAtSec * 1000L))
+                            add(OmmeshI18n.t("chats.writers.messages", count = w.count, lang = lang))
                         }
-                        append(pluralRu(w.count, "сообщение", "сообщения", "сообщений"))
-                    }
-                    val hopsText = when (val h = w.lastHops) {
-                        null -> null
-                        0 -> "напрямую"
-                        else -> pluralRu(h, "хоп", "хопа", "хопов")
-                    }
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable(enabled = !w.mine) { menuWriter = w }
-                            .padding(horizontal = 16.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        OmmeshAvatar(name = w.name, size = 34.dp)
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = w.name,
-                                color = c.text,
-                                fontSize = 14.5.sp,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = sub,
-                                color = c.textMuted,
-                                fontSize = 12.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                        val hopsText = when (val h = w.lastMsg.hops) {
+                            null -> null
+                            0 -> i18n("chats.chat.direct")
+                            else -> i18n("chats.chat.hops", count = h)
                         }
-                        if (hopsText != null) {
-                            Text(text = hopsText, color = c.textFaint, fontSize = 12.sp)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .clickable(enabled = !w.mine || onFilterSender != null) {
+                                    if (w.mine) {
+                                        onFilterSender?.invoke(w.name, true)
+                                    } else {
+                                        menuWriter = w
+                                    }
+                                }
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            OmmeshAvatar(name = w.name, size = 32.dp)
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = w.name,
+                                    color = c.text,
+                                    fontSize = 14.sp,
+                                    lineHeight = 18.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = parts.joinToString(" · "),
+                                    color = c.textFaint,
+                                    fontSize = 12.sp,
+                                    lineHeight = 16.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            if (hopsText != null) {
+                                Text(text = hopsText, color = c.textMuted, fontSize = 13.sp, maxLines = 1)
+                            }
                         }
                     }
-                    OmmeshRowDivider()
                 }
-                item {
-                    Text(
-                        text = "Здесь только те, кто писал, по сообщениям на этом устройстве. Кто канал только читает, ничего не шлёт, и его не видно.",
-                        color = c.textFaint,
-                        fontSize = 12.sp,
-                        lineHeight = 17.sp,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)
-                    )
-                }
+            }
+
+            if (shown.isEmpty() && writers.isNotEmpty()) {
+                Text(
+                    text = i18n("chats.writers.note"),
+                    color = c.textFaint,
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp,
+                    modifier = Modifier.padding(horizontal = 24.dp)
+                )
             }
         }
     }
 
-    // Writer action menu (matches writerMenu in ChannelWriters.tsx)
+    // Writer action menu (matches writerMenu in ChannelWriters.tsx & sheets.css)
     val w = menuWriter
     if (w != null) {
         val found = remember(w.name, contacts) {
             contacts.filter { it.name.equals(w.name, ignoreCase = true) }
         }
         val one = found.singleOrNull()
+        val blockId = AppSettingsStore.channelBlockId(w.name)
+        val blocked = blockId != null && blockId in appPrefs.globalBlockedSenders
+        val way = remember(w.lastMsg, contacts, lang) { writerWayOf(w.lastMsg, contacts, lang) }
         ModalBottomSheet(
             onDismissRequest = { menuWriter = null },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
             containerColor = c.elevated,
+            contentColor = c.text,
+            shape = c.sheetShape(),
             dragHandle = null
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .navigationBarsPadding()
-                    .padding(top = 14.dp, bottom = 18.dp)
+                    .verticalScroll(rememberScrollState())
+                    .padding(bottom = 20.dp)
             ) {
+                OmmeshSheetGrab()
                 Text(
-                    text = w.name,
-                    color = c.textMuted,
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+                    text = if (way != null) "${w.name} · $way" else w.name,
+                    color = c.text,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 10.dp)
                 )
-                OmmeshLinkRow(
-                    icon = OmmeshIcons.Person,
-                    label = "Профиль",
-                    hint = when {
-                        found.isEmpty() -> "Анонса ещё не слышно"
-                        one != null -> "${nodeKindRu(one.type)} · ${routeLabelRu(one.outPathLen) ?: "по всей сети"}"
-                        else -> "${pluralRu(found.size, "узел", "узла", "узлов")} с именем ${w.name}"
-                    },
-                    showChevron = false,
-                    onClick = {
-                        menuWriter = null
-                        when {
-                            one != null -> onOpenProfile(one.publicKey)
-                            found.size > 1 -> pickMatches = w.name to found
-                        }
-                    }
-                )
-                if (one != null && (one.type == 1 || one.type == 3)) {
+                OmmeshGroup(onSheet = true) {
                     OmmeshLinkRow(
-                        icon = OmmeshIcons.Reply,
-                        label = "Написать лично",
+                        icon = OmmeshIcons.Person,
+                        label = i18n("chats.writers.profile"),
+                        hint = when {
+                            found.isEmpty() -> i18n("chats.writers.noAdvert")
+                            one != null -> writerNodeLine(one, lang)
+                            else -> i18n("chats.chat.sameName", "count" to found.size, "name" to w.name)
+                        },
+                        disabled = found.isEmpty(),
                         showChevron = false,
                         onClick = {
                             menuWriter = null
-                            onOpenDirect(one.publicKey)
+                            when {
+                                one != null -> onOpenProfile(one.publicKey)
+                                found.size > 1 -> pickMatches = w.name to found
+                            }
                         }
                     )
+                    if (one != null && (one.type == 1 || one.type == 3)) {
+                        OmmeshRowDivider()
+                        OmmeshLinkRow(
+                            leading = {
+                                Box(modifier = Modifier.width(20.dp), contentAlignment = Alignment.Center) {
+                                    OmmeshChatTabIcon(
+                                        tint = c.textMuted,
+                                        apexColor = c.textMuted,
+                                        active = false,
+                                        size = 17.dp
+                                    )
+                                }
+                            },
+                            label = i18n("chats.writers.write"),
+                            showChevron = false,
+                            onClick = {
+                                menuWriter = null
+                                onOpenDirect(one.publicKey)
+                            }
+                        )
+                    }
+                    OmmeshRowDivider()
+                    OmmeshLinkRow(
+                        icon = OmmeshIcons.At,
+                        label = i18n("chats.writers.mention"),
+                        showChevron = false,
+                        onClick = {
+                            menuWriter = null
+                            onMention(w.name)
+                        }
+                    )
+                    OmmeshRowDivider()
+                    OmmeshLinkRow(
+                        icon = OmmeshIcons.Copy,
+                        label = i18n("common.copyName"),
+                        showChevron = false,
+                        onClick = {
+                            copyToClipboard(context, "name", w.name)
+                            onShowToast(OmmeshI18n.t("common.copied", lang = lang))
+                            menuWriter = null
+                        }
+                    )
+                    if (!blocked && onFilterSender != null) {
+                        OmmeshRowDivider()
+                        OmmeshLinkRow(
+                            icon = OmmeshIcons.Search,
+                            label = i18n("chats.writers.theirs"),
+                            hint = i18n("chats.writers.messages", count = w.count),
+                            showChevron = false,
+                            onClick = {
+                                menuWriter = null
+                                onFilterSender(w.name, false)
+                            }
+                        )
+                    }
                 }
-                OmmeshLinkRow(
-                    icon = OmmeshIcons.At,
-                    label = "Упомянуть в канале",
-                    showChevron = false,
-                    onClick = {
-                        menuWriter = null
-                        onMention(w.name)
+                if (blockId != null) {
+                    Spacer(modifier = Modifier.height(12.dp))
+                    OmmeshGroup(onSheet = true) {
+                        if (blocked) {
+                            OmmeshLinkRow(
+                                icon = OmmeshIcons.Block,
+                                label = i18n("chats.blocked.unblock", "name" to w.name),
+                                showChevron = false,
+                                onClick = {
+                                    AppSettingsStore.unblockSender(blockId)
+                                    onShowToast(OmmeshI18n.t("chats.blocked.unblocked", "name" to w.name, lang = lang))
+                                    menuWriter = null
+                                }
+                            )
+                        } else {
+                            OmmeshLinkRow(
+                                icon = OmmeshIcons.Block,
+                                label = i18n("chats.blocked.block", "name" to w.name),
+                                hint = i18n("chats.blocked.byName"),
+                                danger = true,
+                                showChevron = false,
+                                onClick = {
+                                    AppSettingsStore.blockChannelSender(w.name)
+                                    onShowToast(OmmeshI18n.t("chats.blocked.blocked", "name" to w.name, lang = lang))
+                                    menuWriter = null
+                                }
+                            )
+                        }
                     }
-                )
-                OmmeshLinkRow(
-                    icon = OmmeshIcons.Copy,
-                    label = "Копировать имя",
-                    showChevron = false,
-                    onClick = {
-                        copyToClipboard(context, "name", w.name)
-                        menuWriter = null
-                    }
-                )
+                }
             }
         }
     }
@@ -748,41 +838,59 @@ private fun ChannelWritersScreen(
             onDismissRequest = { pickMatches = null },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
             containerColor = c.elevated,
+            contentColor = c.text,
+            shape = c.sheetShape(),
             dragHandle = null
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .navigationBarsPadding()
-                    .padding(top = 14.dp, bottom = 18.dp)
+                    .verticalScroll(rememberScrollState())
+                    .padding(bottom = 20.dp)
             ) {
+                OmmeshSheetGrab()
                 Text(
-                    text = "${pluralRu(matches.second.size, "узел", "узла", "узлов")} с именем ${matches.first}",
-                    color = c.textMuted,
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+                    text = i18n("chats.chat.sameName", "count" to matches.second.size, "name" to matches.first),
+                    color = c.text,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 10.dp)
                 )
-                matches.second.forEach { contact ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable {
-                                pickMatches = null
-                                onOpenProfile(contact.publicKey)
+                OmmeshGroup(onSheet = true) {
+                    matches.second.forEachIndexed { idx, contact ->
+                        if (idx > 0) OmmeshRowDivider()
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .clickable {
+                                    pickMatches = null
+                                    onOpenProfile(contact.publicKey)
+                                }
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            OmmeshAvatar(name = contact.name, size = 28.dp, nodeType = contact.type)
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = contact.name,
+                                    color = c.text,
+                                    fontSize = 14.sp,
+                                    lineHeight = 18.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = writerNodeLine(contact, lang),
+                                    color = c.textFaint,
+                                    fontSize = 12.sp,
+                                    lineHeight = 16.sp
+                                )
                             }
-                            .padding(horizontal = 16.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        OmmeshAvatar(name = contact.name, size = 30.dp, nodeType = contact.type)
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(contact.name, color = c.text, fontSize = 14.5.sp, fontWeight = FontWeight.Medium)
-                            Text(
-                                text = "${nodeKindRu(contact.type)} · ${routeLabelRu(contact.outPathLen) ?: "по всей сети"}",
-                                color = c.textMuted,
-                                fontSize = 12.sp
-                            )
                         }
                     }
                 }

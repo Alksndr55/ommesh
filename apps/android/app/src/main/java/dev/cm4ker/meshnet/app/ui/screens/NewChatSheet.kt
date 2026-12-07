@@ -5,18 +5,15 @@ import android.content.Context
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.ModalBottomSheet
@@ -37,8 +34,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.cm4ker.meshnet.app.model.ContactRecord
+import dev.cm4ker.meshnet.app.model.DomainHelpers
+import dev.cm4ker.meshnet.app.model.ParsedPastedKey
 import dev.cm4ker.meshnet.app.model.SessionSnapshot
 import dev.cm4ker.meshnet.app.text.SharedDomainText
+import dev.cm4ker.meshnet.app.text.i18n
 import dev.cm4ker.meshnet.app.ui.components.OmmeshAvatar
 import dev.cm4ker.meshnet.app.ui.components.OmmeshButton
 import dev.cm4ker.meshnet.app.ui.components.OmmeshButtonSize
@@ -56,15 +57,71 @@ import dev.cm4ker.meshnet.app.ui.components.nodeKindRu
 import dev.cm4ker.meshnet.app.ui.components.routeLabelRu
 import dev.cm4ker.meshnet.app.ui.theme.LocalOmmeshColors
 import java.security.SecureRandom
+import java.util.Locale
 
 private enum class NewChatStep {
     MENU, PEOPLE, KEY, PUBLIC, JOIN, CREATE
 }
 
+private const val MAX_CONTACT_NAME_BYTES = 31
+private val SECRET_STRIP_REGEX = Regex("[\\s-]+")
+private val HEX_32_REGEX = Regex("^[0-9a-f]{32}$")
+private val WHITESPACE_REGEX = Regex("\\s+")
+
 private fun randomSecretHex(): String {
     val bytes = ByteArray(16)
     SecureRandom().nextBytes(bytes)
     return bytes.joinToString("") { "%02x".format(it) }
+}
+
+internal fun isConversationNodeType(kind: Int): Boolean = kind == 1 || kind == 3
+
+/**
+ * Port of `hashtagName` in `apps/web/src/lib/channels.ts`:
+ * one leading `#`, lower case, no spaces; empty string when nothing is left.
+ */
+internal fun normalizeHashtagChannelName(raw: String): String {
+    val bare = raw.trim().trimStart('#').replace(WHITESPACE_REGEX, "").lowercase(Locale.ROOT)
+    return if (bare.isEmpty()) "" else "#$bare"
+}
+
+/**
+ * Port of `freeChannelIndex` in `apps/web/src/lib/channels.ts`:
+ * - Reuses an existing channel slot on the radio when [secretHex] matches it.
+ * - Otherwise picks the first free slot (`0 until maxChannels`) that has no prior message history,
+ *   falling back to the first free slot, or `-1` when every slot is taken.
+ */
+internal fun freeChannelIndex(
+    snapshot: SessionSnapshot,
+    secretHex: String? = null
+): Int {
+    val normSecret = secretHex?.trim()?.lowercase(Locale.ROOT)?.takeIf { HEX_32_REGEX.matches(it) }
+    if (normSecret != null) {
+        snapshot.channels.firstOrNull { it.secret.equals(normSecret, ignoreCase = true) }?.let {
+            return it.index
+        }
+    }
+    val used = snapshot.channels.mapTo(HashSet()) { it.index }
+    val maxCh = (snapshot.deviceInfo?.maxChannels ?: 8).coerceAtLeast(1)
+    val free = (0 until maxCh).filter { it !in used }
+    if (free.isEmpty()) return -1
+    val written = snapshot.messages.filterValues { it.isNotEmpty() }.keys
+    return free.firstOrNull { "ch:$it" !in written } ?: free.first()
+}
+
+/**
+ * Parses either a `meshcore://channel/add?...` link (via `DomainHelpers.parsePastedKey`)
+ * or a raw 32-hex-digit channel secret (with optional spaces/hyphens).
+ */
+internal fun parseChannelSecretInput(raw: String): Pair<String, String?>? {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return null
+    val parsed = DomainHelpers.parsePastedKey(trimmed)
+    if (parsed is ParsedPastedKey.Channel) {
+        return parsed.secretHex to parsed.name.ifBlank { null }
+    }
+    val stripped = trimmed.replace(SECRET_STRIP_REGEX, "").lowercase(Locale.ROOT)
+    return if (HEX_32_REGEX.matches(stripped)) stripped to null else null
 }
 
 /**
@@ -78,7 +135,10 @@ fun NewChatSheet(
     onDismiss: () -> Unit,
     onOpenConversation: (String) -> Unit,
     onCreateChannel: (Int, String, String?) -> Unit,
-    onAddContactByKey: (String, String, Int) -> Unit = { _, _, _ -> }
+    onAddContactByKey: (String, String, Int) -> Unit = { _, _, _ -> },
+    onAddContactByKeyFull: ((key: String, name: String, kind: Int, lat: Double?, lon: Double?) -> Unit)? = null,
+    onOpenProfile: ((String) -> Unit)? = null,
+    online: Boolean = true
 ) {
     val c = LocalOmmeshColors.current
     val context = LocalContext.current
@@ -87,23 +147,20 @@ fun NewChatSheet(
     var sharedSecret by remember { mutableStateOf("") }
     var sharedChannelName by remember { mutableStateOf("") }
 
-    val usedSlots = remember(snapshot.channels) { snapshot.channels.map { it.index }.toSet() }
-    val maxCh = snapshot.deviceInfo?.maxChannels ?: 8
-    val freeSlot = remember(usedSlots, maxCh) { (1 until maxCh).firstOrNull { it !in usedSlots } }
-
     val title = when (step) {
-        NewChatStep.MENU -> "Новый чат"
-        NewChatStep.PEOPLE -> "Написать человеку"
-        NewChatStep.KEY -> "Добавить по ключу"
-        NewChatStep.PUBLIC -> "Вступить в открытый #канал"
-        NewChatStep.JOIN -> "Вступить в закрытый канал"
-        NewChatStep.CREATE -> "Создать канал"
+        NewChatStep.MENU -> i18n("chats.newChat.title")
+        NewChatStep.PEOPLE -> i18n("chats.newChat.people")
+        NewChatStep.KEY -> i18n("chats.newChat.byKeyTitle")
+        NewChatStep.PUBLIC -> i18n("chats.newChat.public")
+        NewChatStep.JOIN -> i18n("chats.newChat.private")
+        NewChatStep.CREATE -> i18n("chats.newChat.create")
     }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         containerColor = c.bg,
+        shape = c.shape(18.dp),
         dragHandle = null
     ) {
         Column(
@@ -123,7 +180,12 @@ fun NewChatSheet(
             ) {
                 if (step != NewChatStep.MENU) {
                     OmmeshIconButton(onClick = { step = NewChatStep.MENU }) {
-                        OmmeshIcon(OmmeshIcons.Back, tint = c.textMuted, size = 20.dp)
+                        OmmeshIcon(
+                            OmmeshIcons.Back,
+                            tint = c.textMuted,
+                            size = 20.dp,
+                            contentDescription = i18n("common.back")
+                        )
                     }
                 } else {
                     Spacer(Modifier.padding(start = 8.dp))
@@ -138,7 +200,12 @@ fun NewChatSheet(
                     modifier = Modifier.weight(1f)
                 )
                 OmmeshIconButton(onClick = onDismiss) {
-                    OmmeshIcon(OmmeshIcons.Close, tint = c.textMuted, size = 18.dp)
+                    OmmeshIcon(
+                        OmmeshIcons.Close,
+                        tint = c.textMuted,
+                        size = 18.dp,
+                        contentDescription = i18n("common.close")
+                    )
                 }
             }
 
@@ -146,7 +213,7 @@ fun NewChatSheet(
                 OmmeshSearchField(
                     value = peopleQuery,
                     onValueChange = { peopleQuery = it },
-                    placeholder = "Найти",
+                    placeholder = i18n("chats.list.find"),
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 12.dp)
@@ -157,33 +224,33 @@ fun NewChatSheet(
 
             when (step) {
                 NewChatStep.MENU -> {
-                    OmmeshGroup(title = "ЧЕЛОВЕК") {
+                    OmmeshGroup(title = i18n("chats.newChat.person")) {
                         OmmeshLinkRow(
                             icon = OmmeshIcons.Person,
-                            label = "Из услышанных",
-                            hint = "Человек или комната, которых слышало радио",
+                            label = i18n("chats.newChat.heard"),
+                            hint = i18n("chats.newChat.peopleHint"),
                             onClick = { step = NewChatStep.PEOPLE }
                         )
                         OmmeshRowDivider()
                         OmmeshLinkRow(
-                            icon = OmmeshIcons.Users,
-                            label = "По ключу",
-                            hint = "Ключ или ссылка, которые вам прислали",
+                            icon = OmmeshIcons.PersonAdd,
+                            label = i18n("chats.newChat.byKey"),
+                            hint = i18n("chats.newChat.byKeyHint"),
                             onClick = { step = NewChatStep.KEY }
                         )
                     }
-                    OmmeshGroup(title = "КАНАЛ") {
+                    OmmeshGroup(title = i18n("chats.newChat.channel")) {
                         OmmeshLinkRow(
-                            icon = OmmeshIcons.Radio,
-                            label = "Открытый #канал",
-                            hint = "Нужно только название, например #berlin",
+                            icon = OmmeshIcons.Hash,
+                            label = i18n("chats.newChat.publicShort"),
+                            hint = i18n("chats.newChat.publicHint"),
                             onClick = { step = NewChatStep.PUBLIC }
                         )
                         OmmeshRowDivider()
                         OmmeshLinkRow(
                             icon = OmmeshIcons.Lock,
-                            label = "Закрытый, по ключу",
-                            hint = "По названию и ключу, которые вам прислали",
+                            label = i18n("chats.newChat.privateShort"),
+                            hint = i18n("chats.newChat.privateHint"),
                             onClick = {
                                 sharedSecret = ""
                                 sharedChannelName = ""
@@ -193,26 +260,26 @@ fun NewChatSheet(
                         OmmeshRowDivider()
                         OmmeshLinkRow(
                             icon = OmmeshIcons.Plus,
-                            label = "Создать",
-                            hint = "С новым ключом — поделитесь им с теми, кого хотите позвать",
+                            label = i18n("chats.newChat.createShort"),
+                            hint = i18n("chats.newChat.createHint"),
                             onClick = { step = NewChatStep.CREATE }
                         )
                     }
                 }
 
                 NewChatStep.PEOPLE -> {
-                    val q = peopleQuery.trim().lowercase()
+                    val q = peopleQuery.trim().lowercase(Locale.ROOT)
                     val people = remember(snapshot.contacts, q) {
                         snapshot.contacts
-                            .filter { (it.type == 1 || it.type == 3) && (q.isEmpty() || it.name.lowercase().contains(q)) }
+                            .filter { isConversationNodeType(it.type) && (q.isEmpty() || it.name.lowercase(Locale.ROOT).contains(q)) }
                             .sortedWith(
-                                compareByDescending<dev.cm4ker.meshnet.app.model.ContactRecord> { (it.flags and 1) != 0 }
+                                compareByDescending<ContactRecord> { (it.flags and 1) != 0 }
                                     .thenByDescending { it.lastAdvert }
                             )
                     }
                     if (people.isEmpty()) {
                         Text(
-                            text = if (q.isNotEmpty()) "Никого с таким именем." else "Пока никого: люди появляются, когда радио слышит их анонсы.",
+                            text = if (q.isNotEmpty()) i18n("chats.newChat.nobodyNamed") else i18n("chats.newChat.nobodyYet"),
                             color = c.textMuted,
                             fontSize = 13.sp,
                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
@@ -238,14 +305,14 @@ fun NewChatSheet(
                                     )
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(
-                                            text = contact.name.ifBlank { contact.publicKey.take(10) },
+                                            text = contact.name.ifBlank { contact.publicKey.take(12) },
                                             color = c.text,
                                             fontSize = 14.sp,
                                             fontWeight = FontWeight.Medium,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
                                         )
-                                        val route = routeLabelRu(contact.outPathLen) ?: "маршрут неизвестен"
+                                        val route = routeLabelRu(contact.outPathLen) ?: i18n("chats.details.routeUnknown")
                                         Text(
                                             text = "${nodeKindRu(contact.type)} · $route",
                                             color = c.textMuted,
@@ -261,20 +328,39 @@ fun NewChatSheet(
                 NewChatStep.KEY -> {
                     var keyText by remember { mutableStateOf("") }
                     var contactName by remember { mutableStateOf("") }
-                    val parsed = remember(keyText) { SharedDomainText.parsePastedKey(keyText) }
-                    val clean = parsed?.keyHex.orEmpty()
-                    val isOwn = clean.isNotEmpty() && snapshot.selfInfo?.publicKey?.equals(clean, ignoreCase = true) == true
-                    val isChanKey = parsed?.isChannelSecret == true
-                    val isNodeKey = parsed != null && !parsed.isChannelSecret
-                    val known = remember(clean, isNodeKey, snapshot.contacts) {
-                        if (isNodeKey) snapshot.contacts.find { it.publicKey.equals(clean, ignoreCase = true) } else null
+                    val parsed = remember(keyText) { DomainHelpers.parsePastedKey(keyText) }
+                    val contactParsed = parsed as? ParsedPastedKey.Contact
+                    val channelParsed = parsed as? ParsedPastedKey.Channel
+                    val isPrivateKey = parsed is ParsedPastedKey.PrivateKey
+                    val cleanKey = contactParsed?.publicKey.orEmpty()
+                    val isOwn = cleanKey.isNotEmpty() &&
+                        snapshot.selfInfo?.publicKey?.equals(cleanKey, ignoreCase = true) == true
+                    val known = remember(cleanKey, snapshot.contacts) {
+                        if (cleanKey.isNotEmpty()) {
+                            snapshot.contacts.find { it.publicKey.equals(cleanKey, ignoreCase = true) }
+                        } else null
                     }
-                    LaunchedEffect(parsed?.name) {
-                        val parsedName = parsed?.name
-                        if (!parsedName.isNullOrBlank() && contactName.isBlank()) {
-                            contactName = parsedName
+                    val resolvedKind = known?.type ?: contactParsed?.kind ?: 1
+                    val isConvType = isConversationNodeType(resolvedKind)
+                    val nameTooLong = contactName.trim().toByteArray(Charsets.UTF_8).size > MAX_CONTACT_NAME_BYTES
+
+                    fun takeInput(value: String) {
+                        keyText = value
+                        val read = DomainHelpers.parsePastedKey(value)
+                        contactName = (read as? ParsedPastedKey.Contact)?.name.orEmpty()
+                    }
+
+                    fun openAddedOrKnown(key: String, kind: Int) {
+                        onDismiss()
+                        if (isConversationNodeType(kind)) {
+                            onOpenConversation("c:${key.lowercase(Locale.ROOT)}")
+                        } else if (onOpenProfile != null) {
+                            onOpenProfile(key.lowercase(Locale.ROOT))
+                        } else {
+                            onOpenConversation("c:${key.lowercase(Locale.ROOT)}")
                         }
                     }
+
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -286,91 +372,153 @@ fun NewChatSheet(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text("Ключ или ссылка", color = c.textMuted, fontSize = 12.5.sp)
+                            Text(i18n("chats.newChat.keyOrLink"), color = c.textMuted, fontSize = 12.5.sp)
                             OmmeshButton(
                                 onClick = {
                                     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                                     val pasted = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
-                                    if (pasted.isNotEmpty()) keyText = pasted
+                                    if (pasted.isNotEmpty()) takeInput(pasted)
                                 },
                                 size = OmmeshButtonSize.SM
                             ) {
-                                Text("Вставить", color = c.text, fontSize = 12.sp)
+                                Text(i18n("radio.key.pasteButton"), color = c.text, fontSize = 12.sp)
                             }
                         }
                         OmmeshTextInput(
                             value = keyText,
-                            onValueChange = { keyText = it },
-                            placeholder = "64 hex-символа или ссылка meshcore://",
+                            onValueChange = { takeInput(it) },
+                            placeholder = i18n("chats.newChat.keyPlaceholder"),
                             modifier = Modifier.fillMaxWidth()
                         )
-                        if (isNodeKey && !isOwn && known == null) {
-                            OmmeshTextInput(
-                                value = contactName,
-                                onValueChange = { if (it.toByteArray(Charsets.UTF_8).size <= 31) contactName = it },
-                                placeholder = "Имя контакта (необязательно)",
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                        }
-                        if (parsed?.name != null && isNodeKey && !isOwn) {
-                            Text(
-                                text = "Из ссылки: ${parsed.name} · ${clean.take(12)}…",
-                                color = c.accent,
-                                fontSize = 12.sp
-                            )
-                        }
                         val hasInput = keyText.trim().isNotEmpty()
-                        val hintText = when {
-                            isOwn -> "Это ключ вашего радио."
-                            isChanKey -> "Это ключ закрытого канала, а не человека."
-                            hasInput && !isNodeKey -> "Не похоже на ключ: открытый ключ — 64 знака 0–9 и a–f."
-                            else -> "Открытый ключ — 64 знака 0–9 и a–f."
+                        val faultText = when {
+                            isPrivateKey -> i18n("chats.newChat.keyPrivate")
+                            isOwn -> i18n("chats.newChat.keyOwn")
+                            hasInput && parsed == null -> i18n("chats.newChat.keyUnknown")
+                            else -> null
                         }
-                        val isErr = isOwn || (hasInput && !isNodeKey && !isChanKey)
+                        val hintText = faultText ?: when {
+                            channelParsed != null -> i18n("chats.newChat.keyChannel")
+                            else -> i18n("chats.newChat.keyHint")
+                        }
                         Text(
                             text = hintText,
-                            color = if (isErr) c.danger else c.textFaint,
-                            fontSize = 12.sp
+                            color = if (faultText != null) c.danger else c.textFaint,
+                            fontSize = 12.sp,
+                            lineHeight = 16.sp
                         )
-                        if (isChanKey) {
+
+                        if (channelParsed != null) {
                             OmmeshButton(
                                 onClick = {
-                                    sharedSecret = clean
-                                    sharedChannelName = parsed?.name.orEmpty()
+                                    sharedSecret = channelParsed.secretHex
+                                    sharedChannelName = channelParsed.name
                                     step = NewChatStep.JOIN
                                 },
                                 variant = OmmeshButtonVariant.PRIMARY,
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                Text("Вступить в канал", color = c.accentContrast, fontSize = 13.5.sp)
+                                OmmeshIcon(OmmeshIcons.Lock, tint = c.accentContrast, size = 15.dp)
+                                Text(i18n("chats.newChat.joinChannel"), color = c.accentContrast, fontSize = 13.5.sp)
                             }
-                        } else if (known != null) {
+                        } else if (contactParsed != null && !isOwn) {
+                            val displayName = known?.name?.ifBlank { null }
+                                ?: contactName.trim().ifBlank { null }
+                                ?: contactParsed.name?.ifBlank { null }
+                                ?: cleanKey.take(12)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(c.shape(8.dp))
+                                    .background(c.panel)
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                OmmeshAvatar(
+                                    name = displayName,
+                                    size = 36.dp,
+                                    nodeType = resolvedKind
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = displayName,
+                                        color = c.text,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    val subRoute = if (known != null) {
+                                        routeLabelRu(known.outPathLen) ?: i18n("chats.details.routeUnknown")
+                                    } else {
+                                        i18n("chats.newChat.notHeard")
+                                    }
+                                    Text(
+                                        text = "${nodeKindRu(resolvedKind)} · $subRoute",
+                                        color = c.textMuted,
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+
+                            if (known == null) {
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text(i18n("chats.newChat.nameIt"), color = c.textMuted, fontSize = 12.sp)
+                                    OmmeshTextInput(
+                                        value = contactName,
+                                        onValueChange = { contactName = it },
+                                        placeholder = i18n("chats.newChat.nameIt"),
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    Text(
+                                        text = if (nameTooLong) {
+                                            i18n("chats.newChat.nameTooLong", "max" to MAX_CONTACT_NAME_BYTES)
+                                        } else {
+                                            i18n("chats.newChat.nameHint")
+                                        },
+                                        color = if (nameTooLong) c.danger else c.textFaint,
+                                        fontSize = 12.sp
+                                    )
+                                }
+                            }
+
+                            val buttonLabel = when {
+                                known != null -> if (isConvType) i18n("chats.newChat.openChat") else i18n("common.open")
+                                isConvType -> i18n("chats.newChat.addAndWrite")
+                                else -> i18n("chats.newChat.add")
+                            }
                             OmmeshButton(
                                 onClick = {
-                                    onDismiss()
-                                    onOpenConversation(known.conversationId)
+                                    if (known != null) {
+                                        openAddedOrKnown(known.publicKey, known.type)
+                                    } else {
+                                        val chosenName = contactName.trim()
+                                            .ifBlank { contactParsed.name?.trim().orEmpty() }
+                                            .ifBlank { cleanKey.take(8).uppercase(Locale.ROOT) }
+                                        val kind = contactParsed.kind ?: 1
+                                        if (onAddContactByKeyFull != null) {
+                                            onAddContactByKeyFull(
+                                                cleanKey,
+                                                chosenName,
+                                                kind,
+                                                contactParsed.lat,
+                                                contactParsed.lon
+                                            )
+                                        } else {
+                                            onAddContactByKey(cleanKey, chosenName, kind)
+                                        }
+                                        openAddedOrKnown(cleanKey, kind)
+                                    }
                                 },
                                 variant = OmmeshButtonVariant.PRIMARY,
                                 size = OmmeshButtonSize.LG,
+                                enabled = !nameTooLong && (known != null || online),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                Text("Открыть чат (${known.name})", color = c.accentContrast, fontSize = 14.sp)
-                            }
-                        } else if (isNodeKey && !isOwn) {
-                            OmmeshButton(
-                                onClick = {
-                                    val chosenName = contactName.trim().ifBlank { parsed?.name?.trim().orEmpty() }
-                                        .ifBlank { clean.take(8).uppercase() }
-                                    val kind = parsed?.kind ?: 1
-                                    onAddContactByKey(clean, chosenName, kind)
-                                    onDismiss()
-                                    onOpenConversation("c:$clean")
-                                },
-                                variant = OmmeshButtonVariant.PRIMARY,
-                                size = OmmeshButtonSize.LG,
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text("Добавить и открыть чат", color = c.accentContrast, fontSize = 14.sp)
+                                Text(buttonLabel, color = c.accentContrast, fontSize = 14.sp, fontWeight = FontWeight.Medium)
                             }
                         }
                     }
@@ -378,13 +526,19 @@ fun NewChatSheet(
 
                 NewChatStep.PUBLIC -> {
                     var name by remember { mutableStateOf("") }
-                    val clean = name.trim().removePrefix("#")
-                    val fullName = if (clean.isNotEmpty()) "#$clean" else ""
+                    val fullName = remember(name) { normalizeHashtagChannelName(name) }
                     val derivedKey = remember(fullName) {
                         if (fullName.isNotEmpty()) SharedDomainText.hashtagChannelSecretHex(fullName) else ""
                     }
-                    val existing = remember(derivedKey, snapshot.channels) {
-                        if (derivedKey.isNotEmpty()) snapshot.channels.find { it.secret.equals(derivedKey, ignoreCase = true) } else null
+                    val existing = remember(derivedKey, fullName, snapshot.channels) {
+                        if (fullName.isEmpty()) null
+                        else snapshot.channels.find {
+                            (derivedKey.isNotEmpty() && it.secret.equals(derivedKey, ignoreCase = true)) ||
+                                it.name.equals(fullName, ignoreCase = true)
+                        }
+                    }
+                    val slot = remember(snapshot, derivedKey) {
+                        freeChannelIndex(snapshot, derivedKey.ifEmpty { null })
                     }
                     Column(
                         modifier = Modifier
@@ -392,56 +546,71 @@ fun NewChatSheet(
                             .padding(horizontal = 16.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        OmmeshTextInput(
-                            value = name,
-                            onValueChange = { if (it.toByteArray(Charsets.UTF_8).size <= 30) name = it },
-                            placeholder = "#berlin",
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        if (derivedKey.isNotEmpty()) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(c.panel)
-                                    .padding(10.dp),
-                                verticalArrangement = Arrangement.spacedBy(2.dp)
-                            ) {
-                                Text("Ключ из названия", color = c.textFaint, fontSize = 11.sp)
-                                Text(derivedKey, color = c.textMuted, fontFamily = FontFamily.Monospace, fontSize = 11.5.sp)
-                            }
-                        }
-                        Text(
-                            text = when {
-                                existing != null -> "Этот канал уже есть в радио."
-                                freeSlot == null -> "Все слоты каналов в радио заняты. Сначала удалите один на странице канала."
-                                else -> "Его может читать каждый, кто знает название."
-                            },
-                            color = if (freeSlot == null && existing == null) c.danger else c.textFaint,
-                            fontSize = 12.sp
-                        )
-                        OmmeshButton(
-                            onClick = {
-                                if (existing != null) {
-                                    onDismiss()
-                                    onOpenConversation(existing.conversationId)
-                                } else if (freeSlot != null && fullName.isNotEmpty()) {
-                                    onCreateChannel(freeSlot, fullName, null)
-                                    onDismiss()
-                                    onOpenConversation("ch:$freeSlot")
-                                }
-                            },
-                            variant = OmmeshButtonVariant.PRIMARY,
-                            size = OmmeshButtonSize.LG,
-                            enabled = fullName.isNotEmpty() && (existing != null || freeSlot != null),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
+                        if (slot < 0 && existing == null) {
                             Text(
-                                text = if (existing != null) "Открыть чат" else "Вступить",
-                                color = c.accentContrast,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Medium
+                                text = i18n("chats.newChat.slotsFull"),
+                                color = c.danger,
+                                fontSize = 13.sp,
+                                lineHeight = 18.sp
                             )
+                        } else {
+                            Text(i18n("chats.channel.name"), color = c.textMuted, fontSize = 12.sp)
+                            OmmeshTextInput(
+                                value = name.trimStart('#'),
+                                onValueChange = { next ->
+                                    val clean = next.trimStart('#')
+                                    if (clean.toByteArray(Charsets.UTF_8).size <= 30) name = clean
+                                },
+                                placeholder = "berlin",
+                                prefix = "#",
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            if (derivedKey.isNotEmpty()) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(c.shape(6.dp))
+                                        .background(c.panel)
+                                        .padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text(i18n("chats.newChat.keyFromName"), color = c.textFaint, fontSize = 11.sp)
+                                    Text(
+                                        text = derivedKey.chunked(4).joinToString(" "),
+                                        color = c.textMuted,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 11.5.sp
+                                    )
+                                }
+                            }
+                            Text(
+                                text = if (existing != null) i18n("chats.newChat.alreadyHas") else i18n("chats.newChat.anyoneReads"),
+                                color = c.textFaint,
+                                fontSize = 12.sp
+                            )
+                            OmmeshButton(
+                                onClick = {
+                                    if (existing != null) {
+                                        onDismiss()
+                                        onOpenConversation(existing.conversationId)
+                                    } else if (slot >= 0 && fullName.isNotEmpty()) {
+                                        onCreateChannel(slot, fullName, null)
+                                        onDismiss()
+                                        onOpenConversation("ch:$slot")
+                                    }
+                                },
+                                variant = OmmeshButtonVariant.PRIMARY,
+                                size = OmmeshButtonSize.LG,
+                                enabled = fullName.isNotEmpty() && (existing != null || (slot >= 0 && online)),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = if (existing != null) i18n("common.open") else i18n("chats.newChat.join"),
+                                    color = c.accentContrast,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
                         }
                     }
                 }
@@ -449,11 +618,14 @@ fun NewChatSheet(
                 NewChatStep.JOIN -> {
                     var name by remember(sharedChannelName) { mutableStateOf(sharedChannelName) }
                     var secret by remember(sharedSecret) { mutableStateOf(sharedSecret) }
-                    val parsedJoin = remember(secret) { SharedDomainText.parsePastedKey(secret) }
-                    val cleanSecret = if (parsedJoin?.isChannelSecret == true) parsedJoin.keyHex else ""
+                    val parsedJoin = remember(secret) { parseChannelSecretInput(secret) }
+                    val cleanSecret = parsedJoin?.first.orEmpty()
                     val validKey = cleanSecret.length == 32
-                    LaunchedEffect(parsedJoin?.name) {
-                        val pn = parsedJoin?.name
+                    val slot = remember(snapshot, cleanSecret) {
+                        freeChannelIndex(snapshot, cleanSecret.ifEmpty { null })
+                    }
+                    LaunchedEffect(parsedJoin?.second) {
+                        val pn = parsedJoin?.second
                         if (!pn.isNullOrBlank() && name.isBlank()) name = pn
                     }
                     Column(
@@ -462,37 +634,48 @@ fun NewChatSheet(
                             .padding(horizontal = 16.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        OmmeshTextInput(
-                            value = name,
-                            onValueChange = { if (it.toByteArray(Charsets.UTF_8).size <= 31) name = it },
-                            placeholder = "Название канала",
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        OmmeshTextInput(
-                            value = secret,
-                            onValueChange = { secret = it },
-                            placeholder = "Ключ, 32 hex-цифры",
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        Text(
-                            text = if (secret.isNotBlank() && !validKey) "Ключ — это 16 байт: 32 hex-цифры." else "Те же название и ключ, что у всех в канале.",
-                            color = if (secret.isNotBlank() && !validKey) c.danger else c.textFaint,
-                            fontSize = 12.sp
-                        )
-                        OmmeshButton(
-                            onClick = {
-                                if (freeSlot != null && name.trim().isNotEmpty() && validKey) {
-                                    onCreateChannel(freeSlot, name.trim(), cleanSecret)
-                                    onDismiss()
-                                    onOpenConversation("ch:$freeSlot")
-                                }
-                            },
-                            variant = OmmeshButtonVariant.PRIMARY,
-                            size = OmmeshButtonSize.LG,
-                            enabled = freeSlot != null && name.trim().isNotEmpty() && validKey,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text("Вступить", color = c.accentContrast, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                        if (slot < 0) {
+                            Text(
+                                text = i18n("chats.newChat.slotsFull"),
+                                color = c.danger,
+                                fontSize = 13.sp,
+                                lineHeight = 18.sp
+                            )
+                        } else {
+                            Text(i18n("chats.channel.name"), color = c.textMuted, fontSize = 12.sp)
+                            OmmeshTextInput(
+                                value = name,
+                                onValueChange = { if (it.toByteArray(Charsets.UTF_8).size <= MAX_CONTACT_NAME_BYTES) name = it },
+                                placeholder = i18n("chats.channel.nameLabel"),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Text(i18n("chats.newChat.key"), color = c.textMuted, fontSize = 12.sp)
+                            OmmeshTextInput(
+                                value = secret,
+                                onValueChange = { secret = it },
+                                placeholder = i18n("chats.newChat.keyPlaceholder"),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Text(
+                                text = if (secret.isNotBlank() && !validKey) i18n("chats.newChat.keyInvalid") else i18n("chats.newChat.keySame"),
+                                color = if (secret.isNotBlank() && !validKey) c.danger else c.textFaint,
+                                fontSize = 12.sp
+                            )
+                            OmmeshButton(
+                                onClick = {
+                                    if (slot >= 0 && name.trim().isNotEmpty() && validKey) {
+                                        onCreateChannel(slot, name.trim(), cleanSecret)
+                                        onDismiss()
+                                        onOpenConversation("ch:$slot")
+                                    }
+                                },
+                                variant = OmmeshButtonVariant.PRIMARY,
+                                size = OmmeshButtonSize.LG,
+                                enabled = online && slot >= 0 && name.trim().isNotEmpty() && validKey,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(i18n("chats.newChat.join"), color = c.accentContrast, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                            }
                         }
                     }
                 }
@@ -501,56 +684,78 @@ fun NewChatSheet(
                     var name by remember { mutableStateOf("") }
                     val secret = remember { randomSecretHex() }
                     var copied by remember { mutableStateOf(false) }
+                    val slot = remember(snapshot, secret) {
+                        freeChannelIndex(snapshot, secret)
+                    }
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 16.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        OmmeshTextInput(
-                            value = name,
-                            onValueChange = { if (it.toByteArray(Charsets.UTF_8).size <= 31) name = it },
-                            placeholder = "Название канала",
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(c.panel)
-                                .clickable {
-                                    copyToClipboard(context, "channel-key", secret)
-                                    copied = true
+                        if (slot < 0) {
+                            Text(
+                                text = i18n("chats.newChat.slotsFull"),
+                                color = c.danger,
+                                fontSize = 13.sp,
+                                lineHeight = 18.sp
+                            )
+                        } else {
+                            Text(i18n("chats.channel.name"), color = c.textMuted, fontSize = 12.sp)
+                            OmmeshTextInput(
+                                value = name,
+                                onValueChange = { if (it.toByteArray(Charsets.UTF_8).size <= MAX_CONTACT_NAME_BYTES) name = it },
+                                placeholder = i18n("chats.channel.nameLabel"),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(c.shape(6.dp))
+                                    .background(c.panel)
+                                    .clickable {
+                                        copyToClipboard(context, "channel-key", secret)
+                                        copied = true
+                                    }
+                                    .padding(10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = if (copied) i18n("chats.channel.keyCopied") else i18n("chats.newChat.key"),
+                                        color = if (copied) c.success else c.textFaint,
+                                        fontSize = 11.sp
+                                    )
+                                    Text(
+                                        text = secret,
+                                        color = c.textMuted,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 11.5.sp
+                                    )
                                 }
-                                .padding(10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(if (copied) "Ключ скопирован" else "Случайный ключ", color = if (copied) c.success else c.textFaint, fontSize = 11.sp)
-                                Text(secret, color = c.textMuted, fontFamily = FontFamily.Monospace, fontSize = 11.5.sp)
+                                OmmeshIcon(OmmeshIcons.Copy, tint = c.textMuted, size = 16.dp)
                             }
-                            OmmeshIcon(OmmeshIcons.Copy, tint = c.textMuted, size = 16.dp)
-                        }
-                        Text(
-                            text = if (freeSlot == null) "Все слоты каналов в радио заняты." else "Случайный ключ. Скопируйте его на странице канала, чтобы пригласить людей.",
-                            color = if (freeSlot == null) c.danger else c.textFaint,
-                            fontSize = 12.sp
-                        )
-                        OmmeshButton(
-                            onClick = {
-                                if (freeSlot != null && name.trim().isNotEmpty()) {
-                                    onCreateChannel(freeSlot, name.trim(), secret)
-                                    onDismiss()
-                                    onOpenConversation("ch:$freeSlot")
-                                }
-                            },
-                            variant = OmmeshButtonVariant.PRIMARY,
-                            size = OmmeshButtonSize.LG,
-                            enabled = freeSlot != null && name.trim().isNotEmpty(),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text("Создать", color = c.accentContrast, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                            Text(
+                                text = i18n("chats.newChat.keyRandom"),
+                                color = c.textFaint,
+                                fontSize = 12.sp
+                            )
+                            OmmeshButton(
+                                onClick = {
+                                    if (slot >= 0 && name.trim().isNotEmpty()) {
+                                        onCreateChannel(slot, name.trim(), secret)
+                                        onDismiss()
+                                        onOpenConversation("ch:$slot")
+                                    }
+                                },
+                                variant = OmmeshButtonVariant.PRIMARY,
+                                size = OmmeshButtonSize.LG,
+                                enabled = online && slot >= 0 && name.trim().isNotEmpty(),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(i18n("chats.newChat.createButton"), color = c.accentContrast, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                            }
                         }
                     }
                 }

@@ -29,6 +29,7 @@ import {
 import { t } from "../i18n/index.js";
 import { toast } from "../lib/toast.js";
 import type { Theme } from "../theme/themes.js";
+import { MarkedSlider } from "../ui/Slider.js";
 import { ICON_CATALOG } from "./iconCatalog.js";
 
 function Card({ title, meta, children }: { title: string; meta?: string; children: ReactNode }) {
@@ -80,6 +81,8 @@ export function AndroidPalette({ activeTheme, query }: { activeTheme: Theme; que
   const [choiceVal, setChoiceVal] = useState<"fast" | "balanced">("balanced");
   const [actionBusy, setActionBusy] = useState(false);
   const [pingLive, setPingLive] = useState(true);
+  const [snrPlace, setSnrPlace] = useState(0.43);
+  const [distRange, setDistRange] = useState<[number, number]>([0.18, 0.78]);
   const [androidToast, setAndroidToast] = useState<{ text: string; detail?: string; error?: boolean; action?: string } | null>({
     text: "Чат скрыт",
     detail: "Нажмите «Отменить» до конца таймера",
@@ -222,7 +225,7 @@ export function AndroidPalette({ activeTheme, query }: { activeTheme: Theme; que
       ) : null}
 
       {/* 2. CONTROLS */}
-      {match("кнопки ommeshbutton ommeshiconbutton ommeshswitch ommeshfield ommeshpasswordinput ommeshtextinput segmented") ? (
+      {match("кнопки ommeshbutton ommeshiconbutton ommeshswitch ommeshfield ommeshpasswordinput ommeshtextinput ommeshmarkedslider slider ползунок segmented") ? (
         <section id="android-controls" className="sc-section">
           <div className="sc-section-head">
             <h2>Примитивы ввода и кнопки (24 / 32 / 40dp — 1-в-1 с Web)</h2>
@@ -313,6 +316,60 @@ export function AndroidPalette({ activeTheme, query }: { activeTheme: Theme; que
                   <TrashIcon size={16} />
                 </button>
                 <span className="muted small">32dp · disabled α=0.4</span>
+              </div>
+            </Card>
+
+            <Card title="OmmeshMarkedSlider" meta="1 или 2 ползунка · 22dp · 3 ряда точек · риски">
+              <div className="nb-filter" style={{ margin: 0 }}>
+                <div className="nb-filter-head">
+                  <span>Сигнал не хуже</span>
+                  <b>{snrPlace <= 0 ? "любой" : `${Math.round((-20 + snrPlace * 35) * 2) / 2} дБ`}</b>
+                </div>
+                <MarkedSlider
+                  values={[snrPlace]}
+                  onChange={([v]) => setSnrPlace(v ?? 0)}
+                  marks={[
+                    { at: 0.14, tone: "weak", out: snrPlace > 0.14 },
+                    { at: 0.34, tone: "weak", out: snrPlace > 0.34 },
+                    { at: 0.48, tone: "fair", out: snrPlace > 0.48 },
+                    { at: 0.62, tone: "good", out: snrPlace > 0.62 },
+                    { at: 0.74, tone: "good", out: snrPlace > 0.74 },
+                    { at: 0.86, tone: "good", out: snrPlace > 0.86 },
+                  ]}
+                  ticks={[(-5 + 20) / 35, 20 / 35]}
+                  scale={[
+                    { at: 0, text: "−20" },
+                    { at: (-5 + 20) / 35, text: "−5" },
+                    { at: 20 / 35, text: "0" },
+                    { at: 1, text: "+15 дБ" },
+                  ]}
+                  names={["Сигнал не хуже"]}
+                  texts={[`${Math.round(-20 + snrPlace * 35)} дБ`]}
+                />
+                <div className="nb-filter-head">
+                  <span>Расстояние</span>
+                  <b>
+                    {Math.round(distRange[0] * distRange[0] * 50)}–{Math.round(distRange[1] * distRange[1] * 50)} км
+                  </b>
+                </div>
+                <MarkedSlider
+                  values={distRange}
+                  onChange={([a, b]) => setDistRange([a ?? 0, b ?? 1])}
+                  marks={[
+                    { at: 0.22, tone: "good", out: 0.22 < distRange[0] || 0.22 > distRange[1] },
+                    { at: 0.45, tone: "good", out: 0.45 < distRange[0] || 0.45 > distRange[1] },
+                    { at: 0.61, tone: "fair", out: 0.61 < distRange[0] || 0.61 > distRange[1] },
+                    { at: 0.85, tone: "weak", out: 0.85 < distRange[0] || 0.85 > distRange[1] },
+                  ]}
+                  scale={[
+                    { at: 0, text: "0" },
+                    { at: Math.sqrt(5 / 50), text: "5" },
+                    { at: Math.sqrt(20 / 50), text: "20" },
+                    { at: 1, text: "50 км" },
+                  ]}
+                  names={["Не ближе", "Не дальше"]}
+                  texts={["", ""]}
+                />
               </div>
             </Card>
           </div>

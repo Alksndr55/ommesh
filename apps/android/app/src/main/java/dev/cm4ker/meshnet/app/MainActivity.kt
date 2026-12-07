@@ -3,6 +3,7 @@ package dev.cm4ker.meshnet.app
 import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -11,74 +12,81 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
+import dev.cm4ker.meshnet.app.miniapps.MiniAppBackgroundRuntime
+import dev.cm4ker.meshnet.app.miniapps.MiniAppsStore
+import dev.cm4ker.meshnet.app.model.ConnectStage
 import dev.cm4ker.meshnet.app.model.SessionStatus
 import dev.cm4ker.meshnet.app.radio.BleDeviceInfo
+import dev.cm4ker.meshnet.app.radio.BleDeviceRole
+import dev.cm4ker.meshnet.app.radio.BleScanner
+import dev.cm4ker.meshnet.app.service.DirectShareManager
+import dev.cm4ker.meshnet.app.service.MeshRelayService
+import dev.cm4ker.meshnet.app.service.MessageNotifier
+import dev.cm4ker.meshnet.app.session.AppSettingsStore
+import dev.cm4ker.meshnet.app.session.CapacitorWebViewMigrator
+import dev.cm4ker.meshnet.app.session.DraftsStore
+import dev.cm4ker.meshnet.app.session.OmmeshAppPrefs
 import dev.cm4ker.meshnet.app.session.OmmeshController
+import dev.cm4ker.meshnet.app.session.ReleaseInfo
+import dev.cm4ker.meshnet.app.session.UpdateChecker
+import dev.cm4ker.meshnet.app.text.OmmeshI18n
 import dev.cm4ker.meshnet.app.ui.screens.AppSettings
 import dev.cm4ker.meshnet.app.ui.screens.ConnectScreen
 import dev.cm4ker.meshnet.app.ui.screens.LastRadioInfo
+import dev.cm4ker.meshnet.app.ui.screens.NodeSubPageKind
 import dev.cm4ker.meshnet.app.ui.screens.ParityRoute
 import dev.cm4ker.meshnet.app.ui.screens.SettingsSubPage
+import dev.cm4ker.meshnet.app.ui.screens.UpdateReleaseInfo
 import dev.cm4ker.meshnet.app.ui.screens.WorkspaceScreen
 import dev.cm4ker.meshnet.app.ui.screens.WorkspaceTab
-import dev.cm4ker.meshnet.app.ui.screens.displayBleName
 import dev.cm4ker.meshnet.app.ui.theme.OmmeshTheme
 import dev.cm4ker.meshnet.app.ui.theme.findOmmeshTheme
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 
 private data class ParityRequest(
     val seq: Int,
     val screen: String?,
     val theme: String?,
     val stressBurst: Int = 0,
-    val consoleCmd: String? = null
+    val consoleCmd: String? = null,
+    val lang: String? = null
 )
 
 class MainActivity : ComponentActivity() {
     private lateinit var controller: OmmeshController
     private val parityRequests = MutableStateFlow<ParityRequest?>(null)
     private val deepLinkConversation = MutableStateFlow<Pair<Int, String>?>(null)
+    private val deepLinkProfile = MutableStateFlow<Pair<Int, String>?>(null)
+    private val deepLinkMiniApp = MutableStateFlow<Triple<Int, String, String?>?>(null)
+    private val openRunningSurveyReq = MutableStateFlow(0)
     private val incomingShareText = MutableStateFlow<Pair<Int, String>?>(null)
+    private val pendingDirectShare = MutableStateFlow<Triple<Int, String, String>?>(null)
+    private val locationEnabledFlow = MutableStateFlow(true)
     private var paritySeq = 0
-
-    private fun handleParityIntent(intent: Intent?) {
-        if (intent == null) return
-        if (intent.action == Intent.ACTION_SEND && intent.type == "text/plain") {
-            val shared = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim().orEmpty()
-            if (shared.isNotEmpty()) {
-                paritySeq += 1
-                incomingShareText.value = paritySeq to shared
-            }
-        }
-        val openConv = intent.getStringExtra("open_conversation")
-        if (!openConv.isNullOrBlank()) {
-            paritySeq += 1
-            deepLinkConversation.value = paritySeq to openConv
-        }
-        if (!BuildConfig.DEBUG) return
-        val screen = intent.getStringExtra("parity_screen")
-        val theme = intent.getStringExtra("parity_theme")
-        val stressBurst = intent.getIntExtra("stress_burst", 0)
-        val consoleCmd = intent.getStringExtra("console_cmd")
-        if (screen != null || theme != null || stressBurst > 0 || consoleCmd != null) {
-            paritySeq += 1
-            parityRequests.value = ParityRequest(paritySeq, screen, theme, stressBurst, consoleCmd)
-        }
-    }
-
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        setIntent(intent)
-        handleParityIntent(intent)
-    }
 
     private val blePermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -88,71 +96,255 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { /* MessageNotifier checks runtime permission before posting */ }
+
+    private fun handleIntent(intent: Intent?) {
+        if (intent == null) return
+        val fromHistory = (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
+
+        if (!fromHistory) {
+            if (intent.getBooleanExtra(MeshRelayService.EXTRA_OPEN_RUNNING_SURVEY, false)) {
+                paritySeq += 1
+                openRunningSurveyReq.value = paritySeq
+            }
+
+            if (intent.action == Intent.ACTION_SEND && intent.type?.startsWith("text/") == true) {
+                val shared = DirectShareManager.composeSharedText(
+                    title = intent.getStringExtra(Intent.EXTRA_SUBJECT),
+                    text = intent.getStringExtra(Intent.EXTRA_TEXT)
+                )
+                val targetConv = DirectShareManager.extractTargetConversation(intent)
+                if (shared.isNotEmpty()) {
+                    paritySeq += 1
+                    if (!targetConv.isNullOrBlank()) {
+                        pendingDirectShare.value = Triple(paritySeq, targetConv, shared)
+                    } else {
+                        incomingShareText.value = paritySeq to shared
+                    }
+                }
+            } else {
+                val openConv = intent.getStringExtra(MessageNotifier.EXTRA_OPEN_CONVERSATION)
+                    ?: DirectShareManager.extractTargetConversation(intent)
+                if (!openConv.isNullOrBlank()) {
+                    paritySeq += 1
+                    deepLinkConversation.value = paritySeq to openConv
+                }
+
+                val openProfile = intent.getStringExtra(MessageNotifier.EXTRA_OPEN_PROFILE)
+                if (!openProfile.isNullOrBlank()) {
+                    paritySeq += 1
+                    deepLinkProfile.value = paritySeq to openProfile
+                }
+
+                val openMiniApp = intent.getStringExtra(MessageNotifier.EXTRA_OPEN_MINIAPP)
+                if (!openMiniApp.isNullOrBlank()) {
+                    val activityId = intent.getStringExtra(MessageNotifier.EXTRA_OPEN_MINIAPP_ACTIVITY)
+                        ?.takeIf { it.isNotBlank() }
+                    paritySeq += 1
+                    deepLinkMiniApp.value = Triple(paritySeq, openMiniApp, activityId)
+                }
+            }
+        }
+
+        if (!BuildConfig.DEBUG) return
+        val screen = intent.getStringExtra("parity_screen")
+        val theme = intent.getStringExtra("parity_theme")
+        val stressBurst = intent.getIntExtra("stress_burst", 0)
+        val consoleCmd = intent.getStringExtra("console_cmd")
+        val lang = intent.getStringExtra("parity_lang")
+        if (!lang.isNullOrBlank()) {
+            AppSettingsStore.setLanguage(lang)
+        }
+        if (screen != null || theme != null || stressBurst > 0 || consoleCmd != null || lang != null) {
+            paritySeq += 1
+            parityRequests.value = ParityRequest(paritySeq, screen, theme, stressBurst, consoleCmd, lang)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIntent(intent)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (::controller.isInitialized) {
+            controller.onAppForeground()
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        locationEnabledFlow.value = BleScanner.isLocationEnabled(this)
+        if (::controller.isInitialized) {
+            controller.onAppForeground()
+        }
+    }
+
+    override fun onStop() {
+        if (::controller.isInitialized) {
+            controller.onAppBackground()
+        }
+        super.onStop()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         preferFastestRefresh()
 
         controller = (application as OmmeshApp).controller
-        val prefs = getSharedPreferences("ommesh_prefs", Context.MODE_PRIVATE)
-        handleParityIntent(intent)
+        val prefs = getSharedPreferences(AppSettingsStore.PREFS_NAME, Context.MODE_PRIVATE)
+        AppSettingsStore.init(this)
+        DraftsStore.init(this)
+        OmmeshI18n.init(prefs)
+        locationEnabledFlow.value = BleScanner.isLocationEnabled(this)
+
+        MiniAppBackgroundRuntime.start(applicationContext, lifecycleScope, controller)
+        handleIntent(intent)
 
         setContent {
-            var themeId by remember {
-                mutableStateOf(prefs.getString("theme_id", "one-dark") ?: "one-dark")
-            }
-            var chatBackdropEnabled by remember {
-                mutableStateOf(prefs.getBoolean("chat_backdrop", true))
-            }
-            var autoConnect by remember {
-                mutableStateOf(prefs.getBoolean("auto_connect", false))
-            }
-            var lastRadio by remember {
-                mutableStateOf(loadLastRadio(prefs))
-            }
-            var rememberedTcp by remember {
-                mutableStateOf(
-                    prefs.getStringSet("remembered_tcp", emptySet())?.toList()?.sorted().orEmpty()
-                )
-            }
-            var pinnedIds by remember {
-                mutableStateOf(
-                    if (prefs.getBoolean("pins_init", false)) {
-                        prefs.getStringSet("pinned_chats", emptySet())?.toSet().orEmpty()
-                    } else {
-                        setOf("ch:0")
-                    }
-                )
-            }
-            var mutedIds by remember {
-                mutableStateOf(prefs.getStringSet("muted_chats", emptySet())?.toSet().orEmpty())
-            }
-            var appSettings by remember {
-                mutableStateOf(
-                    AppSettings(
-                        notificationsEnabled = prefs.getBoolean("set_notif", true),
-                        notifySound = prefs.getBoolean("set_sound", true),
-                        notifyVibrate = prefs.getBoolean("set_vibrate", true),
-                        homoglyphsEnabled = prefs.getBoolean("set_homoglyphs", true),
-                        linkPreviewsEnabled = prefs.getBoolean("set_previews", false),
-                        followSystemTheme = prefs.getBoolean("theme_follow_system", false),
-                        textScaleIdx = prefs.getInt("text_scale_idx", 1).coerceIn(0, 3),
-                        largeEmoji = prefs.getBoolean("large_emoji", true)
-                    )
-                )
-            }
-            var autoConnectAttempted by rememberSaveable { mutableStateOf(false) }
+            val appPrefs by AppSettingsStore.prefs.collectAsState()
+            val snapshot by controller.snapshot.collectAsState()
+            val transportLabel by controller.transportLabel.collectAsState()
+            val activeTargetLabel by controller.activeTargetLabel.collectAsState()
+            val connecting by controller.connecting.collectAsState()
+            val connectStage by controller.connectStage.collectAsState()
+            val linkState by controller.linkState.collectAsState()
+            val bleDevices by controller.bleDevices.collectAsState()
+            val scanning by controller.scanning.collectAsState()
+            val bleError by controller.bleError.collectAsState()
+            val logs by controller.logs.collectAsState()
+            val parityReq by parityRequests.collectAsState()
+            val notifConv by deepLinkConversation.collectAsState()
+            val notifProfile by deepLinkProfile.collectAsState()
+            val notifMiniApp by deepLinkMiniApp.collectAsState()
+            val openSurveySeq by openRunningSurveyReq.collectAsState()
+            val pendingShare by pendingDirectShare.collectAsState()
+            val locationEnabled by locationEnabledFlow.collectAsState()
+            val newBuildState by UpdateChecker.state.collectAsState()
 
-            fun saveLast(info: LastRadioInfo) {
-                lastRadio = info
-                prefs.edit()
-                    .putString("last_kind", info.kind)
-                    .putString("last_name", info.name)
-                    .putString("last_detail", info.detail)
-                    .putString("last_addr", info.address)
-                    .putString("last_host", info.tcpHost)
-                    .putInt("last_port", info.tcpPort)
-                    .apply()
+            var autoConnectAttempted by rememberSaveable { mutableStateOf(false) }
+            var legacyTcpVersion by remember { mutableIntStateOf(0) }
+            var migrationRevision by remember { mutableIntStateOf(0) }
+            var migratingFromCapacitor by remember {
+                mutableStateOf(CapacitorWebViewMigrator.needsMigration(applicationContext))
+            }
+            var parityRoute by remember { mutableStateOf<ParityRoute?>(null) }
+
+            val radioKey = snapshot.selfInfo?.publicKey.orEmpty()
+            val lastRadio = remember(
+                snapshot.status,
+                snapshot.selfInfo?.name,
+                snapshot.selfInfo?.publicKey,
+                linkState.dropped,
+                appPrefs,
+                migrationRevision
+            ) {
+                loadLastRadio(prefs)
+            }
+            val legacyRememberedTcp = remember(appPrefs.rememberedTcp, legacyTcpVersion) {
+                prefs.getStringSet("remembered_tcp", emptySet())?.toList()?.sorted().orEmpty()
+            }
+            val appSettings = remember(appPrefs) {
+                AppSettings(
+                    notificationsEnabled = appPrefs.notificationsEnabled,
+                    notifySound = appPrefs.soundDirect != OmmeshAppPrefs.SIGNAL_NONE ||
+                        appPrefs.soundChats != OmmeshAppPrefs.SIGNAL_NONE ||
+                        appPrefs.soundNodes != OmmeshAppPrefs.SIGNAL_NONE ||
+                        appPrefs.soundApps != OmmeshAppPrefs.SIGNAL_NONE,
+                    notifyVibrate = appPrefs.notifyVibrate,
+                    homoglyphsEnabled = appPrefs.lookalikesExact,
+                    linkPreviewsEnabled = appPrefs.previewMode != OmmeshAppPrefs.PREVIEW_OFF,
+                    followSystemTheme = appPrefs.followSystemTheme,
+                    textScaleIdx = appPrefs.textScaleIdx,
+                    largeEmoji = appPrefs.largeEmoji
+                )
+            }
+            val themeId = appPrefs.themeId
+            val chatBackdropEnabled = appPrefs.chatBackground != OmmeshAppPrefs.DEFAULT_CHAT_BACKGROUND
+            val pinnedIds = remember(appPrefs.pinnedByRadio, radioKey) {
+                if (radioKey.isNotEmpty()) appPrefs.pinnedChats(radioKey) else setOf("ch:0")
+            }
+            val mutedIds = appPrefs.mutedChats
+
+            val availableUpdate = remember(newBuildState) {
+                UpdateReleaseInfo.from(newBuildState)
+            }
+            val bundledNews by produceState<List<ReleaseInfo>>(initialValue = emptyList()) {
+                value = loadBundledNewsReleases(applicationContext)
+            }
+            val newestNewsVersion = remember(bundledNews) { bundledNews.firstOrNull()?.version }
+            val ranBeforeLaunch = remember {
+                prefs.contains("last_kind") || prefs.contains("theme_id") || prefs.contains("notif_perm_asked")
+            }
+            val unseenNews = remember(bundledNews, appPrefs.seenNewsVersion, ranBeforeLaunch) {
+                computeUnseenNewsVersion(
+                    releases = bundledNews,
+                    seenVersion = appPrefs.seenNewsVersion,
+                    ranBefore = ranBeforeLaunch
+                )
+            }
+
+            // Record seen version automatically on fresh first install or fixes-only release (news.ts#arrival)
+            LaunchedEffect(bundledNews, appPrefs.seenNewsVersion, ranBeforeLaunch) {
+                val newest = bundledNews.firstOrNull()?.version ?: return@LaunchedEffect
+                val seen = appPrefs.seenNewsVersion
+                if (seen == null && !ranBeforeLaunch) {
+                    AppSettingsStore.setSeenNewsVersion(newest)
+                } else {
+                    val fresh = bundledNews.filter { r ->
+                        if (seen == null) r.version == newest
+                        else UpdateChecker.compareVersions(r.version, seen) > 0
+                    }
+                    if (fresh.isNotEmpty() && fresh.none { rel -> rel.items.any { it.kind == "new" } }) {
+                        AppSettingsStore.setSeenNewsVersion(newest)
+                    }
+                }
+            }
+
+            // Non-blocking release APK update check on launch (6-hour cache window)
+            LaunchedEffect(Unit) {
+                UpdateChecker.restoreCached(prefs, BuildConfig.VERSION_NAME)
+                UpdateChecker.checkForBuild(prefs, BuildConfig.VERSION_NAME, force = false)
+            }
+
+            // Keep active radio key synchronized with MiniAppsStore and DraftsStore
+            LaunchedEffect(radioKey) {
+                if (radioKey.isNotEmpty()) {
+                    DraftsStore.setActiveRadio(radioKey)
+                    MiniAppsStore.setActiveRadioKey(applicationContext, radioKey)
+                }
+            }
+
+            // Re-sync Android O+ notification channels whenever sound, vibrate, or language changes
+            LaunchedEffect(
+                appPrefs.language,
+                appPrefs.notifyVibrate,
+                appPrefs.soundDirect,
+                appPrefs.soundChats,
+                appPrefs.soundNodes,
+                appPrefs.soundApps,
+                appPrefs.perChatSound,
+                appPrefs.perAppSound
+            ) {
+                MessageNotifier.syncChannels(this@MainActivity, appPrefs)
+            }
+
+            // Direct Share target: insert shared text directly into DraftsStore and open that chat
+            LaunchedEffect(pendingShare?.first, radioKey) {
+                val req = pendingShare ?: return@LaunchedEffect
+                if (radioKey.isBlank()) return@LaunchedEffect
+                val (_, targetConv, sharedText) = req
+                val cur = DraftsStore.get(radioKey, targetConv).trim()
+                val next = if (cur.isEmpty()) sharedText else "$cur $sharedText"
+                DraftsStore.set(radioKey, targetConv, next)
+                paritySeq += 1
+                deepLinkConversation.value = paritySeq to targetConv
+                pendingDirectShare.value = null
             }
 
             fun connectToLast(last: LastRadioInfo?) {
@@ -162,58 +354,66 @@ class MainActivity : ComponentActivity() {
                             BleDeviceInfo(
                                 address = last.address,
                                 name = last.name,
-                                rssi = null
+                                rssi = null,
+                                role = if (last.isRelay) BleDeviceRole.PHONE else BleDeviceRole.RADIO
                             )
                         )
                     }
                     "tcp" -> if (!last.tcpHost.isNullOrBlank()) {
                         controller.connectTcp(last.tcpHost, last.tcpPort)
                     }
-                    "demo" -> controller.connectDemo()
+                    "demo" -> controller.connectDemo(throughPhone = false)
+                    "demo_phone" -> controller.connectDemo(throughPhone = true)
                 }
             }
 
-            val snapshot by controller.snapshot.collectAsState()
-            val transportLabel by controller.transportLabel.collectAsState()
-            val connecting by controller.connecting.collectAsState()
-            val bleDevices by controller.bleDevices.collectAsState()
-            val scanning by controller.scanning.collectAsState()
-            val bleError by controller.bleError.collectAsState()
-            val logs by controller.logs.collectAsState()
-            val parityReq by parityRequests.collectAsState()
-            val notifConv by deepLinkConversation.collectAsState()
-            var parityRoute by remember { mutableStateOf<ParityRoute?>(null) }
-
-            val systemDark = androidx.compose.foundation.isSystemInDarkTheme()
-            val effectiveThemeId = if (appSettings.followSystemTheme) {
+            val systemDark = isSystemInDarkTheme()
+            val effectiveThemeId = if (appPrefs.followSystemTheme) {
                 if (systemDark) "one-dark" else "one-light"
             } else {
                 themeId
             }
             val palette = remember(effectiveThemeId) { findOmmeshTheme(effectiveThemeId) }
 
-            OmmeshTheme(palette = palette, textScale = appSettings.textScale()) {
-                val connected = snapshot.status == SessionStatus.READY ||
-                    (snapshot.status == SessionStatus.SYNCING && snapshot.selfInfo != null)
+            OmmeshTheme(
+                palette = palette,
+                textScale = appPrefs.textScale(),
+                followSystemTextSize = appPrefs.followSystemTextSize
+            ) {
+                val connected = connectStage == ConnectStage.READY ||
+                    (connectStage == ConnectStage.IDLE && (snapshot.status == SessionStatus.READY ||
+                        (snapshot.status == SessionStatus.SYNCING && snapshot.selfInfo != null)))
+                val showWorkspace = connected || (linkState.dropped && snapshot.selfInfo != null)
+
+                // Request Android 13+ POST_NOTIFICATIONS once on first successful radio connection (App.tsx:215-218)
+                LaunchedEffect(connected) {
+                    if (connected) {
+                        askNotificationPermissionOnce(prefs)
+                    }
+                }
 
                 var handledBurstSeq by remember { mutableStateOf(0) }
-                LaunchedEffect(parityReq?.seq, connected, snapshot.status, snapshot.contacts.size) {
+                var handledConnectSeq by remember { mutableStateOf(0) }
+                LaunchedEffect(parityReq?.seq, connected, connectStage, snapshot.status, snapshot.contacts.size) {
                     val req = parityReq ?: return@LaunchedEffect
-                    if (req.theme != null && req.theme != themeId) {
-                        themeId = req.theme
-                        prefs.edit().putString("theme_id", req.theme).apply()
+                    if (req.theme != null && req.theme != appPrefs.themeId) {
+                        AppSettingsStore.setTheme(req.theme, followSystem = false)
                     }
-                    if (req.screen != null && chatBackdropEnabled) {
-                        chatBackdropEnabled = false
-                        prefs.edit().putBoolean("chat_backdrop", false).apply()
+                    if (req.screen != null && appPrefs.chatBackground != OmmeshAppPrefs.DEFAULT_CHAT_BACKGROUND) {
+                        AppSettingsStore.setChatBackground(OmmeshAppPrefs.DEFAULT_CHAT_BACKGROUND)
                     }
                     val screen = req.screen
                     if (screen == "connect") {
-                        if (connected || connecting) controller.disconnect(null)
-                        parityRoute = null
+                        if (handledConnectSeq != req.seq) {
+                            handledConnectSeq = req.seq
+                            if (connected || connecting || connectStage.isInProgress || linkState.dropped) {
+                                controller.disconnect(null)
+                            }
+                            parityRoute = null
+                        }
                         return@LaunchedEffect
                     }
-                    if (!connected && !connecting &&
+                    if (!connected && !connecting && !connectStage.isInProgress &&
                         snapshot.status != SessionStatus.CONNECTING &&
                         snapshot.status != SessionStatus.SYNCING
                     ) {
@@ -223,9 +423,8 @@ class MainActivity : ComponentActivity() {
                     if (!connected) return@LaunchedEffect
                     if (req.stressBurst > 0 && handledBurstSeq != req.seq) {
                         if (snapshot.status != SessionStatus.READY) return@LaunchedEffect
-                        if (!appSettings.linkPreviewsEnabled) {
-                            appSettings = appSettings.copy(linkPreviewsEnabled = true)
-                            prefs.edit().putBoolean("set_previews", true).apply()
+                        if (appPrefs.previewMode != OmmeshAppPrefs.PREVIEW_AUTO) {
+                            AppSettingsStore.setPreviewMode(OmmeshAppPrefs.PREVIEW_AUTO)
                         }
                         handledBurstSeq = req.seq
                         controller.injectStressBurst(req.stressBurst, channelIndex = 0)
@@ -263,97 +462,141 @@ class MainActivity : ComponentActivity() {
                             val rep = snapshot.contacts.firstOrNull { it.type == 2 }
                             ParityRoute(req.seq, WorkspaceTab.MESH, consoleNodeKey = rep?.publicKey)
                         }
+                        "repeater_sheet" -> {
+                            val rep = snapshot.contacts.firstOrNull { it.type == 2 }
+                            if (rep != null && handledBurstSeq != req.seq && snapshot.status == SessionStatus.READY) {
+                                handledBurstSeq = req.seq
+                                controller.logout(rep.publicKey)
+                                controller.clearNodeReadings(rep.publicKey)
+                            }
+                            ParityRoute(req.seq, WorkspaceTab.MESH, profileNodeKey = rep?.publicKey)
+                        }
+                        "repeater_profile" -> {
+                            val rep = snapshot.contacts.firstOrNull { it.type == 2 }
+                            ParityRoute(req.seq, WorkspaceTab.CHATS, profileNodeKey = rep?.publicKey)
+                        }
+                        "repeater_signed_in" -> {
+                            val rep = snapshot.contacts.firstOrNull { it.type == 2 }
+                            if (rep != null && handledBurstSeq != req.seq && snapshot.status == SessionStatus.READY) {
+                                handledBurstSeq = req.seq
+                                controller.sendLogin(rep.publicKey, "")
+                                controller.sendStatusReq(rep.publicKey)
+                                controller.sendTelemetryReq(rep.publicKey)
+                                controller.requestOwnerInfo(rep.publicKey)
+                            }
+                            ParityRoute(req.seq, WorkspaceTab.MESH, profileNodeKey = rep?.publicKey)
+                        }
+                        "repeater_neighbours" -> {
+                            val rep = snapshot.contacts.firstOrNull { it.type == 2 }
+                            if (rep != null && handledBurstSeq != req.seq && snapshot.status == SessionStatus.READY) {
+                                handledBurstSeq = req.seq
+                                controller.sendLogin(rep.publicKey, "")
+                                controller.sendNeighboursReqOrdered(rep.publicKey, 10, 0, 0)
+                            }
+                            ParityRoute(
+                                req.seq,
+                                WorkspaceTab.MESH,
+                                consoleNodeKey = rep?.publicKey,
+                                profileNodeKey = rep?.publicKey,
+                                nodeSubPage = NodeSubPageKind.NEIGHBOURS
+                            )
+                        }
                         else -> ParityRoute(req.seq, WorkspaceTab.CHATS)
                     }
                 }
 
+                // One-shot Capacitor WebView migration (runs once when upgrading in place over Capacitor),
+                // followed by cold-start auto-connect: open cached chats immediately via resumeCachedLastRadio(),
+                // falling back to normal auto-connect if no cached snapshot exists yet.
                 LaunchedEffect(Unit) {
-                    if (!autoConnectAttempted && autoConnect && lastRadio != null && !connected && !connecting) {
+                    if (migratingFromCapacitor) {
+                        CapacitorWebViewMigrator.runMigration(this@MainActivity, controller, prefs)
+                        migrationRevision += 1
+                        migratingFromCapacitor = false
+                    }
+                    if (parityReq != null) return@LaunchedEffect
+                    val currentAutoConnect = AppSettingsStore.current.autoConnect
+                    val currentLastRadio = loadLastRadio(prefs)
+                    if (!autoConnectAttempted && currentAutoConnect && !connected && !connecting && !connectStage.isInProgress && !linkState.dropped) {
                         autoConnectAttempted = true
-                        connectToLast(lastRadio)
+                        val resumedCached = controller.resumeCachedLastRadio()
+                        if (!resumedCached && currentLastRadio != null) {
+                            connectToLast(currentLastRadio)
+                        }
                     }
                 }
 
-                if (!connected) {
-                    val effectiveStatus = if (connecting && snapshot.status == SessionStatus.DISCONNECTED) {
+                if (migratingFromCapacitor) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(MaterialTheme.colorScheme.background),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+                    }
+                } else if (!showWorkspace) {
+                    val effectiveStatus = if ((connecting || connectStage.isInProgress) && snapshot.status == SessionStatus.DISCONNECTED) {
                         SessionStatus.CONNECTING
                     } else {
                         snapshot.status
                     }
+                    val answeredName = if (connectStage == ConnectStage.HISTORY || connectStage == ConnectStage.DONE) {
+                        snapshot.selfInfo?.name?.ifBlank { null }
+                    } else {
+                        null
+                    }
                     ConnectScreen(
                         status = effectiveStatus,
+                        connectStage = connectStage,
+                        answeredName = answeredName,
                         error = snapshot.error,
                         bleDevices = bleDevices,
                         scanning = scanning,
                         bleError = bleError,
                         lastRadio = lastRadio,
-                        rememberedTcp = rememberedTcp,
-                        autoConnect = autoConnect,
-                        onAutoConnectChange = {
-                            autoConnect = it
-                            prefs.edit().putBoolean("auto_connect", it).apply()
+                        rememberedTcp = legacyRememberedTcp,
+                        autoConnect = appPrefs.autoConnect,
+                        onAutoConnectChange = { on ->
+                            AppSettingsStore.update { it.copy(autoConnect = on) }
                         },
                         onStartBleScan = { requestBleAndScan() },
                         onStopBleScan = { controller.stopBleScan() },
-                        onConnectBle = { dev ->
-                            val cleanName = displayBleName(dev.name)
-                            saveLast(
-                                LastRadioInfo(
-                                    kind = "ble",
-                                    name = cleanName,
-                                    detail = "Bluetooth · ${dev.address}",
-                                    address = dev.address
-                                )
-                            )
-                            controller.connectBle(dev)
-                        },
-                        onConnectTcp = { host, port ->
-                            val entry = "$host:$port"
-                            if (entry !in rememberedTcp) {
-                                val next = (rememberedTcp + entry).sorted()
-                                rememberedTcp = next
-                                prefs.edit().putStringSet("remembered_tcp", next.toSet()).apply()
-                            }
-                            saveLast(
-                                LastRadioInfo(
-                                    kind = "tcp",
-                                    name = host,
-                                    detail = "Wi-Fi · $entry",
-                                    tcpHost = host,
-                                    tcpPort = port
-                                )
-                            )
-                            controller.connectTcp(host, port)
-                        },
+                        onConnectBle = { dev -> controller.connectBle(dev) },
+                        onConnectTcp = { host, port -> controller.connectTcp(host, port) },
                         onForgetTcp = { entry ->
-                            val next = rememberedTcp.filterNot { it == entry }
-                            rememberedTcp = next
-                            prefs.edit().putStringSet("remembered_tcp", next.toSet()).apply()
+                            AppSettingsStore.forgetTcp(entry)
+                            val legacy = prefs.getStringSet("remembered_tcp", null)
+                            if (legacy != null && entry in legacy) {
+                                prefs.edit().putStringSet("remembered_tcp", legacy - entry).apply()
+                                legacyTcpVersion += 1
+                            }
                         },
-                        onConnectDemo = {
-                            saveLast(
-                                LastRadioInfo(
-                                    kind = "demo",
-                                    name = "Demo radio",
-                                    detail = "Демо · без оборудования"
-                                )
-                            )
-                            controller.connectDemo()
-                        },
+                        onConnectDemo = { controller.connectDemo() },
                         onConnectLast = { connectToLast(lastRadio) },
-                        onCancelConnect = { controller.disconnect(null) }
+                        onCancelConnect = { controller.disconnect(null) },
+                        linkState = linkState,
+                        activeTargetLabel = activeTargetLabel,
+                        rememberedBle = appPrefs.rememberedBle,
+                        rememberedTcpEntries = appPrefs.rememberedTcp,
+                        onForgetBle = { addr -> AppSettingsStore.forgetBle(addr) },
+                        onConnectDemoPhone = { controller.connectDemo(throughPhone = true) },
+                        onCloseTarget = { controller.disconnect(null) },
+                        locationDisabled = !locationEnabled
                     )
                 } else {
                     LaunchedEffect(snapshot.status) {
                         while (snapshot.status == SessionStatus.READY) {
-                            kotlinx.coroutines.delay(30_000L)
+                            delay(30_000L)
                             controller.sweepStaleRoutes()
                         }
                     }
                     WorkspaceScreen(
                         snapshot = snapshot,
+                        controller = controller,
                         messagesFlowProvider = { convId -> controller.messagesFlow(convId) },
                         routingEngine = controller.routing,
+                        openRunningSurveyRequest = openSurveySeq,
                         transportLabel = transportLabel,
                         themeId = themeId,
                         chatBackdropEnabled = chatBackdropEnabled,
@@ -362,59 +605,55 @@ class MainActivity : ComponentActivity() {
                         pinnedIds = pinnedIds,
                         mutedIds = mutedIds,
                         onTogglePin = { id ->
-                            val next = if (id in pinnedIds) pinnedIds - id else pinnedIds + id
-                            pinnedIds = next
-                            prefs.edit()
-                                .putBoolean("pins_init", true)
-                                .putStringSet("pinned_chats", next)
-                                .apply()
+                            if (radioKey.isNotEmpty()) {
+                                val chName = if (id.startsWith("ch:")) {
+                                    val idx = id.removePrefix("ch:").toIntOrNull()
+                                    snapshot.channels.find { it.index == idx }?.name
+                                } else null
+                                AppSettingsStore.togglePinChat(radioKey, id, channelName = chName)
+                            }
                         },
                         onToggleMute = { id ->
-                            val next = if (id in mutedIds) mutedIds - id else mutedIds + id
-                            mutedIds = next
-                            prefs.edit().putStringSet("muted_chats", next).apply()
+                            if (AppSettingsStore.current.isChatMutedAt(id)) {
+                                AppSettingsStore.unmuteChat(id)
+                            } else {
+                                AppSettingsStore.muteChat(id)
+                            }
                         },
                         onSelectTheme = { id ->
-                            themeId = id
-                            prefs.edit().putString("theme_id", id).apply()
+                            AppSettingsStore.setTheme(id, followSystem = false)
                         },
                         onToggleChatBackdrop = { enabled ->
-                            chatBackdropEnabled = enabled
-                            prefs.edit().putBoolean("chat_backdrop", enabled).apply()
+                            val cur = AppSettingsStore.current.chatBackground
+                            if (enabled && cur == OmmeshAppPrefs.DEFAULT_CHAT_BACKGROUND) {
+                                AppSettingsStore.setChatBackground("doodles")
+                            } else if (!enabled && cur != OmmeshAppPrefs.DEFAULT_CHAT_BACKGROUND) {
+                                AppSettingsStore.setChatBackground(OmmeshAppPrefs.DEFAULT_CHAT_BACKGROUND)
+                            }
                         },
                         onUpdateSettings = { next ->
-                            appSettings = next
-                            prefs.edit()
-                                .putBoolean("set_notif", next.notificationsEnabled)
-                                .putBoolean("set_sound", next.notifySound)
-                                .putBoolean("set_vibrate", next.notifyVibrate)
-                                .putBoolean("set_homoglyphs", next.homoglyphsEnabled)
-                                .putBoolean("set_previews", next.linkPreviewsEnabled)
-                                .putBoolean("theme_follow_system", next.followSystemTheme)
-                                .putInt("text_scale_idx", next.textScaleIdx)
-                                .putBoolean("large_emoji", next.largeEmoji)
-                                .apply()
+                            AppSettingsStore.update { cur ->
+                                cur.copy(
+                                    notificationsEnabled = next.notificationsEnabled,
+                                    notifyVibrate = next.notifyVibrate,
+                                    lookalikesExact = next.homoglyphsEnabled,
+                                    previewMode = if (next.linkPreviewsEnabled) {
+                                        if (cur.previewMode == OmmeshAppPrefs.PREVIEW_OFF) {
+                                            OmmeshAppPrefs.PREVIEW_AUTO
+                                        } else {
+                                            cur.previewMode
+                                        }
+                                    } else {
+                                        OmmeshAppPrefs.PREVIEW_OFF
+                                    },
+                                    followSystemTheme = next.followSystemTheme,
+                                    textScaleIdx = next.textScaleIdx.coerceIn(0, OmmeshAppPrefs.TEXT_SCALE_STEPS.lastIndex),
+                                    largeEmoji = next.largeEmoji
+                                )
+                            }
                         },
                         onClearLogs = { controller.clearLogs() },
-                        onResetAppSettings = {
-                            themeId = "one-dark"
-                            chatBackdropEnabled = true
-                            pinnedIds = setOf("ch:0")
-                            mutedIds = emptySet()
-                            appSettings = AppSettings()
-                            prefs.edit()
-                                .putString("theme_id", "one-dark")
-                                .putBoolean("chat_backdrop", true)
-                                .putBoolean("pins_init", false)
-                                .remove("pinned_chats")
-                                .remove("muted_chats")
-                                .putBoolean("set_notif", true)
-                                .putBoolean("set_sound", true)
-                                .putBoolean("set_vibrate", true)
-                                .putBoolean("set_homoglyphs", true)
-                                .putBoolean("set_previews", false)
-                                .apply()
-                        },
+                        onResetAppSettings = { AppSettingsStore.resetAll(prefs) },
                         onFocusConversation = { controller.focus(it) },
                         onSendDirect = { key, text -> controller.sendDirect(key, text) },
                         onSendChannel = { idx, text -> controller.sendChannel(idx, text) },
@@ -430,10 +669,14 @@ class MainActivity : ComponentActivity() {
                         onSetTxPower = { dbm -> controller.setTxPower(dbm) },
                         onSetPathHashMode = { mode -> controller.setPathHashMode(mode) },
                         onSetDefaultFloodScope = { region -> controller.setDefaultFloodScope(region) },
+                        onSetChannelRegion = { idx, region -> controller.setChannelRegion(idx, region) },
+                        onStartRegionSurvey = { controller.startRegionSurvey() },
+                        onClearRegionSurvey = { controller.clearRegionSurvey() },
                         onSetPosition = { lat, lon -> controller.setAdvertLatLon(lat, lon) },
                         onSetDevicePin = { pin -> controller.setDevicePin(pin) },
                         onResync = { controller.resync() },
                         onAddContactByKey = { key, name, kind -> controller.addContactByKey(key, name, kind) },
+                        onAddHeardContact = { key, kind -> controller.addHeardContact(key, kind) },
                         onSetContactFavourite = { key, fav -> controller.setContactFavourite(key, fav) },
                         onRenameContact = { key, name -> controller.renameContact(key, name) },
                         onShareContactOverRadio = { key -> controller.shareContact(key) },
@@ -442,6 +685,21 @@ class MainActivity : ComponentActivity() {
                         onSetChannel = { idx, name, secret -> controller.setChannel(idx, name, secret) },
                         onDeleteConversation = { convId -> controller.deleteConversation(convId) },
                         onSendLogin = { key, pwd -> controller.sendLogin(key, pwd) },
+                        onRelearnReturnPath = { key, pwd -> controller.relearnReturnPath(key, pwd) },
+                        onPlaceContact = { key, lat, lon -> controller.placeContact(key, lat, lon) },
+                        onRequestNeighboursOrdered = { key, cnt, off, ord ->
+                            controller.sendNeighboursReqOrdered(key, cnt, off, ord)
+                        },
+                        onRequestAccessList = { key -> controller.requestAccessList(key) },
+                        onRequestOwnerInfo = { key -> controller.requestOwnerInfo(key) },
+                        onRequestNodeMcrs = { key -> controller.requestNodeMcrs(key) },
+                        onResetNodeClock = { key -> controller.resetNodeClock(key) },
+                        onForgetNode = { key -> controller.forgetNode(key) },
+                        onRestartReadingLine = { key, line, cb ->
+                            controller.restartReadingLine(key, line, cb)
+                        },
+                        onClearNodeReadings = { key, cb -> controller.clearNodeReadings(key, cb) },
+                        onRestoreNodeReadings = { json -> controller.restoreNodeReadings(json) },
                         onLogout = { key -> controller.logout(key) },
                         onSendTelemetryReq = { key -> controller.sendTelemetryReq(key) },
                         onSendStatusReq = { key -> controller.sendStatusReq(key) },
@@ -471,7 +729,18 @@ class MainActivity : ComponentActivity() {
                         parityRoute = parityRoute,
                         openConversationRequest = notifConv,
                         incomingShare = incomingShareText.collectAsState().value,
-                        onConsumeIncomingShare = { incomingShareText.value = null }
+                        onConsumeIncomingShare = { incomingShareText.value = null },
+                        linkState = linkState,
+                        availableUpdate = availableUpdate,
+                        unseenNews = unseenNews,
+                        onDismissNews = {
+                            newestNewsVersion?.let { AppSettingsStore.setSeenNewsVersion(it) }
+                        },
+                        onDismissUpdate = {
+                            UpdateChecker.hideStrip(prefs)
+                        },
+                        deepLinkProfile = notifProfile,
+                        deepLinkMiniApp = notifMiniApp
                     )
                 }
             }
@@ -480,12 +749,23 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         if (isFinishing) {
+            MiniAppBackgroundRuntime.stop()
             controller.stopBleScan()
         }
         super.onDestroy()
     }
 
-    private fun loadLastRadio(prefs: android.content.SharedPreferences): LastRadioInfo? {
+    private fun askNotificationPermissionOnce(prefs: SharedPreferences) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        if (prefs.getBoolean("notif_perm_asked", false)) return
+        prefs.edit().putBoolean("notif_perm_asked", true).apply()
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) {
+            return
+        }
+        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+    }
+
+    private fun loadLastRadio(prefs: SharedPreferences): LastRadioInfo? {
         val kind = prefs.getString("last_kind", null) ?: return null
         val name = prefs.getString("last_name", null) ?: return null
         val detail = prefs.getString("last_detail", "") ?: ""
@@ -495,7 +775,8 @@ class MainActivity : ComponentActivity() {
             detail = detail,
             address = prefs.getString("last_addr", null),
             tcpHost = prefs.getString("last_host", null),
-            tcpPort = prefs.getInt("last_port", 5000)
+            tcpPort = prefs.getInt("last_port", AppSettingsStore.DEFAULT_TCP_PORT),
+            isRelay = prefs.getBoolean("last_is_relay", false)
         )
     }
 
@@ -542,4 +823,39 @@ class MainActivity : ComponentActivity() {
         params.preferredRefreshRate = best.refreshRate
         window.attributes = params
     }
+}
+
+private suspend fun loadBundledNewsReleases(context: Context): List<ReleaseInfo> = withContext(Dispatchers.IO) {
+    runCatching {
+        val own = UpdateChecker.baseVersion(BuildConfig.VERSION_NAME)
+        val idxRaw = context.assets.open("info/news/index.json").bufferedReader(Charsets.UTF_8).use { it.readText() }
+        val files = JSONArray(idxRaw)
+        buildList {
+            for (i in 0 until files.length()) {
+                val name = files.optString(i, "").trim()
+                if (name.isEmpty()) continue
+                val relRaw = runCatching {
+                    context.assets.open("info/news/$name").bufferedReader(Charsets.UTF_8).use { it.readText() }
+                }.getOrNull() ?: continue
+                val rel = UpdateChecker.parseRelease(runCatching { JSONObject(relRaw) }.getOrNull()) ?: continue
+                if (UpdateChecker.compareVersions(rel.version, own) <= 0) {
+                    add(rel)
+                }
+            }
+        }.sortedWith { a, b -> UpdateChecker.compareVersions(b.version, a.version) }
+    }.getOrDefault(emptyList())
+}
+
+private fun computeUnseenNewsVersion(
+    releases: List<ReleaseInfo>,
+    seenVersion: String?,
+    ranBefore: Boolean
+): String? {
+    val newest = releases.firstOrNull()?.version ?: return null
+    if (seenVersion == null && !ranBefore) return null
+    val fresh = releases.filter { r ->
+        if (seenVersion == null) r.version == newest
+        else UpdateChecker.compareVersions(r.version, seenVersion) > 0
+    }
+    return if (fresh.any { rel -> rel.items.any { it.kind == "new" } }) newest else null
 }

@@ -9,6 +9,7 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateRotation
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.runtime.Composable
@@ -28,10 +29,12 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.pow
+import kotlin.math.sin
 
 /**
  * Draw-phase-only geographic map camera matching MapLibre GL UX:
@@ -49,6 +52,8 @@ class MapCameraState(
     var lat by mutableDoubleStateOf(initialLat)
     var lon by mutableDoubleStateOf(initialLon)
     var zoom by mutableDoubleStateOf(initialZoom.coerceIn(MIN_ZOOM, MAX_ZOOM))
+    /** Map rotation clockwise from north in degrees (`0.0` = north up). */
+    var bearing by mutableDoubleStateOf(0.0)
 
     private var animJob: Job? = null
 
@@ -57,6 +62,8 @@ class MapCameraState(
         animJob = null
     }
 
+    private fun normBearing(deg: Double): Double = ((deg % 360.0) + 360.0) % 360.0
+
     fun project(targetLat: Double, targetLon: Double, viewW: Float, viewH: Float, density: Float): Offset {
         val z = zoom.coerceIn(MIN_ZOOM, MAX_ZOOM)
         val tilePx = 256.0 * density
@@ -64,14 +71,33 @@ class MapCameraState(
         val cTy = OsmTileCache.latToTileY(lat, z)
         val dx = ((OsmTileCache.lonToTileX(targetLon, z) - cTx) * tilePx).toFloat()
         val dy = ((OsmTileCache.latToTileY(targetLat, z) - cTy) * tilePx).toFloat()
-        return Offset(viewW / 2f + dx, viewH / 2f + dy)
+        if (abs(bearing) < 0.05) {
+            return Offset(viewW / 2f + dx, viewH / 2f + dy)
+        }
+        val rad = Math.toRadians(-bearing)
+        val cosB = cos(rad).toFloat()
+        val sinB = sin(rad).toFloat()
+        return Offset(
+            viewW / 2f + dx * cosB - dy * sinB,
+            viewH / 2f + dx * sinB + dy * cosB
+        )
     }
 
     fun unproject(screenX: Float, screenY: Float, viewW: Float, viewH: Float, density: Float): LatLon {
         val z = zoom.coerceIn(MIN_ZOOM, MAX_ZOOM)
         val tilePx = 256.0 * density
-        val tx = OsmTileCache.lonToTileX(lon, z) + (screenX - viewW / 2.0) / tilePx
-        val ty = OsmTileCache.latToTileY(lat, z) + (screenY - viewH / 2.0) / tilePx
+        val sx = screenX - viewW / 2.0
+        val sy = screenY - viewH / 2.0
+        val (wx, wy) = if (abs(bearing) < 0.05) {
+            sx to sy
+        } else {
+            val rad = Math.toRadians(bearing)
+            val cosB = cos(rad)
+            val sinB = sin(rad)
+            (sx * cosB - sy * sinB) to (sx * sinB + sy * cosB)
+        }
+        val tx = OsmTileCache.lonToTileX(lon, z) + wx / tilePx
+        val ty = OsmTileCache.latToTileY(lat, z) + wy / tilePx
         return LatLon(
             lat = OsmTileCache.tileYToLat(ty, z),
             lon = OsmTileCache.tileXToLon(tx, z)
@@ -86,12 +112,23 @@ class MapCameraState(
         viewH: Float,
         density: Float,
         targetScreenX: Float = viewW / 2f,
-        targetScreenY: Float = viewH / 2f
+        targetScreenY: Float = viewH / 2f,
+        targetBearing: Double = bearing
     ): Pair<Double, Double> {
         val z = targetZoom.coerceIn(MIN_ZOOM, MAX_ZOOM)
         val tilePx = 256.0 * density
-        val tx = OsmTileCache.lonToTileX(targetLon, z) - (targetScreenX - viewW / 2.0) / tilePx
-        val ty = OsmTileCache.latToTileY(targetLat, z) - (targetScreenY - viewH / 2.0) / tilePx
+        val sx = targetScreenX - viewW / 2.0
+        val sy = targetScreenY - viewH / 2.0
+        val (wx, wy) = if (abs(targetBearing) < 0.05) {
+            sx to sy
+        } else {
+            val rad = Math.toRadians(targetBearing)
+            val cosB = cos(rad)
+            val sinB = sin(rad)
+            (sx * cosB - sy * sinB) to (sx * sinB + sy * cosB)
+        }
+        val tx = OsmTileCache.lonToTileX(targetLon, z) - wx / tilePx
+        val ty = OsmTileCache.latToTileY(targetLat, z) - wy / tilePx
         return OsmTileCache.tileYToLat(ty, z) to OsmTileCache.tileXToLon(tx, z)
     }
 
@@ -103,48 +140,85 @@ class MapCameraState(
         viewH: Float,
         density: Float,
         targetScreenX: Float = viewW / 2f,
-        targetScreenY: Float = viewH / 2f
+        targetScreenY: Float = viewH / 2f,
+        targetBearing: Double = bearing
     ) {
         cancelAnimation()
         val z = targetZoom.coerceIn(MIN_ZOOM, MAX_ZOOM)
-        val (dstLat, dstLon) = cameraForPointAt(targetLat, targetLon, z, viewW, viewH, density, targetScreenX, targetScreenY)
+        val b = normBearing(targetBearing)
+        val (dstLat, dstLon) = cameraForPointAt(targetLat, targetLon, z, viewW, viewH, density, targetScreenX, targetScreenY, b)
         lat = dstLat
         lon = dstLon
         zoom = z
+        bearing = b
     }
 
     fun applyPan(dx: Float, dy: Float, density: Float) {
         if (dx == 0f && dy == 0f) return
         val z = zoom.coerceIn(MIN_ZOOM, MAX_ZOOM)
         val tilePx = 256.0 * density
-        val nextTx = OsmTileCache.lonToTileX(lon, z) - dx / tilePx
-        val nextTy = OsmTileCache.latToTileY(lat, z) - dy / tilePx
+        val (wx, wy) = if (abs(bearing) < 0.05) {
+            dx.toDouble() to dy.toDouble()
+        } else {
+            val rad = Math.toRadians(bearing)
+            val cosB = cos(rad)
+            val sinB = sin(rad)
+            (dx * cosB - dy * sinB) to (dx * sinB + dy * cosB)
+        }
+        val nextTx = OsmTileCache.lonToTileX(lon, z) - wx / tilePx
+        val nextTy = OsmTileCache.latToTileY(lat, z) - wy / tilePx
         lon = OsmTileCache.tileXToLon(nextTx, z)
         lat = OsmTileCache.tileYToLat(nextTy, z)
     }
 
-    /** Exact focal-point pinch + pan: geographic point under `centroid` stays locked under fingers. */
+    /** Exact focal-point pinch + rotate + pan: geographic point under `centroid` stays locked under fingers. */
     fun applyTransform(
         centroid: Offset,
         pan: Offset,
         zoomFactor: Float,
         viewW: Float,
         viewH: Float,
-        density: Float
+        density: Float,
+        rotationDeg: Float = 0f
     ) {
         val tilePx = 256.0 * density
         val oldZoom = zoom.coerceIn(MIN_ZOOM, MAX_ZOOM)
         val nextZoom = if (zoomFactor > 0f && zoomFactor != 1f) {
             (oldZoom + ln(zoomFactor.toDouble()) / ln(2.0)).coerceIn(MIN_ZOOM, MAX_ZOOM)
         } else oldZoom
+        val oldBearing = bearing
+        val nextBearing = if (rotationDeg != 0f) normBearing(oldBearing - rotationDeg.toDouble()) else oldBearing
+
         val tx0 = OsmTileCache.lonToTileX(lon, oldZoom)
         val ty0 = OsmTileCache.latToTileY(lat, oldZoom)
-        val focusTx = tx0 + (centroid.x - viewW / 2.0) / tilePx
-        val focusTy = ty0 + (centroid.y - viewH / 2.0) / tilePx
+        val sx0 = centroid.x - viewW / 2.0
+        val sy0 = centroid.y - viewH / 2.0
+        val sx1 = centroid.x + pan.x - viewW / 2.0
+        val sy1 = centroid.y + pan.y - viewH / 2.0
+
+        val (wx0, wy0) = if (abs(oldBearing) < 0.05) {
+            sx0 to sy0
+        } else {
+            val rad0 = Math.toRadians(oldBearing)
+            val cos0 = cos(rad0)
+            val sin0 = sin(rad0)
+            (sx0 * cos0 - sy0 * sin0) to (sx0 * sin0 + sy0 * cos0)
+        }
+        val (wx1, wy1) = if (abs(nextBearing) < 0.05) {
+            sx1 to sy1
+        } else {
+            val rad1 = Math.toRadians(nextBearing)
+            val cos1 = cos(rad1)
+            val sin1 = sin(rad1)
+            (sx1 * cos1 - sy1 * sin1) to (sx1 * sin1 + sy1 * cos1)
+        }
+        val focusTx = tx0 + wx0 / tilePx
+        val focusTy = ty0 + wy0 / tilePx
         val scale = 2.0.pow(nextZoom - oldZoom)
-        val newTx = focusTx * scale - (centroid.x + pan.x - viewW / 2.0) / tilePx
-        val newTy = focusTy * scale - (centroid.y + pan.y - viewH / 2.0) / tilePx
+        val newTx = focusTx * scale - wx1 / tilePx
+        val newTy = focusTy * scale - wy1 / tilePx
         zoom = nextZoom
+        bearing = nextBearing
         lon = OsmTileCache.tileXToLon(newTx, nextZoom)
         lat = OsmTileCache.tileYToLat(newTy, nextZoom)
     }
@@ -175,20 +249,27 @@ class MapCameraState(
         scope: CoroutineScope,
         targetScreenX: Float = viewW / 2f,
         targetScreenY: Float = viewH / 2f,
-        durationMs: Int = 260
+        durationMs: Int = 260,
+        targetBearing: Double? = null
     ) {
         val z = targetZoom.coerceIn(MIN_ZOOM, MAX_ZOOM)
-        val (dstLat, dstLon) = cameraForPointAt(targetLat, targetLon, z, viewW, viewH, density, targetScreenX, targetScreenY)
+        val dstBearing = normBearing(targetBearing ?: bearing)
+        val (dstLat, dstLon) = cameraForPointAt(targetLat, targetLon, z, viewW, viewH, density, targetScreenX, targetScreenY, dstBearing)
         cancelAnimation()
         if (durationMs <= 0) {
             lat = dstLat
             lon = dstLon
             zoom = z
+            bearing = dstBearing
             return
         }
         val startLat = lat
         val startLon = lon
         val startZoom = zoom
+        val startBearing = normBearing(bearing)
+        var deltaBearing = dstBearing - startBearing
+        if (deltaBearing > 180.0) deltaBearing -= 360.0
+        if (deltaBearing < -180.0) deltaBearing += 360.0
         animJob = scope.launch {
             val anim = Animatable(0f)
             anim.animateTo(1f, tween(durationMs, easing = FastOutSlowInEasing)) {
@@ -196,7 +277,26 @@ class MapCameraState(
                 lat = startLat + (dstLat - startLat) * t
                 lon = startLon + (dstLon - startLon) * t
                 zoom = startZoom + (z - startZoom) * t
+                bearing = normBearing(startBearing + deltaBearing * t)
             }
+        }
+    }
+
+    fun resetBearingNorth(scope: CoroutineScope, durationMs: Int = 240) {
+        val startBearing = normBearing(bearing)
+        if (startBearing < 0.05 || startBearing > 359.95) {
+            bearing = 0.0
+            return
+        }
+        cancelAnimation()
+        var delta = -startBearing
+        if (delta < -180.0) delta += 360.0
+        animJob = scope.launch {
+            val anim = Animatable(0f)
+            anim.animateTo(1f, tween(durationMs, easing = FastOutSlowInEasing)) {
+                bearing = normBearing(startBearing + delta * value.toDouble())
+            }
+            bearing = 0.0
         }
     }
 
@@ -211,33 +311,48 @@ class MapCameraState(
         scope: CoroutineScope,
         minZoom: Double = 4.0,
         maxZoom: Double = 14.5,
-        durationMs: Int = 280
+        durationMs: Int = 280,
+        targetBearing: Double? = null,
+        padTopPx: Float = 56f * density,
+        padBottomPx: Float = 40f * density,
+        padLeftPx: Float = 40f * density,
+        padRightPx: Float = 64f * density
     ) {
-        val visibleH = max(140f, (1f - coverBottomFrac) * viewH)
-        val visibleCenterY = visibleH / 2f
+        val bottomCoveredPx = coverBottomFrac.coerceIn(0f, 0.92f) * viewH
+        val visibleAboveSheetH = max(140f, viewH - bottomCoveredPx)
+        val safeTop = padTopPx.coerceIn(0f, visibleAboveSheetH * 0.42f)
+        val safeBottom = padBottomPx.coerceIn(0f, visibleAboveSheetH * 0.25f)
+        val safeLeft = padLeftPx.coerceIn(0f, viewW * 0.25f)
+        val safeRight = padRightPx.coerceIn(0f, viewW * 0.35f)
+        val usableW = max(100.0, (viewW - safeLeft - safeRight).toDouble())
+        val usableH = max(100.0, (visibleAboveSheetH - safeTop - safeBottom).toDouble())
+        val targetCenterX = safeLeft + usableW.toFloat() / 2f
+        val targetCenterY = safeTop + usableH.toFloat() / 2f
         if (pts.isEmpty()) {
-            easeTo(fallbackLat, fallbackLon, 10.5, viewW, viewH, density, scope, viewW / 2f, visibleCenterY, durationMs)
+            easeTo(fallbackLat, fallbackLon, 10.5, viewW, viewH, density, scope, targetCenterX, targetCenterY, durationMs, targetBearing)
             return
         }
         if (pts.size == 1) {
-            easeTo(pts[0].lat, pts[0].lon, max(zoom, 13.0).coerceAtMost(maxZoom), viewW, viewH, density, scope, viewW / 2f, visibleCenterY, durationMs)
+            easeTo(pts[0].lat, pts[0].lon, max(zoom, 13.0).coerceAtMost(maxZoom), viewW, viewH, density, scope, targetCenterX, targetCenterY, durationMs, targetBearing)
             return
         }
         val minLat = pts.minOf { it.lat }
         val maxLat = pts.maxOf { it.lat }
         val minLon = pts.minOf { it.lon }
         val maxLon = pts.maxOf { it.lon }
-        val midLat = (minLat + maxLat) / 2.0
-        val midLon = (minLon + maxLon) / 2.0
-        val spanLat = max(0.002, maxLat - minLat)
-        val spanLon = max(0.002, maxLon - minLon)
+        val minMx = OsmTileCache.lonToTileX(minLon, 0.0)
+        val maxMx = OsmTileCache.lonToTileX(maxLon, 0.0)
+        val minMy = OsmTileCache.latToTileY(maxLat, 0.0)
+        val maxMy = OsmTileCache.latToTileY(minLat, 0.0)
+        val midLon = OsmTileCache.tileXToLon((minMx + maxMx) / 2.0, 0.0)
+        val midLat = OsmTileCache.tileYToLat((minMy + maxMy) / 2.0, 0.0)
+        val spanMx = max(0.002 / 360.0, abs(maxMx - minMx))
+        val spanMy = max(0.002 / 180.0, abs(maxMy - minMy))
         val tilePx = 256.0 * density
-        val usableW = max(120.0, viewW * 0.72)
-        val usableH = max(120.0, visibleH * 0.72)
-        val zLon = ln((usableW * 360.0) / (spanLon * tilePx)) / ln(2.0)
-        val zLat = ln((usableH * 180.0) / (spanLat * tilePx)) / ln(2.0)
+        val zLon = ln(usableW / (spanMx * tilePx)) / ln(2.0)
+        val zLat = ln(usableH / (spanMy * tilePx)) / ln(2.0)
         val targetZoom = minOf(zLon, zLat).coerceIn(minZoom, maxZoom)
-        easeTo(midLat, midLon, targetZoom, viewW, viewH, density, scope, viewW / 2f, visibleCenterY, durationMs)
+        easeTo(midLat, midLon, targetZoom, viewW, viewH, density, scope, targetCenterX, targetCenterY, durationMs, targetBearing)
     }
 
     companion object {
@@ -269,12 +384,13 @@ fun Modifier.mapGestures(
     scope: CoroutineScope,
     onTap: ((Offset, Float, Float) -> Unit)? = null,
     onLongPress: ((Offset, Float, Float) -> Unit)? = null,
+    onUserMove: (() -> Unit)? = null,
     tryStartHandleDrag: ((Offset, Float, Float) -> Boolean)? = null,
     onHandleDrag: ((Offset, Float, Float) -> Unit)? = null,
     onHandleDragEnd: ((Offset, Float, Float) -> Unit)? = null,
     onHandleDragCancel: (() -> Unit)? = null
 ): Modifier = this
-    .pointerInput(camera, density, tryStartHandleDrag, onHandleDrag, onHandleDragEnd, onHandleDragCancel) {
+    .pointerInput(camera, density, onUserMove, tryStartHandleDrag, onHandleDrag, onHandleDragEnd, onHandleDragCancel) {
         val panSlopPx = 5f * density
         awaitEachGesture {
             val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Main)
@@ -312,6 +428,8 @@ fun Modifier.mapGestures(
             tracker.addPosition(down.uptimeMillis, down.position)
             var pastSlop = false
             var everPinched = false
+            var rotationUnlocked = abs(camera.bearing) > 0.5
+            var cumulativeRot = 0f
             var totalPan = Offset.Zero
             var prevPointerCount = 1
 
@@ -322,6 +440,7 @@ fun Modifier.mapGestures(
 
                 val pointerCount = pressed.size
                 if (pointerCount >= 2) {
+                    if (!everPinched) onUserMove?.invoke()
                     everPinched = true
                     pastSlop = true
                 }
@@ -337,17 +456,37 @@ fun Modifier.mapGestures(
 
                 val pan = event.calculatePan()
                 val zoomChange = if (pointerCount >= 2) event.calculateZoom() else 1f
+                val rawRot = if (pointerCount >= 2) event.calculateRotation() else 0f
+                val rotApply = if (pointerCount >= 2 && rawRot != 0f) {
+                    if (!rotationUnlocked) {
+                        cumulativeRot += rawRot
+                        if (abs(cumulativeRot) >= 6f) {
+                            rotationUnlocked = true
+                            cumulativeRot
+                        } else 0f
+                    } else rawRot
+                } else 0f
+
                 if (!pastSlop) {
                     totalPan += pan
                     if (hypot(totalPan.x, totalPan.y) > panSlopPx || abs(zoomChange - 1f) > 0.01f) {
                         pastSlop = true
+                        onUserMove?.invoke()
                         // Apply accumulated pan smoothly from the moment drag begins
                         camera.applyPan(totalPan.x, totalPan.y, density)
                     }
                 } else {
                     val centroid = event.calculateCentroid(useCurrent = true)
-                    if (pointerCount >= 2 && zoomChange != 1f) {
-                        camera.applyTransform(centroid, pan, zoomChange, size.width.toFloat(), size.height.toFloat(), density)
+                    if (pointerCount >= 2 && (zoomChange != 1f || rotApply != 0f)) {
+                        camera.applyTransform(
+                            centroid = centroid,
+                            pan = pan,
+                            zoomFactor = zoomChange,
+                            viewW = size.width.toFloat(),
+                            viewH = size.height.toFloat(),
+                            density = density,
+                            rotationDeg = rotApply
+                        )
                     } else if (pan != Offset.Zero) {
                         camera.applyPan(pan.x, pan.y, density)
                     }

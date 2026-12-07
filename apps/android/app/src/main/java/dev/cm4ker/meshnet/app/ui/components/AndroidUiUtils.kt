@@ -96,12 +96,47 @@ fun readBatteryChemistry(prefs: SharedPreferences, radioPublicKey: String?): Str
     val saved = (key?.let { prefs.getString("battery_type_$it", null) }
         ?: prefs.getString("battery_chemistry", "liion")
         ?: "liion").trim().lowercase(Locale.US)
-    return when (saved) {
-        "li-ion" -> "liion"
-        "na-ion" -> "naion"
-        "lto" -> "lto2s"
-        else -> saved
+    return normalizeBatteryType(saved)
+}
+
+fun normalizeBatteryType(raw: String): String = when (raw.trim().lowercase(Locale.US)) {
+    "li-ion" -> "liion"
+    "na-ion" -> "naion"
+    "lto" -> "lto2s"
+    "liion", "linear", "lifepo4", "naion", "lto2s", "none" -> raw.trim().lowercase(Locale.US)
+    else -> "liion"
+}
+
+/** Explicitly chosen battery type for a specific node, or null when nobody has chosen one yet. */
+fun readChosenBatteryType(prefs: SharedPreferences, nodePublicKey: String?): String? {
+    val key = nodePublicKey?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return null
+    val saved = prefs.getString("battery_type_$key", null)?.trim()?.lowercase(Locale.US) ?: return null
+    return normalizeBatteryType(saved)
+}
+
+fun writeBatteryType(prefs: SharedPreferences, nodePublicKey: String, type: String?) {
+    val key = nodePublicKey.trim().lowercase()
+    if (key.isEmpty()) return
+    val edit = prefs.edit()
+    if (type.isNullOrBlank()) {
+        edit.remove("battery_type_$key")
+    } else {
+        edit.putString("battery_type_$key", normalizeBatteryType(type))
     }
+    edit.apply()
+}
+
+fun readSavedNodePassword(prefs: SharedPreferences, nodePublicKey: String): String? =
+    prefs.getString("node_pwd_${nodePublicKey.trim().lowercase()}", null)
+
+fun hasSavedNodePassword(prefs: SharedPreferences, nodePublicKey: String): Boolean =
+    prefs.contains("node_pwd_${nodePublicKey.trim().lowercase()}")
+
+fun writeSavedNodePassword(prefs: SharedPreferences, nodePublicKey: String, password: String?) {
+    val key = "node_pwd_${nodePublicKey.trim().lowercase()}"
+    val edit = prefs.edit()
+    if (password.isNullOrEmpty()) edit.remove(key) else edit.putString(key, password)
+    edit.apply()
 }
 
 /**

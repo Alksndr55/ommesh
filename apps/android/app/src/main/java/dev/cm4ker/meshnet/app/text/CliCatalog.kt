@@ -15,17 +15,19 @@ import org.json.JSONObject
  * using Russian strings synced from `apps/web/src/i18n/ru/{cli,node}.json`.
  */
 
-enum class CliGroup(val titleRu: String) {
-    NODE("Узел"),
-    UPDATES("Обновления"),
-    ADVERT("Реклама и соседи"),
-    WHERE("Имя, время и место"),
-    RADIO("Радио"),
-    REPEAT("Повтор и эфир"),
-    ACCESS("Доступ"),
-    POWER("Питание и плата"),
-    NET("Мост, Wi-Fi и MQTT"),
-    SENSORS("Датчики");
+enum class CliGroup(val titleRu: String, val titleEn: String) {
+    NODE("Узел", "Node"),
+    UPDATES("Обновления", "Updates"),
+    ADVERT("Реклама и соседи", "Adverts & neighbours"),
+    WHERE("Имя, время и место", "Name, time & place"),
+    RADIO("Радио", "Radio"),
+    REPEAT("Повтор и эфир", "Repeating & airtime"),
+    ACCESS("Доступ", "Access"),
+    POWER("Питание и плата", "Power & board"),
+    NET("Мост, Wi-Fi и MQTT", "Bridge, Wi-Fi & MQTT"),
+    SENSORS("Датчики", "Sensors");
+
+    val title: String get() = if (OmmeshI18n.isRu) titleRu else titleEn
 
     companion object {
         fun fromRust(raw: String): CliGroup = when (raw.lowercase()) {
@@ -85,9 +87,9 @@ data class ConsoleAssistState(
 object CliCatalog {
     const val PICK_ROWS = 4
 
-    private val i18nRu: Map<String, String> by lazy {
+    private fun loadCliMap(path: String): Map<String, String> {
         val out = HashMap<String, String>(384)
-        val stream = CliCatalog::class.java.getResourceAsStream("/i18n/cli_ru.json")
+        val stream = CliCatalog::class.java.getResourceAsStream(path)
         if (stream != null) {
             runCatching {
                 val text = stream.bufferedReader(Charsets.UTF_8).use { it.readText() }
@@ -99,12 +101,16 @@ object CliCatalog {
                 }
             }
         }
-        out
+        return out
     }
+
+    private val i18nRu: Map<String, String> by lazy { loadCliMap("/i18n/cli_ru.json") }
+    private val i18nEn: Map<String, String> by lazy { loadCliMap("/i18n/cli_en.json") }
 
     private fun tr(key: String?): String? {
         if (key.isNullOrEmpty()) return null
-        return i18nRu[key] ?: key
+        val primary = if (OmmeshI18n.isRu) i18nRu else i18nEn
+        return primary[key] ?: i18nEn[key] ?: i18nRu[key] ?: key
     }
 
     private fun McrsInfo.toRustJson(): String = JSONObject()

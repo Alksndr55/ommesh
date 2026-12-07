@@ -8,9 +8,9 @@ import { t } from "../i18n/index.js";
  * control at the right edge. A row that opens something has a chevron; one
  * that transmits carries the air mark.
  */
-export function Group({ title, children, note }: { title?: ReactNode; children: ReactNode; note?: ReactNode }) {
+export function Group({ title, children, note, className }: { title?: ReactNode; children: ReactNode; note?: ReactNode; className?: string | undefined }) {
   return (
-    <div className="group">
+    <div className={["group", className ?? ""].join(" ")}>
       {title ? <div className="group-title">{title}</div> : null}
       <div className="group-body">{children}</div>
       {note ? <p className="group-note">{note}</p> : null}

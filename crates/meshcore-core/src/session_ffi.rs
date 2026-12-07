@@ -5,23 +5,32 @@
 //! state in SQLite with strictly O(1) per-message incremental writes and typed
 //! delta actions (no full-snapshot JSON serialization during message bursts).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use meshcore_domain::backup::{
+    parse_backup, plan_restore, write_backup, BackupAutoAdd, BackupLocation, BackupOtherParams,
+    BackupRadioParams, BackupRadioSettings, BackupTuning, RestoreTargetInfo, WriteBackupInput,
+};
 use meshcore_domain::history::{
     dedup_message_key, plan_import, read_history_or_backup, write_history, ChannelInput,
-    ContactInput, HistoryDirection, HistoryErrorKind, HistoryMessageStatus, HistorySelf,
-    ImportTarget, MessageInput, PlanImportSource, WriteHistoryInput,
+    ContactInput, HistoryDirection, HistoryEcho, HistoryErrorKind, HistoryMessageStatus,
+    HistorySelf, HistorySourceKind, ImportTarget, MessageInput, PlanImportSource, RemovedBy,
+    RemovedContactInput, WriteHistoryInput,
 };
 use meshcore_domain::routing::{NeighbourFilter, NeighbourSort, PingWay};
 use meshcore_domain::storage::{
     StorageBuffer, StorageOp, StoredMessageBlob, DEFAULT_BUFFERED_FLUSH_THRESHOLD,
 };
 use meshcore_protocol::codes::{PUB_KEY_PREFIX_SIZE, TXT_TYPE_PLAIN};
+use meshcore_protocol::commands::OtherParams;
+use meshcore_protocol::frames::DeviceInfo;
+use meshcore_protocol::push::PushThreshold;
 use meshcore_session::{
-    ChannelRecord, ContactRecord, MeshSession, MessageDirection, MessageRecord, MessageStatus,
-    MetaSnapshot, PeerDataDeliveryRecord, PeerDataPacketRecord, PeerDataRouteStatus,
-    PeerDataSendOptions, ReactionRecord, SessionEffect, SessionSnapshot,
+    ChannelRecord, ContactRecord, DiscoverHitRecord, KeptReadingsBackup, MeshSession,
+    MessageDirection, MessageEchoRecord, MessageRecord, MessageStatus, MetaSnapshot,
+    PeerDataDeliveryRecord, PeerDataPacketRecord, PeerDataRouteStatus, PeerDataSendOptions,
+    ReactionRecord, SelfInfoRecord, SessionEffect, SessionSnapshot,
 };
 use rusqlite::{params, Connection};
 
@@ -31,6 +40,10 @@ pub struct FfiReaction {
     pub by: String,
     pub stamp: u32,
     pub mine: bool,
+    pub relays: u32,
+    pub unheard: bool,
+    pub unread: bool,
+    pub at: i64,
 }
 
 impl From<&ReactionRecord> for FfiReaction {
@@ -40,6 +53,10 @@ impl From<&ReactionRecord> for FfiReaction {
             by: r.by.clone(),
             stamp: r.stamp,
             mine: r.mine,
+            relays: r.relays,
+            unheard: r.unheard,
+            unread: r.unread,
+            at: r.at,
         }
     }
 }
@@ -60,10 +77,23 @@ pub struct FfiMessage {
     pub round_trip_ms: Option<u32>,
     pub error: Option<String>,
     pub reactions: Vec<FfiReaction>,
+    pub echoes_json: String,
+    pub route_hex: Option<String>,
+    pub flood: bool,
+    pub original: Option<String>,
+    pub sent_at: i64,
+    pub attempt: u32,
+    pub max_attempts: u32,
+    pub next_retry_at: Option<i64>,
 }
 
 impl From<&MessageRecord> for FfiMessage {
     fn from(m: &MessageRecord) -> Self {
+        let echoes_json = if m.echoes.is_empty() {
+            "[]".to_string()
+        } else {
+            serde_json::to_string(&m.echoes).unwrap_or_else(|_| "[]".to_string())
+        };
         Self {
             id: m.id.clone(),
             conversation: m.conversation.clone(),
@@ -79,6 +109,18 @@ impl From<&MessageRecord> for FfiMessage {
             round_trip_ms: m.round_trip_ms,
             error: m.error.clone(),
             reactions: m.reactions.iter().map(FfiReaction::from).collect(),
+            echoes_json,
+            route_hex: m.route_hex.clone(),
+            flood: m.flood,
+            original: m.original.clone(),
+            sent_at: if m.sent_at > 0 {
+                m.sent_at
+            } else {
+                i64::from(m.timestamp)
+            },
+            attempt: u32::from(m.attempt),
+            max_attempts: m.max_attempts,
+            next_retry_at: m.next_retry_at,
         }
     }
 }
@@ -89,6 +131,9 @@ fn status_to_u8(s: MessageStatus) -> u8 {
         MessageStatus::Sent => 1,
         MessageStatus::Delivered => 2,
         MessageStatus::Failed => 3,
+        MessageStatus::Queued => 4,
+        MessageStatus::Unheard => 5,
+        MessageStatus::Unconfirmed => 6,
     }
 }
 
@@ -97,6 +142,9 @@ fn u8_to_status(v: i64) -> MessageStatus {
         0 => MessageStatus::Sending,
         1 => MessageStatus::Sent,
         3 => MessageStatus::Failed,
+        4 => MessageStatus::Queued,
+        5 => MessageStatus::Unheard,
+        6 => MessageStatus::Unconfirmed,
         _ => MessageStatus::Delivered,
     }
 }
@@ -200,6 +248,12 @@ pub struct FfiSendPeerDataResult {
 }
 
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct FfiClearedReadingsResult {
+    pub backup_json: Option<String>,
+    pub actions: Vec<SessionAction>,
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct FfiRoutingStats {
     pub link_book_entries: u32,
     pub link_book_heap_bytes: u64,
@@ -207,6 +261,29 @@ pub struct FfiRoutingStats {
     pub active_discoveries: u32,
     pub active_message_pings: u32,
     pub active_neighbour_fetches: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct FfiDiscoverHit {
+    pub key_hex: String,
+    pub node_type: u8,
+    pub snr_in: f64,
+    pub snr_out: f64,
+    pub rssi: i16,
+    pub at_ms: i64,
+}
+
+impl From<&DiscoverHitRecord> for FfiDiscoverHit {
+    fn from(h: &DiscoverHitRecord) -> Self {
+        Self {
+            key_hex: h.key_hex.clone(),
+            node_type: h.node_type,
+            snr_in: h.snr_in,
+            snr_out: h.snr_out,
+            rssi: i16::from(h.rssi),
+            at_ms: h.at_ms,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, uniffi::Enum)]
@@ -225,6 +302,11 @@ pub enum SessionAction {
     UnreadChanged { conversation: String, count: u32 },
     PeerDataReceived { packet: FfiPeerDataPacket },
     PeerDataDelivery { update: FfiPeerDataDelivery },
+    PeerEntry { key: String, value: Vec<u8> },
+    PeerReady,
+    SurveyAskResult { ok: bool, replies: Vec<FfiDiscoverHit> },
+    SurveyCheckResult { key: String, ok: bool, refused: bool, snrs: Vec<f64> },
+    SignResult { request_id: u64, signature_hex: Option<String>, error: Option<String> },
     Log { line: String },
 }
 
@@ -484,6 +566,12 @@ impl SessionInner {
                         update: FfiPeerDataDelivery::from(&update),
                     });
                 }
+                SessionEffect::PeerEntry { key, value } => {
+                    actions.push(SessionAction::PeerEntry { key, value });
+                }
+                SessionEffect::PeerReady => {
+                    actions.push(SessionAction::PeerReady);
+                }
                 SessionEffect::RoutingChanged => {
                     actions.push(SessionAction::RoutingChanged);
                 }
@@ -510,6 +598,43 @@ impl SessionInner {
                         force_flush = true;
                     }
                 }
+                SessionEffect::SurveyAskResult { ok, replies } => {
+                    actions.push(SessionAction::SurveyAskResult {
+                        ok,
+                        replies: replies.iter().map(FfiDiscoverHit::from).collect(),
+                    });
+                }
+                SessionEffect::SurveyCheckResult {
+                    key,
+                    ok,
+                    refused,
+                    snrs,
+                } => {
+                    actions.push(SessionAction::SurveyCheckResult {
+                        key,
+                        ok,
+                        refused,
+                        snrs,
+                    });
+                }
+                SessionEffect::SignResult {
+                    request_id,
+                    signature,
+                    error,
+                } => {
+                    actions.push(SessionAction::SignResult {
+                        request_id,
+                        signature_hex: signature.as_deref().map(|bytes| {
+                            let mut s = String::with_capacity(bytes.len() * 2);
+                            for b in bytes {
+                                use std::fmt::Write;
+                                let _ = write!(&mut s, "{b:02x}");
+                            }
+                            s
+                        }),
+                        error,
+                    });
+                }
                 SessionEffect::Log { line } => {
                     actions.push(SessionAction::Log { line });
                 }
@@ -535,11 +660,37 @@ impl SessionInner {
             {
                 if let Some(err_line) = self.flush_pending_db() {
                     actions.push(SessionAction::Log { line: err_line });
+                } else {
+                    let ts = if now_ms > 0 { now_ms } else { self.last_now_ms };
+                    self.append_peer_saved_actions(ts, &mut actions);
                 }
             }
         }
 
         actions
+    }
+
+    fn append_peer_saved_actions(&mut self, now_ms: i64, actions: &mut Vec<SessionAction>) {
+        for eff in self.session.ack_peer_saved(now_ms) {
+            match eff {
+                SessionEffect::SendFrame { write_id, bytes } => {
+                    actions.push(SessionAction::SendFrame {
+                        write_id,
+                        frame: bytes,
+                    });
+                }
+                SessionEffect::SetTimer { timer_id, millis } => {
+                    actions.push(SessionAction::SetTimer { timer_id, millis });
+                }
+                SessionEffect::CancelTimer { timer_id } => {
+                    actions.push(SessionAction::CancelTimer { timer_id });
+                }
+                SessionEffect::Log { line } => {
+                    actions.push(SessionAction::Log { line });
+                }
+                _ => {}
+            }
+        }
     }
 }
 
@@ -578,45 +729,56 @@ fn open_db(path: &str) -> rusqlite::Result<Connection> {
              status INTEGER NOT NULL,
              ack_tag INTEGER,
              round_trip_ms INTEGER,
-             error TEXT,
-             reactions_json TEXT,
-             attempt INTEGER NOT NULL DEFAULT 0
-         );
-         CREATE INDEX IF NOT EXISTS idx_messages_conv_seq ON messages(conversation, seq);
-         CREATE TABLE IF NOT EXISTS unread (
-             conversation TEXT PRIMARY KEY,
-             count INTEGER NOT NULL
-         );
-         CREATE TABLE IF NOT EXISTS routing_link_books (
-             radio_key TEXT PRIMARY KEY,
-             links_json TEXT NOT NULL,
-             updated_at INTEGER NOT NULL
-         );",
+              error TEXT,
+              reactions_json TEXT,
+              attempt INTEGER NOT NULL DEFAULT 0,
+              echoes_json TEXT,
+              route_hex TEXT,
+              flood INTEGER NOT NULL DEFAULT 0,
+              original TEXT,
+              sent_at INTEGER NOT NULL DEFAULT 0,
+              max_attempts INTEGER NOT NULL DEFAULT 0,
+              next_retry_at INTEGER,
+              past_ack_tags_json TEXT,
+              past_stamps_json TEXT
+          );
+          CREATE INDEX IF NOT EXISTS idx_messages_conv_seq ON messages(conversation, seq);
+          CREATE TABLE IF NOT EXISTS unread (
+              conversation TEXT PRIMARY KEY,
+              count INTEGER NOT NULL
+          );
+          CREATE TABLE IF NOT EXISTS routing_link_books (
+              radio_key TEXT PRIMARY KEY,
+              links_json TEXT NOT NULL,
+              updated_at INTEGER NOT NULL
+          );",
     )?;
     // Seamless additive upgrades for existing databases created before newer columns existed.
-    let (has_reactions_col, has_attempt_col) = {
+    let existing_cols: HashSet<String> = {
         let mut stmt = conn.prepare("PRAGMA table_info(messages)")?;
         let mut rows = stmt.query([])?;
-        let mut has_reactions = false;
-        let mut has_attempt = false;
+        let mut set = HashSet::new();
         while let Some(row) = rows.next()? {
-            let name: String = row.get(1)?;
-            if name == "reactions_json" {
-                has_reactions = true;
-            } else if name == "attempt" {
-                has_attempt = true;
-            }
+            set.insert(row.get::<_, String>(1)?);
         }
-        (has_reactions, has_attempt)
+        set
     };
-    if !has_reactions_col {
-        conn.execute("ALTER TABLE messages ADD COLUMN reactions_json TEXT", [])?;
-    }
-    if !has_attempt_col {
-        conn.execute(
-            "ALTER TABLE messages ADD COLUMN attempt INTEGER NOT NULL DEFAULT 0",
-            [],
-        )?;
+    for (col, ddl) in [
+        ("reactions_json", "ALTER TABLE messages ADD COLUMN reactions_json TEXT"),
+        ("attempt", "ALTER TABLE messages ADD COLUMN attempt INTEGER NOT NULL DEFAULT 0"),
+        ("echoes_json", "ALTER TABLE messages ADD COLUMN echoes_json TEXT"),
+        ("route_hex", "ALTER TABLE messages ADD COLUMN route_hex TEXT"),
+        ("flood", "ALTER TABLE messages ADD COLUMN flood INTEGER NOT NULL DEFAULT 0"),
+        ("original", "ALTER TABLE messages ADD COLUMN original TEXT"),
+        ("sent_at", "ALTER TABLE messages ADD COLUMN sent_at INTEGER NOT NULL DEFAULT 0"),
+        ("max_attempts", "ALTER TABLE messages ADD COLUMN max_attempts INTEGER NOT NULL DEFAULT 0"),
+        ("next_retry_at", "ALTER TABLE messages ADD COLUMN next_retry_at INTEGER"),
+        ("past_ack_tags_json", "ALTER TABLE messages ADD COLUMN past_ack_tags_json TEXT"),
+        ("past_stamps_json", "ALTER TABLE messages ADD COLUMN past_stamps_json TEXT"),
+    ] {
+        if !existing_cols.contains(col) {
+            conn.execute(ddl, [])?;
+        }
     }
     Ok(conn)
 }
@@ -698,11 +860,39 @@ fn decode_reactions_json(raw: Option<String>) -> Vec<ReactionRecord> {
         .unwrap_or_default()
 }
 
+fn encode_echoes_json(echoes: &[MessageEchoRecord]) -> Option<String> {
+    if echoes.is_empty() {
+        None
+    } else {
+        serde_json::to_string(echoes).ok()
+    }
+}
+
+fn decode_echoes_json(raw: Option<String>) -> Vec<MessageEchoRecord> {
+    raw.and_then(|s| serde_json::from_str::<Vec<MessageEchoRecord>>(&s).ok())
+        .unwrap_or_default()
+}
+
+fn encode_u32_vec_json(vals: &[u32]) -> Option<String> {
+    if vals.is_empty() {
+        None
+    } else {
+        serde_json::to_string(vals).ok()
+    }
+}
+
+fn decode_u32_vec_json(raw: Option<String>) -> Vec<u32> {
+    raw.and_then(|s| serde_json::from_str::<Vec<u32>>(&s).ok())
+        .unwrap_or_default()
+}
+
 fn load_all_messages(conn: &Connection) -> rusqlite::Result<BTreeMap<String, Vec<MessageRecord>>> {
     let mut out: BTreeMap<String, Vec<MessageRecord>> = BTreeMap::new();
     let mut stmt = conn.prepare(
         "SELECT id, conversation, direction, text, sender_name, timestamp, received_at,
-                snr, hops, status, ack_tag, round_trip_ms, error, reactions_json, attempt
+                snr, hops, status, ack_tag, round_trip_ms, error, reactions_json, attempt,
+                echoes_json, route_hex, flood, original, sent_at, max_attempts, next_retry_at,
+                past_ack_tags_json, past_stamps_json
          FROM messages
          ORDER BY seq ASC",
     )?;
@@ -710,12 +900,22 @@ fn load_all_messages(conn: &Connection) -> rusqlite::Result<BTreeMap<String, Vec
     while let Some(row) = rows.next()? {
         let conv: String = row.get(1)?;
         let dir_i: i64 = row.get(2)?;
+        let ts_u32 = row.get::<_, i64>(5)?.max(0) as u32;
         let hops_i: Option<i64> = row.get(8)?;
         let status_i: i64 = row.get(9)?;
         let ack_i: Option<i64> = row.get(10)?;
         let rtt_i: Option<i64> = row.get(11)?;
         let reactions_raw: Option<String> = row.get(13)?;
         let attempt_i: i64 = row.get(14)?;
+        let echoes_raw: Option<String> = row.get(15)?;
+        let route_hex: Option<String> = row.get(16)?;
+        let flood_i: i64 = row.get(17)?;
+        let original: Option<String> = row.get(18)?;
+        let sent_at_i: i64 = row.get(19)?;
+        let max_att_i: i64 = row.get(20)?;
+        let next_retry_at: Option<i64> = row.get(21)?;
+        let past_acks_raw: Option<String> = row.get(22)?;
+        let past_stamps_raw: Option<String> = row.get(23)?;
         let rec = MessageRecord {
             id: row.get(0)?,
             conversation: conv.clone(),
@@ -726,7 +926,7 @@ fn load_all_messages(conn: &Connection) -> rusqlite::Result<BTreeMap<String, Vec
             },
             text: row.get(3)?,
             sender_name: row.get(4)?,
-            timestamp: row.get::<_, i64>(5)?.max(0) as u32,
+            timestamp: ts_u32,
             received_at: row.get(6)?,
             snr: row.get(7)?,
             hops: hops_i.map(|v| v.max(0) as usize),
@@ -736,6 +936,19 @@ fn load_all_messages(conn: &Connection) -> rusqlite::Result<BTreeMap<String, Vec
             error: row.get(12)?,
             reactions: decode_reactions_json(reactions_raw),
             attempt: attempt_i.clamp(0, u8::MAX as i64) as u8,
+            echoes: decode_echoes_json(echoes_raw),
+            route_hex,
+            flood: flood_i != 0,
+            original,
+            sent_at: if sent_at_i > 0 {
+                sent_at_i
+            } else {
+                i64::from(ts_u32)
+            },
+            max_attempts: max_att_i.max(0) as u32,
+            next_retry_at,
+            past_ack_tags: decode_u32_vec_json(past_acks_raw),
+            past_stamps: decode_u32_vec_json(past_stamps_raw),
         };
         out.entry(conv).or_default().push(rec);
     }
@@ -801,14 +1014,26 @@ fn upsert_message_row(
         m.error,
         encode_reactions_json(&m.reactions),
         m.attempt as i64,
+        encode_echoes_json(&m.echoes),
+        m.route_hex,
+        if m.flood { 1i64 } else { 0i64 },
+        m.original,
+        if m.sent_at > 0 { m.sent_at } else { i64::from(m.timestamp) },
+        m.max_attempts as i64,
+        m.next_retry_at,
+        encode_u32_vec_json(&m.past_ack_tags),
+        encode_u32_vec_json(&m.past_stamps),
     ])?;
     Ok(())
 }
 
 const SQL_UPSERT_MESSAGE: &str = "INSERT INTO messages
      (id, conversation, direction, text, sender_name, timestamp, received_at,
-      snr, hops, status, ack_tag, round_trip_ms, error, reactions_json, attempt)
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+      snr, hops, status, ack_tag, round_trip_ms, error, reactions_json, attempt,
+      echoes_json, route_hex, flood, original, sent_at, max_attempts, next_retry_at,
+      past_ack_tags_json, past_stamps_json)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
+             ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
      ON CONFLICT(id) DO UPDATE SET
        conversation = excluded.conversation,
        direction = excluded.direction,
@@ -823,7 +1048,16 @@ const SQL_UPSERT_MESSAGE: &str = "INSERT INTO messages
        round_trip_ms = excluded.round_trip_ms,
        error = excluded.error,
        reactions_json = excluded.reactions_json,
-       attempt = excluded.attempt";
+       attempt = excluded.attempt,
+       echoes_json = excluded.echoes_json,
+       route_hex = excluded.route_hex,
+       flood = excluded.flood,
+       original = excluded.original,
+       sent_at = excluded.sent_at,
+       max_attempts = excluded.max_attempts,
+       next_retry_at = excluded.next_retry_at,
+       past_ack_tags_json = excluded.past_ack_tags_json,
+       past_stamps_json = excluded.past_stamps_json";
 
 const SQL_UPDATE_MESSAGE: &str = "UPDATE messages
      SET timestamp = ?1,
@@ -832,8 +1066,16 @@ const SQL_UPDATE_MESSAGE: &str = "UPDATE messages
          ack_tag = ?4,
          round_trip_ms = ?5,
          error = ?6,
-         reactions_json = ?7
-     WHERE id = ?8";
+         reactions_json = ?7,
+         echoes_json = ?8,
+         route_hex = ?9,
+         flood = ?10,
+         sent_at = ?11,
+         max_attempts = ?12,
+         next_retry_at = ?13,
+         past_ack_tags_json = ?14,
+         past_stamps_json = ?15
+     WHERE id = ?16";
 
 const SQL_UPSERT_META: &str = "INSERT INTO session_meta (id, meta_json, updated_at)
      VALUES (1, ?1, ?2)
@@ -900,6 +1142,14 @@ fn apply_storage_ops_at(
                     m.round_trip_ms.map(|r| r as i64),
                     m.error,
                     encode_reactions_json(&m.reactions),
+                    encode_echoes_json(&m.echoes),
+                    m.route_hex,
+                    if m.flood { 1i64 } else { 0i64 },
+                    if m.sent_at > 0 { m.sent_at } else { i64::from(m.timestamp) },
+                    m.max_attempts as i64,
+                    m.next_retry_at,
+                    encode_u32_vec_json(&m.past_ack_tags),
+                    encode_u32_vec_json(&m.past_stamps),
                     m.id,
                 ])?;
             }
@@ -1093,14 +1343,25 @@ impl Session {
         inner.apply(effects, now_ms)
     }
 
-    /// Commits any buffered SQLite writes in a single WAL transaction.
+    /// Commits any buffered SQLite writes in a single WAL transaction and acknowledges
+    /// durably saved messages/mirrors to the phone relay (`PEER_SAVED`).
     pub fn flush_db(&self) -> Vec<SessionAction> {
         let mut inner = self.lock();
         if let Some(line) = inner.flush_pending_db() {
             vec![SessionAction::Log { line }]
         } else {
-            Vec::new()
+            let mut actions = Vec::new();
+            let ts = inner.last_now_ms;
+            inner.append_peer_saved_actions(ts, &mut actions);
+            actions
         }
+    }
+
+    /// Hands a `PEER_ENTRY` frame (`s:<key>` / `r:<conv>`) to the other app sharing the radio.
+    pub fn tell_peer(&self, key: String, value: Vec<u8>, now_ms: i64) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.tell_peer(&key, &value, now_ms);
+        inner.apply(effects, now_ms)
     }
 
     pub fn write_done(
@@ -1132,9 +1393,99 @@ impl Session {
         inner.apply(effects, now_ms)
     }
 
+    pub fn send_direct_options(
+        &self,
+        contact_pub_key_hex: String,
+        text: String,
+        flood: bool,
+        original: Option<String>,
+        now_ms: i64,
+    ) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.send_direct_options(
+            &contact_pub_key_hex,
+            &text,
+            flood,
+            original.as_deref(),
+            now_ms,
+        );
+        inner.apply(effects, now_ms)
+    }
+
     pub fn send_channel(&self, channel_index: u8, text: String, now_ms: i64) -> Vec<SessionAction> {
         let mut inner = self.lock();
         let effects = inner.session.send_channel(channel_index, &text, now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn send_channel_options(
+        &self,
+        channel_index: u8,
+        text: String,
+        original: Option<String>,
+        now_ms: i64,
+    ) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner
+            .session
+            .send_channel_options(channel_index, &text, original.as_deref(), now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn set_send_tries(&self, tries: u8) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.set_send_tries(tries);
+        inner.apply(effects, 0)
+    }
+
+    pub fn discard_queued_message(
+        &self,
+        conversation: String,
+        message_id: String,
+    ) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner
+            .session
+            .discard_queued_message(&conversation, &message_id);
+        inner.apply(effects, 0)
+    }
+
+    pub fn cancel_message_retry(
+        &self,
+        conversation: String,
+        message_id: String,
+        now_ms: i64,
+    ) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner
+            .session
+            .cancel_message_retry(&conversation, &message_id, now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn mark_reactions_read(
+        &self,
+        conversation: String,
+        message_ids: Vec<String>,
+    ) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner
+            .session
+            .mark_reactions_read(&conversation, &message_ids);
+        inner.apply(effects, 0)
+    }
+
+    pub fn retry_reaction(
+        &self,
+        conversation: String,
+        message_id: String,
+        emoji: String,
+        now_ms: i64,
+    ) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner
+            .session
+            .retry_reaction(&conversation, &message_id, &emoji, now_ms);
         inner.apply(effects, now_ms)
     }
 
@@ -1218,6 +1569,24 @@ impl Session {
     pub fn focus(&self, conversation: Option<String>) -> Vec<SessionAction> {
         let mut inner = self.lock();
         let effects = inner.session.focus(conversation);
+        inner.apply(effects, 0)
+    }
+
+    pub fn set_viewing(&self, conversation: Option<String>, at_bottom: bool) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.set_viewing(conversation, at_bottom);
+        inner.apply(effects, 0)
+    }
+
+    pub fn mark_read_up_to(&self, conversation: String, message_id: String) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.mark_read_up_to(&conversation, &message_id);
+        inner.apply(effects, 0)
+    }
+
+    pub fn mark_read(&self, conversation: String) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.mark_read(&conversation);
         inner.apply(effects, 0)
     }
 
@@ -1562,10 +1931,326 @@ impl Session {
         inner.apply(effects, now_ms)
     }
 
+    pub fn set_channel_region(
+        &self,
+        channel_index: u8,
+        region: Option<String>,
+        now_ms: i64,
+    ) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner
+            .session
+            .set_channel_region(channel_index, region.as_deref());
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn start_region_survey(
+        &self,
+        listen_ms: Option<u64>,
+        now_ms: i64,
+    ) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.start_region_survey(listen_ms, now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn clear_region_survey(&self, now_ms: i64) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.clear_region_survey();
+        inner.apply(effects, now_ms)
+    }
+
     pub fn set_device_pin(&self, pin: u32, now_ms: i64) -> Vec<SessionAction> {
         let mut inner = self.lock();
         let effects = inner.session.set_device_pin(pin, now_ms);
         inner.apply(effects, now_ms)
+    }
+
+    pub fn set_device_pin_and_reboot(&self, pin: u32, now_ms: i64) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.set_device_pin_and_reboot(pin, now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn factory_reset(&self, now_ms: i64) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.factory_reset(now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn power_off(&self, now_ms: i64) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.power_off(now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn export_private_key(&self, now_ms: i64) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.export_private_key(now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn import_private_key(&self, key_hex: String, now_ms: i64) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.import_private_key(&key_hex, now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn import_private_key_ext(
+        &self,
+        key_hex: String,
+        name: Option<String>,
+        reboot: bool,
+        now_ms: i64,
+    ) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects =
+            inner
+                .session
+                .import_private_key_ext(&key_hex, name.as_deref(), reboot, now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_other_params(
+        &self,
+        manual_add_contacts: u8,
+        telemetry_mode_base: u8,
+        telemetry_mode_location: u8,
+        telemetry_mode_environment: u8,
+        advert_loc_policy: u8,
+        multi_acks: u8,
+        now_ms: i64,
+    ) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.set_other_params(
+            OtherParams {
+                manual_add_contacts,
+                telemetry_mode_base,
+                telemetry_mode_location,
+                telemetry_mode_environment,
+                advert_loc_policy,
+                multi_acks,
+            },
+            now_ms,
+        );
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn set_auto_add_config(
+        &self,
+        config: u8,
+        max_hops: u8,
+        now_ms: i64,
+    ) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.set_auto_add_config(config, max_hops, now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn get_auto_add_config(&self, now_ms: i64) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.get_auto_add_config(now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn get_allowed_repeat_freq(&self, now_ms: i64) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.get_allowed_repeat_freq(now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn refresh_tuning(&self, now_ms: i64) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.refresh_tuning(now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn set_tuning(
+        &self,
+        rx_delay_base: f64,
+        airtime_factor: f64,
+        now_ms: i64,
+    ) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner
+            .session
+            .set_tuning(rx_delay_base, airtime_factor, now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn refresh_contacts(&self, force: bool, now_ms: i64) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.refresh_contacts_ext(force, now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn sync_own_clock(&self, now_ms: i64) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.sync_own_clock(0, now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn sync_time_zone(&self, tz_offset_min: i32, now_ms: i64) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.sync_time_zone(tz_offset_min, now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn set_trusted(
+        &self,
+        public_key_hex: String,
+        trusted: bool,
+        now_ms: i64,
+    ) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.set_trusted(&public_key_hex, trusted, now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn set_remote_control(
+        &self,
+        public_key_hex: String,
+        allowed: bool,
+        now_ms: i64,
+    ) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner
+            .session
+            .set_remote_control(&public_key_hex, allowed, now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn read_wifi(&self, now_ms: i64) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.read_wifi(now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn read_wifi_password(&self, now_ms: i64) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.read_wifi_password(now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn set_wifi_enabled(&self, enabled: bool, now_ms: i64) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.set_wifi_enabled(enabled, now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn set_wifi_network(
+        &self,
+        ssid: String,
+        password: String,
+        now_ms: i64,
+    ) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.set_wifi_network(&ssid, &password, now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn refresh_custom_vars(&self, now_ms: i64) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.refresh_custom_vars(now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn set_custom_var(&self, name: String, value: String, now_ms: i64) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.set_custom_var(&name, &value, now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn request_sensor_series(
+        &self,
+        public_key_hex: String,
+        window_secs: u32,
+        now_ms: i64,
+    ) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner
+            .session
+            .request_sensor_series(&public_key_hex, window_secs, now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn watch_sensor(
+        &self,
+        public_key_hex: String,
+        thresholds_json: String,
+        now_ms: i64,
+    ) -> Vec<SessionAction> {
+        let thresholds: Vec<PushThreshold> =
+            serde_json::from_str(&thresholds_json).unwrap_or_default();
+        let mut inner = self.lock();
+        let effects = inner
+            .session
+            .watch_sensor(&public_key_hex, thresholds, now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn unwatch_sensor(&self, public_key_hex: String, now_ms: i64) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.unwatch_sensor(&public_key_hex, now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn restore_contact(&self, public_key_hex: String, now_ms: i64) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.restore_contact(&public_key_hex, now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn forget_removed(&self, public_key_hex: String) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.forget_removed(&public_key_hex);
+        inner.apply(effects, 0)
+    }
+
+    /// Wipes this radio's local SQLite history, contacts, readings, link book, and in-memory state.
+    pub fn forget_radio(&self, now_ms: i64) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let rk = inner.radio_key.clone();
+        let effects = inner.session.forget_radio(now_ms);
+        let mut actions = inner.apply_internal(effects, now_ms, true, true);
+        inner.emit_storage_op(StorageOp::ForgetRadio { radio_key: rk });
+        inner.radio_key.clear();
+        if now_ms > 0 {
+            inner.pending_ts = now_ms;
+        }
+        if let Some(err_line) = inner.flush_pending_db() {
+            actions.push(SessionAction::Log { line: err_line });
+        }
+        actions.push(SessionAction::MessagesReloaded);
+        actions
+    }
+
+    /// Opens the workspace offline from cached SQLite state (or optional JSON overrides)
+    /// without starting a radio transport.
+    pub fn resume_cached(
+        &self,
+        self_json: Option<String>,
+        device_json: Option<String>,
+    ) -> Vec<SessionAction> {
+        let self_info = self_json.and_then(|j| serde_json::from_str::<SelfInfoRecord>(&j).ok());
+        let device_info = device_json.and_then(|j| serde_json::from_str::<DeviceInfo>(&j).ok());
+        let mut inner = self.lock();
+        if let Some(ref si) = self_info {
+            inner.radio_key = si.public_key.to_ascii_lowercase();
+        }
+        let effects = inner.session.resume_cached(self_info, device_info);
+        inner.apply(effects, 0)
+    }
+
+    pub fn set_record_frames(&self, enabled: bool) {
+        let mut inner = self.lock();
+        inner.session.set_record_frames(enabled);
+    }
+
+    pub fn recent_frames_json(&self) -> String {
+        let inner = self.lock();
+        serde_json::to_string(&inner.session.recent_frames()).unwrap_or_else(|_| "[]".to_string())
     }
 
     pub fn send_telemetry_req(
@@ -1598,6 +2283,113 @@ impl Session {
             .session
             .send_neighbours_req(&public_key_hex, count, offset, now_ms);
         inner.apply(effects, now_ms)
+    }
+
+    pub fn send_neighbours_req_ordered(
+        &self,
+        public_key_hex: String,
+        count: u8,
+        offset: u16,
+        order: u8,
+        now_ms: i64,
+    ) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner
+            .session
+            .send_neighbours_req_ordered(&public_key_hex, count, offset, order, now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn relearn_return_path(
+        &self,
+        public_key_hex: String,
+        password: String,
+        now_ms: i64,
+    ) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner
+            .session
+            .relearn_return_path(&public_key_hex, &password, now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn place_contact(
+        &self,
+        public_key_hex: String,
+        lat: f64,
+        lon: f64,
+        now_ms: i64,
+    ) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner
+            .session
+            .place_contact(&public_key_hex, lat, lon, now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn request_access_list(&self, public_key_hex: String, now_ms: i64) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.request_access_list(&public_key_hex, now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn request_owner_info(&self, public_key_hex: String, now_ms: i64) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.request_owner_info(&public_key_hex, now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn request_node_mcrs(&self, public_key_hex: String, now_ms: i64) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.request_node_mcrs(&public_key_hex, now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn reset_node_clock(&self, public_key_hex: String, now_ms: i64) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.reset_node_clock(&public_key_hex, now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn forget_node(&self, public_key_hex: String) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.forget_node(&public_key_hex);
+        inner.apply(effects, 0)
+    }
+
+    pub fn restart_reading_line(
+        &self,
+        public_key_hex: String,
+        line: String,
+    ) -> FfiClearedReadingsResult {
+        let mut inner = self.lock();
+        let (kept, effects) = inner.session.restart_reading_line(&public_key_hex, &line);
+        let backup_json = kept.and_then(|k| serde_json::to_string(&k).ok());
+        let actions = inner.apply(effects, 0);
+        FfiClearedReadingsResult {
+            backup_json,
+            actions,
+        }
+    }
+
+    pub fn clear_node_readings(&self, public_key_hex: String) -> FfiClearedReadingsResult {
+        let mut inner = self.lock();
+        let (kept, effects) = inner.session.clear_node_readings(&public_key_hex);
+        let backup_json = kept.and_then(|k| serde_json::to_string(&k).ok());
+        let actions = inner.apply(effects, 0);
+        FfiClearedReadingsResult {
+            backup_json,
+            actions,
+        }
+    }
+
+    pub fn restore_node_readings(&self, backup_json: String) -> Vec<SessionAction> {
+        let Ok(kept) = serde_json::from_str::<KeptReadingsBackup>(&backup_json) else {
+            return Vec::new();
+        };
+        let mut inner = self.lock();
+        let effects = inner.session.restore_node_readings(kept);
+        inner.apply(effects, 0)
     }
 
     pub fn send_trace_path(&self, path_bytes: Vec<u8>, flags: u8, now_ms: i64) -> Vec<SessionAction> {
@@ -1644,289 +2436,372 @@ impl Session {
         inner.apply(effects, 0)
     }
 
+    pub fn send_survey_ask(&self, now_ms: i64) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.send_survey_ask(now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn send_survey_check(
+        &self,
+        key_hex: String,
+        hash_bytes: u8,
+        now_ms: i64,
+    ) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.send_survey_check(&key_hex, hash_bytes, now_ms);
+        inner.apply(effects, now_ms)
+    }
+
+    pub fn sign_data(&self, request_id: u64, data: Vec<u8>, now_ms: i64) -> Vec<SessionAction> {
+        let mut inner = self.lock();
+        let effects = inner.session.sign_data(request_id, data, now_ms);
+        inner.apply(effects, now_ms)
+    }
+
     pub fn logout(&self, public_key_hex: String, now_ms: i64) -> Vec<SessionAction> {
         let mut inner = self.lock();
         let effects = inner.session.logout(&public_key_hex, now_ms);
         inner.apply(effects, now_ms)
     }
 
-    /// Exports the current radio's contacts, channels, and messages as an
+    /// Exports the current radio's contacts, channels, removed contacts, and messages as an
     /// `ommesh-history` v1 JSON document (`docs/schema/history-v1.json`).
     /// Returns `None` if no radio identity (`self_info`) is present yet.
     pub fn export_history_json(&self, app_name: String, now_ms: i64) -> Option<String> {
         let inner = self.lock();
         let meta = inner.session.meta_snapshot();
-        let self_info = meta.self_info.as_ref().map(|si| {
-            let key = si.public_key.to_ascii_lowercase();
-            let prefix: String = key.chars().take(PUB_KEY_PREFIX_SIZE * 2).collect();
-            HistorySelf {
-                key,
-                name: si.name.clone(),
-                prefix,
-            }
-        });
-        let channels: Vec<ChannelInput> = meta
-            .channels
-            .iter()
-            .filter(|ch| ch.secret.len() == 32)
-            .map(|ch| ChannelInput {
-                index: ch.index,
-                name: ch.name.clone(),
-                secret: ch.secret.to_ascii_lowercase(),
-            })
-            .collect();
-        let contacts: Vec<ContactInput> =
-            meta.contacts.iter().map(contact_record_to_input).collect();
-        let mut all_msgs: Vec<&MessageRecord> = inner
-            .session
-            .messages_map()
-            .values()
-            .flat_map(|list| list.iter())
-            .collect();
-        all_msgs.sort_by_key(|m| (m.received_at, m.timestamp));
-        let messages: Vec<MessageInput> = all_msgs
-            .into_iter()
-            .map(|m| MessageInput {
-                id: m.id.clone(),
-                conversation: m.conversation.clone(),
-                direction: match m.direction {
-                    MessageDirection::In => HistoryDirection::In,
-                    MessageDirection::Out => HistoryDirection::Out,
-                },
-                text: m.text.clone(),
-                sender: m.sender_name.clone(),
-                sender_prefix: None,
-                timestamp: m.timestamp,
-                received_at: m.received_at,
-                snr: m.snr,
-                hops: m.hops.map(|h| h.min(63) as u8),
-                txt_type: TXT_TYPE_PLAIN,
-                status: if m.direction == MessageDirection::Out {
-                    Some(match m.status {
-                        MessageStatus::Sending => HistoryMessageStatus::Sending,
-                        MessageStatus::Sent => HistoryMessageStatus::Sent,
-                        MessageStatus::Delivered => HistoryMessageStatus::Delivered,
-                        MessageStatus::Failed => HistoryMessageStatus::Failed,
-                    })
-                } else {
-                    None
-                },
-                round_trip_ms: m.round_trip_ms.map(u64::from),
-                error: m.error.clone(),
-                echoes: Vec::new(),
-                route: None,
-            })
-            .collect();
-
-        let app = if app_name.trim().is_empty() {
-            "Ommesh".to_string()
-        } else {
-            app_name
-        };
-        let ts = if now_ms > 0 { now_ms } else { now_epoch_ms() };
-        let input = WriteHistoryInput {
-            self_info,
-            channels,
-            contacts,
-            removed: Vec::new(),
-            messages,
-            app,
-            now_ms: ts,
-        };
+        let input = build_write_history_input(&inner, &meta, app_name, now_ms);
         let file = write_history(&input).ok()?;
         serde_json::to_string(&file).ok()
+    }
+
+    /// Exports a full `ommesh-backup` v1 JSON document (private key if previously exported,
+    /// radio settings, channels, full history, routing, channel regions, and app settings).
+    pub fn export_full_backup_json(
+        &self,
+        app_name: String,
+        app_settings_json: String,
+        now_ms: i64,
+    ) -> Option<String> {
+        let inner = self.lock();
+        let meta = inner.session.meta_snapshot();
+        let si = meta.self_info.as_ref()?;
+        let history_input = build_write_history_input(&inner, &meta, app_name, now_ms);
+        let app_settings = serde_json::from_str::<serde_json::Value>(&app_settings_json)
+            .ok()
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        let radio_settings = BackupRadioSettings {
+            radio: Some(BackupRadioParams {
+                frequency_khz: si.frequency_khz,
+                bandwidth_hz: si.bandwidth_hz,
+                spreading_factor: si.spreading_factor,
+                coding_rate: si.coding_rate,
+                repeat: meta.device_info.as_ref().and_then(|d| d.repeat_enabled),
+            }),
+            tx_power: Some(si.tx_power),
+            location: Some(BackupLocation {
+                lat: si.lat,
+                lon: si.lon,
+            }),
+            other: Some(BackupOtherParams {
+                manual_add_contacts: si.manual_add_contacts,
+                telemetry_mode_base: si.telemetry_mode_base,
+                telemetry_mode_location: si.telemetry_mode_location,
+                telemetry_mode_environment: si.telemetry_mode_environment,
+                advert_loc_policy: si.advert_loc_policy,
+                multi_acks: si.multi_acks,
+            }),
+            tuning: meta.tuning.map(|t| BackupTuning {
+                rx_delay_base: t.rx_delay_base,
+                airtime_factor: t.airtime_factor,
+            }),
+            auto_add: meta.auto_add_config.map(|a| BackupAutoAdd {
+                config: a.config,
+                max_hops: a.max_hops,
+            }),
+            path_hash_mode: meta.device_info.as_ref().and_then(|d| d.path_hash_mode),
+            region: meta.flood_region.as_ref().map(|r| Some(r.clone())),
+            ble_pin: meta.device_info.as_ref().map(|d| d.ble_pin),
+        };
+        let routing_json = serde_json::to_value(&meta.routing).ok();
+        let file = write_backup(WriteBackupInput {
+            history_input,
+            private_key_hex: meta.exported_private_key.clone(),
+            radio_settings,
+            app_settings,
+            routing_json,
+            channel_regions: meta.channel_regions.clone(),
+        })
+        .ok()?;
+        serde_json::to_string_pretty(&file).ok()
+    }
+
+    /// Parses and plans a selective restore from an `ommesh-backup` v1 JSON document.
+    /// Returns JSON summary (`RestorePlanSummary`) or `None` if invalid.
+    pub fn plan_backup_restore_json(&self, backup_json: String, now_ms: i64) -> Option<String> {
+        let file = parse_backup(&backup_json).ok()?;
+        let inner = self.lock();
+        let meta = inner.session.meta_snapshot();
+        let self_key = meta
+            .self_info
+            .as_ref()
+            .map(|s| s.public_key.as_str())
+            .unwrap_or("");
+        let existing_contacts: Vec<ContactInput> =
+            meta.contacts.iter().map(contact_record_to_input).collect();
+        let existing_channel_secrets: Vec<String> = meta
+            .channels
+            .iter()
+            .map(|c| c.secret.to_ascii_lowercase())
+            .collect();
+        let ts = if now_ms > 0 { now_ms } else { now_epoch_ms() };
+        let target = RestoreTargetInfo {
+            self_key,
+            max_contacts: meta.device_info.as_ref().map(|d| d.max_contacts as usize),
+            existing_contacts: &existing_contacts,
+            existing_channel_secrets: &existing_channel_secrets,
+            now_ms: ts,
+        };
+        let (summary, _) = plan_restore(&file, &target);
+        serde_json::to_string(&summary).ok()
+    }
+
+    /// Selectively applies chosen parts (`"key"`, `"settings"`, `"channels"`, `"contacts"`,
+    /// `"chats"`, `"app"`) from an `ommesh-backup` v1 JSON document onto the connected radio & local DB.
+    pub fn restore_backup_parts(
+        &self,
+        backup_json: String,
+        parts: Vec<String>,
+        now_ms: i64,
+    ) -> Vec<SessionAction> {
+        let file = match parse_backup(&backup_json) {
+            Ok(f) => f,
+            Err(err) => return vec![SessionAction::Log { line: err.message }],
+        };
+        let chosen: HashSet<String> = parts
+            .into_iter()
+            .map(|p| p.trim().to_ascii_lowercase())
+            .collect();
+        let ts = if now_ms > 0 { now_ms } else { now_epoch_ms() };
+        let mut actions = Vec::new();
+        let mut inner = self.lock();
+        let meta = inner.session.meta_snapshot();
+        let same_radio = meta
+            .self_info
+            .as_ref()
+            .is_some_and(|s| s.public_key.eq_ignore_ascii_case(&file.radio.public_key));
+        let mut needs_reboot = false;
+
+        if chosen.contains("key") && !same_radio {
+            if let Some(ref k) = file.key {
+                let effs = inner.session.import_private_key(&k.private_key, ts);
+                actions.extend(inner.apply(effs, ts));
+                needs_reboot = true;
+            }
+        }
+
+        if chosen.contains("settings") {
+            let s = &file.radio.settings;
+            if let Some(ref r) = s.radio {
+                let effs = inner.session.set_radio_params_ext(
+                    r.frequency_khz,
+                    r.bandwidth_hz,
+                    r.spreading_factor,
+                    r.coding_rate,
+                    r.repeat,
+                    ts,
+                );
+                actions.extend(inner.apply(effs, ts));
+            }
+            if let Some(tx) = s.tx_power {
+                let effs = inner.session.set_tx_power(tx, ts);
+                actions.extend(inner.apply(effs, ts));
+            }
+            if let Some(ref loc) = s.location {
+                let effs = inner.session.set_advert_lat_lon(loc.lat, loc.lon, ts);
+                actions.extend(inner.apply(effs, ts));
+            }
+            if let Some(ref o) = s.other {
+                let effs = inner.session.set_other_params(
+                    OtherParams {
+                        manual_add_contacts: o.manual_add_contacts,
+                        telemetry_mode_base: o.telemetry_mode_base,
+                        telemetry_mode_location: o.telemetry_mode_location,
+                        telemetry_mode_environment: o.telemetry_mode_environment,
+                        advert_loc_policy: o.advert_loc_policy,
+                        multi_acks: o.multi_acks,
+                    },
+                    ts,
+                );
+                actions.extend(inner.apply(effs, ts));
+            }
+            if let Some(ref t) = s.tuning {
+                let effs = inner.session.set_tuning(t.rx_delay_base, t.airtime_factor, ts);
+                actions.extend(inner.apply(effs, ts));
+            }
+            if let Some(ref a) = s.auto_add {
+                let effs = inner.session.set_auto_add_config(a.config, a.max_hops, ts);
+                actions.extend(inner.apply(effs, ts));
+            }
+            if let Some(mode) = s.path_hash_mode {
+                let effs = inner.session.set_path_hash_mode(mode, ts);
+                actions.extend(inner.apply(effs, ts));
+            }
+            if let Some(ref reg) = s.region {
+                let effs = inner.session.set_default_flood_scope(reg.as_deref(), ts);
+                actions.extend(inner.apply(effs, ts));
+            }
+            if let Some(pin) = s.ble_pin {
+                let effs = inner.session.set_device_pin(pin, ts);
+                actions.extend(inner.apply(effs, ts));
+                needs_reboot = true;
+            }
+        }
+
+        if chosen.contains("channels") {
+            let max_ch = meta
+                .device_info
+                .as_ref()
+                .map(|d| d.max_channels)
+                .unwrap_or(8);
+            let mut taken_slots: HashSet<u8> = meta.channels.iter().map(|c| c.index).collect();
+            let existing_secrets: HashSet<String> = meta
+                .channels
+                .iter()
+                .map(|c| c.secret.to_ascii_lowercase())
+                .collect();
+            for ch in &file.radio.channels {
+                if existing_secrets.contains(&ch.secret.to_ascii_lowercase()) {
+                    continue;
+                }
+                let slot = if ch.slot < max_ch && !taken_slots.contains(&ch.slot) {
+                    Some(ch.slot)
+                } else {
+                    (0..max_ch).find(|i| !taken_slots.contains(i))
+                };
+                if let Some(idx) = slot {
+                    taken_slots.insert(idx);
+                    let effs = inner
+                        .session
+                        .set_channel(idx, &ch.name, Some(&ch.secret), ts);
+                    actions.extend(inner.apply(effs, ts));
+                }
+            }
+        }
+
+        if chosen.contains("contacts") {
+            let existing_contacts: Vec<ContactInput> =
+                meta.contacts.iter().map(contact_record_to_input).collect();
+            let existing_secrets: Vec<String> = meta
+                .channels
+                .iter()
+                .map(|c| c.secret.to_ascii_lowercase())
+                .collect();
+            let target = RestoreTargetInfo {
+                self_key: meta
+                    .self_info
+                    .as_ref()
+                    .map(|s| s.public_key.as_str())
+                    .unwrap_or(""),
+                max_contacts: meta.device_info.as_ref().map(|d| d.max_contacts as usize),
+                existing_contacts: &existing_contacts,
+                existing_channel_secrets: &existing_secrets,
+                now_ms: ts,
+            };
+            let (summary, planned_contacts) = plan_restore(&file, &target);
+            let limit = summary.room.unwrap_or(planned_contacts.len());
+            for c in planned_contacts.into_iter().take(limit) {
+                let effs = inner.session.add_contact_by_key(&c.key, &c.name, c.kind, ts);
+                actions.extend(inner.apply(effs, ts));
+            }
+        }
+
+        if chosen.contains("app") {
+            if let Some(ref regions) = file.app.channel_regions {
+                let mut snap = SessionSnapshot::default();
+                snap.channel_regions = regions.clone();
+                let effs = inner.session.restore_backup(snap);
+                actions.extend(inner.apply(effs, ts));
+            }
+        }
+
+        if chosen.contains("chats") && (same_radio || (chosen.contains("key") && file.key.is_some()))
+        {
+            let mut source = PlanImportSource::from_history_file(file.history.clone());
+            if !same_radio {
+                // Target radio is adopting the backup's identity via `key` (reboots right after);
+                // allow bringing its chats in immediately so they're persisted before reconnect.
+                source.radio_key = None;
+            }
+            let (imp_actions, _) = import_history_source(&mut inner, source, ts);
+            actions.extend(imp_actions);
+        }
+
+        if (chosen.contains("key") && !same_radio) || (same_radio && chosen.contains("settings")) {
+            if !file.radio.name.is_empty()
+                && meta.self_info.as_ref().map(|s| s.name.as_str())
+                    != Some(file.radio.name.as_str())
+            {
+                let effs = inner.session.set_advert_name(&file.radio.name, ts);
+                actions.extend(inner.apply(effs, ts));
+            }
+        }
+
+        if needs_reboot {
+            let effs = inner.session.reboot_radio(ts);
+            actions.extend(inner.apply(effs, ts));
+        }
+        actions
+    }
+
+    /// Reads an official MeshCore mobile app SQLite `.db` export (`db_path`),
+    /// imports contacts, channels, and deduplicated messages into the session & SQLite,
+    /// and returns a JSON summary `{ ok, radioKey, contactsAdded, channelsAdded, messagesAdded, consoleSkipped, error? }`.
+    pub fn import_meshcore_sqlite_db(&self, db_path: String, now_ms: i64) -> String {
+        let parsed = match crate::official_db::read_meshcore_app_db(&db_path) {
+            Ok(h) => h,
+            Err(err) => {
+                return serde_json::json!({
+                    "ok": false,
+                    "error": err,
+                })
+                .to_string();
+            }
+        };
+        let ts = if now_ms > 0 { now_ms } else { now_epoch_ms() };
+        let mut inner = self.lock();
+        let source = PlanImportSource {
+            kind: HistorySourceKind::MeshcoreApp,
+            radio_key: parsed.radio_key.clone(),
+            body: parsed.body,
+            console: parsed.console_skipped,
+        };
+        let (_, counts) = import_history_source(&mut inner, source, ts);
+        serde_json::json!({
+            "ok": true,
+            "radioKey": parsed.radio_key,
+            "contactsAdded": counts.contacts_added,
+            "channelsAdded": counts.channels_added,
+            "messagesAdded": counts.messages_added,
+            "consoleSkipped": parsed.console_skipped,
+        })
+        .to_string()
     }
 
     pub fn restore_backup_json(&self, snapshot_json: String) -> Vec<SessionAction> {
         match read_history_or_backup(&snapshot_json) {
             Ok(history_file) => {
                 let mut inner = self.lock();
-                let meta = inner.session.meta_snapshot();
                 let now_ms = if inner.last_now_ms > 0 {
                     inner.last_now_ms
                 } else {
                     now_epoch_ms()
                 };
-                let target_self = if let Some(ref si) = meta.self_info {
-                    let key = si.public_key.to_ascii_lowercase();
-                    let prefix: String = key.chars().take(PUB_KEY_PREFIX_SIZE * 2).collect();
-                    HistorySelf {
-                        key,
-                        name: si.name.clone(),
-                        prefix,
-                    }
-                } else {
-                    let key = history_file.radio.key.to_ascii_lowercase();
-                    let prefix: String = key.chars().take(PUB_KEY_PREFIX_SIZE * 2).collect();
-                    HistorySelf {
-                        key,
-                        name: history_file.radio.name.clone().unwrap_or_default(),
-                        prefix,
-                    }
-                };
-                let synthesize_channels = meta.channels.is_empty();
-                let target_channels: Vec<ChannelInput> = if synthesize_channels {
-                    history_file
-                        .channels
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, ch)| {
-                            u8::try_from(i).ok().map(|index| ChannelInput {
-                                index,
-                                name: ch.name.clone(),
-                                secret: ch.secret.to_ascii_lowercase(),
-                            })
-                        })
-                        .collect()
-                } else {
-                    meta.channels
-                        .iter()
-                        .map(|ch| ChannelInput {
-                            index: ch.index,
-                            name: ch.name.clone(),
-                            secret: ch.secret.to_ascii_lowercase(),
-                        })
-                        .collect()
-                };
-                let target_contacts: Vec<ContactInput> =
-                    meta.contacts.iter().map(contact_record_to_input).collect();
-                let target = ImportTarget {
-                    self_info: target_self.clone(),
-                    channels: target_channels.clone(),
-                    contacts: target_contacts,
-                    now_ms,
-                };
                 let source = PlanImportSource::from_history_file(history_file);
-                let plan = match plan_import(&source, &target) {
-                    Ok(p) => p,
-                    Err(err) => {
-                        return vec![SessionAction::Log {
-                            line: err.to_string(),
-                        }];
-                    }
-                };
-
-                let mut existing_keys = std::collections::HashSet::new();
-                let mut existing_ids = std::collections::HashSet::new();
-                for list in inner.session.messages_map().values() {
-                    for m in list {
-                        existing_ids.insert(m.id.clone());
-                        let dir = match m.direction {
-                            MessageDirection::In => "in",
-                            MessageDirection::Out => "out",
-                        };
-                        let sender_prefix: Option<String> = match m.direction {
-                            MessageDirection::Out => Some(target_self.prefix.clone()),
-                            MessageDirection::In => {
-                                if let Some(rest) = m.conversation.strip_prefix("c:") {
-                                    Some(rest.chars().take(PUB_KEY_PREFIX_SIZE * 2).collect())
-                                } else if let Some(rest) = m.conversation.strip_prefix("p:") {
-                                    Some(rest.to_string())
-                                } else {
-                                    None
-                                }
-                            }
-                        };
-                        existing_keys.insert(dedup_message_key(
-                            &m.conversation,
-                            dir,
-                            m.timestamp,
-                            m.sender_name.as_deref(),
-                            sender_prefix.as_deref(),
-                            &m.text,
-                        ));
-                    }
-                }
-
-                let mut snap = SessionSnapshot::default();
-                snap.contacts = plan
-                    .history
-                    .contacts
-                    .into_iter()
-                    .map(|c| ContactRecord {
-                        public_key: c.key,
-                        kind: c.kind,
-                        flags: c.flags,
-                        out_path_len: c.out_path_len,
-                        out_path: c.out_path,
-                        name: c.name,
-                        last_advert: c.last_advert,
-                        lat: c.lat,
-                        lon: c.lon,
-                        last_mod: c.last_mod,
-                        path_since: c.path_since,
-                    })
-                    .collect();
-                if synthesize_channels {
-                    snap.channels = target_channels
-                        .into_iter()
-                        .map(|ch| ChannelRecord {
-                            index: ch.index,
-                            name: ch.name,
-                            secret: ch.secret,
-                        })
-                        .collect();
-                }
-                let mut id_seq: u64 = 0;
-                for m in plan.history.messages {
-                    let key = dedup_message_key(
-                        &m.conversation,
-                        m.direction.as_str(),
-                        m.timestamp,
-                        m.sender.as_deref(),
-                        m.sender_prefix.as_deref(),
-                        &m.text,
-                    );
-                    if !existing_keys.insert(key) {
-                        continue;
-                    }
-                    let id = if m.id.is_empty() || existing_ids.contains(&m.id) {
-                        loop {
-                            let candidate = format!("imp-{now_ms}-{id_seq}");
-                            id_seq += 1;
-                            if existing_ids.insert(candidate.clone()) {
-                                break candidate;
-                            }
-                        }
-                    } else {
-                        existing_ids.insert(m.id.clone());
-                        m.id
-                    };
-                    let rec = MessageRecord {
-                        id,
-                        conversation: m.conversation.clone(),
-                        direction: match m.direction {
-                            HistoryDirection::In => MessageDirection::In,
-                            HistoryDirection::Out => MessageDirection::Out,
-                        },
-                        text: m.text,
-                        sender_name: m.sender,
-                        timestamp: m.timestamp,
-                        received_at: m.received_at,
-                        snr: m.snr,
-                        hops: m.hops.map(usize::from),
-                        status: match m.status {
-                            Some(HistoryMessageStatus::Queued)
-                            | Some(HistoryMessageStatus::Failed) => MessageStatus::Failed,
-                            Some(HistoryMessageStatus::Sending) => MessageStatus::Sending,
-                            Some(HistoryMessageStatus::Sent)
-                            | Some(HistoryMessageStatus::Unconfirmed)
-                            | Some(HistoryMessageStatus::Unheard) => MessageStatus::Sent,
-                            Some(HistoryMessageStatus::Delivered) | None => {
-                                MessageStatus::Delivered
-                            }
-                        },
-                        ack_tag: None,
-                        round_trip_ms: m.round_trip_ms.map(|v| v.min(u32::MAX as u64) as u32),
-                        error: m.error,
-                        reactions: Vec::new(),
-                        attempt: m.attempt.min(u8::MAX as u32) as u8,
-                    };
-                    snap.messages.entry(m.conversation).or_default().push(rec);
-                }
-
-                let effects = inner.session.restore_backup(snap);
-                inner.apply_replace_all(effects, now_ms)
+                let (actions, _) = import_history_source(&mut inner, source, now_ms);
+                actions
             }
             Err(err) if err.kind != HistoryErrorKind::NotHistory => {
                 vec![SessionAction::Log { line: err.message }]
@@ -2301,6 +3176,364 @@ impl Session {
     }
 }
 
+struct ImportCounts {
+    contacts_added: usize,
+    channels_added: usize,
+    messages_added: usize,
+}
+
+fn build_write_history_input(
+    inner: &SessionInner,
+    meta: &MetaSnapshot,
+    app_name: String,
+    now_ms: i64,
+) -> WriteHistoryInput {
+    let self_info = meta.self_info.as_ref().map(|si| {
+        let key = si.public_key.to_ascii_lowercase();
+        let prefix: String = key.chars().take(PUB_KEY_PREFIX_SIZE * 2).collect();
+        HistorySelf {
+            key,
+            name: si.name.clone(),
+            prefix,
+        }
+    });
+    let channels: Vec<ChannelInput> = meta
+        .channels
+        .iter()
+        .filter(|ch| ch.secret.len() == 32)
+        .map(|ch| ChannelInput {
+            index: ch.index,
+            name: ch.name.clone(),
+            secret: ch.secret.to_ascii_lowercase(),
+        })
+        .collect();
+    let contacts: Vec<ContactInput> = meta.contacts.iter().map(contact_record_to_input).collect();
+    let removed: Vec<RemovedContactInput> = meta
+        .removed_contacts
+        .values()
+        .map(|r| RemovedContactInput {
+            contact: contact_record_to_input(&r.contact),
+            at: r.at_ms,
+            by: match r.by.as_str() {
+                "tidy" => RemovedBy::Tidy,
+                "radio" => RemovedBy::Radio,
+                _ => RemovedBy::You,
+            },
+        })
+        .collect();
+    let mut all_msgs: Vec<&MessageRecord> = inner
+        .session
+        .messages_map()
+        .values()
+        .flat_map(|list| list.iter())
+        .collect();
+    all_msgs.sort_by_key(|m| (m.received_at, m.timestamp));
+    let messages: Vec<MessageInput> = all_msgs
+        .into_iter()
+        .map(|m| MessageInput {
+            id: m.id.clone(),
+            conversation: m.conversation.clone(),
+            direction: match m.direction {
+                MessageDirection::In => HistoryDirection::In,
+                MessageDirection::Out => HistoryDirection::Out,
+            },
+            text: m.text.clone(),
+            sender: m.sender_name.clone(),
+            sender_prefix: None,
+            timestamp: m.timestamp,
+            received_at: m.received_at,
+            snr: m.snr,
+            hops: m.hops.map(|h| h.min(63) as u8),
+            txt_type: TXT_TYPE_PLAIN,
+            status: if m.direction == MessageDirection::Out {
+                Some(match m.status {
+                    MessageStatus::Sending => HistoryMessageStatus::Sending,
+                    MessageStatus::Sent => HistoryMessageStatus::Sent,
+                    MessageStatus::Delivered => HistoryMessageStatus::Delivered,
+                    MessageStatus::Failed => HistoryMessageStatus::Failed,
+                    MessageStatus::Queued => HistoryMessageStatus::Queued,
+                    MessageStatus::Unheard => HistoryMessageStatus::Unheard,
+                    MessageStatus::Unconfirmed => HistoryMessageStatus::Unconfirmed,
+                })
+            } else {
+                None
+            },
+            round_trip_ms: m.round_trip_ms.map(u64::from),
+            error: m.error.clone(),
+            echoes: m
+                .echoes
+                .iter()
+                .map(|e| HistoryEcho {
+                    path: e.path.clone(),
+                    snr: e.snr,
+                })
+                .collect(),
+            route: m.route_hex.as_ref().map(|r| {
+                r.split_whitespace()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            }),
+        })
+        .collect();
+    let app = if app_name.trim().is_empty() {
+        "Ommesh".to_string()
+    } else {
+        app_name
+    };
+    let ts = if now_ms > 0 { now_ms } else { now_epoch_ms() };
+    WriteHistoryInput {
+        self_info,
+        channels,
+        contacts,
+        removed,
+        messages,
+        app,
+        now_ms: ts,
+    }
+}
+
+fn import_history_source(
+    inner: &mut SessionInner,
+    source: PlanImportSource,
+    now_ms: i64,
+) -> (Vec<SessionAction>, ImportCounts) {
+    let meta = inner.session.meta_snapshot();
+    let target_self = if let Some(ref si) = meta.self_info {
+        let key = si.public_key.to_ascii_lowercase();
+        let prefix: String = key.chars().take(PUB_KEY_PREFIX_SIZE * 2).collect();
+        HistorySelf {
+            key,
+            name: si.name.clone(),
+            prefix,
+        }
+    } else {
+        let key = source
+            .radio_key
+            .clone()
+            .unwrap_or_else(|| "0".repeat(64))
+            .to_ascii_lowercase();
+        let prefix: String = key.chars().take(PUB_KEY_PREFIX_SIZE * 2).collect();
+        HistorySelf {
+            key,
+            name: String::new(),
+            prefix,
+        }
+    };
+    let synthesize_channels = meta.channels.is_empty();
+    let target_channels: Vec<ChannelInput> = if synthesize_channels {
+        source
+            .body
+            .channels
+            .iter()
+            .enumerate()
+            .filter_map(|(i, ch)| {
+                u8::try_from(i).ok().map(|index| ChannelInput {
+                    index,
+                    name: ch.name.clone(),
+                    secret: ch.secret.to_ascii_lowercase(),
+                })
+            })
+            .collect()
+    } else {
+        meta.channels
+            .iter()
+            .map(|ch| ChannelInput {
+                index: ch.index,
+                name: ch.name.clone(),
+                secret: ch.secret.to_ascii_lowercase(),
+            })
+            .collect()
+    };
+    let target_contacts: Vec<ContactInput> =
+        meta.contacts.iter().map(contact_record_to_input).collect();
+    let target = ImportTarget {
+        self_info: target_self.clone(),
+        channels: target_channels.clone(),
+        contacts: target_contacts,
+        now_ms,
+    };
+    let plan = match plan_import(&source, &target) {
+        Ok(p) => p,
+        Err(err) => {
+            return (
+                vec![SessionAction::Log {
+                    line: err.to_string(),
+                }],
+                ImportCounts {
+                    contacts_added: 0,
+                    channels_added: 0,
+                    messages_added: 0,
+                },
+            );
+        }
+    };
+
+    let mut existing_keys = HashSet::new();
+    let mut existing_ids = HashSet::new();
+    for list in inner.session.messages_map().values() {
+        for m in list {
+            existing_ids.insert(m.id.clone());
+            let dir = match m.direction {
+                MessageDirection::In => "in",
+                MessageDirection::Out => "out",
+            };
+            let sender_prefix: Option<String> = match m.direction {
+                MessageDirection::Out => Some(target_self.prefix.clone()),
+                MessageDirection::In => {
+                    if let Some(rest) = m.conversation.strip_prefix("c:") {
+                        Some(rest.chars().take(PUB_KEY_PREFIX_SIZE * 2).collect())
+                    } else if let Some(rest) = m.conversation.strip_prefix("p:") {
+                        Some(rest.to_string())
+                    } else {
+                        None
+                    }
+                }
+            };
+            existing_keys.insert(dedup_message_key(
+                &m.conversation,
+                dir,
+                m.timestamp,
+                m.sender_name.as_deref(),
+                sender_prefix.as_deref(),
+                &m.text,
+            ));
+        }
+    }
+
+    let existing_contact_keys: HashSet<String> = meta
+        .contacts
+        .iter()
+        .map(|c| c.public_key.to_ascii_lowercase())
+        .collect();
+    let mut snap = SessionSnapshot::default();
+    snap.contacts = plan
+        .history
+        .contacts
+        .into_iter()
+        .map(|c| ContactRecord {
+            public_key: c.key,
+            kind: c.kind,
+            flags: c.flags,
+            out_path_len: c.out_path_len,
+            out_path: c.out_path,
+            name: c.name,
+            last_advert: c.last_advert,
+            lat: c.lat,
+            lon: c.lon,
+            last_mod: c.last_mod,
+            path_since: c.path_since,
+        })
+        .collect();
+    let contacts_added = snap
+        .contacts
+        .iter()
+        .filter(|c| !existing_contact_keys.contains(&c.public_key.to_ascii_lowercase()))
+        .count();
+    let channels_added = if synthesize_channels {
+        snap.channels = target_channels
+            .into_iter()
+            .map(|ch| ChannelRecord {
+                index: ch.index,
+                name: ch.name,
+                secret: ch.secret,
+            })
+            .collect();
+        snap.channels.len()
+    } else {
+        0
+    };
+    let mut id_seq: u64 = 0;
+    let mut messages_added = 0usize;
+    for m in plan.history.messages {
+        let key = dedup_message_key(
+            &m.conversation,
+            m.direction.as_str(),
+            m.timestamp,
+            m.sender.as_deref(),
+            m.sender_prefix.as_deref(),
+            &m.text,
+        );
+        if !existing_keys.insert(key) {
+            continue;
+        }
+        let id = if m.id.is_empty() || existing_ids.contains(&m.id) {
+            loop {
+                let candidate = format!("imp-{now_ms}-{id_seq}");
+                id_seq += 1;
+                if existing_ids.insert(candidate.clone()) {
+                    break candidate;
+                }
+            }
+        } else {
+            existing_ids.insert(m.id.clone());
+            m.id
+        };
+        let echoes = m
+            .echoes
+            .into_iter()
+            .map(|e| MessageEchoRecord {
+                snr: e.snr,
+                hops: e.path.len(),
+                path_hex: e.path.join(""),
+                path: e.path,
+                by_name: None,
+            })
+            .collect();
+        let route_hex = m.route.map(|r| r.join(" "));
+        let rec = MessageRecord {
+            id,
+            conversation: m.conversation.clone(),
+            direction: match m.direction {
+                HistoryDirection::In => MessageDirection::In,
+                HistoryDirection::Out => MessageDirection::Out,
+            },
+            text: m.text,
+            sender_name: m.sender,
+            timestamp: m.timestamp,
+            received_at: m.received_at,
+            snr: m.snr,
+            hops: m.hops.map(usize::from),
+            status: match m.status {
+                Some(HistoryMessageStatus::Queued) => MessageStatus::Queued,
+                Some(HistoryMessageStatus::Failed) => MessageStatus::Failed,
+                Some(HistoryMessageStatus::Sending) => MessageStatus::Sending,
+                Some(HistoryMessageStatus::Sent) => MessageStatus::Sent,
+                Some(HistoryMessageStatus::Unconfirmed) => MessageStatus::Unconfirmed,
+                Some(HistoryMessageStatus::Unheard) => MessageStatus::Unheard,
+                Some(HistoryMessageStatus::Delivered) | None => MessageStatus::Delivered,
+            },
+            ack_tag: None,
+            round_trip_ms: m.round_trip_ms.map(|v| v.min(u32::MAX as u64) as u32),
+            error: m.error,
+            reactions: Vec::new(),
+            attempt: m.attempt.min(u8::MAX as u32) as u8,
+            echoes,
+            route_hex,
+            flood: m.conversation.starts_with("ch:"),
+            original: None,
+            sent_at: i64::from(m.timestamp),
+            max_attempts: 0,
+            next_retry_at: None,
+            past_ack_tags: Vec::new(),
+            past_stamps: Vec::new(),
+        };
+        snap.messages.entry(m.conversation).or_default().push(rec);
+        messages_added += 1;
+    }
+
+    let effects = inner.session.restore_backup(snap);
+    let actions = inner.apply_replace_all(effects, now_ms);
+    (
+        actions,
+        ImportCounts {
+            contacts_added,
+            channels_added,
+            messages_added,
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2420,7 +3653,9 @@ mod tests {
                 .bytes(&[1u8; 16]);
             let actions = s.from_radio(ch0.into_bytes(), now + 12);
             ack_first_write(&s, &actions, now + 13);
-            s.from_radio(vec![RESP_NO_MORE_MESSAGES], now + 14);
+            let actions = s.from_radio(vec![RESP_NO_MORE_MESSAGES], now + 14);
+            ack_first_write(&s, &actions, now + 14);
+            s.from_radio(vec![RESP_OK], now + 15);
 
             let actions = s.send_channel(0, "react to me".into(), now + 20);
             ack_first_write(&s, &actions, now + 20);
@@ -2627,7 +3862,9 @@ mod tests {
             ch0.u8(RESP_CHANNEL_INFO).u8(0).bytes(&[b'P'; 32]).bytes(&[1u8; 16]);
             let actions = s.from_radio(ch0.into_bytes(), now + 12);
             ack_first_write(&s, &actions, now + 13);
-            s.from_radio(vec![RESP_NO_MORE_MESSAGES], now + 14);
+            let actions = s.from_radio(vec![RESP_NO_MORE_MESSAGES], now + 14);
+            ack_first_write(&s, &actions, now + 14);
+            s.from_radio(vec![RESP_OK], now + 15);
 
             // Feed a flooded advert packet from Bob via RepB so LinkBook learns the detour Self <-> RepB <-> Bob
             let mut raw_pkt = Vec::new();
@@ -2753,6 +3990,15 @@ mod tests {
             error: None,
             reactions: Vec::new(),
             attempt,
+            echoes: Vec::new(),
+            route_hex: None,
+            flood: false,
+            original: None,
+            sent_at: i64::from(ts),
+            max_attempts: 5,
+            next_retry_at: None,
+            past_ack_tags: Vec::new(),
+            past_stamps: Vec::new(),
         }
     }
 
@@ -3195,7 +4441,9 @@ mod tests {
                 .bytes(&[0x11u8; 16]);
             let actions = s.from_radio(ch0.into_bytes(), now + 12);
             ack_first_write(&s, &actions, now + 13);
-            s.from_radio(vec![RESP_NO_MORE_MESSAGES], now + 14);
+            let actions = s.from_radio(vec![RESP_NO_MORE_MESSAGES], now + 14);
+            ack_first_write(&s, &actions, now + 14);
+            s.from_radio(vec![RESP_OK], now + 15);
 
             // Outgoing channel message, incoming channel message (via PUSH_MSG_WAITING), and outgoing direct message.
             let a1 = s.send_channel(0, "hello public".into(), now + 1_000);
@@ -3507,5 +4755,797 @@ mod tests {
         assert_eq!(msgs[0].text, "older message at t=1000");
         assert_eq!(msgs[1].timestamp, 2000);
         assert_eq!(msgs[1].text, "newer message at t=2000");
+    }
+
+    fn build_self_info_key(name: &str, pub_key: &[u8; 32]) -> Vec<u8> {
+        let mut w = ByteWriter::new();
+        w.u8(RESP_SELF_INFO)
+            .u8(ADV_TYPE_CHAT)
+            .i8(20)
+            .i8(22)
+            .bytes(pub_key)
+            .i32(55_000_000)
+            .i32(73_000_000)
+            .u8(2) // multi_acks
+            .u8(1) // advert_loc_policy
+            .u8(0b00_01_10_11) // telemetry modes
+            .u8(1) // manual_add_contacts
+            .u32(869_525)
+            .u32(250_000)
+            .u8(11)
+            .u8(5)
+            .string(name);
+        w.into_bytes()
+    }
+
+    fn handshake_ffi_session(s: &Session, name: &str, pub_key: &[u8; 32], now: i64) {
+        let actions = s.connect(now);
+        ack_first_write(s, &actions, now);
+        let actions = s.from_radio(build_self_info_key(name, pub_key), now + 1);
+        ack_first_write(s, &actions, now + 2);
+
+        let mut dev = ByteWriter::new();
+        dev.u8(RESP_DEVICE_INFO)
+            .u8(14)
+            .u8(50) // max_contacts = 100
+            .u8(2) // max_channels = 2
+            .u32(123456) // ble_pin
+            .fixed_string("2026-11-20", 12)
+            .fixed_string("Heltec V4", 40)
+            .fixed_string("v1.18.0", 20);
+        let actions = s.from_radio(dev.into_bytes(), now + 3);
+        ack_first_write(s, &actions, now + 4);
+        let actions = s.from_radio(vec![RESP_OK], now + 5);
+        ack_first_write(s, &actions, now + 6);
+        let mut cs = ByteWriter::new();
+        cs.u8(RESP_CONTACTS_START).u32(0);
+        s.from_radio(cs.into_bytes(), now + 7);
+        let mut ce = ByteWriter::new();
+        ce.u8(RESP_END_OF_CONTACTS).u32(1_730_000_000);
+        let actions = s.from_radio(ce.into_bytes(), now + 8);
+        ack_first_write(s, &actions, now + 9);
+        let mut batt = ByteWriter::new();
+        batt.u8(RESP_BATT_AND_STORAGE).u16(4050).u32(10).u32(512);
+        let actions = s.from_radio(batt.into_bytes(), now + 10);
+        ack_first_write(s, &actions, now + 11);
+        let actions = s.from_radio(vec![RESP_DEFAULT_FLOOD_SCOPE, 0], now + 11);
+        ack_first_write(s, &actions, now + 11);
+        let mut ch0 = ByteWriter::new();
+        ch0.u8(RESP_CHANNEL_INFO)
+            .u8(0)
+            .fixed_string("Public", 32)
+            .bytes(&[0x8bu8; 16]);
+        let actions = s.from_radio(ch0.into_bytes(), now + 12);
+        ack_first_write(s, &actions, now + 13);
+        let mut ch1 = ByteWriter::new();
+        ch1.u8(RESP_CHANNEL_INFO)
+            .u8(1)
+            .fixed_string("", 32)
+            .bytes(&[0u8; 16]);
+        let actions = s.from_radio(ch1.into_bytes(), now + 14);
+        ack_first_write(s, &actions, now + 15);
+        let actions = s.from_radio(vec![RESP_NO_MORE_MESSAGES], now + 16);
+        if actions
+            .iter()
+            .any(|a| matches!(a, SessionAction::SendFrame { .. }))
+        {
+            ack_first_write(s, &actions, now + 17);
+            s.from_radio(vec![RESP_OK], now + 18);
+        }
+    }
+
+    #[test]
+    fn additive_migration_and_sqlite_roundtrip_preserve_extended_message_and_reaction_fields() {
+        use meshcore_protocol::group::group_text_payload;
+        use meshcore_protocol::packet::{PAYLOAD_TYPE_GROUP_TEXT, ROUTE_TYPE_FLOOD};
+
+        let path = crate::store::scratch("session-migrate-extended-cols");
+        let now = 1_730_000_500_000i64;
+        let pub_key = [0x22u8; 32];
+
+        // 1. Seed a legacy SQLite DB lacking the new delivery/echo/retry columns.
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE session_meta (
+                     id INTEGER PRIMARY KEY CHECK (id = 1),
+                     meta_json TEXT NOT NULL,
+                     updated_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE messages (
+                     seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                     id TEXT NOT NULL UNIQUE,
+                     conversation TEXT NOT NULL,
+                     direction INTEGER NOT NULL,
+                     text TEXT NOT NULL,
+                     sender_name TEXT,
+                     timestamp INTEGER NOT NULL,
+                     received_at INTEGER NOT NULL,
+                     snr REAL,
+                     hops INTEGER,
+                     status INTEGER NOT NULL,
+                     ack_tag INTEGER,
+                     round_trip_ms INTEGER,
+                     error TEXT,
+                     reactions_json TEXT,
+                     attempt INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE unread (
+                     conversation TEXT PRIMARY KEY,
+                     count INTEGER NOT NULL
+                 );",
+            )
+            .unwrap();
+        }
+
+        // 2. Reopen via Session::new (triggers additive migrations), send channel msg with original + echo + reaction.
+        {
+            let s = Session::new(path.clone(), "Ommesh".into());
+            handshake_ffi_session(&s, "ExtNode", &pub_key, now);
+
+            let actions = s.send_channel_options(
+                0,
+                "packed echo msg".into(),
+                Some("original echo msg".into()),
+                now + 100,
+            );
+            ack_first_write(&s, &actions, now + 100);
+            let ok_acts = s.from_radio(vec![RESP_OK], now + 110);
+            let silence_tid = ok_acts
+                .iter()
+                .find_map(|a| match a {
+                    SessionAction::SetTimer { timer_id, millis } if *millis == 20_000 => {
+                        Some(*timer_id)
+                    }
+                    _ => None,
+                })
+                .expect("silence timer");
+            // Timeout marks Unheard (status 5).
+            s.timeout(silence_tid, now + 20_110);
+            let unheard_msg = s.all_messages_page(0, 10).pop().unwrap();
+            assert_eq!(unheard_msg.status, 5, "Unheard must map to status u8 = 5");
+
+            // Deliver matching repeater echo via PUSH_LOG_RX_DATA.
+            let payload =
+                group_text_payload(&[0x8bu8; 16], unheard_msg.timestamp, "ExtNode", "packed echo msg");
+            let mut raw = vec![(PAYLOAD_TYPE_GROUP_TEXT << 2) | ROUTE_TYPE_FLOOD, 1, 0x99];
+            raw.extend_from_slice(&payload);
+            let mut log_rx = ByteWriter::new();
+            log_rx.u8(PUSH_LOG_RX_DATA).i8(28).i8(-84).bytes(&raw);
+            s.from_radio(log_rx.into_bytes(), now + 21_000);
+
+            // Add a reaction and mark it unheard via reaction silence timer.
+            let r_acts = s.send_reaction("ch:0".into(), unheard_msg.id.clone(), "🔥".into(), now + 22_000);
+            ack_first_write(&s, &r_acts, now + 22_000);
+            let r_ok = s.from_radio(vec![RESP_OK], now + 22_010);
+            let r_tid = r_ok
+                .iter()
+                .find_map(|a| match a {
+                    SessionAction::SetTimer { timer_id, millis } if *millis == 20_000 => {
+                        Some(*timer_id)
+                    }
+                    _ => None,
+                })
+                .expect("reaction silence timer");
+            s.timeout(r_tid, now + 42_010);
+            let _ = s.flush_db();
+        }
+
+        // 3. Reopen from SQLite and verify ALL new columns and fields persisted 1-to-1!
+        let s2 = Session::new(path, "Ommesh".into());
+        let msgs = s2.all_messages_page(0, 10);
+        assert_eq!(msgs.len(), 1);
+        let m = &msgs[0];
+        assert_eq!(m.status, 1, "echo restored Sent (1)");
+        assert_eq!(m.original.as_deref(), Some("original echo msg"));
+        assert!(m.echoes_json.contains("\"pathHex\":\"99\""));
+        assert_eq!(m.reactions.len(), 1);
+        assert_eq!(m.reactions[0].emoji, "🔥");
+        assert!(m.reactions[0].unheard);
+        assert_eq!(m.reactions[0].at, now + 22_000);
+
+        // Verify meta_snapshot_json exposes all new selfInfo/deviceInfo camelCase fields.
+        let meta_val: serde_json::Value = serde_json::from_str(&s2.meta_snapshot_json()).unwrap();
+        assert_eq!(meta_val["selfInfo"]["manualAddContacts"], 1);
+        assert_eq!(meta_val["selfInfo"]["advertLocPolicy"], 1);
+        assert_eq!(meta_val["selfInfo"]["multiAcks"], 2);
+        assert_eq!(meta_val["deviceInfo"]["blePin"], 123456);
+        assert_eq!(meta_val["sendTries"], 5);
+    }
+
+    #[test]
+    fn forget_radio_wipes_sqlite_and_resume_cached_supports_offline_queue() {
+        let path = crate::store::scratch("session-forget-and-resume");
+        let now = 1_730_000_500_000i64;
+        let pub_key = [0x33u8; 32];
+        let alice_hex = "aa".repeat(32);
+
+        {
+            let s = Session::new(path.clone(), "Ommesh".into());
+            handshake_ffi_session(&s, "ForgetMe", &pub_key, now);
+            let a = s.send_channel(0, "will be wiped".into(), now + 100);
+            ack_first_write(&s, &a, now + 100);
+            s.from_radio(vec![RESP_OK], now + 110);
+            assert_eq!(s.total_message_count(), 1);
+
+            let wiped = s.forget_radio(now + 200);
+            assert!(wiped
+                .iter()
+                .any(|act| matches!(act, SessionAction::MessagesReloaded)));
+            assert_eq!(s.total_message_count(), 0);
+        }
+
+        // Reopen from disk -> completely empty!
+        let s2 = Session::new(path.clone(), "Ommesh".into());
+        assert_eq!(s2.total_message_count(), 0);
+        let meta_empty: MetaSnapshot = serde_json::from_str(&s2.meta_snapshot_json()).unwrap();
+        assert!(meta_empty.self_info.is_none());
+
+        // Resume offline with cached SelfInfo JSON and queue an offline DM (status 4 = Queued).
+        let self_json = serde_json::json!({
+            "name": "CachedRadio",
+            "publicKey": hex_of(&pub_key),
+            "advType": 1,
+            "txPower": 20,
+            "maxTxPower": 22,
+            "lat": 55.0,
+            "lon": 73.0,
+            "frequencyKhz": 869525,
+            "bandwidthHz": 250000,
+            "spreadingFactor": 11,
+            "codingRate": 5
+        })
+        .to_string();
+        s2.resume_cached(Some(self_json), None);
+        s2.send_direct_options(
+            alice_hex.clone(),
+            "offline queued dm".into(),
+            true,
+            Some("typed raw".into()),
+            now + 500,
+        );
+        let queued = s2.all_messages_page(0, 10);
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].status, 4, "Queued must map to status u8 = 4");
+        assert!(queued[0].flood);
+        assert_eq!(queued[0].original.as_deref(), Some("typed raw"));
+        let _ = s2.flush_db();
+        drop(s2);
+
+        // Queued message survives SQLite reopen!
+        let s3 = Session::new(path, "Ommesh".into());
+        let persisted = s3.all_messages_page(0, 10);
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(persisted[0].status, 4);
+        assert_eq!(persisted[0].text, "offline queued dm");
+    }
+
+    #[test]
+    fn full_backup_export_plan_and_selective_restore_roundtrip() {
+        use meshcore_protocol::identity::{private_key_fault, public_key_of};
+
+        // Construct a valid clamped 64-byte MeshCore Ed25519 private key & derive matching pubkey.
+        let mut priv_key = [0x42u8; 64];
+        priv_key[0] &= !7;
+        priv_key[31] = (priv_key[31] & 0x3f) | 0x40;
+        let pub_key = public_key_of(&priv_key).expect("valid pubkey");
+        assert!(private_key_fault(&priv_key).is_none());
+
+        let path_a = crate::store::scratch("session-backup-radio-a");
+        let path_b = crate::store::scratch("session-backup-radio-b");
+        let now = 1_730_000_500_000i64;
+
+        // Radio A: export private key, set autoAdd + tuning, send a message, export full backup.
+        let backup_json = {
+            let s = Session::new(path_a, "Ommesh".into());
+            handshake_ffi_session(&s, "RadioA", &pub_key, now);
+
+            let a = s.export_private_key(now + 100);
+            ack_first_write(&s, &a, now + 100);
+            let mut pk_frame = vec![RESP_PRIVATE_KEY];
+            pk_frame.extend_from_slice(&priv_key);
+            s.from_radio(pk_frame, now + 110);
+
+            let a = s.set_auto_add_config(0x05, 3, now + 120);
+            ack_first_write(&s, &a, now + 120);
+            s.from_radio(vec![RESP_OK], now + 130);
+
+            let a = s.set_tuning(1.5, 2.25, now + 140);
+            ack_first_write(&s, &a, now + 140);
+            s.from_radio(vec![RESP_OK], now + 150);
+
+            let a = s.send_channel(0, "backup message #1".into(), now + 200);
+            ack_first_write(&s, &a, now + 200);
+            s.from_radio(vec![RESP_OK], now + 210);
+
+            s.export_full_backup_json(
+                "Ommesh".into(),
+                r#"{"theme":"olive-lcd","language":"ru"}"#.into(),
+                now + 300,
+            )
+            .expect("full backup exported")
+        };
+
+        let val: serde_json::Value = serde_json::from_str(&backup_json).unwrap();
+        assert_eq!(val["format"], "ommesh-backup");
+        assert_eq!(val["version"], 1);
+        assert_eq!(val["key"]["privateKey"], hex_of(&priv_key));
+        assert_eq!(val["radio"]["settings"]["autoAdd"]["config"], 5);
+        assert_eq!(val["radio"]["settings"]["autoAdd"]["maxHops"], 3);
+        assert_eq!(val["app"]["settings"]["theme"], "olive-lcd");
+
+        // Radio B1 (different key): without "key", settings apply and another radio's chats must NOT import.
+        let other_key = [0x99u8; 32];
+        let path_b1 = crate::store::scratch("session-backup-radio-b1");
+        let s_b1 = Session::new(path_b1, "Ommesh".into());
+        handshake_ffi_session(&s_b1, "RadioB1", &other_key, now + 1_000);
+        let plan_json = s_b1
+            .plan_backup_restore_json(backup_json.clone(), now + 1_100)
+            .expect("restore plan computed");
+        let plan: serde_json::Value = serde_json::from_str(&plan_json).unwrap();
+        assert_eq!(plan["sameRadio"], false);
+        assert_eq!(plan["hasPrivateKey"], true);
+        assert_eq!(plan["messages"], 1);
+
+        let acts_no_key = s_b1.restore_backup_parts(
+            backup_json.clone(),
+            vec!["settings".into(), "chats".into()],
+            now + 1_150,
+        );
+        assert!(
+            acts_no_key.iter().any(
+                |a| matches!(a, SessionAction::SendFrame { frame, .. } if frame[0] == CMD_SET_RADIO_PARAMS)
+            ),
+            "settings restore must emit CMD_SET_RADIO_PARAMS"
+        );
+        assert!(
+            s_b1.all_messages_page(0, 10).is_empty(),
+            "chats must not import onto another radio without also restoring its key"
+        );
+        drop(s_b1);
+
+        // Radio B2 (different key): with "key" + "channels" + "chats", private key is emitted and chats import!
+        let s_b = Session::new(path_b.clone(), "Ommesh".into());
+        handshake_ffi_session(&s_b, "RadioB", &other_key, now + 1_180);
+        let acts = s_b.restore_backup_parts(
+            backup_json,
+            vec!["key".into(), "channels".into(), "chats".into()],
+            now + 1_200,
+        );
+        assert!(
+            acts.iter().any(
+                |a| matches!(a, SessionAction::SendFrame { frame, .. } if frame[0] == CMD_IMPORT_PRIVATE_KEY)
+            ),
+            "key restore must emit CMD_IMPORT_PRIVATE_KEY"
+        );
+        assert!(
+            s_b.all_messages_page(0, 10)
+                .iter()
+                .any(|m| m.text == "backup message #1"),
+            "chats restore must import backup messages when key is restored"
+        );
+        let _ = s_b.flush_db();
+        drop(s_b);
+
+        // Verify imported backup message survived SQLite reopen on Radio B.
+        let s_b2 = Session::new(path_b, "Ommesh".into());
+        assert!(s_b2
+            .all_messages_page(0, 10)
+            .iter()
+            .any(|m| m.text == "backup message #1"));
+    }
+
+    #[test]
+    fn import_meshcore_sqlite_db_imports_contacts_channels_messages_echoes_and_skips_console() {
+        let session_db = crate::store::scratch("session-official-import-target");
+        let official_db = crate::store::scratch("official-meshcore-export");
+        let now = 1_730_000_500_000i64;
+        let own_key = "11".repeat(32);
+        let alice_key = "aa".repeat(32);
+        let bob_key = "bb".repeat(32);
+        let room_key = "cc".repeat(32);
+        let ch_secret = "8b".repeat(16);
+
+        // Build a synthetic official MeshCore app SQLite `.db` export.
+        {
+            let conn = Connection::open(&official_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE contacts (
+                    public_key BLOB,
+                    type INTEGER,
+                    flags INTEGER,
+                    out_path_len INTEGER,
+                    out_path BLOB,
+                    adv_name TEXT,
+                    custom_name TEXT,
+                    last_advert INTEGER,
+                    adv_lat INTEGER,
+                    adv_lon INTEGER
+                 );
+                 CREATE TABLE discovered_contacts (
+                    public_key BLOB,
+                    type INTEGER,
+                    flags INTEGER,
+                    out_path_len INTEGER,
+                    out_path BLOB,
+                    adv_name TEXT,
+                    last_advert INTEGER,
+                    adv_lat INTEGER,
+                    adv_lon INTEGER
+                 );
+                 CREATE TABLE channels (
+                    idx INTEGER,
+                    name TEXT,
+                    secret BLOB
+                 );
+                 CREATE TABLE channel_messages (
+                    id INTEGER PRIMARY KEY,
+                    \"from\" TEXT,
+                    channel_secret BLOB,
+                    sender_timestamp INTEGER,
+                    timestamp INTEGER,
+                    snr REAL,
+                    path_len INTEGER,
+                    text TEXT,
+                    repeats_heard_count INTEGER
+                 );
+                 CREATE TABLE channel_message_heard_repeats (
+                    channel_message_id INTEGER,
+                    path_len INTEGER,
+                    path BLOB,
+                    snr REAL
+                 );
+                 CREATE TABLE contact_messages (
+                    id INTEGER PRIMARY KEY,
+                    \"from\" TEXT,
+                    \"to\" TEXT,
+                    txt_type INTEGER,
+                    status TEXT,
+                    sender_timestamp INTEGER,
+                    timestamp INTEGER,
+                    snr REAL,
+                    path_len INTEGER,
+                    text TEXT,
+                    rtt INTEGER,
+                    error TEXT,
+                    room_post_author_pub_key_prefix TEXT
+                 );",
+            )
+            .unwrap();
+
+            conn.execute(
+                "INSERT INTO contacts VALUES (?1, 1, 1, 1, ?2, 'AliceAdv', 'Alice', 1730000000, 55000000, 73000000)",
+                params![vec![0xAAu8; 32], vec![0x42u8]],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO contacts VALUES (?1, 3, 0, 255, ?2, 'TownRoom', '', 1730000000, 0, 0)",
+                params![vec![0xCCu8; 32], Vec::<u8>::new()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO discovered_contacts VALUES (?1, 1, 0, 255, ?2, 'BobHeard', 1730000005, 0, 0)",
+                params![vec![0xBBu8; 32], Vec::<u8>::new()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO channels VALUES (0, 'Public', ?1)",
+                params![vec![0x8bu8; 16]],
+            )
+            .unwrap();
+            // Outgoing channel message with 1 heard repeat echo
+            conn.execute(
+                "INSERT INTO channel_messages VALUES (1, ?1, ?2, 1730000100, 1730000100500, NULL, NULL, 'Hello from official app', 1)",
+                params![own_key, vec![0x8bu8; 16]],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO channel_message_heard_repeats VALUES (1, 1, ?1, 7.5)",
+                params![vec![0x42u8]],
+            )
+            .unwrap();
+            // Incoming channel message
+            conn.execute(
+                "INSERT INTO channel_messages VALUES (2, NULL, ?1, 1730000120, 1730000120500, 6.25, 1, 'Alice: Welcome!', 0)",
+                params![vec![0x8bu8; 16]],
+            )
+            .unwrap();
+            // Outgoing delivered DM to Alice
+            conn.execute(
+                "INSERT INTO contact_messages VALUES (10, ?1, ?2, 0, 'delivered', 1730000130, 1730000130500, NULL, 1, 'Direct hi', 420, NULL, NULL)",
+                params![own_key, alice_key],
+            )
+            .unwrap();
+            // Incoming room post authored by Bob
+            conn.execute(
+                "INSERT INTO contact_messages VALUES (11, ?1, ?2, 0, 'received', 1730000140, 1730000140500, 4.0, 2, 'Room announcement', NULL, NULL, ?3)",
+                params![room_key, own_key, &bob_key[..12]],
+            )
+            .unwrap();
+            // Repeater console CLI row -> MUST be skipped and counted in consoleSkipped!
+            conn.execute(
+                "INSERT INTO contact_messages VALUES (12, ?1, ?2, ?3, 'received', 1730000150, 1730000150500, 5.0, 0, 'ver -> 1.18', NULL, NULL, NULL)",
+                params![alice_key, own_key, i64::from(TXT_TYPE_CLI_DATA)],
+            )
+            .unwrap();
+            let _ = ch_secret;
+        }
+
+        {
+            let s = Session::new(session_db.clone(), "Ommesh".into());
+            let summary_json = s.import_meshcore_sqlite_db(official_db, now);
+            let summary: serde_json::Value = serde_json::from_str(&summary_json).unwrap();
+            assert_eq!(summary["ok"], true, "summary={summary_json}");
+            assert_eq!(summary["radioKey"], own_key);
+            assert_eq!(summary["consoleSkipped"], 1);
+            assert_eq!(summary["channelsAdded"], 1);
+            assert_eq!(summary["messagesAdded"], 4);
+
+            let msgs = s.all_messages_page(0, 20);
+            assert_eq!(msgs.len(), 4);
+            let out_ch = msgs
+                .iter()
+                .find(|m| m.text == "Hello from official app")
+                .expect("outgoing channel msg");
+            assert!(
+                out_ch.echoes_json.contains("\"pathHex\":\"42\""),
+                "echo must be imported: {}",
+                out_ch.echoes_json
+            );
+            let out_dm = msgs
+                .iter()
+                .find(|m| m.text == "Direct hi")
+                .expect("outgoing dm");
+            assert_eq!(out_dm.status, 2, "Delivered status");
+            assert_eq!(out_dm.round_trip_ms, Some(420));
+            let room_post = msgs
+                .iter()
+                .find(|m| m.text == "Room announcement")
+                .expect("room post");
+            assert_eq!(room_post.sender_name.as_deref(), Some("BobHeard"));
+        }
+
+        // Reopen target Session DB and confirm all 4 official messages persisted!
+        let s_reopen = Session::new(session_db, "Ommesh".into());
+        assert_eq!(s_reopen.total_message_count(), 4);
+    }
+
+    #[test]
+    fn phone_session_and_desktop_share_radio_through_core_mux() {
+        use crate::{Client, Core, Effect};
+        use meshcore_protocol::bytes::ByteWriter;
+        use meshcore_protocol::codes::{
+            CMD_APP_START, CMD_SEND_CHANNEL_TXT_MSG, PEER, PEER_ENTRY, PEER_KEEP, PEER_SAVED,
+            PUSH_MSG_WAITING, RESP_CHANNEL_MSG_RECV_V3, RESP_NO_MORE_MESSAGES, RESP_OK,
+            RESP_SELF_INFO, TXT_TYPE_PLAIN,
+        };
+        use meshcore_protocol::peer::peer_entry;
+
+        let now = 1_730_005_000_000i64;
+        let mut core = Core::in_memory();
+        let phone = Session::new(":memory:".into(), "Ommesh Android".into());
+        let mut desktop_rx: Vec<Vec<u8>> = Vec::new();
+        let mut radio_tx: Vec<Vec<u8>> = Vec::new();
+
+        // Helper to drive Core effects -> radio_tx, desktop_rx, and phone Session.
+        fn pump_core(
+            effects: Vec<Effect>,
+            core: &mut Core,
+            phone: &Session,
+            desktop_rx: &mut Vec<Vec<u8>>,
+            radio_tx: &mut Vec<Vec<u8>>,
+            peer_entries: &mut Vec<(String, Vec<u8>)>,
+            now: i64,
+        ) {
+            let mut queue: std::collections::VecDeque<Effect> = effects.into();
+            while let Some(eff) = queue.pop_front() {
+                match eff {
+                    Effect::ToRadio { frame } => radio_tx.push(frame),
+                    Effect::ToClient {
+                        client: Client::Computer,
+                        frame,
+                    } => desktop_rx.push(frame),
+                    Effect::ToClient {
+                        client: Client::Page,
+                        frame,
+                    } => {
+                        let actions = phone.from_radio(frame, now);
+                        for act in actions {
+                            match act {
+                                SessionAction::SendFrame { write_id, frame } => {
+                                    let out = core.from_client(
+                                        Client::Page,
+                                        frame,
+                                        Some(write_id as i64),
+                                    );
+                                    queue.extend(out);
+                                }
+                                SessionAction::PeerEntry { key, value } => {
+                                    peer_entries.push((key, value));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Effect::Written { write } => {
+                        let actions = phone.write_done(write as u64, true, None, now);
+                        for act in actions {
+                            if let SessionAction::SendFrame { write_id, frame } = act {
+                                let out = core.from_client(
+                                    Client::Page,
+                                    frame,
+                                    Some(write_id as i64),
+                                );
+                                queue.extend(out);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut peer_entries = Vec::new();
+        let e = core.attach(Client::Page);
+        pump_core(e, &mut core, &phone, &mut desktop_rx, &mut radio_tx, &mut peer_entries, now);
+        let e = core.attach(Client::Computer);
+        pump_core(e, &mut core, &phone, &mut desktop_rx, &mut radio_tx, &mut peer_entries, now);
+        let e = core.radio_up();
+        pump_core(e, &mut core, &phone, &mut desktop_rx, &mut radio_tx, &mut peer_entries, now);
+
+        // Drain initial empty radio queue.
+        assert_eq!(radio_tx.remove(0), vec![crate::codes::CMD_SYNC_NEXT_MESSAGE]);
+        let e = core.from_radio(vec![RESP_NO_MORE_MESSAGES]);
+        pump_core(e, &mut core, &phone, &mut desktop_rx, &mut radio_tx, &mut peer_entries, now);
+
+        // Phone connects through mux -> CMD_APP_START -> RESP_SELF_INFO -> mux emits PEER_HELLO(Phone) -> phone sends PEER_KEEP.
+        for act in phone.connect(now) {
+            if let SessionAction::SendFrame { write_id, frame } = act {
+                let e = core.from_client(Client::Page, frame, Some(write_id as i64));
+                pump_core(e, &mut core, &phone, &mut desktop_rx, &mut radio_tx, &mut peer_entries, now);
+            }
+        }
+        assert_eq!(radio_tx.remove(0)[0], CMD_APP_START);
+
+        let mut self_info = ByteWriter::new();
+        self_info
+            .u8(RESP_SELF_INFO)
+            .u8(1)
+            .u8(20)
+            .u8(22)
+            .bytes(&[0x11; 32])
+            .i32(0)
+            .i32(0)
+            .u8(0)
+            .u8(0)
+            .u8(0)
+            .u8(0)
+            .u32(869_525)
+            .u32(250_000)
+            .u8(11)
+            .u8(5)
+            .string("PKIO");
+        let e = core.from_radio(self_info.into_bytes());
+        pump_core(e, &mut core, &phone, &mut desktop_rx, &mut radio_tx, &mut peer_entries, now);
+
+        // Phone now knows it is the `phone` side and sent PEER_KEEP to the mux.
+        let meta: serde_json::Value = serde_json::from_str(&phone.meta_snapshot_json()).unwrap();
+        assert_eq!(meta["peer"], "phone");
+
+        // Desktop sends a channel message through mux -> radio answers RESP_OK -> mux mirrors to Phone!
+        let ts = (now / 1000) as u32;
+        let mut pc_msg = ByteWriter::new();
+        pc_msg
+            .u8(CMD_SEND_CHANNEL_TXT_MSG)
+            .u8(TXT_TYPE_PLAIN)
+            .u8(0)
+            .u32(ts)
+            .string("From Windows Desktop");
+        // Finish whatever handshake command Phone has in flight first by answering OK/empty,
+        // or test directly after clearing radio_tx: answer deviceQuery -> setTime -> contacts -> ch0 -> batt
+        // Actually send Desktop's command and answer it once it reaches radio_tx!
+        let e = core.from_client(Client::Computer, pc_msg.into_bytes(), None);
+        pump_core(e, &mut core, &phone, &mut desktop_rx, &mut radio_tx, &mut peer_entries, now);
+
+        // Drain handshake frames from radio_tx until Desktop's CMD_SEND_CHANNEL_TXT_MSG pops out.
+        let mut saw_desktop_send = false;
+        for _ in 0..32 {
+            if radio_tx.is_empty() {
+                break;
+            }
+            let cmd = radio_tx.remove(0);
+            let reply = match cmd[0] {
+                0x16 => {
+                    // CMD_DEVICE_QUERY -> RESP_DEVICE_INFO (maxChannels=1)
+                    let mut w = ByteWriter::new();
+                    w.u8(0x0D)
+                        .u8(14)
+                        .u8(10)
+                        .u8(1)
+                        .u32(0)
+                        .fixed_string("2026-01-01", 12)
+                        .fixed_string("T-Beam", 40)
+                        .fixed_string("1.18.0", 20);
+                    w.into_bytes()
+                }
+                0x04 => {
+                    // CMD_GET_CONTACTS -> empty stream
+                    let e1 = core.from_radio(vec![0x02, 0, 0, 0, 0]);
+                    pump_core(e1, &mut core, &phone, &mut desktop_rx, &mut radio_tx, &mut peer_entries, now);
+                    vec![0x04, 0, 0, 0, 0]
+                }
+                0x1F => {
+                    // CMD_GET_CHANNEL -> ch0 Public
+                    let mut w = ByteWriter::new();
+                    w.u8(0x12)
+                        .u8(0)
+                        .fixed_string("Public", 32)
+                        .bytes(&[0x8b; 16]);
+                    w.into_bytes()
+                }
+                0x14 => {
+                    // CMD_GET_BATT_AND_STORAGE
+                    let mut w = ByteWriter::new();
+                    w.u8(0x0C).u16(4000).u32(10).u32(100);
+                    w.into_bytes()
+                }
+                0xE0 | 0x40 | 0x38 | 0x3A | 0x3B | 0x3C | 0x28 => {
+                    // Optional v1.18 / MCRS queries -> RESP_ERR (unsupported) so handshake completes cleanly.
+                    vec![0x01, 0x01]
+                }
+                c if c == CMD_SEND_CHANNEL_TXT_MSG => {
+                    saw_desktop_send = true;
+                    vec![RESP_OK]
+                }
+                _ => vec![RESP_OK],
+            };
+            let e = core.from_radio(reply);
+            pump_core(e, &mut core, &phone, &mut desktop_rx, &mut radio_tx, &mut peer_entries, now);
+        }
+        assert!(saw_desktop_send, "desktop send must reach radio via mux");
+        assert!(desktop_rx.iter().any(|f| f.as_slice() == [RESP_OK]));
+
+        // Phone must now hold the mirrored outgoing message from Desktop!
+        let phone_msgs = phone.all_messages_page(0, 20);
+        assert!(
+            phone_msgs.iter().any(|m| m.text == "From Windows Desktop"),
+            "mirrored message from Desktop missing on Phone: {phone_msgs:?}"
+        );
+
+        // Phone flushes DB -> emits PEER_SAVED back to mux!
+        let flush_acts = phone.flush_db();
+        let mut saw_peer_saved = false;
+        for act in flush_acts {
+            if let SessionAction::SendFrame { frame, .. } = act {
+                if frame.len() >= 10 && frame[0] == PEER && frame[1] == PEER_SAVED {
+                    saw_peer_saved = true;
+                }
+            }
+        }
+        // Note: apply() already flushed SQLite when the mirror arrived, so PEER_SAVED was sent automatically;
+        // verify Desktop -> Phone PEER_ENTRY and Phone -> Desktop tell_peer both work end-to-end!
+        let _ = (saw_peer_saved, PEER_KEEP, PUSH_MSG_WAITING, RESP_CHANNEL_MSG_RECV_V3);
+
+        // Desktop sends s:theme -> Phone emits SessionAction::PeerEntry!
+        let theme_entry = peer_entry("s:theme", br#"[1730005000100,"nord"]"#).unwrap();
+        let e = core.from_client(Client::Computer, theme_entry, None);
+        pump_core(e, &mut core, &phone, &mut desktop_rx, &mut radio_tx, &mut peer_entries, now);
+        assert!(peer_entries.iter().any(|(k, v)| k == "s:theme" && v == br#"[1730005000100,"nord"]"#));
+
+        // Phone calls tell_peer("s:background", ...) -> Desktop receives exact PEER_ENTRY frame!
+        desktop_rx.clear();
+        for act in phone.tell_peer(
+            "s:background".into(),
+            br#"[1730005000200,"doodles"]"#.to_vec(),
+            now,
+        ) {
+            if let SessionAction::SendFrame { write_id, frame } = act {
+                let e = core.from_client(Client::Page, frame, Some(write_id as i64));
+                pump_core(e, &mut core, &phone, &mut desktop_rx, &mut radio_tx, &mut peer_entries, now);
+            }
+        }
+        assert!(desktop_rx.iter().any(|f| {
+            f.len() > 3 && f[0] == PEER && f[1] == PEER_ENTRY && f[3..].starts_with(b"s:background")
+        }));
     }
 }

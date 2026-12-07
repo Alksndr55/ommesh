@@ -6,7 +6,15 @@ import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
+import dev.cm4ker.meshnet.app.location.FollowPhoneManager
+import dev.cm4ker.meshnet.app.location.geoBearingDeg
+import dev.cm4ker.meshnet.app.location.geoDistanceMeters
+import dev.cm4ker.meshnet.app.location.hasValidCoords
 import dev.cm4ker.meshnet.app.model.ChunkedMessageList
+import dev.cm4ker.meshnet.app.model.ConnectStage
+import dev.cm4ker.meshnet.app.model.ConnectStageMachine
+import dev.cm4ker.meshnet.app.model.DiscoverHitRecord
+import dev.cm4ker.meshnet.app.model.LinkReconnectState
 import dev.cm4ker.meshnet.app.model.MessageDirection
 import dev.cm4ker.meshnet.app.model.MessageRecord
 import dev.cm4ker.meshnet.app.model.PeerDataDelivery
@@ -14,41 +22,234 @@ import dev.cm4ker.meshnet.app.model.PeerDataPacket
 import dev.cm4ker.meshnet.app.model.PeerDataRouteStatus
 import dev.cm4ker.meshnet.app.model.PeerDataSendOptions
 import dev.cm4ker.meshnet.app.model.PeerDataSendOutcome
+import dev.cm4ker.meshnet.app.model.RawProtocolFrame
+import dev.cm4ker.meshnet.app.model.RelayShareStatus
+import dev.cm4ker.meshnet.app.model.RestorePlanSummary
 import dev.cm4ker.meshnet.app.model.SessionSnapshot
 import dev.cm4ker.meshnet.app.model.SessionStatus
+import dev.cm4ker.meshnet.app.model.SqliteImportResult
 import dev.cm4ker.meshnet.app.radio.BleDeviceInfo
+import dev.cm4ker.meshnet.app.radio.BleDeviceRole
+import dev.cm4ker.meshnet.app.radio.BleRelayServer
 import dev.cm4ker.meshnet.app.radio.BleScanner
 import dev.cm4ker.meshnet.app.radio.BleTransport
 import dev.cm4ker.meshnet.app.radio.DemoTransport
 import dev.cm4ker.meshnet.app.radio.RadioTransport
+import dev.cm4ker.meshnet.app.radio.RelayServerState
 import dev.cm4ker.meshnet.app.radio.TcpTransport
+import dev.cm4ker.meshnet.app.routing.NeighbourSort
 import dev.cm4ker.meshnet.app.routing.RoutingBackend
 import dev.cm4ker.meshnet.app.routing.RoutingEngine
+import dev.cm4ker.meshnet.app.service.DirectShareManager
 import dev.cm4ker.meshnet.app.service.MeshRelayService
 import dev.cm4ker.meshnet.app.service.MessageNotifier
 import dev.cm4ker.meshnet.app.text.CliCatalog
+import dev.cm4ker.meshnet.app.text.LinkPreviewStore
+import dev.cm4ker.meshnet.app.text.OmmeshI18n
 import dev.cm4ker.meshnet.app.text.SharedDomainText
 import dev.cm4ker.meshnet.core.Session
 import dev.cm4ker.meshnet.core.SessionAction
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.roundToInt
 
 data class LogEntry(
     val id: Long,
     val timestampMs: Long,
     val line: String
 )
+
+data class SurveyAskOutcome(
+    val ok: Boolean,
+    val replies: List<DiscoverHitRecord>
+)
+
+data class SurveyCheckOutcome(
+    val key: String,
+    val ok: Boolean,
+    val refused: Boolean,
+    val snrs: List<Double>
+)
+
+/**
+ * Clean delegate bridge for sharing the connected companion radio over BLE GATT relay
+ * (`BleRelayServer` in Wave 2B) without creating cross-wave compile coupling.
+ */
+interface RadioRelayBridge {
+    fun setSharingEnabled(enabled: Boolean, radioName: String?)
+    fun onRadioFrame(frame: ByteArray)
+    fun onRadioDisconnected()
+}
+
+/**
+ * Pure reconnect, backoff, error classification, and discovery-formatting policy matched 1-to-1
+ * with Web `apps/web/src/lib/link.ts` and `apps/web/src/lib/geo.ts`.
+ */
+object ReconnectPolicy {
+    const val CONNECT_TRIES = 3
+    const val OPEN_TIMEOUT_MS = 45_000L
+    const val RETRY_MAX_MS = 30_000L
+    const val BT_OFF_RETRY_MS = 2_000L
+
+    /** Exponential backoff: 1s -> 2s -> 4s -> 8s -> 16s -> 30s, or 2s when Bluetooth is off. */
+    fun nextDelayMs(attempt: Int, btOff: Boolean): Long {
+        if (btOff) return BT_OFF_RETRY_MS
+        val clamped = attempt.coerceAtLeast(1)
+        val exp = 1_000L shl (clamped - 1).coerceAtMost(5)
+        return minOf(RETRY_MAX_MS, exp)
+    }
+
+    fun isBluetoothOffError(reason: String?): Boolean {
+        if (reason.isNullOrBlank()) return false
+        val low = reason.lowercase(Locale.ROOT)
+        return low.contains("bluetooth is off") ||
+            low.contains("bluetooth off") ||
+            low.contains("bluetooth выключен") ||
+            low.contains("adapter is disabled") ||
+            low.contains("bt_off")
+    }
+
+    fun isNeedsPairingError(reason: String?): Boolean {
+        if (reason.isNullOrBlank()) return false
+        val low = reason.lowercase(Locale.ROOT)
+        return low.contains("pair") ||
+            low.contains("bond") ||
+            low.contains("insufficient authentication") ||
+            low.contains("authentication") ||
+            low.contains("status 5") ||
+            low.contains("status 137") ||
+            low.contains("unpaired") ||
+            low.contains("pin")
+    }
+
+    fun shouldRetryInitialConnect(tryNo: Int, maxTries: Int, reason: String?): Boolean {
+        if (tryNo >= maxTries) return false
+        if (isBluetoothOffError(reason) || isNeedsPairingError(reason)) return false
+        return true
+    }
+
+    fun nextDroppedState(
+        prev: LinkReconnectState,
+        reason: String?,
+        nowMs: Long
+    ): Pair<LinkReconnectState, Long?> {
+        val btOff = isBluetoothOffError(reason)
+        val needsPair = isNeedsPairingError(reason)
+        if (needsPair) {
+            return LinkReconnectState(
+                dropped = true,
+                reconnecting = false,
+                attempt = 0,
+                nextRetryAtMs = null,
+                btOff = false,
+                needsPairing = true,
+                connectTry = 0,
+                connectMaxTries = CONNECT_TRIES,
+                lastError = reason
+            ) to null
+        }
+        val nextAttempt = if (btOff) 0 else prev.attempt + 1
+        val delayMs = nextDelayMs(nextAttempt, btOff)
+        return LinkReconnectState(
+            dropped = true,
+            reconnecting = true,
+            attempt = nextAttempt,
+            nextRetryAtMs = nowMs + delayMs,
+            btOff = btOff,
+            needsPairing = false,
+            connectTry = 0,
+            connectMaxTries = CONNECT_TRIES,
+            lastError = reason
+        ) to delayMs
+    }
+
+    fun formatDistanceLocalized(km: Double, lang: String = OmmeshI18n.currentLang): String {
+        if (km < 1.0) {
+            return OmmeshI18n.t("common.meters", "value" to (km * 1000.0).roundToInt(), lang = lang)
+        }
+        val shown = if (km < 100.0) String.format(Locale.US, "%.1f", km) else km.roundToInt().toString()
+        return OmmeshI18n.t("common.kilometers", "value" to shown, lang = lang)
+    }
+
+    private val COMPASS_POINTS = arrayOf("N", "NE", "E", "SE", "S", "SW", "W", "NW")
+
+    fun compassLocalized(deg: Double, lang: String = OmmeshI18n.currentLang): String {
+        val norm = ((deg % 360.0) + 360.0) % 360.0
+        val idx = ((norm / 45.0).roundToInt()) % 8
+        return OmmeshI18n.t("common.compass.${COMPASS_POINTS[idx]}", lang = lang)
+    }
+
+    fun parsePersistedLogs(lines: List<String>, maxLogs: Int = 400): List<LogEntry> {
+        val tail = if (lines.size > maxLogs) lines.takeLast(maxLogs) else lines
+        val out = ArrayList<LogEntry>(tail.size)
+        var id = 1L
+        for (raw in tail) {
+            if (raw.isBlank()) continue
+            val tab = raw.indexOf('\t')
+            if (tab > 0) {
+                val ts = raw.substring(0, tab).toLongOrNull()
+                val text = raw.substring(tab + 1)
+                if (ts != null) {
+                    out.add(LogEntry(id = id++, timestampMs = ts, line = text))
+                    continue
+                }
+            }
+            out.add(LogEntry(id = id++, timestampMs = 0L, line = raw))
+        }
+        return out
+    }
+
+    fun serializeLogEntry(entry: LogEntry): String {
+        val clean = entry.line.replace('\r', ' ').replace('\n', ' ')
+        return "${entry.timestampMs}\t$clean"
+    }
+}
+
+private sealed class ConnectTarget {
+    abstract val label: String
+    abstract val kind: String
+
+    data class Ble(
+        val address: String,
+        val name: String,
+        val rssi: Int? = null,
+        val isRelay: Boolean = false
+    ) : ConnectTarget() {
+        override val label: String get() = name.ifBlank { address }
+        override val kind: String get() = "ble"
+    }
+
+    data class Tcp(val host: String, val port: Int) : ConnectTarget() {
+        override val label: String get() = AppSettingsStore.formatTcpAddress(host, port)
+        override val kind: String get() = "tcp"
+    }
+
+    data class Demo(val throughPhone: Boolean = false) : ConnectTarget() {
+        override val label: String get() = if (throughPhone) "Ommesh demo" else "Demo"
+        override val kind: String get() = if (throughPhone) "demo_phone" else "demo"
+    }
+}
 
 /**
  * Bridges the Rust UniFFI [Session] state machine with Android transports and Compose UI state.
@@ -65,28 +266,62 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
         private const val TAG = "OmmeshNative"
         private const val BENCH_TAG = "OmmeshBench"
         private const val MAX_LOGS = 400
+        private const val LOG_FILE_NAME = "ommesh_log.txt"
+        private const val LOG_FLUSH_DEBOUNCE_MS = 500L
+        private const val DIRECT_SHARE_DEBOUNCE_MS = 2_000L
         private const val FRAME_BATCH_MAX = 256
         private const val UI_PUBLISH_INTERVAL_MS = 8L
         private const val UI_BURST_PUBLISH_INTERVAL_MS = 32L
         private const val NOTIFY_MIN_INTERVAL_MS = 1_000L
         private const val INIT_PAGE_SIZE = 4_000u
+        private const val CONNECT_DONE_BEAT_MS = 180L
+        private const val CONNECT_RETRY_SETTLE_MS = 300L
+        private const val PUSH_MSG_WAITING_BYTE = 0x83.toByte()
+        private const val PUSH_CONTACTS_FULL_BYTE = 0x90
+        private const val PUSH_MCRS_BYTE = 0xE0.toByte()
+        private const val MCRS_SUB_PEER_DATA_WAITING_BYTE = 0x03.toByte()
+        private const val PUSH_PEER_BYTE = 0xF1.toByte()
+        private const val PEER_HELLO_SUB_BYTE = 0x00.toByte()
+
+        private const val PREF_ACTIVE_RADIO_KEY = "active_radio_key"
+        private const val PREF_LAST_KIND = "last_kind"
+        private const val PREF_LAST_NAME = "last_name"
+        private const val PREF_LAST_DETAIL = "last_detail"
+        private const val PREF_LAST_ADDR = "last_addr"
+        private const val PREF_LAST_IS_RELAY = "last_is_relay"
+        private const val PREF_LAST_HOST = "last_host"
+        private const val PREF_LAST_PORT = "last_port"
+        private const val PREF_LAST_SELF_JSON = "last_self_json"
+        private const val PREF_LAST_DEVICE_JSON = "last_device_json"
     }
 
     private val main = Handler(Looper.getMainLooper())
     private val sessionThread = HandlerThread("OmmeshSession").apply { start() }
     private val sessionHandler = Handler(sessionThread.looper)
+    private val controllerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
-    private val dbPath = File(appContext.filesDir, "ommesh_session.db").absolutePath
+    private var activeDbRadioKey: String = RadioDbStore.DEFAULT_KEY
+    private var sessionEpoch: Long = 0L
+    private var lastPeerHelloFrame: ByteArray? = null
+    private val logFile = File(appContext.filesDir, LOG_FILE_NAME)
+    private val appPrefs by lazy {
+        appContext.getSharedPreferences(AppSettingsStore.PREFS_NAME, Context.MODE_PRIVATE)
+    }
     @Volatile private var sessionRef: Session? = null
 
     private var transport: RadioTransport? = null
+    @Volatile private var muxedBleTransport: RadioTransport? = null
     private val timers = mutableMapOf<ULong, Runnable>()
     private var bleScanStopRunnable: Runnable? = null
     private var nextLogId = 1L
+    private var logFlushRunnable: Runnable? = null
+    private var directShareRunnable: Runnable? = null
 
     // Owned exclusively by sessionHandler:
     private val messagesByConv = HashMap<String, ChunkedMessageList>()
     private val unreadByConv = HashMap<String, Int>()
+    private var viewedConversation: String? = null
+    private var viewedAtBottom = false
     private var cachedMeta = SessionSnapshot()
     private var metaDirty = false
     private var uiDirty = false
@@ -96,6 +331,24 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
     private val lastNotifyByConv = HashMap<String, Long>()
     private val pendingNotifyByConv = HashMap<String, MessageRecord>()
 
+    // Connection & reconnect state owned by sessionHandler:
+    private var wantedTarget: ConnectTarget? = null
+    private var currentTryNo = 1
+    private var currentMaxTries = ReconnectPolicy.CONNECT_TRIES
+    private var currentAttemptDropped = false
+    private var currentAttemptReachedReady = false
+    private var stayInWorkspaceOnDrop = false
+    private var openTimeoutRunnable: Runnable? = null
+    private var retryRunnable: Runnable? = null
+
+    // Discovery, Wi-Fi remember & FollowPhone deduplication (owned by sessionHandler):
+    private val knownContactKeys = HashSet<String>()
+    private var lastReadyRadioKey: String? = null
+    private var lastRememberedWifiSig: String? = null
+    private var lastCustomVars: Map<String, String> = emptyMap()
+    private var lastSavedSelfName: String? = null
+    private var directShareDirty = false
+
     private val pendingFrames = ConcurrentLinkedQueue<ByteArray>()
     private val drainScheduled = AtomicBoolean(false)
 
@@ -104,13 +357,55 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
     private val _snapshot = MutableStateFlow(SessionSnapshot())
     val snapshot: StateFlow<SessionSnapshot> = _snapshot.asStateFlow()
 
+    private val _isAppForeground = MutableStateFlow(true)
+    val isAppForeground: StateFlow<Boolean> = _isAppForeground.asStateFlow()
+
     val routing: RoutingEngine = RoutingEngine(this)
 
     private val _transportLabel = MutableStateFlow<String?>(null)
     val transportLabel: StateFlow<String?> = _transportLabel.asStateFlow()
 
+    private val _activeTargetLabel = MutableStateFlow<String?>(null)
+    val activeTargetLabel: StateFlow<String?> = _activeTargetLabel.asStateFlow()
+
     private val _connecting = MutableStateFlow(false)
     val connecting: StateFlow<Boolean> = _connecting.asStateFlow()
+
+    private val _connectStage = MutableStateFlow(ConnectStage.IDLE)
+    val connectStage: StateFlow<ConnectStage> = _connectStage.asStateFlow()
+
+    private val _linkState = MutableStateFlow(LinkReconnectState())
+    val linkState: StateFlow<LinkReconnectState> = _linkState.asStateFlow()
+
+    private val _relayShareStatus = MutableStateFlow(RelayShareStatus.OFF)
+    val relayShareStatus: StateFlow<RelayShareStatus> = _relayShareStatus.asStateFlow()
+
+    val relayShareError: StateFlow<String?> = BleRelayServer.shared.errorMessage
+
+    private val _recordingFrames = MutableStateFlow(false)
+    val recordingFrames: StateFlow<Boolean> = _recordingFrames.asStateFlow()
+
+    private val _contactsFull = MutableStateFlow(false)
+    val contactsFull: StateFlow<Boolean> = _contactsFull.asStateFlow()
+
+    @Volatile private var relayBridge: RadioRelayBridge? = defaultBleRelayBridge()
+
+    private val sharedSettingsSync: AndroidSharedSettingsSync by lazy {
+        AndroidSharedSettingsSync(
+            context = appContext,
+            routingEngine = routing,
+            sideProvider = {
+                val snap = _snapshot.value
+                if (snap.status == SessionStatus.READY) snap.peer else null
+            },
+            radioKeyProvider = { _snapshot.value.selfInfo?.publicKey },
+            tellPeer = { key, value -> tellPeer(key, value) }
+        )
+    }
+
+    private val connectAttemptSeq = AtomicLong(0L)
+    private var suppressSnapshotError = false
+    private var connectDoneRunnable: Runnable? = null
 
     private val _bleDevices = MutableStateFlow<List<BleDeviceInfo>>(emptyList())
     val bleDevices: StateFlow<List<BleDeviceInfo>> = _bleDevices.asStateFlow()
@@ -130,8 +425,105 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
     private val _peerDataDeliveries = MutableSharedFlow<PeerDataDelivery>(extraBufferCapacity = 64)
     val peerDataDeliveries: SharedFlow<PeerDataDelivery> = _peerDataDeliveries.asSharedFlow()
 
+    private val _surveyAskResults = MutableSharedFlow<SurveyAskOutcome>(extraBufferCapacity = 16)
+    val surveyAskResults: SharedFlow<SurveyAskOutcome> = _surveyAskResults.asSharedFlow()
+
+    private val _surveyCheckResults = MutableSharedFlow<SurveyCheckOutcome>(extraBufferCapacity = 16)
+    val surveyCheckResults: SharedFlow<SurveyCheckOutcome> = _surveyCheckResults.asSharedFlow()
+
+    private val nextSignRequestId = AtomicLong(1L)
+    private val signWaiters = ConcurrentHashMap<ULong, CompletableDeferred<Result<String>>>()
+
+    private var followPhoneStop: (() -> Unit)? = null
+    private var tidyRuleStop: (() -> Unit)? = null
+
     init {
+        AppSettingsStore.currentOrLoad(appContext)
+        DraftsStore.init(appContext)
+        LinkPreviewStore.init(appContext)
         sessionHandler.post { initSessionOnWorker() }
+        attachBackgroundManagers()
+    }
+
+    private fun attachBackgroundManagers() {
+        followPhoneStop = FollowPhoneManager.attach(
+            context = appContext,
+            snapshotFlow = snapshot,
+            onWriteLocation = { lat, lon -> setAdvertLatLon(lat, lon) },
+            onFetchCustomVars = {
+                refreshCustomVars()
+                snapshot.value.customVars
+            },
+            scope = controllerScope
+        )
+        tidyRuleStop = TidyRuleManager.startAutoTidy(
+            snapshotFlow = snapshot,
+            prefs = appPrefs,
+            onRemoveContacts = { keys ->
+                for (k in keys) removeContact(k)
+            },
+            contactsFullFlow = contactsFull,
+            scope = controllerScope
+        )
+        sharedSettingsSync.startObserving()
+        controllerScope.launch {
+            BleRelayServer.shared.state.collect { serverState ->
+                _relayShareStatus.value = when (serverState) {
+                    RelayServerState.WAITING -> RelayShareStatus.WAITING
+                    RelayServerState.CONNECTED -> RelayShareStatus.CONNECTED
+                    RelayServerState.OFF, RelayServerState.ERROR -> RelayShareStatus.OFF
+                }
+                syncRelayServiceNotification()
+                if (serverState == RelayServerState.CONNECTED) {
+                    sharedSettingsSync.onPeerReady()
+                }
+            }
+        }
+        controllerScope.launch {
+            var prevNeighbourSort: NeighbourSort? = null
+            routing.state.collect { st ->
+                if (prevNeighbourSort != null && prevNeighbourSort != st.neighbourSort) {
+                    sharedSettingsSync.onLocalSettingsChanged()
+                }
+                prevNeighbourSort = st.neighbourSort
+            }
+        }
+        controllerScope.launch {
+            var prevSendTries: Int? = null
+            var prevNoticeSig: String? = null
+            var prevPins: Map<String, Map<String, PinEntry>>? = null
+            var sawInitial = false
+            AppSettingsStore.prefs.collect { prefs ->
+                if (sawInitial) {
+                    sharedSettingsSync.onLocalSettingsChanged()
+                }
+                sawInitial = true
+                if (prevSendTries != null && prevSendTries != prefs.sendTries) {
+                    setSendTries(prefs.sendTries)
+                }
+                prevSendTries = prefs.sendTries
+
+                val noticeSig = buildString {
+                    append(prefs.language).append('|')
+                    append(prefs.notifyVibrate).append('|')
+                    append(prefs.soundDirect).append('|')
+                    append(prefs.soundChats).append('|')
+                    append(prefs.soundNodes).append('|')
+                    append(prefs.soundApps).append('|')
+                    append(prefs.perChatSound).append('|')
+                    append(prefs.perAppSound)
+                }
+                if (prevNoticeSig != null && prevNoticeSig != noticeSig) {
+                    MessageNotifier.syncChannels(appContext, prefs)
+                }
+                prevNoticeSig = noticeSig
+
+                if (prevPins != null && prevPins != prefs.pinnedByRadio) {
+                    sessionHandler.post { scheduleDirectSharePublishOnWorker() }
+                }
+                prevPins = prefs.pinnedByRadio
+            }
+        }
     }
 
     /**
@@ -151,18 +543,125 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
 
     private fun initSessionOnWorker() {
         val t0 = SystemClock.elapsedRealtime()
-        val s = Session(dbPath, "Ommesh Android")
-        sessionRef = s
+        loadPersistedLogsOnWorker()
+        val prefActiveKey = appPrefs.getString(PREF_ACTIVE_RADIO_KEY, null)?.takeIf { it.isNotBlank() }
+        val lastSelfKey = RadioDbStore.parseSelfPublicKeyFromJson(appPrefs.getString(PREF_LAST_SELF_JSON, null))
+        val lastTargetKey = loadSavedTargetFromPrefs()?.let { expectedRadioKeyForTarget(it) }
+        val fallbackKey = prefActiveKey ?: lastSelfKey ?: lastTargetKey
+        val migratedKey = RadioDbStore.migrateLegacySingleDbIfNeeded(
+            filesDir = appContext.filesDir,
+            fallbackKey = fallbackKey
+        )
+        val initialKey = RadioDbStore.normalizeRadioKey(
+            prefActiveKey ?: migratedKey ?: lastSelfKey ?: lastTargetKey
+        )
+        switchSessionDbOnWorker(initialKey, publish = true)
+        val restoredCount = messagesByConv.values.sumOf { it.size }
+        val elapsed = SystemClock.elapsedRealtime() - t0
+        Log.i(BENCH_TAG, "Session opened in ${elapsed}ms ($restoredCount messages restored, radio=$initialKey)")
+    }
 
+    private fun currentDbPath(): String = RadioDbStore.dbPath(appContext.filesDir, activeDbRadioKey)
+
+    private fun expectedRadioKeyForTarget(target: ConnectTarget): String? = when (target) {
+        is ConnectTarget.Demo -> RadioDbStore.DEMO_KEY
+        is ConnectTarget.Ble -> AppSettingsStore.current.rememberedBle
+            .firstOrNull { it.address.equals(target.address, ignoreCase = true) }
+            ?.radioKey
+            ?.takeIf { it.isNotBlank() }
+        is ConnectTarget.Tcp -> AppSettingsStore.current.rememberedTcp
+            .firstOrNull { it.host.equals(target.host, ignoreCase = true) && it.port == target.port }
+            ?.radioKey
+            ?.takeIf { it.isNotBlank() }
+    }
+
+    private fun switchSessionDbOnWorker(targetRadioKey: String, publish: Boolean = true): Boolean {
+        val normKey = RadioDbStore.normalizeRadioKey(targetRadioKey)
+        if (sessionRef != null && activeDbRadioKey == normKey) return false
+
+        sessionRef?.let { prev ->
+            runCatching { prev.flushDb() }
+            runCatching { prev.close() }
+        }
+        sessionRef = null
+        sessionEpoch += 1L
+
+        clearTimersOnWorker()
+        val prevConvKeys = messagesByConv.keys.toList()
+        messagesByConv.clear()
+        for (k in prevConvKeys) dirtyConversations.add(k)
+        unreadByConv.clear()
+        pendingNotifyByConv.clear()
+        knownContactKeys.clear()
+        lastReadyRadioKey = null
+        lastRememberedWifiSig = null
+        lastCustomVars = emptyMap()
+        lastSavedSelfName = null
+        _contactsFull.value = false
+
+        activeDbRadioKey = normKey
+        if (normKey != RadioDbStore.DEFAULT_KEY && normKey != RadioDbStore.DEMO_KEY) {
+            appPrefs.edit().putString(PREF_ACTIVE_RADIO_KEY, normKey).apply()
+        }
+
+        val s = Session(RadioDbStore.dbPath(appContext.filesDir, normKey), "Ommesh Android")
+        sessionRef = s
         val metaJson = s.metaSnapshotJson()
         val restoredCount = reloadAllMessagesFromSession(s)
         val meta = SessionSnapshot.fromMetaJson(metaJson, emptyMap())
         cachedMeta = meta
-        unreadByConv.clear()
+        metaDirty = false
         unreadByConv.putAll(meta.unread)
-        publishUiNow()
-        val elapsed = SystemClock.elapsedRealtime() - t0
-        Log.i(BENCH_TAG, "Session opened in ${elapsed}ms ($restoredCount messages restored)")
+        routing.publishFromRustJson(s.routingSnapshotJson())
+        if (normKey != RadioDbStore.DEFAULT_KEY) {
+            DraftsStore.setActiveRadio(normKey)
+        }
+        if (publish) {
+            publishUiNow()
+        }
+        Log.i(TAG, "Switched radio DB to $normKey ($restoredCount messages)")
+        return true
+    }
+
+    private fun loadPersistedLogsOnWorker() {
+        if (!logFile.exists()) return
+        val restored = runCatching {
+            val lines = logFile.readLines(Charsets.UTF_8)
+            ReconnectPolicy.parsePersistedLogs(lines, MAX_LOGS)
+        }.getOrDefault(emptyList())
+        if (restored.isEmpty()) return
+        main.post {
+            val current = _logs.value
+            val merged = (restored + current).takeLast(MAX_LOGS).mapIndexed { idx, e ->
+                e.copy(id = idx + 1L)
+            }
+            nextLogId = (merged.lastOrNull()?.id ?: 0L) + 1L
+            _logs.value = merged
+        }
+    }
+
+    private fun scheduleLogFlushOnMain() {
+        logFlushRunnable?.let { main.removeCallbacks(it) }
+        val r = Runnable {
+            logFlushRunnable = null
+            val snapshotLogs = _logs.value
+            sessionHandler.post { writeLogsToDiskOnWorker(snapshotLogs) }
+        }
+        logFlushRunnable = r
+        main.postDelayed(r, LOG_FLUSH_DEBOUNCE_MS)
+    }
+
+    private fun writeLogsToDiskOnWorker(entries: List<LogEntry>) {
+        runCatching {
+            val trimmed = if (entries.size > MAX_LOGS) entries.takeLast(MAX_LOGS) else entries
+            val content = trimmed.joinToString("\n") { ReconnectPolicy.serializeLogEntry(it) }
+            val tmp = File(logFile.parentFile, "$LOG_FILE_NAME.tmp")
+            tmp.writeText(content, Charsets.UTF_8)
+            if (!tmp.renameTo(logFile)) {
+                logFile.writeText(content, Charsets.UTF_8)
+                tmp.delete()
+            }
+        }
     }
 
     private fun reloadAllMessagesFromSession(s: Session): Int {
@@ -189,7 +688,7 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
     }
 
     private fun requireSession(): Session {
-        return sessionRef ?: Session(dbPath, "Ommesh Android").also { sessionRef = it }
+        return sessionRef ?: Session(currentDbPath(), "Ommesh Android").also { sessionRef = it }
     }
 
     private fun appendLog(line: String) {
@@ -202,11 +701,17 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
                 current + entry
             }
             _logs.value = next
+            scheduleLogFlushOnMain()
         }
     }
 
     fun clearLogs() {
-        main.post { _logs.value = emptyList() }
+        main.post {
+            logFlushRunnable?.let { main.removeCallbacks(it) }
+            logFlushRunnable = null
+            _logs.value = emptyList()
+            sessionHandler.post { runCatching { logFile.delete() } }
+        }
     }
 
     fun startBleScan() {
@@ -256,61 +761,703 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
         }
     }
 
-    fun connectDemo() {
+    fun connectDemo(throughPhone: Boolean = false) {
         stopBleScan()
-        connectWith(DemoTransport())
+        connectTarget(ConnectTarget.Demo(throughPhone = throughPhone), dropped = false)
     }
 
     fun connectTcp(host: String, port: Int) {
         stopBleScan()
-        connectWith(TcpTransport(host.trim(), port))
+        connectTarget(ConnectTarget.Tcp(host.trim(), port), dropped = false)
     }
 
     fun connectBle(device: BleDeviceInfo) {
         stopBleScan()
-        connectWith(BleTransport(appContext, device.address, device.name))
+        connectTarget(
+            ConnectTarget.Ble(
+                address = device.address,
+                name = device.name,
+                rssi = device.rssi,
+                isRelay = device.role == BleDeviceRole.PHONE
+            ),
+            dropped = false
+        )
     }
 
-    private fun connectWith(next: RadioTransport) {
+    fun connectBleAddress(address: String, name: String) {
+        stopBleScan()
+        val norm = address.trim()
+        val remembered = AppSettingsStore.current.rememberedBle.find {
+            it.address.equals(norm, ignoreCase = true)
+        }
+        val isRelay = remembered?.isRelay ?: (BleScanner.detectDeviceRole(name) == BleDeviceRole.PHONE)
+        connectTarget(ConnectTarget.Ble(norm, name, isRelay = isRelay), dropped = false)
+    }
+
+    /**
+     * On startup when `autoConnect` is enabled and cached `last_self_json` exists,
+     * opens the Workspace immediately onto stored chats via `Session.resumeCached` and
+     * kicks off background reconnect in `dropped = true` mode.
+     */
+    fun resumeCachedLastRadio(force: Boolean = false): Boolean {
+        if (!force && !AppSettingsStore.currentOrLoad(appContext).autoConnect) return false
+        if (_connecting.value || _linkState.value.dropped || _snapshot.value.status == SessionStatus.READY) {
+            return false
+        }
+        val selfJson = appPrefs.getString(PREF_LAST_SELF_JSON, null)?.takeIf { it.isNotBlank() }
+            ?: return false
+        val deviceJson = appPrefs.getString(PREF_LAST_DEVICE_JSON, null)?.takeIf { it.isNotBlank() }
+        val target = loadSavedTargetFromPrefs() ?: return false
+
+        val attemptId = connectAttemptSeq.incrementAndGet()
+        _activeTargetLabel.value = target.label
+        _connectStage.value = ConnectStage.READY
+        _connecting.value = false
+        _linkState.value = LinkReconnectState(
+            dropped = true,
+            reconnecting = true,
+            attempt = 1,
+            nextRetryAtMs = null,
+            connectTry = 0,
+            connectMaxTries = ReconnectPolicy.CONNECT_TRIES
+        )
         sessionHandler.post {
-            disconnectOnWorker(null)
-            transport = next
-            _transportLabel.value = next.label
-            _connecting.value = true
-            appendLog("Подключение: ${next.label}")
-            next.start(
-                onConnected = {
-                    sessionHandler.post {
-                        if (transport !== next) return@post
-                        _connecting.value = false
-                        appendLog("Транспорт подключён: ${next.label}")
-                        if (next !is DemoTransport) {
-                            MeshRelayService.start(appContext, next.label)
-                        }
-                        executeOnWorker(requireSession().connect(System.currentTimeMillis()))
-                    }
-                },
-                onFrame = { frame ->
-                    pendingFrames.add(frame)
-                    if (drainScheduled.compareAndSet(false, true)) {
-                        sessionHandler.post { drainFramesOnWorker(next) }
-                    }
-                },
-                onClosed = { reason ->
-                    sessionHandler.post {
-                        if (transport !== next) return@post
-                        transport = null
-                        pendingFrames.clear()
-                        _transportLabel.value = null
-                        _connecting.value = false
-                        clearTimersOnWorker()
-                        MeshRelayService.stop(appContext)
-                        appendLog("Соединение закрыто${reason?.let { ": $it" } ?: ""}")
-                        executeOnWorker(requireSession().disconnect(reason, System.currentTimeMillis()))
-                    }
-                }
+            if (connectAttemptSeq.get() != attemptId) return@post
+            wantedTarget = target
+            stayInWorkspaceOnDrop = true
+            val cachedKey = if (target is ConnectTarget.Demo) {
+                RadioDbStore.DEMO_KEY
+            } else {
+                RadioDbStore.parseSelfPublicKeyFromJson(selfJson) ?: expectedRadioKeyForTarget(target)
+            }
+            if (cachedKey != null) {
+                switchSessionDbOnWorker(cachedKey, publish = false)
+            }
+            executeOnWorker(requireSession().resumeCached(selfJson, deviceJson))
+            metaDirty = true
+            publishUiNow()
+            startAttemptOnWorker(
+                attemptId = attemptId,
+                target = target,
+                tryNo = 1,
+                maxTries = 1,
+                dropped = true
             )
         }
+        return true
+    }
+
+    /** Immediately retries a dropped/waiting reconnect without waiting out its backoff timer. */
+    fun reconnectNow() {
+        sessionHandler.post {
+            reconnectNowOnWorker()
+        }
+    }
+
+    private fun reconnectNowOnWorker() {
+        val target = wantedTarget ?: return
+        val hasPendingTimer = retryRunnable != null
+        cancelRetryOnWorker()
+        if (transport != null) return
+        if (!hasPendingTimer && _connecting.value) return
+        val attemptId = connectAttemptSeq.get()
+        startAttemptOnWorker(
+            attemptId = attemptId,
+            target = target,
+            tryNo = 1,
+            maxTries = 1,
+            dropped = stayInWorkspaceOnDrop || _linkState.value.dropped
+        )
+    }
+
+    /** Cancels any active/pending reconnect and returns cleanly to the Connect screen. */
+    fun cancelReconnect() {
+        disconnect(null)
+    }
+
+    /** Called by MainActivity when the app returns to the foreground. */
+    fun onAppForeground() {
+        val wasForeground = _isAppForeground.value
+        _isAppForeground.value = true
+        sessionHandler.post {
+            if (!wasForeground) {
+                val conv = viewedConversation
+                if (conv != null) {
+                    MessageNotifier.withdraw(appContext, conv)
+                    val unreadNow = unreadByConv[conv] ?: 0
+                    executeOnWorker(requireSession().setViewing(conv, viewedAtBottom && unreadNow == 0))
+                }
+            }
+            if (cachedMeta.status == SessionStatus.READY) {
+                syncMessagesOnWorker()
+                syncPeerDataOnWorker()
+            } else if (_linkState.value.dropped && retryRunnable != null) {
+                reconnectNowOnWorker()
+            }
+        }
+    }
+
+    /** Called by MainActivity when the app moves to the background. */
+    fun onAppBackground() {
+        _isAppForeground.value = false
+        DraftsStore.flush()
+        LinkPreviewStore.flushDiskCache()
+        val logsNow = _logs.value
+        sessionHandler.post {
+            sessionRef?.let { s ->
+                executeOnWorker(s.setViewing(null, false))
+                s.flushDb().takeIf { it.isNotEmpty() }?.let { executeOnWorker(it) }
+            }
+            writeLogsToDiskOnWorker(logsNow)
+        }
+    }
+
+    fun syncMessages() {
+        sessionHandler.post { syncMessagesOnWorker() }
+    }
+
+    fun syncPeerData() {
+        sessionHandler.post { syncPeerDataOnWorker() }
+    }
+
+    private fun syncMessagesOnWorker() {
+        if (cachedMeta.status != SessionStatus.READY) return
+        executeOnWorker(requireSession().fromRadio(byteArrayOf(PUSH_MSG_WAITING_BYTE), System.currentTimeMillis()))
+    }
+
+    private fun syncPeerDataOnWorker() {
+        if (cachedMeta.status != SessionStatus.READY || !cachedMeta.supportsMiniApps) return
+        executeOnWorker(
+            requireSession().fromRadio(
+                byteArrayOf(PUSH_MCRS_BYTE, MCRS_SUB_PEER_DATA_WAITING_BYTE),
+                System.currentTimeMillis()
+            )
+        )
+    }
+
+    // ---- BLE Relay Sharing Hook ----
+
+    private fun currentSharingServiceState(): String? = when (BleRelayServer.shared.state.value) {
+        RelayServerState.CONNECTED -> MeshRelayService.SHARING_CONNECTED
+        RelayServerState.WAITING -> MeshRelayService.SHARING_WAITING
+        RelayServerState.OFF, RelayServerState.ERROR -> null
+    }
+
+    private fun currentRadioNotificationLabel(): String =
+        _snapshot.value.selfInfo?.name?.trim()?.takeIf { it.isNotEmpty() }
+            ?: _activeTargetLabel.value?.trim()?.takeIf { it.isNotEmpty() }
+            ?: _transportLabel.value?.removePrefix("BLE ")?.trim()?.takeIf { it.isNotEmpty() }
+            ?: ""
+
+    private fun syncRelayServiceNotification(reconnectingOverride: Boolean? = null) {
+        val label = _transportLabel.value
+        val activeDemo = wantedTarget is ConnectTarget.Demo || transport is DemoTransport
+        if (activeDemo) return
+        val isOnlineOrReconnecting = transport != null || _linkState.value.reconnecting || reconnectingOverride == true
+        if (!isOnlineOrReconnecting && label == null) return
+        val reconnecting = reconnectingOverride ?: (_linkState.value.reconnecting || _linkState.value.dropped)
+        MeshRelayService.update(
+            context = appContext,
+            radioLabel = currentRadioNotificationLabel(),
+            reconnecting = reconnecting,
+            sharingState = currentSharingServiceState()
+        )
+    }
+
+    private fun defaultBleRelayBridge(): RadioRelayBridge = object : RadioRelayBridge {
+        override fun setSharingEnabled(enabled: Boolean, radioName: String?) {
+            if (!radioName.isNullOrBlank()) {
+                BleRelayServer.shared.updateRadioName(radioName)
+            }
+            BleRelayServer.shared.setSharing(appContext, enabled)
+            syncRelayServiceNotification()
+        }
+
+        override fun onRadioFrame(frame: ByteArray) {
+            BleRelayServer.shared.onRadioFrame(frame)
+        }
+
+        override fun onRadioDisconnected() {
+            BleRelayServer.shared.stop()
+        }
+    }
+
+    fun attachRelayBridge(bridge: RadioRelayBridge?) {
+        relayBridge = bridge
+        if (bridge == null) {
+            _relayShareStatus.value = RelayShareStatus.OFF
+        } else if (AppSettingsStore.current.shareRadioEnabled && _snapshot.value.status == SessionStatus.READY) {
+            bridge.setSharingEnabled(true, _snapshot.value.selfInfo?.name)
+        }
+    }
+
+    fun updateRelayShareStatus(status: RelayShareStatus) {
+        _relayShareStatus.value = status
+    }
+
+    fun setShareRadioEnabled(enabled: Boolean) {
+        AppSettingsStore.update { it.copy(shareRadioEnabled = enabled) }
+        val bridge = relayBridge
+        if (bridge != null) {
+            bridge.setSharingEnabled(enabled, _snapshot.value.selfInfo?.name)
+        } else {
+            _relayShareStatus.value = if (enabled && _snapshot.value.status == SessionStatus.READY) {
+                RelayShareStatus.WAITING
+            } else {
+                RelayShareStatus.OFF
+            }
+        }
+    }
+
+    /** Turns bidirectional shared-settings sync on or off (`sharedSettings.ts#setSharedSettings`). */
+    fun setSharedSettingsEnabled(enabled: Boolean) {
+        AppSettingsStore.update { it.copy(sharedSettingsEnabled = enabled) }
+        sharedSettingsSync.onEnabledChanged(enabled)
+    }
+
+    /** Sends a `PEER_ENTRY` frame (`s:<key>` or `r:<conv>`) to the peer sharing this radio. */
+    fun tellPeer(key: String, value: ByteArray) {
+        val copy = value.clone()
+        sessionHandler.post {
+            val s = sessionRef ?: return@post
+            executeOnWorker(s.tellPeer(key, copy, System.currentTimeMillis()))
+        }
+    }
+
+    private fun loadSavedTargetFromPrefs(): ConnectTarget? {
+        return when (appPrefs.getString(PREF_LAST_KIND, null)) {
+            "ble" -> {
+                val addr = appPrefs.getString(PREF_LAST_ADDR, null)?.takeIf { it.isNotBlank() } ?: return null
+                val name = appPrefs.getString(PREF_LAST_NAME, null)?.takeIf { it.isNotBlank() } ?: addr
+                val isRelay = appPrefs.getBoolean(PREF_LAST_IS_RELAY, false)
+                ConnectTarget.Ble(addr, name, isRelay = isRelay)
+            }
+            "tcp" -> {
+                val host = appPrefs.getString(PREF_LAST_HOST, null)?.takeIf { it.isNotBlank() } ?: return null
+                val port = appPrefs.getInt(PREF_LAST_PORT, AppSettingsStore.DEFAULT_TCP_PORT)
+                ConnectTarget.Tcp(host, port)
+            }
+            "demo" -> ConnectTarget.Demo(throughPhone = false)
+            "demo_phone" -> ConnectTarget.Demo(throughPhone = true)
+            else -> null
+        }
+    }
+
+    private fun buildTransport(target: ConnectTarget): RadioTransport = when (target) {
+        is ConnectTarget.Ble -> BleTransport(appContext, target.address, target.name)
+        is ConnectTarget.Tcp -> TcpTransport(target.host, target.port)
+        is ConnectTarget.Demo -> DemoTransport(throughPhone = target.throughPhone)
+    }
+
+    private fun cancelConnectDoneBeatOnWorker() {
+        connectDoneRunnable?.let { sessionHandler.removeCallbacks(it) }
+        connectDoneRunnable = null
+    }
+
+    private fun cancelOpenTimeoutOnWorker() {
+        openTimeoutRunnable?.let { sessionHandler.removeCallbacks(it) }
+        openTimeoutRunnable = null
+    }
+
+    private fun cancelRetryOnWorker() {
+        retryRunnable?.let { sessionHandler.removeCallbacks(it) }
+        retryRunnable = null
+    }
+
+    private fun enterConnectDoneOnWorker(attemptId: Long) {
+        if (connectAttemptSeq.get() != attemptId) return
+        val cur = _connectStage.value
+        if (cur == ConnectStage.READY || cur == ConnectStage.DONE || cur == ConnectStage.IDLE) return
+        cancelConnectDoneBeatOnWorker()
+        _connectStage.value = ConnectStage.DONE
+        val finish = Runnable {
+            connectDoneRunnable = null
+            if (connectAttemptSeq.get() == attemptId && _connectStage.value == ConnectStage.DONE) {
+                _connectStage.value = ConnectStage.READY
+            }
+        }
+        connectDoneRunnable = finish
+        sessionHandler.postDelayed(finish, CONNECT_DONE_BEAT_MS)
+    }
+
+    private fun advanceConnectStageOnCommandOnWorker(cmd: Int) {
+        val cur = _connectStage.value
+        val nextStage = ConnectStageMachine.onOutgoingCommand(cur, cmd)
+        if (nextStage == cur) return
+        if (nextStage == ConnectStage.DONE) {
+            enterConnectDoneOnWorker(connectAttemptSeq.get())
+        } else {
+            _connectStage.value = nextStage
+        }
+    }
+
+    private fun connectTarget(target: ConnectTarget, dropped: Boolean) {
+        val attemptId = connectAttemptSeq.incrementAndGet()
+        val maxTries = if (target is ConnectTarget.Demo) 1 else ReconnectPolicy.CONNECT_TRIES
+        _activeTargetLabel.value = target.label
+        if (!dropped) {
+            // Enter step 1 synchronously so the progress bar appears on the tap frame and never
+            // drops back to idle or a previous error while the worker tears down any old transport.
+            _connectStage.value = ConnectStage.TRANSPORT
+            _connecting.value = true
+            _linkState.value = LinkReconnectState(
+                dropped = false,
+                reconnecting = false,
+                connectTry = 1,
+                connectMaxTries = maxTries
+            )
+        }
+        sessionHandler.post {
+            if (connectAttemptSeq.get() != attemptId) return@post
+            wantedTarget = target
+            stayInWorkspaceOnDrop = dropped
+            startAttemptOnWorker(
+                attemptId = attemptId,
+                target = target,
+                tryNo = 1,
+                maxTries = maxTries,
+                dropped = dropped
+            )
+        }
+    }
+
+    private fun startAttemptOnWorker(
+        attemptId: Long,
+        target: ConnectTarget,
+        tryNo: Int,
+        maxTries: Int,
+        dropped: Boolean
+    ) {
+        if (connectAttemptSeq.get() != attemptId) return
+        cancelOpenTimeoutOnWorker()
+        cancelRetryOnWorker()
+        suppressSnapshotError = true
+        currentTryNo = tryNo
+        currentMaxTries = maxTries
+        currentAttemptDropped = dropped
+        currentAttemptReachedReady = false
+
+        teardownForConnectOnWorker()
+        val expectedKey = expectedRadioKeyForTarget(target)
+        if (expectedKey != null) {
+            switchSessionDbOnWorker(expectedKey, publish = false)
+        }
+
+        val next = buildTransport(target)
+        transport = next
+        _transportLabel.value = next.label
+        _activeTargetLabel.value = target.label
+
+        if (!dropped) {
+            _connectStage.value = ConnectStage.TRANSPORT
+            _connecting.value = true
+            _linkState.value = LinkReconnectState(
+                dropped = false,
+                reconnecting = false,
+                attempt = 0,
+                nextRetryAtMs = null,
+                btOff = false,
+                needsPairing = false,
+                connectTry = tryNo,
+                connectMaxTries = maxTries,
+                lastError = null
+            )
+        } else {
+            _connectStage.value = ConnectStage.READY
+            _connecting.value = false
+            _linkState.value = _linkState.value.copy(
+                dropped = true,
+                reconnecting = true,
+                nextRetryAtMs = null,
+                needsPairing = false
+            )
+        }
+
+        appendLog("Connecting (${tryNo}/${maxTries}): ${next.label}")
+
+        val timeoutRunnable = Runnable {
+            openTimeoutRunnable = null
+            if (transport !== next || connectAttemptSeq.get() != attemptId) return@Runnable
+            val msg = OmmeshI18n.t(
+                "connect.error.noAnswer",
+                "what" to target.label,
+                "seconds" to (ReconnectPolicy.OPEN_TIMEOUT_MS / 1000L).toInt()
+            )
+            transport = null
+            runCatching { next.close() }
+            handleTransportClosedOnWorker(
+                attemptId = attemptId,
+                target = target,
+                tryNo = tryNo,
+                maxTries = maxTries,
+                dropped = dropped,
+                reachedReadyThisAttempt = false,
+                reason = msg
+            )
+        }
+        openTimeoutRunnable = timeoutRunnable
+        sessionHandler.postDelayed(timeoutRunnable, ReconnectPolicy.OPEN_TIMEOUT_MS)
+
+        fun enqueueInboundFrame(expectedTransport: RadioTransport, frame: ByteArray) {
+            if (frame.isNotEmpty() && (frame[0].toInt() and 0xFF) == PUSH_CONTACTS_FULL_BYTE) {
+                _contactsFull.value = true
+            }
+            pendingFrames.add(frame)
+            if (drainScheduled.compareAndSet(false, true)) {
+                sessionHandler.post { drainFramesOnWorker(expectedTransport) }
+            }
+        }
+
+        val useBleMux = target is ConnectTarget.Ble && !target.isRelay
+
+        next.start(
+            onConnected = {
+                // Attach the Rust relay mux synchronously on main BEFORE posting session.connect()
+                // so no inbound BLE radio frame can race ahead of core.radioUp().
+                if (useBleMux && target is ConnectTarget.Ble) {
+                    muxedBleTransport = next
+                    val wantShare = AppSettingsStore.current.shareRadioEnabled &&
+                        BleRelayServer.hasServerPermissions(appContext)
+                    BleRelayServer.shared.attachRadio(
+                        context = appContext,
+                        radioAddress = target.address,
+                        radioName = target.name.removePrefix("MeshCore-").ifBlank { target.name },
+                        share = wantShare,
+                        onSendToRadio = { radioFrame ->
+                            next.writeFrame(radioFrame) { _, _ -> }
+                        },
+                        onPageFrame = { pageFrame ->
+                            if (muxedBleTransport === next) {
+                                enqueueInboundFrame(next, pageFrame)
+                            }
+                        },
+                        onPageWriteDone = { writeId, ok, err ->
+                            sessionHandler.post {
+                                if (transport !== next) return@post
+                                executeOnWorker(
+                                    requireSession().writeDone(
+                                        writeId.toULong(),
+                                        ok,
+                                        err,
+                                        System.currentTimeMillis()
+                                    )
+                                )
+                            }
+                        }
+                    )
+                }
+                sessionHandler.post {
+                    if (transport !== next || connectAttemptSeq.get() != attemptId) return@post
+                    cancelOpenTimeoutOnWorker()
+                    if (!dropped && !stayInWorkspaceOnDrop) {
+                        // Advance directly from TRANSPORT (1/3) to HELLO (2/3) before starting
+                        // the foreground service or handshake so the card never flashes back to
+                        // the idle "Connect" button or stale error state.
+                        _connectStage.value = ConnectStage.HELLO
+                    }
+                    appendLog("Transport connected: ${next.label}")
+                    executeOnWorker(requireSession().connect(System.currentTimeMillis()))
+                    suppressSnapshotError = false
+                    // Publish CONNECTING snapshot immediately before clearing _connecting so
+                    // observers never see a transient (connecting=false, status=DISCONNECTED) gap.
+                    publishUiNow()
+                    _connecting.value = false
+                    if (next !is DemoTransport) {
+                        MeshRelayService.start(
+                            context = appContext,
+                            radioLabel = target.label.removePrefix("MeshCore-").ifBlank { target.label },
+                            reconnecting = false,
+                            sharingState = currentSharingServiceState()
+                        )
+                    }
+                }
+            },
+            onFrame = { frame ->
+                if (muxedBleTransport === next) {
+                    BleRelayServer.shared.onRadioFrame(frame)
+                } else {
+                    enqueueInboundFrame(next, frame)
+                }
+            },
+            onClosed = { reason ->
+                if (muxedBleTransport === next) {
+                    muxedBleTransport = null
+                }
+                sessionHandler.post {
+                    if (transport !== next) return@post
+                    transport = null
+                    handleTransportClosedOnWorker(
+                        attemptId = attemptId,
+                        target = target,
+                        tryNo = tryNo,
+                        maxTries = maxTries,
+                        dropped = dropped,
+                        reachedReadyThisAttempt = currentAttemptReachedReady,
+                        reason = reason
+                    )
+                }
+            }
+        )
+    }
+
+    private fun handleTransportClosedOnWorker(
+        attemptId: Long,
+        target: ConnectTarget,
+        tryNo: Int,
+        maxTries: Int,
+        dropped: Boolean,
+        reachedReadyThisAttempt: Boolean,
+        reason: String?
+    ) {
+        cancelConnectDoneBeatOnWorker()
+        cancelOpenTimeoutOnWorker()
+        muxedBleTransport = null
+        pendingFrames.clear()
+        _transportLabel.value = null
+        clearTimersOnWorker()
+        appendLog("Connection closed${reason?.let { ": $it" } ?: ""}")
+
+        if (connectAttemptSeq.get() != attemptId) {
+            return
+        }
+
+        val wasDroppedOrOnline = reachedReadyThisAttempt || stayInWorkspaceOnDrop || dropped
+        if (wasDroppedOrOnline && target !is ConnectTarget.Demo) {
+            if (target is ConnectTarget.Ble && !target.isRelay) {
+                BleRelayServer.shared.onRadioDown()
+            } else {
+                relayBridge?.onRadioDisconnected()
+            }
+            stayInWorkspaceOnDrop = true
+            currentAttemptReachedReady = false
+            _connecting.value = false
+            // Keep ConnectStage.READY so Workspace stays mounted over cached history.
+            _connectStage.value = ConnectStage.READY
+            suppressSnapshotError = true
+            executeOnWorker(requireSession().disconnect(reason, System.currentTimeMillis()))
+            val (nextLinkState, delayMs) = ReconnectPolicy.nextDroppedState(
+                prev = _linkState.value,
+                reason = reason,
+                nowMs = System.currentTimeMillis()
+            )
+            _linkState.value = nextLinkState
+            MeshRelayService.update(
+                context = appContext,
+                radioLabel = currentRadioNotificationLabel(),
+                reconnecting = true,
+                sharingState = currentSharingServiceState()
+            )
+            if (delayMs != null) {
+                val r = Runnable {
+                    retryRunnable = null
+                    startAttemptOnWorker(
+                        attemptId = attemptId,
+                        target = target,
+                        tryNo = 1,
+                        maxTries = 1,
+                        dropped = true
+                    )
+                }
+                retryRunnable = r
+                sessionHandler.postDelayed(r, delayMs)
+            }
+            publishUiNow()
+            return
+        }
+
+        MeshRelayService.stop(appContext)
+        relayBridge?.onRadioDisconnected()
+
+        if (!wasDroppedOrOnline && ReconnectPolicy.shouldRetryInitialConnect(tryNo, maxTries, reason)) {
+            appendLog("Attempt $tryNo/$maxTries failed${reason?.let { ": $it" } ?: ""}, retrying…")
+            executeOnWorker(requireSession().disconnect(null, System.currentTimeMillis()))
+            val nextTry = tryNo + 1
+            val r = Runnable {
+                retryRunnable = null
+                startAttemptOnWorker(
+                    attemptId = attemptId,
+                    target = target,
+                    tryNo = nextTry,
+                    maxTries = maxTries,
+                    dropped = false
+                )
+            }
+            retryRunnable = r
+            sessionHandler.postDelayed(r, CONNECT_RETRY_SETTLE_MS)
+            return
+        }
+
+        _connecting.value = false
+        _connectStage.value = ConnectStage.IDLE
+        _linkState.value = LinkReconnectState(
+            dropped = false,
+            reconnecting = false,
+            attempt = 0,
+            nextRetryAtMs = null,
+            btOff = ReconnectPolicy.isBluetoothOffError(reason),
+            needsPairing = ReconnectPolicy.isNeedsPairingError(reason),
+            connectTry = 0,
+            connectMaxTries = maxTries,
+            lastError = reason
+        )
+        suppressSnapshotError = reason == null
+        executeOnWorker(requireSession().disconnect(reason, System.currentTimeMillis()))
+        publishUiNow()
+    }
+
+    private fun teardownForConnectOnWorker() {
+        cancelConnectDoneBeatOnWorker()
+        cancelOpenTimeoutOnWorker()
+        val current = transport
+        transport = null
+        muxedBleTransport = null
+        lastPeerHelloFrame = null
+        pendingFrames.clear()
+        _transportLabel.value = null
+        clearTimersOnWorker()
+        if (stayInWorkspaceOnDrop && wantedTarget is ConnectTarget.Ble && !(wantedTarget as ConnectTarget.Ble).isRelay) {
+            BleRelayServer.shared.onRadioDown()
+        } else {
+            MeshRelayService.stop(appContext)
+            relayBridge?.onRadioDisconnected()
+        }
+        current?.close()
+        executeOnWorker(requireSession().disconnect(null, System.currentTimeMillis()))
+    }
+
+    private fun handleInboundSelfInfoSwitchOnWorker(
+        frames: List<ByteArray>,
+        expectedTransport: RadioTransport,
+        now: Long
+    ): Boolean {
+        for (frame in frames) {
+            if (frame.size >= 2 && frame[0] == PUSH_PEER_BYTE && frame[1] == PEER_HELLO_SUB_BYTE) {
+                lastPeerHelloFrame = frame.clone()
+            }
+        }
+        if (wantedTarget is ConnectTarget.Demo || expectedTransport is DemoTransport) {
+            return false
+        }
+        var incomingKey: String? = null
+        for (frame in frames) {
+            val pk = RadioDbStore.extractSelfInfoPublicKeyHex(frame)
+            if (pk != null) {
+                incomingKey = pk
+                break
+            }
+        }
+        if (incomingKey == null) return false
+        val normIncoming = RadioDbStore.normalizeRadioKey(incomingKey)
+        if (normIncoming == activeDbRadioKey) return false
+
+        Log.i(TAG, "Identified radio $normIncoming on open link (active DB was $activeDbRadioKey); switching DB")
+        pendingFrames.clear()
+        switchSessionDbOnWorker(normIncoming, publish = false)
+        executeOnWorker(requireSession().connect(now))
+        lastPeerHelloFrame?.let { hello ->
+            executeOnWorker(requireSession().fromRadioBuffered(hello, now))
+        }
+        return true
     }
 
     private fun drainFramesOnWorker(expectedTransport: RadioTransport) {
@@ -322,9 +1469,11 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
         val first = pendingFrames.poll() ?: return
         val second = pendingFrames.poll()
         val now = System.currentTimeMillis()
-        val s = requireSession()
         if (second == null) {
-            executeOnWorker(s.fromRadioBuffered(first, now))
+            if (handleInboundSelfInfoSwitchOnWorker(listOf(first), expectedTransport, now)) {
+                return
+            }
+            executeOnWorker(requireSession().fromRadioBuffered(first, now))
         } else {
             val batch = ArrayList<ByteArray>(32)
             batch.add(first)
@@ -333,7 +1482,10 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
                 val next = pendingFrames.poll() ?: break
                 batch.add(next)
             }
-            executeOnWorker(s.fromRadioBatch(batch, now))
+            if (handleInboundSelfInfoSwitchOnWorker(batch, expectedTransport, now)) {
+                return
+            }
+            executeOnWorker(requireSession().fromRadioBatch(batch, now))
         }
         if (pendingFrames.isNotEmpty() && drainScheduled.compareAndSet(false, true)) {
             sessionHandler.post { drainFramesOnWorker(expectedTransport) }
@@ -341,24 +1493,85 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
     }
 
     fun disconnect(reason: String? = null) {
-        sessionHandler.post { disconnectOnWorker(reason) }
+        val attemptId = connectAttemptSeq.incrementAndGet()
+        _connecting.value = false
+        _connectStage.value = ConnectStage.IDLE
+        _activeTargetLabel.value = null
+        _linkState.value = LinkReconnectState()
+        sessionHandler.post {
+            if (connectAttemptSeq.get() != attemptId) return@post
+            disconnectOnWorker(reason)
+        }
     }
 
     private fun disconnectOnWorker(reason: String?) {
+        cancelConnectDoneBeatOnWorker()
+        cancelOpenTimeoutOnWorker()
+        cancelRetryOnWorker()
+        wantedTarget = null
+        stayInWorkspaceOnDrop = false
+        currentAttemptReachedReady = false
         val current = transport
         transport = null
+        muxedBleTransport = null
+        lastPeerHelloFrame = null
         pendingFrames.clear()
         _transportLabel.value = null
+        _activeTargetLabel.value = null
         _connecting.value = false
+        _connectStage.value = ConnectStage.IDLE
+        _linkState.value = LinkReconnectState()
+        suppressSnapshotError = reason == null
         clearTimersOnWorker()
         MeshRelayService.stop(appContext)
+        relayBridge?.onRadioDisconnected()
         current?.close()
         executeOnWorker(requireSession().disconnect(reason, System.currentTimeMillis()))
+        publishUiNow()
     }
 
     fun focus(conversationId: String?) {
+        if (!conversationId.isNullOrBlank()) {
+            MessageNotifier.withdraw(appContext, conversationId)
+        }
         sessionHandler.post {
+            viewedConversation = conversationId?.takeIf { it.isNotBlank() }
+            viewedAtBottom = viewedConversation != null
             executeOnWorker(requireSession().focus(conversationId))
+        }
+    }
+
+    /**
+     * Tracks the conversation currently mounted on screen without immediately clearing its
+     * unread count; messages are marked read as they scroll into view via [markReadUpTo].
+     */
+    fun setViewing(conversationId: String?, atBottom: Boolean) {
+        val normalized = conversationId?.takeIf { it.isNotBlank() }
+        if (normalized != null && _isAppForeground.value) {
+            MessageNotifier.withdraw(appContext, normalized)
+        }
+        sessionHandler.post {
+            viewedConversation = normalized
+            viewedAtBottom = normalized != null && atBottom
+            val active = if (_isAppForeground.value) normalized else null
+            executeOnWorker(requireSession().setViewing(active, active != null && atBottom))
+        }
+    }
+
+    /** Advances the read watermark of [conversationId] through [messageId] (inclusive). */
+    fun markReadUpTo(conversationId: String, messageId: String) {
+        if (conversationId.isBlank() || messageId.isBlank()) return
+        sessionHandler.post {
+            executeOnWorker(requireSession().markReadUpTo(conversationId, messageId))
+        }
+    }
+
+    /** Explicitly clears all unread messages and unread reactions in [conversationId]. */
+    fun markRead(conversationId: String) {
+        if (conversationId.isBlank()) return
+        MessageNotifier.withdraw(appContext, conversationId)
+        sessionHandler.post {
+            executeOnWorker(requireSession().markRead(conversationId))
         }
     }
 
@@ -368,9 +1581,66 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
         }
     }
 
+    fun sendDirectOptions(
+        contactPubKeyHex: String,
+        text: String,
+        flood: Boolean = false,
+        original: String? = null
+    ) {
+        sessionHandler.post {
+            executeOnWorker(
+                requireSession().sendDirectOptions(
+                    contactPubKeyHex,
+                    text,
+                    flood,
+                    original,
+                    System.currentTimeMillis()
+                )
+            )
+        }
+    }
+
     fun sendChannel(channelIndex: Int, text: String) {
         sessionHandler.post {
             executeOnWorker(requireSession().sendChannel(channelIndex.toUByte(), text, System.currentTimeMillis()))
+        }
+    }
+
+    fun sendChannelOptions(
+        channelIndex: Int,
+        text: String,
+        original: String? = null
+    ) {
+        sessionHandler.post {
+            executeOnWorker(
+                requireSession().sendChannelOptions(
+                    channelIndex.coerceIn(0, 255).toUByte(),
+                    text,
+                    original,
+                    System.currentTimeMillis()
+                )
+            )
+        }
+    }
+
+    fun setSendTries(tries: Int) {
+        val clamped = tries.coerceIn(OmmeshAppPrefs.SEND_TRIES_MIN, OmmeshAppPrefs.SEND_TRIES_MAX)
+        sessionHandler.post {
+            executeOnWorker(requireSession().setSendTries(clamped.toUByte()))
+        }
+    }
+
+    fun discardQueuedMessage(conversationId: String, messageId: String) {
+        sessionHandler.post {
+            executeOnWorker(requireSession().discardQueuedMessage(conversationId, messageId))
+        }
+    }
+
+    fun cancelMessageRetry(conversationId: String, messageId: String) {
+        sessionHandler.post {
+            executeOnWorker(
+                requireSession().cancelMessageRetry(conversationId, messageId, System.currentTimeMillis())
+            )
         }
     }
 
@@ -378,6 +1648,25 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
         sessionHandler.post {
             executeOnWorker(
                 requireSession().sendReaction(
+                    conversationId,
+                    messageId,
+                    emoji,
+                    System.currentTimeMillis()
+                )
+            )
+        }
+    }
+
+    fun markReactionsRead(conversationId: String, messageIds: List<String> = emptyList()) {
+        sessionHandler.post {
+            executeOnWorker(requireSession().markReactionsRead(conversationId, messageIds))
+        }
+    }
+
+    fun retryReaction(conversationId: String, messageId: String, emoji: String) {
+        sessionHandler.post {
+            executeOnWorker(
+                requireSession().retryReaction(
                     conversationId,
                     messageId,
                     emoji,
@@ -421,7 +1710,7 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
         }
     }
 
-    fun addHeardContact(publicKeyHex: String, kind: Int = 1) {
+    fun addHeardContact(publicKeyHex: String, kind: Int = 2) {
         appendLog("Добавлен услышанный узел: ${publicKeyHex.take(8)}")
         sessionHandler.post {
             executeOnWorker(
@@ -466,12 +1755,285 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
     }
 
     fun setDevicePin(pin: Int) {
-        appendLog(if (pin == 0) "Bluetooth PIN сброшен" else "Обновление Bluetooth PIN…")
+        appendLog(if (pin == 0) "Bluetooth PIN cleared" else "Updating Bluetooth PIN…")
         sessionHandler.post {
             executeOnWorker(
                 requireSession().setDevicePin(pin.coerceIn(0, 999_999).toUInt(), System.currentTimeMillis())
             )
         }
+    }
+
+    fun setDevicePinAndReboot(pin: Int) {
+        appendLog(if (pin == 0) "Clearing Bluetooth PIN and rebooting…" else "Updating Bluetooth PIN and rebooting…")
+        sessionHandler.post {
+            executeOnWorker(
+                requireSession().setDevicePinAndReboot(
+                    pin.coerceIn(0, 999_999).toUInt(),
+                    System.currentTimeMillis()
+                )
+            )
+        }
+    }
+
+    fun factoryReset() {
+        appendLog("Factory resetting radio…")
+        sessionHandler.post {
+            executeOnWorker(requireSession().factoryReset(System.currentTimeMillis()))
+        }
+    }
+
+    fun powerOff() {
+        appendLog("Powering off radio…")
+        sessionHandler.post {
+            executeOnWorker(requireSession().powerOff(System.currentTimeMillis()))
+        }
+    }
+
+    fun exportPrivateKey() {
+        appendLog("Exporting radio private key…")
+        sessionHandler.post {
+            executeOnWorker(requireSession().exportPrivateKey(System.currentTimeMillis()))
+        }
+    }
+
+    fun importPrivateKey(hex: String) {
+        appendLog("Importing radio private key…")
+        sessionHandler.post {
+            executeOnWorker(requireSession().importPrivateKey(hex.trim(), System.currentTimeMillis()))
+        }
+    }
+
+    fun importPrivateKeyExt(hex: String, name: String? = null, reboot: Boolean = true) {
+        appendLog("Importing radio private key (reboot=$reboot)…")
+        sessionHandler.post {
+            executeOnWorker(
+                requireSession().importPrivateKeyExt(
+                    hex.trim(),
+                    name?.trim()?.ifBlank { null },
+                    reboot,
+                    System.currentTimeMillis()
+                )
+            )
+        }
+    }
+
+    fun setOtherParams(
+        manualAdd: Int,
+        telemBase: Int,
+        telemLoc: Int,
+        telemEnv: Int,
+        advertLoc: Int,
+        multiAcks: Int
+    ) {
+        sessionHandler.post {
+            executeOnWorker(
+                requireSession().setOtherParams(
+                    manualAdd.coerceIn(0, 255).toUByte(),
+                    telemBase.coerceIn(0, 255).toUByte(),
+                    telemLoc.coerceIn(0, 255).toUByte(),
+                    telemEnv.coerceIn(0, 255).toUByte(),
+                    advertLoc.coerceIn(0, 255).toUByte(),
+                    multiAcks.coerceIn(0, 255).toUByte(),
+                    System.currentTimeMillis()
+                )
+            )
+        }
+    }
+
+    fun setAutoAddConfig(config: Int, maxHops: Int) {
+        sessionHandler.post {
+            executeOnWorker(
+                requireSession().setAutoAddConfig(
+                    config.coerceIn(0, 255).toUByte(),
+                    maxHops.coerceIn(0, 255).toUByte(),
+                    System.currentTimeMillis()
+                )
+            )
+        }
+    }
+
+    fun getAutoAddConfig() {
+        sessionHandler.post {
+            executeOnWorker(requireSession().getAutoAddConfig(System.currentTimeMillis()))
+        }
+    }
+
+    fun getAllowedRepeatFreq() {
+        sessionHandler.post {
+            executeOnWorker(requireSession().getAllowedRepeatFreq(System.currentTimeMillis()))
+        }
+    }
+
+    fun refreshTuning() {
+        sessionHandler.post {
+            executeOnWorker(requireSession().refreshTuning(System.currentTimeMillis()))
+        }
+    }
+
+    fun setTuning(rxDelayBase: Double, airtimeFactor: Double) {
+        sessionHandler.post {
+            executeOnWorker(
+                requireSession().setTuning(rxDelayBase, airtimeFactor, System.currentTimeMillis())
+            )
+        }
+    }
+
+    fun refreshContacts(force: Boolean = false) {
+        sessionHandler.post {
+            executeOnWorker(requireSession().refreshContacts(force, System.currentTimeMillis()))
+        }
+    }
+
+    fun syncOwnClock() {
+        appendLog("Syncing radio clock…")
+        sessionHandler.post {
+            executeOnWorker(requireSession().syncOwnClock(System.currentTimeMillis()))
+        }
+    }
+
+    fun syncTimeZone() {
+        val nowMs = System.currentTimeMillis()
+        val offsetMin = TimeZone.getDefault().getOffset(nowMs) / 60_000
+        sessionHandler.post {
+            executeOnWorker(requireSession().syncTimeZone(offsetMin, nowMs))
+        }
+    }
+
+    fun refreshCustomVars() {
+        sessionHandler.post {
+            executeOnWorker(requireSession().refreshCustomVars(System.currentTimeMillis()))
+        }
+    }
+
+    fun setCustomVar(name: String, value: String) {
+        sessionHandler.post {
+            executeOnWorker(requireSession().setCustomVar(name, value, System.currentTimeMillis()))
+        }
+    }
+
+    fun setTrusted(publicKeyHex: String, trusted: Boolean) {
+        sessionHandler.post {
+            executeOnWorker(requireSession().setTrusted(publicKeyHex, trusted, System.currentTimeMillis()))
+        }
+    }
+
+    fun setRemoteControl(publicKeyHex: String, allowed: Boolean) {
+        sessionHandler.post {
+            executeOnWorker(requireSession().setRemoteControl(publicKeyHex, allowed, System.currentTimeMillis()))
+        }
+    }
+
+    fun restoreContact(publicKeyHex: String) {
+        appendLog("Restoring contact: ${publicKeyHex.take(8)}")
+        sessionHandler.post {
+            executeOnWorker(requireSession().restoreContact(publicKeyHex, System.currentTimeMillis()))
+        }
+    }
+
+    fun forgetRemoved(publicKeyHex: String) {
+        sessionHandler.post {
+            executeOnWorker(requireSession().forgetRemoved(publicKeyHex))
+        }
+    }
+
+    fun readWifi() {
+        sessionHandler.post {
+            executeOnWorker(requireSession().readWifi(System.currentTimeMillis()))
+        }
+    }
+
+    fun readWifiPassword() {
+        sessionHandler.post {
+            executeOnWorker(requireSession().readWifiPassword(System.currentTimeMillis()))
+        }
+    }
+
+    fun setWifiEnabled(enabled: Boolean) {
+        appendLog(if (enabled) "Enabling radio Wi-Fi…" else "Disabling radio Wi-Fi…")
+        sessionHandler.post {
+            executeOnWorker(requireSession().setWifiEnabled(enabled, System.currentTimeMillis()))
+        }
+    }
+
+    fun setWifiNetwork(ssid: String, password: String) {
+        appendLog("Saving radio Wi-Fi network: ${ssid.trim()}")
+        sessionHandler.post {
+            executeOnWorker(requireSession().setWifiNetwork(ssid, password, System.currentTimeMillis()))
+        }
+    }
+
+    fun requestSensorSeries(publicKeyHex: String, windowSecs: Int) {
+        sessionHandler.post {
+            executeOnWorker(
+                requireSession().requestSensorSeries(
+                    publicKeyHex,
+                    windowSecs.coerceAtLeast(60).toUInt(),
+                    System.currentTimeMillis()
+                )
+            )
+        }
+    }
+
+    fun watchSensor(publicKeyHex: String, thresholdsJson: String) {
+        sessionHandler.post {
+            executeOnWorker(
+                requireSession().watchSensor(publicKeyHex, thresholdsJson, System.currentTimeMillis())
+            )
+        }
+    }
+
+    fun unwatchSensor(publicKeyHex: String) {
+        sessionHandler.post {
+            executeOnWorker(requireSession().unwatchSensor(publicKeyHex, System.currentTimeMillis()))
+        }
+    }
+
+    fun forgetRadio() {
+        val attemptId = connectAttemptSeq.incrementAndGet()
+        _connecting.value = false
+        _connectStage.value = ConnectStage.IDLE
+        _activeTargetLabel.value = null
+        _linkState.value = LinkReconnectState()
+        sessionHandler.post {
+            if (connectAttemptSeq.get() != attemptId) return@post
+            val radioKey = cachedMeta.selfInfo?.publicKey
+            disconnectOnWorker(null)
+            appPrefs.edit()
+                .remove(PREF_LAST_KIND)
+                .remove(PREF_LAST_NAME)
+                .remove(PREF_LAST_DETAIL)
+                .remove(PREF_LAST_ADDR)
+                .remove(PREF_LAST_HOST)
+                .remove(PREF_LAST_PORT)
+                .remove(PREF_LAST_SELF_JSON)
+                .remove(PREF_LAST_DEVICE_JSON)
+                .apply()
+            if (!radioKey.isNullOrBlank()) {
+                DraftsStore.clearRadio(radioKey)
+            }
+            knownContactKeys.clear()
+            lastReadyRadioKey = null
+            lastRememberedWifiSig = null
+            lastCustomVars = emptyMap()
+            lastSavedSelfName = null
+            _contactsFull.value = false
+            DirectShareManager.clearTargets(appContext)
+            executeOnWorker(requireSession().forgetRadio(System.currentTimeMillis()))
+            metaDirty = true
+            publishUiNow()
+        }
+    }
+
+    fun setRecordFrames(enabled: Boolean) {
+        _recordingFrames.value = enabled
+        sessionHandler.post {
+            requireSession().setRecordFrames(enabled)
+        }
+    }
+
+    fun recentFrames(): List<RawProtocolFrame> {
+        val raw = sessionRef?.recentFramesJson() ?: return emptyList()
+        return RawProtocolFrame.parseListJson(raw)
     }
 
     fun sendTelemetryReq(publicKeyHex: String? = null) {
@@ -487,8 +2049,8 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
         }
     }
 
-    fun sendNodeDiscover(filter: Int = 0x0F) {
-        appendLog("Поиск узлов рядом…")
+    fun sendNodeDiscover(filter: Int = 0x04) {
+        appendLog("Запрос «Кто меня слышит»…")
         sessionHandler.post {
             executeOnWorker(
                 requireSession().sendNodeDiscover(filter.coerceIn(0, 255).toUByte(), System.currentTimeMillis())
@@ -500,6 +2062,41 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
         sessionHandler.post {
             executeOnWorker(requireSession().stopNodeDiscover())
         }
+    }
+
+    /** Sends a zero-hop prefix-only repeater discover for an active coverage survey. */
+    fun sendSurveyAsk() {
+        sessionHandler.post {
+            executeOnWorker(requireSession().sendSurveyAsk(System.currentTimeMillis()))
+        }
+    }
+
+    /** Sends a one-hop trace check to a single repeater during a coverage survey. */
+    fun sendSurveyCheck(keyHex: String, hashBytes: Int) {
+        sessionHandler.post {
+            executeOnWorker(
+                requireSession().sendSurveyCheck(
+                    keyHex,
+                    hashBytes.coerceIn(1, 4).toUByte(),
+                    System.currentTimeMillis()
+                )
+            )
+        }
+    }
+
+    /** Signs arbitrary bytes with the connected radio's Ed25519 key (returns lowercase hex signature). */
+    suspend fun signData(data: ByteArray): Result<String> {
+        val reqId = nextSignRequestId.getAndIncrement().toULong()
+        val deferred = CompletableDeferred<Result<String>>()
+        signWaiters[reqId] = deferred
+        sessionHandler.post {
+            runCatching {
+                executeOnWorker(requireSession().signData(reqId, data, System.currentTimeMillis()))
+            }.onFailure { err ->
+                signWaiters.remove(reqId)?.complete(Result.failure(err))
+            }
+        }
+        return deferred.await()
     }
 
     fun logout(publicKeyHex: String) {
@@ -516,13 +2113,139 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
         }
     }
 
+    fun exportFullBackupJson(onResult: (String?) -> Unit) {
+        sessionHandler.post {
+            val nowMs = System.currentTimeMillis()
+            val radioKey = cachedMeta.selfInfo?.publicKey
+            val appSettingsJson = AppSettingsStore.exportSyncSettingsJson(activeRadioKey = radioKey)
+            val json = requireSession().exportFullBackupJson("Ommesh Android", appSettingsJson, nowMs)
+            if (json != null && !radioKey.isNullOrBlank()) {
+                AppSettingsStore.setLastBackupAt(radioKey, nowMs)
+            }
+            main.post { onResult(json) }
+        }
+    }
+
+    fun planBackupRestore(backupJson: String): RestorePlanSummary? {
+        val raw = sessionRef?.planBackupRestoreJson(backupJson, System.currentTimeMillis()) ?: return null
+        return RestorePlanSummary.fromJson(raw)
+    }
+
+    fun restoreBackupParts(
+        backupJson: String,
+        parts: List<String>,
+        onDone: (Boolean) -> Unit = {}
+    ) {
+        sessionHandler.post {
+            val nowMs = System.currentTimeMillis()
+            val s = requireSession()
+            val valid = s.planBackupRestoreJson(backupJson, nowMs) != null
+            if (!valid) {
+                main.post { onDone(false) }
+                return@post
+            }
+            val lowerParts = parts.map { it.trim().lowercase(Locale.ROOT) }
+            if ("app" in lowerParts) {
+                val settingsObj = runCatching {
+                    JSONObject(backupJson).optJSONObject("app")?.optJSONObject("settings")
+                }.getOrNull()
+                if (settingsObj != null) {
+                    AppSettingsStore.adoptSyncSettingsJson(
+                        settingsObj.toString(),
+                        activeRadioKey = cachedMeta.selfInfo?.publicKey
+                    )
+                }
+            }
+            val actions = s.restoreBackupParts(backupJson, lowerParts, nowMs)
+            executeOnWorker(actions)
+            metaDirty = true
+            publishUiNow()
+            main.post { onDone(true) }
+        }
+    }
+
+    fun importMeshcoreSqliteDb(dbPath: String, onResult: (SqliteImportResult) -> Unit) {
+        sessionHandler.post {
+            val s = requireSession()
+            val raw = s.importMeshcoreSqliteDb(dbPath, System.currentTimeMillis())
+            val result = SqliteImportResult.fromJson(raw)
+            if (result.ok) {
+                reloadAllMessagesFromSession(s)
+                metaDirty = true
+                directShareDirty = true
+                publishUiNow()
+            }
+            main.post { onResult(result) }
+        }
+    }
+
     fun restoreBackupJson(json: String, onDone: (Boolean) -> Unit = {}) {
         sessionHandler.post {
-            val actions = requireSession().restoreBackupJson(json)
+            val s = requireSession()
+            val actions = s.restoreBackupJson(json)
             val ok = actions.any { it is SessionAction.MessagesReloaded }
             executeOnWorker(actions)
+            if (ok) {
+                executeOnWorker(s.flushDb())
+            }
             publishUiNow()
             main.post { onDone(ok) }
+        }
+    }
+
+    /**
+     * Imports one or more per-radio `SessionSnapshot` JSON payloads strictly on `sessionHandler`
+     * so no two SQLite handles touch the same `.db` file concurrently, then switches the active
+     * session onto [primaryRadioKey] (when provided).
+     */
+    fun importMigratedRadios(
+        snapshotsByRadioKey: Map<String, String>,
+        primaryRadioKey: String?,
+        onDone: (Int, Boolean) -> Unit = { _, _ -> }
+    ) {
+        sessionHandler.post {
+            if (snapshotsByRadioKey.isEmpty()) {
+                if (primaryRadioKey != null) {
+                    switchSessionDbOnWorker(primaryRadioKey, publish = true)
+                }
+                main.post { onDone(0, true) }
+                return@post
+            }
+
+            sessionRef?.let { prev ->
+                runCatching { prev.flushDb() }
+                runCatching { prev.close() }
+            }
+            sessionRef = null
+
+            var importedCount = 0
+            var allOk = true
+            for ((rawKey, snapJson) in snapshotsByRadioKey) {
+                val normKey = RadioDbStore.normalizeRadioKey(rawKey)
+                val path = RadioDbStore.dbPath(appContext.filesDir, normKey)
+                val ok = runCatching {
+                    Session(path, "Ommesh Android").use { tempSession ->
+                        val actions = tempSession.restoreBackupJson(snapJson)
+                        val restored = actions.any { it is SessionAction.MessagesReloaded }
+                        if (restored) {
+                            tempSession.flushDb()
+                        }
+                        restored
+                    }
+                }.getOrElse { err ->
+                    Log.e(TAG, "Failed importing migrated radio $normKey", err)
+                    false
+                }
+                if (ok) {
+                    importedCount += 1
+                } else {
+                    allOk = false
+                }
+            }
+
+            val targetKey = primaryRadioKey ?: activeDbRadioKey
+            switchSessionDbOnWorker(targetKey, publish = true)
+            main.post { onDone(importedCount, allOk) }
         }
     }
 
@@ -593,14 +2316,47 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
     }
 
     fun setDefaultFloodScope(region: String?) {
-        appendLog(if (region.isNullOrBlank()) "Регион радио сброшен" else "Регион радио: #$region")
+        val clean = region?.trim()?.removePrefix("#")?.ifBlank { null }
+        appendLog(if (clean == null) "Регион радио сброшен" else "Регион радио: $clean")
         sessionHandler.post {
             executeOnWorker(
                 requireSession().setDefaultFloodScope(
-                    region?.trim()?.ifBlank { null },
+                    clean,
                     System.currentTimeMillis()
                 )
             )
+        }
+    }
+
+    fun setChannelRegion(channelIndex: Int, region: String?) {
+        val clean = region?.trim()?.ifBlank { null }
+        appendLog("Регион канала $channelIndex: ${clean ?: "как у радио"}")
+        sessionHandler.post {
+            executeOnWorker(
+                requireSession().setChannelRegion(
+                    channelIndex.toUByte(),
+                    clean,
+                    System.currentTimeMillis()
+                )
+            )
+        }
+    }
+
+    fun startRegionSurvey(listenMs: Long? = null) {
+        appendLog("Опрос регионов у ближайших репитеров…")
+        sessionHandler.post {
+            executeOnWorker(
+                requireSession().startRegionSurvey(
+                    listenMs?.toULong(),
+                    System.currentTimeMillis()
+                )
+            )
+        }
+    }
+
+    fun clearRegionSurvey() {
+        sessionHandler.post {
+            executeOnWorker(requireSession().clearRegionSurvey(System.currentTimeMillis()))
         }
     }
 
@@ -626,20 +2382,20 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
     }
 
     override fun setFloodPinned(publicKeyHex: String, flood: Boolean) {
-        appendLog(if (flood) "Закреплён flood: ${publicKeyHex.take(8)}" else "Снят flood: ${publicKeyHex.take(8)}")
+        appendLog(if (flood) "Pinned flood: ${publicKeyHex.take(8)}" else "Unpinned flood: ${publicKeyHex.take(8)}")
         sessionHandler.post {
-            executeOnWorker(
-                requireSession().setFloodPinned(publicKeyHex, flood, System.currentTimeMillis())
-            )
+            val actions = requireSession().setFloodPinned(publicKeyHex, flood, System.currentTimeMillis())
+            executeOnWorker(actions)
+            finishRouteSaveIfUnchanged(actions)
         }
     }
 
     override fun useLearnedRoutes(publicKeyHex: String) {
-        appendLog("Автомаршрут: ${publicKeyHex.take(8)}")
+        appendLog("Auto route: ${publicKeyHex.take(8)}")
         sessionHandler.post {
-            executeOnWorker(
-                requireSession().useLearnedRoutes(publicKeyHex, System.currentTimeMillis())
-            )
+            val actions = requireSession().useLearnedRoutes(publicKeyHex, System.currentTimeMillis())
+            executeOnWorker(actions)
+            finishRouteSaveIfUnchanged(actions)
         }
     }
 
@@ -738,14 +2494,25 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
 
     override fun routingSetRoute(key: String, hashes: List<String>, learnedAt: Long?) {
         sessionHandler.post {
-            executeOnWorker(requireSession().routingSetRoute(key, hashes, learnedAt, System.currentTimeMillis()))
+            val actions = requireSession().routingSetRoute(key, hashes, learnedAt, System.currentTimeMillis())
+            executeOnWorker(actions)
+            finishRouteSaveIfUnchanged(actions)
         }
     }
 
     override fun routingForgetRoute(key: String) {
         sessionHandler.post {
-            executeOnWorker(requireSession().routingForgetRoute(key, System.currentTimeMillis()))
+            val actions = requireSession().routingForgetRoute(key, System.currentTimeMillis())
+            executeOnWorker(actions)
+            finishRouteSaveIfUnchanged(actions)
         }
+    }
+
+    private fun finishRouteSaveIfUnchanged(actions: List<SessionAction>) {
+        if (actions.any { it is SessionAction.RoutingChanged }) return
+        val err = actions.filterIsInstance<SessionAction.Log>().firstOrNull()?.line
+            ?.takeIf { actions.none { a -> a is SessionAction.SendFrame || a is SessionAction.MetaChanged } }
+        routing.setRouteSaveResult(saving = false, error = err)
     }
 
     override fun routingSetWay(key: String, way: String) {
@@ -897,6 +2664,92 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
         appendLog("Вход в узел: ${publicKeyHex.take(8)}")
         sessionHandler.post {
             executeOnWorker(requireSession().sendLogin(publicKeyHex, password, System.currentTimeMillis()))
+        }
+    }
+
+    fun relearnReturnPath(publicKeyHex: String, password: String) {
+        appendLog("Обновление обратного пути: ${publicKeyHex.take(8)}")
+        sessionHandler.post {
+            executeOnWorker(requireSession().relearnReturnPath(publicKeyHex, password, System.currentTimeMillis()))
+        }
+    }
+
+    fun placeContact(publicKeyHex: String, lat: Double, lon: Double) {
+        sessionHandler.post {
+            executeOnWorker(requireSession().placeContact(publicKeyHex, lat, lon, System.currentTimeMillis()))
+        }
+    }
+
+    fun sendNeighboursReqOrdered(publicKeyHex: String, count: Int = 11, offset: Int = 0, order: Int = 0) {
+        sessionHandler.post {
+            executeOnWorker(
+                requireSession().sendNeighboursReqOrdered(
+                    publicKeyHex,
+                    count.coerceIn(1, 255).toUByte(),
+                    offset.coerceIn(0, 65535).toUShort(),
+                    order.coerceIn(0, 3).toUByte(),
+                    System.currentTimeMillis()
+                )
+            )
+        }
+    }
+
+    fun requestAccessList(publicKeyHex: String) {
+        appendLog("Запрос списка доступа: ${publicKeyHex.take(8)}")
+        sessionHandler.post {
+            executeOnWorker(requireSession().requestAccessList(publicKeyHex, System.currentTimeMillis()))
+        }
+    }
+
+    fun requestOwnerInfo(publicKeyHex: String) {
+        appendLog("Запрос прошивки и владельца: ${publicKeyHex.take(8)}")
+        sessionHandler.post {
+            executeOnWorker(requireSession().requestOwnerInfo(publicKeyHex, System.currentTimeMillis()))
+        }
+    }
+
+    fun requestNodeMcrs(publicKeyHex: String) {
+        appendLog("Запрос сведений meshcore-rs: ${publicKeyHex.take(8)}")
+        sessionHandler.post {
+            executeOnWorker(requireSession().requestNodeMcrs(publicKeyHex, System.currentTimeMillis()))
+        }
+    }
+
+    fun resetNodeClock(publicKeyHex: String) {
+        appendLog("Сброс часов узла: ${publicKeyHex.take(8)}")
+        sessionHandler.post {
+            executeOnWorker(requireSession().resetNodeClock(publicKeyHex, System.currentTimeMillis()))
+        }
+    }
+
+    fun forgetNode(publicKeyHex: String) {
+        appendLog("Забыт узел: ${publicKeyHex.take(8)}")
+        sessionHandler.post {
+            executeOnWorker(requireSession().forgetNode(publicKeyHex))
+        }
+    }
+
+    fun restartReadingLine(publicKeyHex: String, line: String, onCleared: (String?) -> Unit = {}) {
+        sessionHandler.post {
+            val res = requireSession().restartReadingLine(publicKeyHex, line)
+            executeOnWorker(res.actions)
+            val backup = res.backupJson
+            main.post { onCleared(backup) }
+        }
+    }
+
+    fun clearNodeReadings(publicKeyHex: String, onCleared: (String?) -> Unit = {}) {
+        sessionHandler.post {
+            val res = requireSession().clearNodeReadings(publicKeyHex)
+            executeOnWorker(res.actions)
+            val backup = res.backupJson
+            main.post { onCleared(backup) }
+        }
+    }
+
+    fun restoreNodeReadings(backupJson: String) {
+        sessionHandler.post {
+            executeOnWorker(requireSession().restoreNodeReadings(backupJson))
         }
     }
 
@@ -1137,6 +2990,24 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
     }
 
     fun shutdown() {
+        sharedSettingsSync.stopObserving()
+        followPhoneStop?.invoke()
+        followPhoneStop = null
+        tidyRuleStop?.invoke()
+        tidyRuleStop = null
+        controllerScope.cancel()
+        main.post {
+            logFlushRunnable?.let { main.removeCallbacks(it) }
+            logFlushRunnable = null
+        }
+        DraftsStore.flush()
+        LinkPreviewStore.flushDiskCache()
+        val logsNow = _logs.value
+        sessionHandler.post {
+            directShareRunnable?.let { sessionHandler.removeCallbacks(it) }
+            directShareRunnable = null
+            writeLogsToDiskOnWorker(logsNow)
+        }
         stopBleScan()
         disconnect(null)
     }
@@ -1149,10 +3020,16 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
     private fun executeOnWorker(actions: List<SessionAction>) {
         var addedByConv: HashMap<String, ArrayList<MessageRecord>>? = null
         var anyStateDirty = false
+        var pendingPeerEntries: ArrayList<Pair<String, ByteArray>>? = null
+        var peerReady = false
 
         for (action in actions) {
             when (action) {
                 is SessionAction.SendFrame -> {
+                    val cmd = action.frame.firstOrNull()?.toInt()?.and(0xFF)
+                    if (cmd != null) {
+                        advanceConnectStageOnCommandOnWorker(cmd)
+                    }
                     val active = transport
                     val writeId = action.writeId
                     if (active == null) {
@@ -1164,10 +3041,13 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
                                 System.currentTimeMillis()
                             )
                         )
+                    } else if (muxedBleTransport === active) {
+                        BleRelayServer.shared.sendPageFrame(action.frame, writeId.toLong())
                     } else {
+                        val epoch = sessionEpoch
                         active.writeFrame(action.frame) { ok, err ->
                             sessionHandler.post {
-                                if (transport !== active) return@post
+                                if (transport !== active || sessionEpoch != epoch) return@post
                                 executeOnWorker(
                                     requireSession().writeDone(
                                         writeId,
@@ -1182,9 +3062,11 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
                 }
                 is SessionAction.SetTimer -> {
                     val timerId = action.timerId
+                    val epoch = sessionEpoch
                     timers.remove(timerId)?.let { sessionHandler.removeCallbacks(it) }
                     val runnable = Runnable {
                         timers.remove(timerId)
+                        if (sessionEpoch != epoch) return@Runnable
                         executeOnWorker(requireSession().timeout(timerId, System.currentTimeMillis()))
                     }
                     timers[timerId] = runnable
@@ -1195,6 +3077,7 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
                 }
                 is SessionAction.MetaChanged -> {
                     metaDirty = true
+                    directShareDirty = true
                     anyStateDirty = true
                 }
                 is SessionAction.RoutingChanged -> {
@@ -1211,6 +3094,9 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
                     map.getOrPut(rec.conversation) { ArrayList(4) }.add(rec)
                     if (rec.direction == MessageDirection.IN && cachedMeta.status == SessionStatus.READY) {
                         pendingNotifyByConv[rec.conversation] = rec
+                    }
+                    if (rec.direction == MessageDirection.OUT) {
+                        directShareDirty = true
                     }
                     anyStateDirty = true
                 }
@@ -1234,18 +3120,21 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
                         if (next.isEmpty()) messagesByConv.remove(action.conversation) else messagesByConv[action.conversation] = next
                         dirtyConversations.add(action.conversation)
                     }
+                    directShareDirty = true
                     anyStateDirty = true
                 }
                 is SessionAction.MessagesReloaded -> {
                     addedByConv?.clear()
                     reloadAllMessagesFromSession(requireSession())
                     metaDirty = true
+                    directShareDirty = true
                     anyStateDirty = true
                 }
                 is SessionAction.ConversationCleared -> {
                     addedByConv?.remove(action.conversation)
                     messagesByConv.remove(action.conversation)
                     dirtyConversations.add(action.conversation)
+                    directShareDirty = true
                     anyStateDirty = true
                 }
                 is SessionAction.UnreadChanged -> {
@@ -1253,6 +3142,7 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
                     if (count <= 0) {
                         unreadByConv.remove(action.conversation)
                         pendingNotifyByConv.remove(action.conversation)
+                        MessageNotifier.withdraw(appContext, action.conversation)
                     } else {
                         unreadByConv[action.conversation] = count
                     }
@@ -1289,6 +3179,50 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
                         )
                     )
                 }
+                is SessionAction.PeerEntry -> {
+                    val list = pendingPeerEntries ?: ArrayList<Pair<String, ByteArray>>(4).also {
+                        pendingPeerEntries = it
+                    }
+                    list.add(action.key to action.value)
+                }
+                is SessionAction.PeerReady -> {
+                    peerReady = true
+                }
+                is SessionAction.SurveyAskResult -> {
+                    val replies = action.replies.map { h ->
+                        DiscoverHitRecord(
+                            keyHex = h.keyHex,
+                            nodeType = h.nodeType.toInt(),
+                            snrIn = h.snrIn,
+                            snrOut = h.snrOut,
+                            rssi = h.rssi.toInt(),
+                            atMs = h.atMs
+                        )
+                    }
+                    _surveyAskResults.tryEmit(SurveyAskOutcome(ok = action.ok, replies = replies))
+                }
+                is SessionAction.SurveyCheckResult -> {
+                    _surveyCheckResults.tryEmit(
+                        SurveyCheckOutcome(
+                            key = action.key,
+                            ok = action.ok,
+                            refused = action.refused,
+                            snrs = action.snrs
+                        )
+                    )
+                }
+                is SessionAction.SignResult -> {
+                    val waiter = signWaiters.remove(action.requestId)
+                    if (waiter != null) {
+                        val sig = action.signatureHex
+                        val err = action.error
+                        if (sig != null && err == null) {
+                            waiter.complete(Result.success(sig))
+                        } else {
+                            waiter.complete(Result.failure(IllegalStateException(err ?: "sign failed")))
+                        }
+                    }
+                }
                 is SessionAction.Log -> {
                     Log.i(TAG, action.line)
                     appendLog(action.line)
@@ -1302,7 +3236,19 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
             dirtyConversations.add(conv)
         }
 
-        if (anyStateDirty) {
+        if (pendingPeerEntries != null || peerReady) {
+            if (anyStateDirty || metaDirty) {
+                uiDirty = true
+                publishUiNow()
+            }
+            sharedSettingsSync.syncScopes()
+            pendingPeerEntries?.forEach { (key, value) ->
+                sharedSettingsSync.onPeerEntry(key, value)
+            }
+            if (peerReady) {
+                sharedSettingsSync.onPeerReady()
+            }
+        } else if (anyStateDirty) {
             uiDirty = true
             scheduleUiPublishOnWorker()
         }
@@ -1326,12 +3272,160 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
         if (uiDirty) publishUiNow()
     }
 
+    private fun scheduleDirectSharePublishOnWorker() {
+        directShareRunnable?.let { sessionHandler.removeCallbacks(it) }
+        val r = Runnable {
+            directShareRunnable = null
+            val snap = _snapshot.value
+            val radioKey = snap.selfInfo?.publicKey
+            if (!radioKey.isNullOrBlank()) {
+                val pins = AppSettingsStore.current.pinnedChatMap(radioKey)
+                DirectShareManager.publishFromSnapshot(appContext, snap, pins)
+            }
+        }
+        directShareRunnable = r
+        sessionHandler.postDelayed(r, DIRECT_SHARE_DEBOUNCE_MS)
+    }
+
+    private fun saveLastRadioPrefsOnWorker(target: ConnectTarget?, snap: SessionSnapshot) {
+        val self = snap.selfInfo ?: return
+        val ed = appPrefs.edit()
+            .putString(PREF_LAST_NAME, self.name)
+            .putString(PREF_LAST_SELF_JSON, self.toJson())
+        if (target !is ConnectTarget.Demo && RadioDbStore.isRealRadioKey(self.publicKey)) {
+            ed.putString(PREF_ACTIVE_RADIO_KEY, RadioDbStore.normalizeRadioKey(self.publicKey))
+        }
+        snap.deviceInfo?.let { dev ->
+            ed.putString(PREF_LAST_DEVICE_JSON, dev.toJson(includeBlePin = false))
+        }
+        when (target) {
+            is ConnectTarget.Ble -> {
+                val isRelay = target.isRelay || snap.peer == "computer"
+                ed.putString(PREF_LAST_KIND, "ble")
+                    .putString(PREF_LAST_ADDR, target.address)
+                    .putString(PREF_LAST_DETAIL, target.address)
+                    .putBoolean(PREF_LAST_IS_RELAY, isRelay)
+                AppSettingsStore.rememberBle(
+                    address = target.address,
+                    name = if (isRelay) target.name else self.name.ifBlank { target.name },
+                    detail = target.address,
+                    rssi = target.rssi,
+                    radioKey = self.publicKey,
+                    isRelay = isRelay
+                )
+                AppSettingsStore.identifyBle(target.address, self.publicKey)
+            }
+            is ConnectTarget.Tcp -> {
+                val addr = AppSettingsStore.formatTcpAddress(target.host, target.port)
+                ed.putString(PREF_LAST_KIND, "tcp")
+                    .putString(PREF_LAST_HOST, target.host)
+                    .putInt(PREF_LAST_PORT, target.port)
+                    .putString(PREF_LAST_DETAIL, addr)
+                AppSettingsStore.rememberTcp(
+                    host = target.host,
+                    port = target.port,
+                    name = self.name.ifBlank { addr },
+                    radioKey = self.publicKey
+                )
+            }
+            is ConnectTarget.Demo -> {
+                ed.putString(PREF_LAST_KIND, if (target.throughPhone) "demo_phone" else "demo")
+                    .putString(PREF_LAST_DETAIL, if (target.throughPhone) "Ommesh demo" else "Demo")
+            }
+            null -> {}
+        }
+        ed.apply()
+    }
+
+    private fun onEnteredReadyOnWorker(next: SessionSnapshot) {
+        currentAttemptReachedReady = true
+        val target = wantedTarget
+        stayInWorkspaceOnDrop = target != null && target !is ConnectTarget.Demo
+        suppressSnapshotError = false
+        _linkState.value = LinkReconnectState()
+
+        val self = next.selfInfo
+        if (self != null) {
+            if (lastReadyRadioKey != self.publicKey) {
+                knownContactKeys.clear()
+                lastReadyRadioKey = self.publicKey
+                lastRememberedWifiSig = null
+                lastCustomVars = emptyMap()
+            }
+            for (c in next.contacts) {
+                knownContactKeys.add(c.publicKey.lowercase(Locale.ROOT))
+            }
+            lastSavedSelfName = self.name
+            DraftsStore.setActiveRadio(self.publicKey)
+            saveLastRadioPrefsOnWorker(target, next)
+            BleRelayServer.shared.updateRadioName(self.name)
+            if (target is ConnectTarget.Ble && !target.isRelay && next.peer != "computer" &&
+                AppSettingsStore.current.shareRadioEnabled && BleRelayServer.hasServerPermissions(appContext)
+            ) {
+                relayBridge?.setSharingEnabled(true, self.name)
+            }
+            if (target !is ConnectTarget.Demo) {
+                syncRelayServiceNotification(reconnectingOverride = false)
+            }
+        }
+
+        val fw = next.deviceInfo?.firmwareVerCode ?: 0
+        sessionHandler.post {
+            val s = sessionRef ?: return@post
+            if (cachedMeta.status != SessionStatus.READY) return@post
+            val nowMs = System.currentTimeMillis()
+            val tries = AppSettingsStore.current.sendTries
+                .coerceIn(OmmeshAppPrefs.SEND_TRIES_MIN, OmmeshAppPrefs.SEND_TRIES_MAX)
+            executeOnWorker(s.setSendTries(tries.toUByte()))
+            executeOnWorker(s.getAllowedRepeatFreq(nowMs))
+            executeOnWorker(s.refreshCustomVars(nowMs))
+            executeOnWorker(s.getAutoAddConfig(nowMs))
+            if (fw >= 14) {
+                executeOnWorker(s.readWifi(nowMs))
+            }
+        }
+        directShareDirty = true
+    }
+
+    private fun notifyNewContactsOnWorker(next: SessionSnapshot) {
+        val self = next.selfInfo ?: return
+        if (next.resyncProgress?.running == true) {
+            for (c in next.contacts) {
+                knownContactKeys.add(c.publicKey.lowercase(Locale.ROOT))
+            }
+            return
+        }
+        val selfHasCoords = hasValidCoords(self.lat, self.lon)
+        for (c in next.contacts) {
+            val normKey = c.publicKey.lowercase(Locale.ROOT)
+            if (!knownContactKeys.add(normKey)) continue
+            var distText: String? = null
+            var dirText: String? = null
+            if (selfHasCoords && hasValidCoords(c.lat, c.lon)) {
+                val meters = geoDistanceMeters(self.lat, self.lon, c.lat, c.lon)
+                val bearing = geoBearingDeg(self.lat, self.lon, c.lat, c.lon)
+                distText = ReconnectPolicy.formatDistanceLocalized(meters / 1000.0)
+                dirText = ReconnectPolicy.compassLocalized(bearing)
+            }
+            MessageNotifier.notifyNodeDiscovered(
+                context = appContext,
+                publicKey = c.publicKey,
+                name = c.name,
+                nodeType = c.type,
+                distanceText = distText,
+                directionText = dirText
+            )
+        }
+    }
+
     private fun publishUiNow() {
         uiDirty = false
         lastUiPublishElapsed = SystemClock.elapsedRealtime()
 
-        // Ensure any buffered SQLite writes are committed within <= 8-32ms
-        sessionRef?.flushDb()
+        // Ensure any buffered SQLite writes are committed within <= 8-32ms and notify relay (`PEER_SAVED`)
+        sessionRef?.flushDb()?.takeIf { it.isNotEmpty() }?.let { flushActions ->
+            executeOnWorker(flushActions)
+        }
 
         val prevStatus = cachedMeta.status
         if (metaDirty) {
@@ -1352,9 +3446,55 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
         val unreadSnapshot = HashMap<String, Int>(unreadByConv)
 
         val next = cachedMeta.copy(
+            error = if (suppressSnapshotError) null else cachedMeta.error,
             messages = messagesSnapshot,
             unread = unreadSnapshot
         )
+
+        // If the Rust session failed the handshake while a transport is open, close it and route
+        // through handleTransportClosedOnWorker so 3-try initial connect and dropped reconnect both run.
+        val handshakeDropped = next.status == SessionStatus.DISCONNECTED &&
+            prevStatus != SessionStatus.DISCONNECTED &&
+            transport != null
+        if (handshakeDropped) {
+            val stale = transport
+            transport = null
+            if (muxedBleTransport === stale) {
+                muxedBleTransport = null
+            }
+            runCatching { stale?.close() }
+            val target = wantedTarget
+            if (target != null) {
+                handleTransportClosedOnWorker(
+                    attemptId = connectAttemptSeq.get(),
+                    target = target,
+                    tryNo = currentTryNo,
+                    maxTries = currentMaxTries,
+                    dropped = currentAttemptDropped,
+                    reachedReadyThisAttempt = currentAttemptReachedReady,
+                    reason = next.error
+                )
+                return
+            }
+        }
+
+        val stageByStatus = ConnectStageMachine.onSessionStatus(_connectStage.value, next.status)
+        if (stageByStatus != _connectStage.value) {
+            if (stageByStatus == ConnectStage.DONE) {
+                enterConnectDoneOnWorker(connectAttemptSeq.get())
+            } else if (stageByStatus == ConnectStage.IDLE && !stayInWorkspaceOnDrop) {
+                cancelConnectDoneBeatOnWorker()
+                _connectStage.value = ConnectStage.IDLE
+                _connecting.value = false
+                val stale = transport
+                transport = null
+                pendingFrames.clear()
+                _transportLabel.value = null
+                clearTimersOnWorker()
+                MeshRelayService.stop(appContext)
+                stale?.close()
+            }
+        }
 
         // Update only changed per-conversation flows
         for (conv in dirtyConversations) {
@@ -1366,6 +3506,47 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
         dirtyConversations.clear()
 
         _snapshot.value = next
+
+        if (prevStatus != SessionStatus.READY && next.status == SessionStatus.READY) {
+            onEnteredReadyOnWorker(next)
+        } else if (next.status == SessionStatus.READY) {
+            val self = next.selfInfo
+            if (self != null) {
+                if (self.name != lastSavedSelfName) {
+                    lastSavedSelfName = self.name
+                    appPrefs.edit()
+                        .putString(PREF_LAST_NAME, self.name)
+                        .putString(PREF_LAST_SELF_JSON, self.toJson())
+                        .apply()
+                }
+                val wifiIp = next.wifiState?.ip?.trim().orEmpty()
+                if (wifiIp.isNotEmpty() && wantedTarget !is ConnectTarget.Demo) {
+                    val sig = "${self.publicKey}|$wifiIp|${self.name}"
+                    if (sig != lastRememberedWifiSig) {
+                        lastRememberedWifiSig = sig
+                        AppSettingsStore.rememberRadioWifi(
+                            host = wifiIp,
+                            name = self.name,
+                            radioKey = self.publicKey
+                        )
+                    }
+                }
+                if (next.customVars != lastCustomVars) {
+                    lastCustomVars = next.customVars
+                    FollowPhoneManager.updateCustomVars(self.publicKey, next.customVars)
+                }
+                val maxContacts = next.deviceInfo?.maxContacts ?: 0
+                if (maxContacts > 0 && next.contacts.size < maxContacts && _contactsFull.value) {
+                    _contactsFull.value = false
+                }
+                notifyNewContactsOnWorker(next)
+            }
+        }
+
+        if (directShareDirty && next.selfInfo != null) {
+            directShareDirty = false
+            scheduleDirectSharePublishOnWorker()
+        }
 
         // Rate-limited, burst-coalesced notifications
         if (prevStatus == SessionStatus.READY && next.status == SessionStatus.READY && pendingNotifyByConv.isNotEmpty()) {
@@ -1386,12 +3567,39 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
                 } else {
                     decodedText
                 }
+                val contact = if (convId.startsWith("c:")) {
+                    val key = convId.removePrefix("c:")
+                    next.contacts.find { it.publicKey.equals(key, ignoreCase = true) }
+                } else {
+                    null
+                }
+                val isSignedRoomPost = contact?.type == 3
+                val isDirect = !convId.startsWith("ch:") && !isSignedRoomPost
+                val isFavouriteContact = contact != null && (contact.flags and 1) != 0
+                val roomSenderPrefix = if (isSignedRoomPost) {
+                    val sn = lastMsg.senderName?.trim()
+                    when {
+                        sn != null && sn.length in 8..16 && sn.all { ch ->
+                            ch in '0'..'9' || ch in 'a'..'f' || ch in 'A'..'F'
+                        } -> sn.lowercase(Locale.ROOT)
+                        !sn.isNullOrBlank() -> next.contacts.find { c -> c.name == sn }
+                            ?.publicKey?.take(8)?.lowercase(Locale.ROOT)
+                        else -> null
+                    }
+                } else {
+                    null
+                }
                 MessageNotifier.notifyMessage(
                     context = appContext,
                     conversationId = convId,
                     title = title,
                     body = body,
-                    selfName = next.selfInfo?.name
+                    selfName = next.selfInfo?.name,
+                    senderName = lastMsg.senderName,
+                    senderPrefix = roomSenderPrefix,
+                    isSignedRoomPost = isSignedRoomPost,
+                    isDirect = isDirect,
+                    isFavouriteContact = isFavouriteContact
                 )
             }
         } else {
@@ -1401,8 +3609,10 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
 
     private fun resolveConversationTitle(snap: SessionSnapshot, convId: String): String = when {
         convId.startsWith("ch:") -> {
-            val idx = convId.removePrefix("ch:").toIntOrNull()
-            snap.channels.find { it.index == idx }?.name?.ifBlank { "Канал $idx" } ?: "Канал"
+            val idx = convId.removePrefix("ch:").toIntOrNull() ?: 0
+            snap.channels.find { it.index == idx }?.name?.ifBlank {
+                OmmeshI18n.t("chats.conversation.channel", "index" to idx)
+            } ?: OmmeshI18n.t("chats.conversation.channel", "index" to idx)
         }
         convId.startsWith("c:") -> {
             val key = convId.removePrefix("c:")

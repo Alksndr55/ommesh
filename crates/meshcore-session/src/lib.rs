@@ -19,11 +19,17 @@ pub use peer_data_guard::{
 };
 pub use routing_engine::{RoutingEngine, RoutingStats};
 pub use session::{
-    channel_conversation, contact_conversation, prefix_conversation, AdvertPathRecord,
-    AirPacketRecord, BatteryInfo, ChannelRecord, ConsoleEntryRecord, ContactRecord,
-    DiscoverHitRecord, LoginRecord, MeshSession, MessageDirection, MessageRecord, MessageStatus,
-    MetaSnapshot, NeighbourRecord, NodeNeighboursMeta, NodeStatsRecord, OwnStatsRecord,
-    PathDiscoveryRecord, PeerDataDeliveryRecord, PeerDataPacketRecord, ReactionRecord,
-    RoutePolicyRecord, RoutingConfigRecord, SelfInfoRecord, SessionEffect, SessionSnapshot,
-    SessionStatus, TelemetryRecord, TraceRecord,
+    channel_conversation, contact_conversation, prefix_conversation, AccessEntryRecord,
+    AccessListRecord, AdvertPathRecord, AirPacketRecord, AutoAddConfigRecord, BatteryInfo,
+    BatterySampleRecord, ChannelRecord, ClockReading, ConsoleEntryRecord, ContactRecord,
+    DiscoverHitRecord, KeptReadingsBackup, LoginRecord, MeshSession, MessageDirection,
+    MessageEchoRecord, MessageRecord, MessageStatus, MetaSnapshot, NeighbourRecord,
+    NodeMcrsRecord, NodeNeighboursMeta, NodeRawStatusRecord, NodeSettingRecord, NodeStatsRecord,
+    OwnerInfoRecord, OwnStatsRecord, PathDiscoveryRecord, PeerDataDeliveryRecord,
+    PeerDataPacketRecord, RadioWifiRecord, ReactionRecord, ReadingSampleRecord,
+    RecordedFrameRecord, RegionSurveyEntry, RegionSurveySnapshot, RemoteJobRecord,
+    RemovedContactRecord, ResyncProgressRecord, RoutePolicyRecord, RoutingConfigRecord,
+    SelfInfoRecord, SensorSeriesRecord, SensorWatchRecord, SessionEffect, SessionSnapshot,
+    SessionStatus, StatusSampleRecord, TelemetryRecord, TraceRecord, TuningParamsRecord,
+    WhoHearsSnapshot,
 };

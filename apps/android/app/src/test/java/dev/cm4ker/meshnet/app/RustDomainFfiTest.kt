@@ -5,12 +5,14 @@ import dev.cm4ker.meshnet.app.location.CoverageTone
 import dev.cm4ker.meshnet.app.model.BatteryInfo
 import dev.cm4ker.meshnet.app.model.ChunkedMessageList
 import dev.cm4ker.meshnet.app.model.ContactRecord
+import dev.cm4ker.meshnet.app.model.DeviceInfo
 import dev.cm4ker.meshnet.app.model.DomainHelpers
 import dev.cm4ker.meshnet.app.model.LoginRecord
 import dev.cm4ker.meshnet.app.model.McrsInfo
 import dev.cm4ker.meshnet.app.model.MessageDirection
 import dev.cm4ker.meshnet.app.model.MessageRecord
 import dev.cm4ker.meshnet.app.model.MessageStatus
+import dev.cm4ker.meshnet.app.model.SessionSnapshot
 import dev.cm4ker.meshnet.app.text.CliCatalog
 import dev.cm4ker.meshnet.app.text.CliTarget
 import dev.cm4ker.meshnet.app.text.SharedDomainText
@@ -266,5 +268,87 @@ class RustDomainFfiTest {
         assertEquals(listOf("1", "2", "3"), base.map { it.id })
         assertEquals(listOf("1", "3"), after.map { it.id })
         assertEquals(ChunkedMessageList.EMPTY.size, ChunkedMessageList.fromList(listOf(m("x"))).removeById("x").size)
+    }
+
+    @Test
+    fun regionHelpersAndSnapshotParsingMatchWebSpec() {
+        // Canonical Rust region_name validation via UniFFI
+        assertEquals("msk", DomainHelpers.regionName("  #MSK "))
+        assertEquals("msk-sao", DomainHelpers.regionName("msk-sao"))
+        assertEquals("a".repeat(30), DomainHelpers.regionName("a".repeat(30)))
+        assertNull(DomainHelpers.regionName("a".repeat(31)))
+        assertNull(DomainHelpers.regionName("ru mow"))
+        assertNull(DomainHelpers.regionName("bad_name"))
+        assertNull(DomainHelpers.regionName("москва"))
+        assertNull(DomainHelpers.regionName(""))
+
+        // Firmware protocol version gating matches `regionSupport` in packages/meshcore/src/session.ts
+        fun dev(ver: Int) = DeviceInfo(
+            firmwareVerCode = ver,
+            maxContacts = 100,
+            maxChannels = 8,
+            buildDate = "",
+            manufacturer = "",
+            firmwareVersion = ""
+        )
+        val v7 = DomainHelpers.regionSupport(dev(7))
+        assertFalse(v7.channel)
+        assertFalse(v7.radio)
+        val v8 = DomainHelpers.regionSupport(dev(8))
+        assertTrue(v8.channel)
+        assertFalse(v8.radio)
+        val v11 = DomainHelpers.regionSupport(dev(11))
+        assertTrue(v11.channel)
+        assertTrue(v11.radio)
+        assertFalse(v11.unscoped)
+        val v12 = DomainHelpers.regionSupport(dev(12))
+        assertTrue(v12.unscoped)
+        assertFalse(v12.strangers)
+        val v13 = DomainHelpers.regionSupport(dev(13))
+        assertTrue(v13.strangers)
+
+        // Exact Russian labels matching `RegionSheet.tsx`
+        assertEquals("Нет", DomainHelpers.regionLabelRu(null, null, channel = false))
+        assertEquals("omsk", DomainHelpers.regionLabelRu("omsk", null, channel = false))
+        assertEquals("Нет", DomainHelpers.regionLabelRu(null, null, channel = true))
+        assertEquals("Как у радио (omsk)", DomainHelpers.regionLabelRu(null, "omsk", channel = true))
+        assertEquals("Без региона", DomainHelpers.regionLabelRu(DomainHelpers.REGION_UNSCOPED, "omsk", channel = true))
+        assertEquals("omsk-south", DomainHelpers.regionLabelRu("omsk-south", "omsk", channel = true))
+
+        // SessionSnapshot parses floodRegion, floodRegionLoaded, channelRegions, and regionSurvey
+        val metaJson = """
+            {
+              "status": "ready",
+              "floodRegion": "omsk",
+              "floodRegionLoaded": true,
+              "channelRegions": {
+                "8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b": "omsk-south",
+                "42424242424242424242424242424242": "*"
+              },
+              "regionSurvey": {
+                "phase": "done",
+                "done": 2,
+                "total": 2,
+                "asked": 2,
+                "answered": 2,
+                "regions": [
+                  { "name": "omsk", "repeaters": 2 },
+                  { "name": "*", "repeaters": 1 }
+                ]
+              }
+            }
+        """.trimIndent()
+        val snap = SessionSnapshot.fromMetaJson(metaJson)
+        assertEquals("omsk", snap.floodRegion)
+        assertTrue(snap.floodRegionLoaded)
+        assertEquals("omsk-south", snap.channelRegions["8b".repeat(16)])
+        assertEquals("*", snap.channelRegions["42".repeat(16)])
+        val survey = snap.regionSurvey!!
+        assertEquals("done", survey.phase)
+        assertEquals(2, survey.asked)
+        assertEquals(2, survey.answered)
+        assertEquals(2, survey.regions.size)
+        assertEquals("omsk", survey.regions[0].name)
+        assertEquals(2, survey.regions[0].repeaters)
     }
 }

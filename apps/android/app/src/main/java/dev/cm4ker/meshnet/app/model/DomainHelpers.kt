@@ -1,15 +1,55 @@
 package dev.cm4ker.meshnet.app.model
 
 import androidx.compose.runtime.Immutable
+import dev.cm4ker.meshnet.app.text.OmmeshI18n
 import dev.cm4ker.meshnet.core.domainBatteryPercent
 import dev.cm4ker.meshnet.core.domainFilterAndSortNodesJson
 import dev.cm4ker.meshnet.core.domainHistoryFileName
 import dev.cm4ker.meshnet.core.domainLoraBandwidthsHz
+import dev.cm4ker.meshnet.core.domainParsePastedKeyJson
 import dev.cm4ker.meshnet.core.domainPresetLabel
 import dev.cm4ker.meshnet.core.domainRadioPresetsJson
+import dev.cm4ker.meshnet.core.domainRegionName
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.TimeZone
+
+/**
+ * Canonical 3-variant parsed key result mirroring Rust `meshcore_domain::text::PastedKey`
+ * and Web `apps/web/src/lib/pastedKey.ts`.
+ */
+@Immutable
+sealed class ParsedPastedKey {
+    @Immutable
+    data class Contact(
+        val publicKey: String,
+        val name: String? = null,
+        val kind: Int? = null,
+        val lat: Double? = null,
+        val lon: Double? = null
+    ) : ParsedPastedKey()
+
+    @Immutable
+    data class Channel(
+        val name: String,
+        val secretHex: String
+    ) : ParsedPastedKey()
+
+    @Immutable
+    data class PrivateKey(
+        val isPrivateKey: Boolean = true
+    ) : ParsedPastedKey()
+
+    val keyHex: String
+        get() = when (this) {
+            is Contact -> publicKey
+            is Channel -> secretHex
+            is PrivateKey -> ""
+        }
+
+    val isChannelSecret: Boolean
+        get() = this is Channel
+}
 
 @Immutable
 data class DomainRadioPreset(
@@ -27,10 +67,117 @@ data class NodeOrderResult(
     val hiddenSilent: Int
 )
 
+@Immutable
+data class RegionSupport(
+    val channel: Boolean,
+    val radio: Boolean,
+    val unscoped: Boolean,
+    val strangers: Boolean
+)
+
 /**
  * Thin Kotlin wrappers for canonical Rust domain catalogs & sorting (`meshcore-domain`).
  */
 object DomainHelpers {
+    const val REGION_UNSCOPED = "*"
+
+    fun regionName(text: String): String? = domainRegionName(text)
+
+    /**
+     * Exact port of `regionSupport` from `packages/meshcore/src/session.ts`:
+     * per-channel scope (v8), default radio region (v11), unscoped override (v12),
+     * anonymous requests to repeaters not in contacts (v13).
+     */
+    fun regionSupport(device: DeviceInfo?): RegionSupport {
+        val code = device?.firmwareVerCode ?: 0
+        return RegionSupport(
+            channel = code >= 8,
+            radio = code >= 11,
+            unscoped = code >= 12,
+            strangers = code >= 13
+        )
+    }
+
+    /**
+     * Exact localized port of `regionLabel` from `apps/web/src/components/RegionSheet.tsx`.
+     */
+    fun regionLabel(
+        region: String?,
+        radio: String?,
+        channel: Boolean,
+        lang: String = OmmeshI18n.currentLang
+    ): String {
+        if (region == REGION_UNSCOPED) return OmmeshI18n.t("radio.region.unscoped", lang = lang)
+        if (!region.isNullOrBlank()) return region
+        if (!channel) return OmmeshI18n.t("radio.region.none", lang = lang)
+        return if (!radio.isNullOrBlank()) {
+            OmmeshI18n.t("chats.channel.regionRadio", "name" to radio, lang = lang)
+        } else {
+            OmmeshI18n.t("radio.region.none", lang = lang)
+        }
+    }
+
+    /**
+     * Exact port of `regionLabel` from `apps/web/src/components/RegionSheet.tsx` (ru).
+     */
+    fun regionLabelRu(region: String?, radio: String?, channel: Boolean): String =
+        regionLabel(region, radio, channel, lang = OmmeshI18n.LANG_RU)
+
+    /**
+     * Parses a pasted 64-hex contact public key, 32-hex channel secret, 128-hex private key,
+     * or `meshcore://...` contact/channel/advert URI via canonical Rust `meshcore_domain::text::parse_pasted_key`.
+     */
+    fun parsePastedKey(raw: String): ParsedPastedKey? {
+        val t = raw.trim()
+        if (t.isEmpty()) return null
+        val rawJson = domainParsePastedKeyJson(t) ?: return null
+        return parsePastedKeyJson(rawJson)
+    }
+
+    internal fun parsePastedKeyJson(rawJson: String): ParsedPastedKey? {
+        val root = runCatching { JSONObject(rawJson) }.getOrNull() ?: return null
+        root.optJSONObject("contact")?.let { c ->
+            val key = (c.optString("public_key", "").ifEmpty { c.optString("publicKey", "") })
+                .trim()
+                .lowercase()
+            if (key.length == 64) {
+                val name = if (c.isNull("name")) null else c.optString("name", "").trim().ifBlank { null }
+                val kind = if (c.has("kind") && !c.isNull("kind")) c.optInt("kind") else null
+                val lat = if (c.has("lat") && !c.isNull("lat")) c.optDouble("lat").takeIf { it.isFinite() } else null
+                val lon = if (c.has("lon") && !c.isNull("lon")) c.optDouble("lon").takeIf { it.isFinite() } else null
+                return ParsedPastedKey.Contact(
+                    publicKey = key,
+                    name = name,
+                    kind = kind,
+                    lat = lat,
+                    lon = lon
+                )
+            }
+        }
+        root.optJSONObject("channel")?.let { ch ->
+            val sec = (ch.optString("secret_hex", "").ifEmpty { ch.optString("secretHex", "") })
+                .trim()
+                .lowercase()
+            if (sec.length == 32) {
+                val name = if (ch.isNull("name")) "" else ch.optString("name", "").trim()
+                return ParsedPastedKey.Channel(
+                    name = name,
+                    secretHex = sec
+                )
+            }
+        }
+        root.optJSONObject("privateKey")?.let { pk ->
+            val flag = if (pk.has("isPrivateKey")) {
+                pk.optBoolean("isPrivateKey", true)
+            } else {
+                pk.optBoolean("is_private_key", true)
+            }
+            if (flag) {
+                return ParsedPastedKey.PrivateKey(isPrivateKey = true)
+            }
+        }
+        return null
+    }
     val radioPresets: List<DomainRadioPreset> by lazy {
         val raw = domainRadioPresetsJson()
         val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return@lazy emptyList()
@@ -57,7 +204,7 @@ object DomainHelpers {
         bandwidthHz: Long,
         spreadingFactor: Int,
         codingRate: Int,
-        ru: Boolean = true
+        ru: Boolean = OmmeshI18n.isRu
     ): String = domainPresetLabel(
         frequencyKhz = frequencyKhz.coerceIn(0L, UInt.MAX_VALUE.toLong()).toUInt(),
         bandwidthHz = bandwidthHz.coerceIn(0L, UInt.MAX_VALUE.toLong()).toUInt(),

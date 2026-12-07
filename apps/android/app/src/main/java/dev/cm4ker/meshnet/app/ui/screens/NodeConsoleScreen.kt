@@ -10,9 +10,10 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -23,17 +24,15 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material3.AlertDialog
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -44,6 +43,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -56,6 +56,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.PlatformTextStyle
@@ -74,23 +75,36 @@ import dev.cm4ker.meshnet.app.model.ConsoleEntryRecord
 import dev.cm4ker.meshnet.app.model.ContactRecord
 import dev.cm4ker.meshnet.app.model.LoginRecord
 import dev.cm4ker.meshnet.app.model.McrsInfo
+import dev.cm4ker.meshnet.app.model.RemoteJobRecord
 import dev.cm4ker.meshnet.app.text.CliCatalog
 import dev.cm4ker.meshnet.app.text.CliCommand
 import dev.cm4ker.meshnet.app.text.CliGroup
 import dev.cm4ker.meshnet.app.text.CliTarget
+import dev.cm4ker.meshnet.app.text.LocalOmmeshLang
+import dev.cm4ker.meshnet.app.text.OmmeshI18n
+import dev.cm4ker.meshnet.app.text.i18n
 import dev.cm4ker.meshnet.app.ui.components.HoldRingButton
 import dev.cm4ker.meshnet.app.ui.components.OmmeshAvatar
 import dev.cm4ker.meshnet.app.ui.components.OmmeshButton
 import dev.cm4ker.meshnet.app.ui.components.OmmeshButtonSize
 import dev.cm4ker.meshnet.app.ui.components.OmmeshButtonVariant
+import dev.cm4ker.meshnet.app.ui.components.OmmeshConfirmDialog
+import dev.cm4ker.meshnet.app.ui.components.OmmeshGroup
 import dev.cm4ker.meshnet.app.ui.components.OmmeshIcon
 import dev.cm4ker.meshnet.app.ui.components.OmmeshIconButton
 import dev.cm4ker.meshnet.app.ui.components.OmmeshIcons
 import dev.cm4ker.meshnet.app.ui.components.OmmeshLinkRow
+import dev.cm4ker.meshnet.app.ui.components.OmmeshQueuePill
+import dev.cm4ker.meshnet.app.ui.components.OmmeshRowDivider
+import dev.cm4ker.meshnet.app.ui.components.OmmeshScreenHead
 import dev.cm4ker.meshnet.app.ui.components.OmmeshSearchField
+import dev.cm4ker.meshnet.app.ui.components.OmmeshSheetGrab
 import dev.cm4ker.meshnet.app.ui.components.OmmeshSwitch
+import dev.cm4ker.meshnet.app.ui.components.OmmeshTextInput
 import dev.cm4ker.meshnet.app.ui.components.copyToClipboard
 import dev.cm4ker.meshnet.app.ui.components.formatDayLabel
+import dev.cm4ker.meshnet.app.ui.components.readSavedNodePassword
+import dev.cm4ker.meshnet.app.ui.components.sheetShape
 import dev.cm4ker.meshnet.app.ui.theme.LocalOmmeshColors
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -100,17 +114,18 @@ import java.util.TimeZone
 private const val MAX_PASSWORD_BYTES = 15
 
 fun aclRoleNameRu(role: Int?): String = when (role?.and(3)) {
-    3 -> "Администратор"
-    2 -> "Чтение и запись"
-    1 -> "Только чтение"
-    0 -> "Гость"
-    else -> "Вход выполнен"
+    3 -> OmmeshI18n.t("node.role.admin").replaceFirstChar { it.uppercaseChar() }
+    2 -> OmmeshI18n.t("node.role.readWrite").replaceFirstChar { it.uppercaseChar() }
+    1 -> OmmeshI18n.t("node.role.readOnly").replaceFirstChar { it.uppercaseChar() }
+    0 -> OmmeshI18n.t("node.role.guest").replaceFirstChar { it.uppercaseChar() }
+    else -> OmmeshI18n.t("mesh.profile.signedIn")
 }
 
 /**
  * 1-to-1 port of `apps/web/src/components/node/SignIn.tsx`:
  * Password sign-in sheet for a remote repeater, room server, or sensor,
- * with local password remembering and 15-byte firmware limit check.
+ * with local password remembering, 15-byte firmware limit check, live reply waiting,
+ * refusal error display, and "Обновить путь назад" (`relearnReturnPath`) recovery.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -118,26 +133,106 @@ fun NodeSignInSheet(
     contact: ContactRecord,
     login: LoginRecord?,
     online: Boolean,
+    remoteActive: dev.cm4ker.meshnet.app.model.RemoteJobRecord? = null,
+    relearn: Boolean = false,
     onSendLogin: (String) -> Unit,
+    onRelearnReturnPath: ((String) -> Unit)? = null,
+    onSignedIn: (() -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     val c = LocalOmmeshColors.current
     val context = LocalContext.current
     val prefs = remember(context) { context.getSharedPreferences("ommesh_prefs", Context.MODE_PRIVATE) }
-    val displayName = contact.name.ifBlank { contact.publicKey.take(10) }
+    val key = contact.publicKey.lowercase()
+    val displayName = contact.name.ifBlank { contact.publicKey.take(12) }
 
     var password by remember(contact.publicKey) {
-        mutableStateOf(prefs.getString("node_pwd_${contact.publicKey.lowercase()}", "") ?: "")
+        mutableStateOf(prefs.getString("node_pwd_$key", "") ?: "")
     }
-    var rememberPwd by remember { mutableStateOf(true) }
+    var rememberPwd by remember(contact.publicKey) { mutableStateOf(true) }
     var showPwd by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var silent by remember { mutableStateOf(false) }
+    var attemptStartMs by remember { mutableStateOf(0L) }
+    var attemptByFlood by remember { mutableStateOf(false) }
+    var attemptPassword by remember { mutableStateOf("") }
+
     val pwdBytes = password.toByteArray(Charsets.UTF_8).size
     val tooLong = pwdBytes > MAX_PASSWORD_BYTES
+
+    // Observe login reply arriving after attemptStartMs
+    androidx.compose.runtime.LaunchedEffect(login?.atMs, login?.ok, busy, attemptStartMs) {
+        if (!busy || attemptStartMs <= 0L) return@LaunchedEffect
+        val rec = login ?: return@LaunchedEffect
+        if (rec.atMs >= attemptStartMs) {
+            busy = false
+            if (rec.ok) {
+                if (rememberPwd && attemptPassword.isNotEmpty()) {
+                    prefs.edit().putString("node_pwd_$key", attemptPassword).apply()
+                } else if (!rememberPwd) {
+                    prefs.edit().remove("node_pwd_$key").apply()
+                }
+                if (onSignedIn != null) onSignedIn() else onDismiss()
+            } else {
+                error = if (attemptPassword.isNotEmpty()) {
+                    OmmeshI18n.t("node.signIn.refused")
+                } else {
+                    OmmeshI18n.t("node.signIn.unknownRadio")
+                }
+                silent = false
+            }
+        }
+    }
+
+    // Timeout if no login response arrives
+    androidx.compose.runtime.LaunchedEffect(busy, attemptStartMs) {
+        if (!busy || attemptStartMs <= 0L) return@LaunchedEffect
+        kotlinx.coroutines.delay(12_000L)
+        if (busy) {
+            busy = false
+            error = OmmeshI18n.t("node.signIn.noReply", "name" to displayName)
+            silent = !attemptByFlood
+        }
+    }
+
+    fun startSignIn(byFlood: Boolean) {
+        if (!online || tooLong || busy) return
+        busy = true
+        error = null
+        silent = false
+        attemptByFlood = byFlood
+        attemptPassword = password
+        attemptStartMs = System.currentTimeMillis()
+        if (byFlood && onRelearnReturnPath != null) {
+            onRelearnReturnPath(password)
+        } else {
+            onSendLogin(password)
+        }
+    }
+
+    val title = if (relearn) {
+        i18n("node.signIn.relearnTitle", "name" to displayName)
+    } else {
+        i18n("node.signIn.title", "name" to displayName)
+    }
+
+    val lastLoginNote = if (login != null && error == null) {
+        when {
+            login.ok && login.role != null ->
+                i18n("node.signIn.lastRole", "role" to aclRoleNameRu(login.role).lowercase())
+            !login.ok ->
+                i18n("node.signIn.lastRefused")
+            else -> null
+        }
+    } else null
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        containerColor = c.bg,
+        containerColor = c.elevated,
+        contentColor = c.text,
+        shape = c.sheetShape(),
         dragHandle = null
     ) {
         Column(
@@ -145,17 +240,27 @@ fun NodeSignInSheet(
                 .fillMaxWidth()
                 .navigationBarsPadding()
                 .imePadding()
-                .padding(top = 14.dp, bottom = 20.dp),
+                .verticalScroll(rememberScrollState())
+                .padding(bottom = 20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            OmmeshSheetGrab()
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp),
+                    .padding(start = 16.dp, end = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text("Войти на $displayName", color = c.text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                Text(
+                    text = title,
+                    color = c.text,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
                 OmmeshIconButton(onClick = onDismiss) {
                     OmmeshIcon(OmmeshIcons.Close, tint = c.textMuted, size = 18.dp)
                 }
@@ -168,48 +273,39 @@ fun NodeSignInSheet(
                     .padding(horizontal = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(c.panel)
-                        .border(1.dp, if (tooLong) c.danger else c.borderStrong, RoundedCornerShape(8.dp))
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Box(modifier = Modifier.weight(1f)) {
-                        if (password.isEmpty()) {
-                            Text("администратора или гостя", color = c.textFaint, fontSize = 14.sp)
+                Text(i18n("node.signIn.password"), color = c.textMuted, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                OmmeshTextInput(
+                    value = password,
+                    onValueChange = { password = it },
+                    placeholder = if (contact.type == 4) i18n("node.signIn.adminPassword") else i18n("node.signIn.adminOrGuest"),
+                    visualTransformation = if (showPwd) VisualTransformation.None else PasswordVisualTransformation(),
+                    isError = tooLong,
+                    keyboardOptions = KeyboardOptions(
+                        autoCorrectEnabled = false,
+                        imeAction = ImeAction.Done
+                    ),
+                    keyboardActions = KeyboardActions(onDone = { startSignIn(byFlood = relearn) }),
+                    trailing = {
+                        OmmeshIconButton(onClick = { showPwd = !showPwd }, size = 32.dp) {
+                            OmmeshIcon(
+                                if (showPwd) OmmeshIcons.EyeOff else OmmeshIcons.Eye,
+                                tint = if (showPwd) c.accent else c.textFaint,
+                                size = 18.dp
+                            )
                         }
-                        BasicTextField(
-                            value = password,
-                            onValueChange = { password = it },
-                            singleLine = true,
-                            textStyle = TextStyle(color = c.text, fontSize = 14.sp),
-                            cursorBrush = SolidColor(c.accent),
-                            visualTransformation = if (showPwd) VisualTransformation.None else PasswordVisualTransformation(),
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    }
-                    Text(
-                        text = if (showPwd) "Скрыть" else "Показать",
-                        color = c.accent,
-                        fontSize = 12.sp,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(4.dp))
-                            .clickable { showPwd = !showPwd }
-                            .padding(horizontal = 6.dp, vertical = 2.dp)
-                    )
-                }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
 
                 Text(
                     text = if (tooLong) {
-                        "Узел читает только первые $MAX_PASSWORD_BYTES байт, а этот пароль длиннее."
+                        i18n("node.signIn.tooLong", "max" to MAX_PASSWORD_BYTES)
                     } else {
-                        "Пустой подойдёт, если узел уже знает это радио или пускает посторонних читать."
+                        i18n("node.signIn.blank")
                     },
                     color = if (tooLong) c.danger else c.textFaint,
-                    fontSize = 12.sp
+                    fontSize = 12.sp,
+                    lineHeight = 16.sp
                 )
 
                 Row(
@@ -220,39 +316,76 @@ fun NodeSignInSheet(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Text("Запомнить пароль", color = c.text, fontSize = 13.5.sp)
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(i18n("node.signIn.remember"), color = c.text, fontSize = 14.sp)
+                        Text(i18n("connect.passwordKept.phone"), color = c.textFaint, fontSize = 12.sp)
+                    }
                     OmmeshSwitch(checked = rememberPwd, onCheckedChange = { rememberPwd = it })
                 }
 
-                if (login != null) {
+                if (!lastLoginNote.isNullOrBlank()) {
                     Text(
-                        text = if (login.ok) {
-                            "В прошлый раз — вход с ролью «${aclRoleNameRu(login.role).lowercase()}»."
-                        } else {
-                            "Прошлая попытка отклонена."
-                        },
-                        color = if (login.ok) c.success else c.danger,
+                        text = lastLoginNote,
+                        color = c.textMuted,
                         fontSize = 12.5.sp
                     )
                 }
 
-                OmmeshButton(
-                    onClick = {
-                        val key = contact.publicKey.lowercase()
-                        if (rememberPwd && password.isNotEmpty()) {
-                            prefs.edit().putString("node_pwd_$key", password).apply()
-                        } else if (!rememberPwd) {
-                            prefs.edit().remove("node_pwd_$key").apply()
+                if (relearn) {
+                    Text(
+                        text = i18n("node.signIn.relearnHint"),
+                        color = c.textMuted,
+                        fontSize = 12.5.sp,
+                        lineHeight = 17.sp
+                    )
+                }
+
+                if (!error.isNullOrBlank()) {
+                    Text(
+                        text = error!!,
+                        color = c.danger,
+                        fontSize = 13.sp,
+                        lineHeight = 18.sp
+                    )
+                }
+
+                if (silent && onRelearnReturnPath != null) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = i18n("node.signIn.relearnHint"),
+                            color = c.textMuted,
+                            fontSize = 12.5.sp,
+                            lineHeight = 17.sp
+                        )
+                        OmmeshButton(
+                            onClick = { startSignIn(byFlood = true) },
+                            enabled = online && !busy,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(i18n("node.signIn.relearn"), color = c.text, fontSize = 13.5.sp)
                         }
-                        onSendLogin(password)
-                        onDismiss()
-                    },
-                    variant = OmmeshButtonVariant.PRIMARY,
-                    size = OmmeshButtonSize.LG,
-                    enabled = online && !tooLong,
-                    modifier = Modifier.fillMaxWidth()
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)
                 ) {
-                    Text("Войти", color = c.accentContrast, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                    OmmeshButton(
+                        onClick = onDismiss,
+                        size = OmmeshButtonSize.DEFAULT
+                    ) {
+                        Text(i18n("common.cancel"), color = c.text, fontSize = 13.5.sp)
+                    }
+                    OmmeshButton(
+                        onClick = { startSignIn(byFlood = relearn) },
+                        variant = OmmeshButtonVariant.PRIMARY,
+                        size = OmmeshButtonSize.DEFAULT,
+                        busy = busy,
+                        enabled = online && !tooLong && !busy
+                    ) {
+                        Text(i18n("node.signIn.signIn"), color = c.accentContrast, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
+                    }
                 }
             }
         }
@@ -268,7 +401,7 @@ fun NodeSignInSheet(
  * - Floating autocomplete card (`.cli-pick`) and in-frame value hint bar (`.cli-hint-bar`)
  * - Rounded 16dp composer frame with Help button (tap: reference sheet, hold: menu) & Send circle inside
  */
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun NodeConsoleScreen(
     contact: ContactRecord? = null,
@@ -277,16 +410,26 @@ fun NodeConsoleScreen(
     online: Boolean,
     isRs: Boolean = false,
     mcrs: McrsInfo? = null,
+    hasBottomBar: Boolean = true,
     onSendCommand: (String) -> Unit,
     onClearHistory: () -> Unit,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    remoteActive: RemoteJobRecord? = null,
+    contacts: List<ContactRecord> = emptyList(),
+    login: LoginRecord? = null,
+    onSendLogin: ((String) -> Unit)? = null,
+    onRelearnReturnPath: ((String) -> Unit)? = null,
+    onShowToast: ((String) -> Unit)? = null
 ) {
     val c = LocalOmmeshColors.current
+    val lang = LocalOmmeshLang.current
     val context = LocalContext.current
+    val prefs = remember(context) { context.getSharedPreferences("ommesh_prefs", Context.MODE_PRIVATE) }
     val own = contact == null
     val person = contact?.type == 1
     val target = if (contact != null && !person) CliTarget.NODE else CliTarget.RADIO
-    val displayName = contact?.name?.ifBlank { contact.publicKey.take(10) } ?: selfName.ifBlank { "Радио" }
+    val displayName = contact?.name?.ifBlank { contact.publicKey.take(10) } ?: selfName.ifBlank { i18n("cli.group.radio") }
+    val nodeKey = contact?.publicKey?.lowercase().orEmpty()
 
     var draft by remember { mutableStateOf(TextFieldValue("")) }
     var inputFocused by remember { mutableStateOf(false) }
@@ -297,6 +440,49 @@ fun NodeConsoleScreen(
     var helpMenuOpen by remember { mutableStateOf(false) }
     var menuEntry by remember { mutableStateOf<ConsoleEntryRecord?>(null) }
     var confirmingCmd by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
+    var relearnSheetOpen by remember(nodeKey) { mutableStateOf(false) }
+    var relearning by remember(nodeKey) { mutableStateOf(false) }
+    var relearnStartedAtMs by remember(nodeKey) { mutableLongStateOf(0L) }
+    var relearnSuccessAtMs by remember(nodeKey) { mutableLongStateOf(0L) }
+    var relearnBannerMsg by remember(nodeKey) { mutableStateOf<String?>(null) }
+    val screenOpenedAtMs = remember(nodeKey) { System.currentTimeMillis() }
+
+    LaunchedEffect(login?.atMs, login?.ok, relearning, relearnStartedAtMs) {
+        if (!relearning || relearnStartedAtMs <= 0L) return@LaunchedEffect
+        val rec = login ?: return@LaunchedEffect
+        if (rec.atMs >= relearnStartedAtMs) {
+            relearning = false
+            if (rec.ok) {
+                relearnSuccessAtMs = System.currentTimeMillis()
+                val msg = OmmeshI18n.t("node.console.relearned", "name" to displayName, lang = lang)
+                if (onShowToast != null) onShowToast(msg) else relearnBannerMsg = msg
+            } else {
+                relearnSheetOpen = true
+            }
+        }
+    }
+
+    LaunchedEffect(relearning, relearnStartedAtMs) {
+        if (!relearning || relearnStartedAtMs <= 0L) return@LaunchedEffect
+        kotlinx.coroutines.delay(12_000L)
+        if (relearning) {
+            relearning = false
+            relearnSheetOpen = true
+        }
+    }
+
+    fun triggerRelearn() {
+        if (!online || relearning || contact == null) return
+        val saved = readSavedNodePassword(prefs, nodeKey)
+        if (saved != null && onRelearnReturnPath != null) {
+            relearning = true
+            relearnBannerMsg = null
+            relearnStartedAtMs = System.currentTimeMillis()
+            onRelearnReturnPath(saved)
+        } else {
+            relearnSheetOpen = true
+        }
+    }
 
     val listState = rememberLazyListState(
         initialFirstVisibleItemIndex = (entries.size - 1).coerceAtLeast(0)
@@ -356,14 +542,23 @@ fun NodeConsoleScreen(
         }
     }
 
-    val lastStatus = entries.lastOrNull()?.status
-    LaunchedEffect(entries.size, lastStatus) {
-        if (entries.isNotEmpty()) {
-            listState.scrollToItem(entries.lastIndex)
+    // Exact `wayBack` / timeout recovery condition from `Console.tsx:70-96`
+    val lastEntry = entries.lastOrNull()
+    val lastStatus = lastEntry?.status
+    val showWayBackBanner = !own &&
+        lastEntry != null &&
+        lastEntry.status == "timeout" &&
+        lastEntry.atMs >= screenOpenedAtMs &&
+        (relearnSuccessAtMs == 0L || lastEntry.atMs > relearnSuccessAtMs)
+
+    LaunchedEffect(entries.size, lastStatus, showWayBackBanner, relearnBannerMsg) {
+        val tailCount = if (showWayBackBanner || !relearnBannerMsg.isNullOrBlank()) 1 else 0
+        val lastIdx = entries.size + tailCount - 1
+        if (lastIdx >= 0) {
+            listState.scrollToItem(lastIdx)
         }
     }
 
-    val isWaiting = entries.any { it.status == "waiting" || it.status == "queued" }
     val density = LocalDensity.current
     val imeBottomDp = with(density) { WindowInsets.ime.getBottom(this).toDp() }
     val keyboardLift = (imeBottomDp - 52.dp).coerceAtLeast(0.dp)
@@ -372,94 +567,37 @@ fun NodeConsoleScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(c.bg)
-            .padding(bottom = keyboardLift)
+            .then(
+                if (hasBottomBar) Modifier.padding(bottom = keyboardLift)
+                else Modifier.imePadding()
+            )
     ) {
         // Exact `.screen-head` from NodePage.tsx (avatar + stacked title/name + QueuePill) or RadioPageView (title only)
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(c.bg)
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .statusBarsPadding()
-                    .height(51.dp)
-                    .padding(horizontal = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                OmmeshIconButton(onClick = onBack, size = 32.dp) {
-                    OmmeshIcon(OmmeshIcons.Back, tint = c.textMuted, size = 20.dp)
-                }
-                if (contact != null) {
-                    Row(
-                        modifier = Modifier
-                            .weight(1f)
-                            .padding(horizontal = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        OmmeshAvatar(
-                            name = displayName,
-                            size = 28.dp,
-                            nodeType = contact.type
-                        )
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Консоль",
-                                color = c.text,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                lineHeight = 19.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = displayName,
-                                color = c.textMuted,
-                                fontSize = 12.sp,
-                                lineHeight = 15.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-                    // Exact `.queue` on narrow screen (dot when idle, spinner when busy)
-                    Box(
-                        modifier = Modifier.padding(horizontal = 8.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        if (isWaiting) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(12.dp),
-                                strokeWidth = 2.dp,
-                                color = c.textMuted
-                            )
-                        } else {
-                            Box(
-                                modifier = Modifier
-                                    .size(8.dp)
-                                    .clip(CircleShape)
-                                    .background(c.textFaint)
-                            )
-                        }
-                    }
-                } else {
-                    Text(
-                        text = "Консоль радио",
-                        color = c.text,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier
-                            .weight(1f)
-                            .padding(horizontal = 2.dp)
+        if (contact != null) {
+            OmmeshScreenHead(
+                title = i18n("node.page.console"),
+                subtitle = displayName,
+                onBack = onBack,
+                leading = {
+                    OmmeshAvatar(
+                        name = displayName,
+                        size = 28.dp,
+                        nodeType = contact.type
+                    )
+                },
+                actions = {
+                    OmmeshQueuePill(
+                        remoteActive = remoteActive,
+                        nodeKey = contact.publicKey,
+                        contacts = contacts
                     )
                 }
-            }
-            HorizontalDivider(color = c.border, thickness = 1.dp)
+            )
+        } else {
+            OmmeshScreenHead(
+                title = i18n("radio.titles.console"),
+                onBack = onBack
+            )
         }
 
         // Console log + floating `.cli-pick` card over bottom of log (so log never shifts)
@@ -501,7 +639,7 @@ fun NodeConsoleScreen(
                             ) {
                                 Box(
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(10.dp))
+                                        .clip(c.shape(10.dp))
                                         .background(c.panel)
                                         .padding(horizontal = 9.dp, vertical = 3.dp)
                                 ) {
@@ -521,34 +659,85 @@ fun NodeConsoleScreen(
                         ConsoleEntryRow(
                             entry = entry,
                             timeStr = timeFmt.format(Date(entry.atMs)),
+                            showTag = !own,
                             onOpenMenu = { menuEntry = entry },
                             onRetry = { sendAgain(entry.command) }
                         )
                     }
                 }
+
+                // Exact lean inline `.c-wayback` inside the scrolling log (`Console.tsx:298-309`, `node-pages.css:199-206`)
+                if (showWayBackBanner) {
+                    item(key = "wayback") {
+                        FlowRow(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 2.dp, bottom = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically)
+                        ) {
+                            Text(
+                                text = if (person) i18n("node.console.personNoReply") else i18n("node.console.wayBack"),
+                                color = c.textMuted,
+                                fontSize = 12.sp,
+                                lineHeight = 16.sp,
+                                modifier = Modifier.align(Alignment.CenterVertically)
+                            )
+                            if (!person && (onRelearnReturnPath != null || onSendLogin != null)) {
+                                OmmeshButton(
+                                    onClick = { triggerRelearn() },
+                                    size = OmmeshButtonSize.SM,
+                                    busy = relearning,
+                                    enabled = online && !relearning
+                                ) {
+                                    Text(i18n("node.console.relearn"), color = c.text, fontSize = 12.sp)
+                                }
+                            }
+                        }
+                    }
+                } else if (!relearnBannerMsg.isNullOrBlank()) {
+                    item(key = "relearn_msg") {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 2.dp, bottom = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OmmeshIcon(OmmeshIcons.Check, tint = c.success, size = 14.dp)
+                            Text(relearnBannerMsg!!, color = c.textMuted, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                            OmmeshIconButton(onClick = { relearnBannerMsg = null }, size = 24.dp) {
+                                OmmeshIcon(OmmeshIcons.Close, tint = c.textMuted, size = 14.dp)
+                            }
+                        }
+                    }
+                }
             }
 
-            // Floating `.cli-pick` suggestion card anchored directly above `.compose`
+            // Floating `.cli-pick` suggestion card anchored directly above `.compose` (`max-height: 340px`, scrollable)
             if (assist.showList) {
                 Surface(
                     color = c.elevated,
-                    shape = RoundedCornerShape(8.dp),
+                    shape = c.shape(8.dp),
                     border = BorderStroke(1.dp, c.borderStrong),
                     shadowElevation = 8.dp,
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
+                        .heightIn(max = 340.dp)
                         .padding(horizontal = 8.dp, vertical = 4.dp)
                 ) {
                     Column(
-                        modifier = Modifier.padding(4.dp),
+                        modifier = Modifier
+                            .verticalScroll(rememberScrollState())
+                            .padding(4.dp),
                         verticalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
                         assist.shown.forEach { s ->
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clip(RoundedCornerShape(4.dp))
+                                    .clip(c.shape(4.dp))
                                     .clickable {
                                         applyDraft(s.fill)
                                         runCatching { focusRequester.requestFocus() }
@@ -579,7 +768,7 @@ fun NodeConsoleScreen(
                                 modifier = Modifier.padding(top = 2.dp)
                             )
                             Text(
-                                text = "ещё ${suggestions.total - CliCatalog.PICK_ROWS}",
+                                text = i18n("cli.more", count = suggestions.total - CliCatalog.PICK_ROWS),
                                 color = c.textFaint,
                                 fontSize = 11.sp,
                                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
@@ -594,7 +783,7 @@ fun NodeConsoleScreen(
                                 )
                             }
                             Text(
-                                text = "Что ввести: ${assist.activeHint}",
+                                text = i18n("cli.whatToEnter", "hint" to assist.activeHint),
                                 color = c.textMuted,
                                 fontSize = 11.sp,
                                 lineHeight = 15.sp,
@@ -611,6 +800,7 @@ fun NodeConsoleScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(c.bg)
+                .then(if (hasBottomBar) Modifier else Modifier.navigationBarsPadding())
                 .padding(8.dp)
         ) {
             // Exact `.chips.console-chips` when nothing is typed
@@ -627,8 +817,8 @@ fun NodeConsoleScreen(
                         Box(
                             modifier = Modifier
                                 .height(24.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .border(1.dp, c.borderStrong, RoundedCornerShape(12.dp))
+                                .clip(c.shape(12.dp))
+                                .border(1.dp, c.borderStrong, c.shape(12.dp))
                                 .clickable {
                                     applyDraft(s.fill)
                                     runCatching { focusRequester.requestFocus() }
@@ -648,14 +838,14 @@ fun NodeConsoleScreen(
                         Box(
                             modifier = Modifier
                                 .height(24.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .border(1.dp, c.borderStrong, RoundedCornerShape(12.dp))
+                                .clip(c.shape(12.dp))
+                                .border(1.dp, c.borderStrong, c.shape(12.dp))
                                 .clickable(onClick = onClearHistory)
                                 .padding(horizontal = 8.dp),
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
-                                text = "Очистить",
+                                text = i18n("common.clear"),
                                 color = c.textMuted,
                                 fontSize = 12.sp
                             )
@@ -668,11 +858,11 @@ fun NodeConsoleScreen(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(16.dp))
+                    .clip(c.shape(16.dp))
                     .border(
                         1.dp,
                         if (inputFocused) c.textFaint else c.borderStrong,
-                        RoundedCornerShape(16.dp)
+                        c.shape(16.dp)
                     )
             ) {
                 Column(modifier = Modifier.fillMaxWidth()) {
@@ -686,7 +876,7 @@ fun NodeConsoleScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Text(
-                                text = "Что ввести: ${assist.activeHint}",
+                                text = i18n("cli.whatToEnter", "hint" to assist.activeHint),
                                 color = c.textMuted,
                                 fontSize = 11.sp,
                                 lineHeight = 15.sp,
@@ -721,12 +911,14 @@ fun NodeConsoleScreen(
                                 .padding(start = 12.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
                             contentAlignment = Alignment.CenterStart
                         ) {
-                            if (draft.text.isEmpty() && !online) {
+                            if (draft.text.isEmpty()) {
                                 Text(
-                                    text = "Не подключено",
+                                    text = if (online) i18n("node.console.command") else i18n("node.console.disconnected"),
                                     color = c.textFaint,
                                     fontSize = 14.sp,
-                                    lineHeight = 20.sp
+                                    lineHeight = 20.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                             BasicTextField(
@@ -802,34 +994,39 @@ fun NodeConsoleScreen(
             onDismissRequest = { helpMenuOpen = false },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
             containerColor = c.elevated,
+            contentColor = c.text,
+            shape = c.sheetShape(),
             dragHandle = null
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .navigationBarsPadding()
-                    .padding(vertical = 10.dp)
+                    .padding(bottom = 18.dp)
             ) {
-                OmmeshLinkRow(
-                    icon = OmmeshIcons.Help,
-                    label = "Справка по командам",
-                    showChevron = false,
-                    onClick = {
-                        helpMenuOpen = false
-                        helpQuery = ""
-                        helpOpen = true
-                    }
-                )
-                HorizontalDivider(color = c.border)
-                OmmeshLinkRow(
-                    icon = OmmeshIcons.Trash,
-                    label = "Очистить историю команд",
-                    showChevron = false,
-                    onClick = {
-                        helpMenuOpen = false
-                        onClearHistory()
-                    }
-                )
+                OmmeshSheetGrab()
+                OmmeshGroup(onSheet = true) {
+                    OmmeshLinkRow(
+                        icon = OmmeshIcons.Help,
+                        label = i18n("cli.title"),
+                        showChevron = false,
+                        onClick = {
+                            helpMenuOpen = false
+                            helpQuery = ""
+                            helpOpen = true
+                        }
+                    )
+                    OmmeshRowDivider()
+                    OmmeshLinkRow(
+                        icon = OmmeshIcons.Trash,
+                        label = i18n("cli.clearHistory"),
+                        showChevron = false,
+                        onClick = {
+                            helpMenuOpen = false
+                            onClearHistory()
+                        }
+                    )
+                }
             }
         }
     }
@@ -845,14 +1042,17 @@ fun NodeConsoleScreen(
             onDismissRequest = { menuEntry = null },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
             containerColor = c.elevated,
+            contentColor = c.text,
+            shape = c.sheetShape(),
             dragHandle = null
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .navigationBarsPadding()
-                    .padding(vertical = 10.dp)
+                    .padding(bottom = 18.dp)
             ) {
+                OmmeshSheetGrab()
                 if (cmdText != null) {
                     Text(
                         text = cmdText,
@@ -861,42 +1061,48 @@ fun NodeConsoleScreen(
                         fontFamily = FontFamily.Monospace,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
-                    )
-                    HorizontalDivider(color = c.border)
-                    OmmeshLinkRow(
-                        icon = OmmeshIcons.Copy,
-                        label = "Копировать команду",
-                        showChevron = false,
-                        onClick = {
-                            copyToClipboard(context, "cli_cmd", cmdText)
-                            menuEntry = null
-                        }
+                        modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 10.dp)
                     )
                 }
-                if (replyText != null) {
-                    if (cmdText != null) HorizontalDivider(color = c.border)
-                    OmmeshLinkRow(
-                        icon = OmmeshIcons.Copy,
-                        label = "Копировать ответ",
-                        showChevron = false,
-                        onClick = {
-                            copyToClipboard(context, "cli_reply", replyText)
-                            menuEntry = null
-                        }
-                    )
-                }
-                if (cmdText != null && settled && online) {
-                    HorizontalDivider(color = c.border)
-                    OmmeshLinkRow(
-                        icon = OmmeshIcons.Refresh,
-                        label = "Отправить ещё раз",
-                        showChevron = false,
-                        onClick = {
-                            menuEntry = null
-                            sendAgain(cmdText)
-                        }
-                    )
+                OmmeshGroup(onSheet = true) {
+                    var hasPrev = false
+                    if (cmdText != null) {
+                        OmmeshLinkRow(
+                            icon = OmmeshIcons.Copy,
+                            label = i18n("node.console.copyCommand"),
+                            showChevron = false,
+                            onClick = {
+                                copyToClipboard(context, "cli_cmd", cmdText)
+                                menuEntry = null
+                            }
+                        )
+                        hasPrev = true
+                    }
+                    if (replyText != null) {
+                        if (hasPrev) OmmeshRowDivider()
+                        OmmeshLinkRow(
+                            icon = OmmeshIcons.Copy,
+                            label = i18n("node.console.copyReply"),
+                            showChevron = false,
+                            onClick = {
+                                copyToClipboard(context, "cli_reply", replyText)
+                                menuEntry = null
+                            }
+                        )
+                        hasPrev = true
+                    }
+                    if (cmdText != null && settled && online) {
+                        if (hasPrev) OmmeshRowDivider()
+                        OmmeshLinkRow(
+                            icon = OmmeshIcons.Refresh,
+                            label = i18n("node.console.sendAgain"),
+                            showChevron = false,
+                            onClick = {
+                                menuEntry = null
+                                sendAgain(cmdText)
+                            }
+                        )
+                    }
                 }
             }
         }
@@ -904,7 +1110,7 @@ fun NodeConsoleScreen(
 
     // Full Command Reference Sheet (exact `CommandHelp.tsx` + `Sheet.tsx`)
     if (helpOpen) {
-        val allCmds = remember(target, isRs, mcrs) { CliCatalog.commandsFor(target, isRs = isRs, mcrs = mcrs) }
+        val allCmds = remember(target, isRs, mcrs, lang) { CliCatalog.commandsFor(target, isRs = isRs, mcrs = mcrs) }
         val qLower = helpQuery.trim().lowercase()
         val grouped = remember(allCmds, qLower) {
             val filtered = if (qLower.isEmpty()) allCmds else {
@@ -917,30 +1123,38 @@ fun NodeConsoleScreen(
                 if (rows.isEmpty()) null else g to rows
             }
         }
+        val maxSheetHeight = (LocalConfiguration.current.screenHeightDp.dp * 0.85f).coerceAtLeast(320.dp)
         ModalBottomSheet(
             onDismissRequest = { helpOpen = false },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-            containerColor = c.bg,
+            containerColor = c.elevated,
+            contentColor = c.text,
+            shape = c.sheetShape(),
             dragHandle = null
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 620.dp)
+                    .heightIn(max = maxSheetHeight)
                     .navigationBarsPadding()
+                    .imePadding()
             ) {
+                OmmeshSheetGrab()
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = 8.dp),
+                        .padding(start = 16.dp, end = 8.dp, top = 2.dp, bottom = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
-                        text = "Справка по командам",
+                        text = i18n("cli.title"),
                         color = c.text,
                         fontSize = 15.sp,
-                        fontWeight = FontWeight.SemiBold
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
                     )
                     OmmeshIconButton(onClick = { helpOpen = false }, size = 32.dp) {
                         OmmeshIcon(OmmeshIcons.Close, tint = c.textMuted, size = 18.dp)
@@ -949,7 +1163,7 @@ fun NodeConsoleScreen(
                 OmmeshSearchField(
                     value = helpQuery,
                     onValueChange = { helpQuery = it },
-                    placeholder = "Поиск по команде или словам",
+                    placeholder = i18n("cli.search"),
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(start = 12.dp, end = 12.dp, bottom = 8.dp)
@@ -965,12 +1179,12 @@ fun NodeConsoleScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = 12.dp, vertical = 8.dp)
-                                .clip(RoundedCornerShape(8.dp))
+                                .clip(c.shape(8.dp))
                                 .background(c.accentSubtle)
                                 .padding(horizontal = 12.dp, vertical = 8.dp)
                         ) {
                             Text(
-                                text = "Узел ответит только на те команды, что знает его прошивка.",
+                                text = i18n("cli.note"),
                                 color = c.text,
                                 fontSize = 12.sp,
                                 lineHeight = 16.sp
@@ -986,14 +1200,14 @@ fun NodeConsoleScreen(
                                     .padding(24.dp),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Text("Ничего не нашлось", color = c.textMuted, fontSize = 13.sp)
+                                Text(i18n("mesh.list.noMatch"), color = c.textMuted, fontSize = 13.sp)
                             }
                         }
                     } else {
                         grouped.forEach { (group, rows) ->
                             item(key = "grp_${group.name}") {
                                 Text(
-                                    text = group.titleRu.uppercase(),
+                                    text = group.title.uppercase(),
                                     color = c.textFaint,
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.SemiBold,
@@ -1048,43 +1262,43 @@ fun NodeConsoleScreen(
         val (dangerCmd, fromField) = pendingDanger
         val warnBody = when {
             dangerCmd.startsWith("set radio", ignoreCase = true) ->
-                if (!own) "После следующей перезагрузки узел уйдёт с вашего канала. tempradio сначала пробует новые настройки на время."
-                else "После следующей перезагрузки это радио перейдёт на новые настройки."
+                if (!own) i18n("node.console.radioWarn")
+                else i18n("radio.console.radioWarn")
             dangerCmd.startsWith("password", ignoreCase = true) ||
                 dangerCmd.startsWith("set guest.password", ignoreCase = true) ->
-                "Со старым паролем больше не войти. Запомните новый пароль — его понадобится ввести при следующем входе."
-            else -> "$displayName выполнит её сразу."
+                i18n("node.console.passwordWarn")
+            else -> i18n("node.console.actsAtOnce", "name" to displayName)
         }
         val maskedDanger = CliCatalog.maskSensitive(dangerCmd.trim())
-        AlertDialog(
-            onDismissRequest = { confirmingCmd = null },
-            containerColor = c.elevated,
-            titleContentColor = c.text,
-            textContentColor = c.textMuted,
-            title = {
-                Text(
-                    text = "Отправить «$maskedDanger»?",
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
+        OmmeshConfirmDialog(
+            title = i18n("node.console.sendTitle", "command" to maskedDanger),
+            body = warnBody,
+            confirmLabel = i18n("common.send"),
+            confirmVariant = OmmeshButtonVariant.DANGER,
+            onConfirm = {
+                confirmingCmd = null
+                sendNow(dangerCmd, clearField = fromField)
             },
-            text = { Text(text = warnBody, fontSize = 13.sp, lineHeight = 18.sp) },
-            confirmButton = {
-                OmmeshButton(
-                    onClick = {
-                        confirmingCmd = null
-                        sendNow(dangerCmd, clearField = fromField)
-                    },
-                    variant = OmmeshButtonVariant.DANGER
-                ) {
-                    Text("Отправить", color = c.danger, fontSize = 13.sp)
-                }
+            onDismiss = { confirmingCmd = null }
+        )
+    }
+
+    if (relearnSheetOpen && contact != null) {
+        NodeSignInSheet(
+            contact = contact,
+            login = login,
+            online = online,
+            remoteActive = remoteActive,
+            relearn = true,
+            onSendLogin = { pwd -> onSendLogin?.invoke(pwd) },
+            onRelearnReturnPath = onRelearnReturnPath,
+            onSignedIn = {
+                relearnSheetOpen = false
+                relearnSuccessAtMs = System.currentTimeMillis()
+                val msg = OmmeshI18n.t("node.console.relearned", "name" to displayName, lang = lang)
+                if (onShowToast != null) onShowToast(msg) else relearnBannerMsg = msg
             },
-            dismissButton = {
-                OmmeshButton(onClick = { confirmingCmd = null }) {
-                    Text("Отмена", color = c.text, fontSize = 13.sp)
-                }
-            }
+            onDismiss = { relearnSheetOpen = false }
         )
     }
 }
@@ -1093,6 +1307,7 @@ fun NodeConsoleScreen(
 private fun ConsoleEntryRow(
     entry: ConsoleEntryRecord,
     timeStr: String,
+    showTag: Boolean = true,
     onOpenMenu: () -> Unit,
     onRetry: () -> Unit
 ) {
@@ -1112,13 +1327,15 @@ private fun ConsoleEntryRow(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(2.dp)
     ) {
-        // Exact `.c-cmd` (flush with 12dp console padding, 8dp gap)
+        // Exact `.c-cmd` (flush with 12dp console padding, 8dp gap):
+        // Nested weight(1f) Row keeps command + optional reply tag together while preventing long
+        // commands from pushing tag| or HH:mm off the right edge.
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(4.dp))
+                .clip(c.shape(4.dp))
                 .then(if (hasMenu) Modifier.clickable(onClick = onOpenMenu) else Modifier),
-            verticalAlignment = Alignment.CenterVertically,
+            verticalAlignment = Alignment.Top,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Text(
@@ -1128,23 +1345,29 @@ private fun ConsoleEntryRow(
                 lineHeight = 18.sp,
                 style = monoNoPad
             )
-            Text(
-                text = if (hasCmd) entry.command else "без запроса",
-                color = if (hasCmd) c.text else c.textMuted,
-                fontSize = 12.sp,
-                lineHeight = 18.sp,
-                style = monoNoPad
-            )
-            if (hasCmd && entry.tag.isNotBlank()) {
+            Row(
+                modifier = Modifier.weight(1f),
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 Text(
-                    text = "${entry.tag}|",
-                    color = c.textFaint,
-                    fontSize = 11.sp,
+                    text = if (hasCmd) entry.command else i18n("node.console.unasked"),
+                    color = if (hasCmd) c.text else c.textMuted,
+                    fontSize = 12.sp,
                     lineHeight = 18.sp,
-                    style = monoNoPad
+                    style = monoNoPad,
+                    modifier = Modifier.weight(1f, fill = false)
                 )
+                if (showTag && hasCmd && entry.tag.isNotBlank()) {
+                    Text(
+                        text = "${entry.tag}|",
+                        color = c.textFaint,
+                        fontSize = 11.sp,
+                        lineHeight = 18.sp,
+                        style = monoNoPad
+                    )
+                }
             }
-            Spacer(Modifier.weight(1f))
             Text(
                 text = timeStr,
                 color = c.textFaint,
@@ -1158,7 +1381,7 @@ private fun ConsoleEntryRow(
         Box(modifier = Modifier.padding(start = 16.dp)) {
             when (entry.status) {
                 "queued" -> Text(
-                    text = "в очереди",
+                    text = i18n("node.console.queued"),
                     color = c.textFaint,
                     fontSize = 12.sp,
                     lineHeight = 18.sp,
@@ -1174,7 +1397,7 @@ private fun ConsoleEntryRow(
                         color = c.textMuted
                     )
                     Text(
-                        text = "ожидание ответа…",
+                        text = i18n("node.console.waiting"),
                         color = c.textFaint,
                         fontSize = 12.sp,
                         lineHeight = 18.sp,
@@ -1183,7 +1406,7 @@ private fun ConsoleEntryRow(
                 }
                 "timeout" -> Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        text = "нет ответа",
+                        text = i18n("node.console.noReply"),
                         color = c.danger,
                         fontSize = 12.sp,
                         lineHeight = 18.sp,
@@ -1197,7 +1420,7 @@ private fun ConsoleEntryRow(
                             style = monoNoPad
                         )
                         Text(
-                            text = "Отправить ещё раз",
+                            text = i18n("node.console.sendAgain"),
                             color = c.accent,
                             fontSize = 12.sp,
                             lineHeight = 18.sp,
@@ -1207,7 +1430,7 @@ private fun ConsoleEntryRow(
                     }
                 }
                 "failed" -> Text(
-                    text = entry.error?.ifBlank { "Ошибка" } ?: "Ошибка",
+                    text = entry.error?.ifBlank { i18n("common.error.timedOut") } ?: i18n("common.error.timedOut"),
                     color = c.danger,
                     fontSize = 12.sp,
                     lineHeight = 18.sp,

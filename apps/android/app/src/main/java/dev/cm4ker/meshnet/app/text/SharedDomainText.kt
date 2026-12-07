@@ -45,11 +45,31 @@ object SharedDomainText {
         }
     }
 
+    private val emojiCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private const val NO_EMOJI_SENTINEL = "\u0000"
+
     fun emojiOnlyCount(text: String): Int? =
         domainEmojiOnlyCount(text)?.toInt()
 
-    fun firstEmojiGrapheme(name: String): String? =
-        if (name.isEmpty()) null else domainFirstEmojiGrapheme(name)
+    fun firstEmojiGrapheme(name: String): String? {
+        if (name.isEmpty()) return null
+        // Pure ASCII names can never contain emoji; skip JNA FFI completely on LazyColumn bind!
+        var hasNonAscii = false
+        for (idx in 0 until name.length) {
+            if (name[idx].code >= 128) {
+                hasNonAscii = true
+                break
+            }
+        }
+        if (!hasNonAscii) return null
+        emojiCache[name]?.let { cached ->
+            return if (cached === NO_EMOJI_SENTINEL) null else cached
+        }
+        val found = domainFirstEmojiGrapheme(name)
+        if (emojiCache.size > 512) emojiCache.clear()
+        emojiCache[name] = found ?: NO_EMOJI_SENTINEL
+        return found
+    }
 
     fun parsePastedKey(raw: String): ParsedPastedKey? {
         val t = raw.trim()

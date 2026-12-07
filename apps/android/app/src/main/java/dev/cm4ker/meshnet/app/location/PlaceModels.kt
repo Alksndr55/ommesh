@@ -31,7 +31,15 @@ import org.json.JSONObject
 import java.util.Locale
 import kotlin.coroutines.resume
 import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.floor
+import kotlin.math.log10
 import kotlin.math.max
+import kotlin.math.pow
+import kotlin.math.roundToInt
+import kotlin.math.sin
+import kotlin.math.sqrt
 
 /**
  * 1-to-1 port of `apps/web/src/lib/place.ts`, `placeDraft.ts`, and `phonePosition.ts`.
@@ -304,8 +312,11 @@ object PhoneLocationStore {
     val state: StateFlow<PhoneLocationState> = _state.asStateFlow()
 
     private var watchCount = 0
+    private var highFreqCount = 0
+    private var currentHighFreq = false
     private var activeListener: LocationListener? = null
     private var activeManager: LocationManager? = null
+    private var activeContext: Context? = null
 
     fun hasPermission(context: Context): Boolean {
         val fine = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
@@ -424,46 +435,143 @@ object PhoneLocationStore {
     }
 
     @SuppressLint("MissingPermission")
-    fun startWatch(context: Context): () -> Unit {
-        watchCount += 1
-        if (watchCount == 1 && hasPermission(context) && isLocationEnabled(context)) {
-            val lm = context.applicationContext.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
-            if (lm != null) {
-                val listener = object : LocationListener {
-                    override fun onLocationChanged(location: Location) {
-                        _state.value = PhoneLocationState(fix = toFix(location), problem = null)
-                    }
-                    @Suppress("OVERRIDE_DEPRECATION")
-                    @Deprecated("Deprecated in Java")
-                    override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
-                    override fun onProviderEnabled(provider: String) {}
-                    override fun onProviderDisabled(provider: String) {}
-                }
-                activeManager = lm
-                activeListener = listener
-                val providers = listOfNotNull(
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && lm.allProviders.contains(LocationManager.FUSED_PROVIDER)) LocationManager.FUSED_PROVIDER else null,
-                    if (lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) LocationManager.GPS_PROVIDER else null,
-                    if (lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) LocationManager.NETWORK_PROVIDER else null
-                )
-                for (p in providers) {
-                    runCatching {
-                        lm.requestLocationUpdates(p, 5_000L, 5f, listener, Looper.getMainLooper())
-                    }
-                }
+    private fun bindWatcher(context: Context, highFrequency: Boolean) {
+        activeListener?.let { l -> runCatching { activeManager?.removeUpdates(l) } }
+        activeListener = null
+        activeManager = null
+        if (!hasPermission(context) || !isLocationEnabled(context)) return
+        val lm = context.applicationContext.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return
+        val listener = object : LocationListener {
+            override fun onLocationChanged(location: Location) {
+                _state.value = PhoneLocationState(fix = toFix(location), problem = null)
             }
+            @Suppress("OVERRIDE_DEPRECATION")
+            @Deprecated("Deprecated in Java")
+            override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
+            override fun onProviderEnabled(provider: String) {}
+            override fun onProviderDisabled(provider: String) {}
+        }
+        activeManager = lm
+        activeListener = listener
+        currentHighFreq = highFrequency
+        val minTimeMs = if (highFrequency) 1_000L else 5_000L
+        val minDistM = if (highFrequency) 0f else 5f
+        val providers = listOfNotNull(
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && lm.allProviders.contains(LocationManager.FUSED_PROVIDER)) LocationManager.FUSED_PROVIDER else null,
+            if (lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) LocationManager.GPS_PROVIDER else null,
+            if (lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) LocationManager.NETWORK_PROVIDER else null
+        )
+        for (p in providers) {
+            runCatching {
+                lm.requestLocationUpdates(p, minTimeMs, minDistM, listener, Looper.getMainLooper())
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun startWatch(context: Context, highFrequency: Boolean = false): () -> Unit {
+        val appCtx = context.applicationContext
+        activeContext = appCtx
+        watchCount += 1
+        if (highFrequency) highFreqCount += 1
+        val wantHighFreq = highFreqCount > 0
+        if (activeListener == null || currentHighFreq != wantHighFreq) {
+            bindWatcher(appCtx, wantHighFreq)
         }
         var released = false
         return {
             if (!released) {
                 released = true
                 watchCount = max(0, watchCount - 1)
+                if (highFrequency) highFreqCount = max(0, highFreqCount - 1)
                 if (watchCount == 0) {
                     activeListener?.let { l -> runCatching { activeManager?.removeUpdates(l) } }
                     activeListener = null
                     activeManager = null
+                    currentHighFreq = false
+                } else {
+                    val stillHigh = highFreqCount > 0
+                    if (currentHighFreq != stillHigh) {
+                        activeContext?.let { ctx -> bindWatcher(ctx, stillHigh) }
+                    }
                 }
             }
         }
     }
+}
+
+/* ---------- Geo math matching apps/web/src/lib/geo.ts ---------- */
+
+private const val EARTH_RADIUS_M = 6_371_000.0
+private const val COURSE_SPEED_MPS = 2.0
+private const val COURSE_STALE_MS = 20_000L
+
+fun geoDistanceMeters(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
+    val dLat = Math.toRadians(lat2 - lat1)
+    val dLon = Math.toRadians(lon2 - lon1)
+    val a = sin(dLat / 2.0).let { it * it } +
+        cos(Math.toRadians(lat1)) * cos(Math.toRadians(lat2)) * sin(dLon / 2.0).let { it * it }
+    return 2.0 * EARTH_RADIUS_M * atan2(sqrt(a), sqrt((1.0 - a).coerceAtLeast(0.0)))
+}
+
+fun geoBearingDeg(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
+    val phi1 = Math.toRadians(lat1)
+    val phi2 = Math.toRadians(lat2)
+    val dLam = Math.toRadians(lon2 - lon1)
+    val y = sin(dLam) * cos(phi2)
+    val x = cos(phi1) * sin(phi2) - sin(phi1) * cos(phi2) * cos(dLam)
+    return (Math.toDegrees(atan2(y, x)) + 360.0) % 360.0
+}
+
+data class ScaleBarSpec(val metres: Double, val px: Int)
+
+/** The longest round length (1, 2 or 5 times a power of ten) a map scale of `maxPx` can show. */
+fun geoScaleBar(metresPerPx: Double, maxPx: Double): ScaleBarSpec {
+    if (!metresPerPx.isFinite() || metresPerPx <= 0.0 || maxPx <= 0.0) return ScaleBarSpec(100.0, 48)
+    val most = metresPerPx * maxPx
+    val ten = 10.0.pow(floor(log10(most)))
+    val metres = ten * when {
+        most >= 5.0 * ten -> 5.0
+        most >= 2.0 * ten -> 2.0
+        else -> 1.0
+    }
+    return ScaleBarSpec(metres = metres, px = (metres / metresPerPx).roundToInt().coerceAtLeast(1))
+}
+
+data class CourseAnchor(val lat: Double, val lon: Double, val atMs: Long)
+
+data class CourseStep(
+    val from: CourseAnchor,
+    val course: Double?,
+    val moving: Boolean
+)
+
+/**
+ * Computes heading clockwise from north once the phone moves at least `max(10m, accuracy/2)`
+ * at >= 2 m/s; keeps the prior course when stopped so the map never spins at a traffic light.
+ */
+fun geoCourseStep(
+    from: CourseAnchor?,
+    fix: PhoneFix,
+    kept: Double?
+): CourseStep {
+    val here = CourseAnchor(fix.lat, fix.lon, fix.atMs)
+    if (from == null) return CourseStep(from = here, course = kept, moving = false)
+    val metres = geoDistanceMeters(from.lat, from.lon, fix.lat, fix.lon)
+    val seconds = (fix.atMs - from.atMs) / 1000.0
+    if (metres < max(10.0, fix.accuracy / 2.0)) {
+        return CourseStep(
+            from = if (fix.atMs - from.atMs > COURSE_STALE_MS) here else from,
+            course = kept,
+            moving = false
+        )
+    }
+    if (seconds <= 0.0 || metres / seconds < COURSE_SPEED_MPS) {
+        return CourseStep(from = here, course = kept, moving = false)
+    }
+    return CourseStep(
+        from = here,
+        course = geoBearingDeg(from.lat, from.lon, fix.lat, fix.lon),
+        moving = true
+    )
 }

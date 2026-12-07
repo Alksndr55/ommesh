@@ -3,6 +3,7 @@ package dev.cm4ker.meshnet.app.model
 import androidx.compose.runtime.Immutable
 import dev.cm4ker.meshnet.core.FfiMessage
 import dev.cm4ker.meshnet.core.domainBatteryPercent
+import org.json.JSONArray
 import org.json.JSONObject
 
 enum class SessionStatus {
@@ -21,6 +22,50 @@ enum class SessionStatus {
     }
 }
 
+/**
+ * Explicit connection handshake stage driving the 3-step connect progress bar
+ * (matching web `RadioCard.tsx` and `session.connectStep`).
+ */
+enum class ConnectStage {
+    IDLE,
+    TRANSPORT,
+    HELLO,
+    HISTORY,
+    DONE,
+    READY;
+
+    val isBusy: Boolean
+        get() = this == TRANSPORT || this == HELLO || this == HISTORY
+
+    val isInProgress: Boolean
+        get() = isBusy || this == DONE
+}
+
+/**
+ * Pure transition helper for [ConnectStage] on outgoing MeshCore handshake commands,
+ * kept pure so unit tests can cover every real-device transition without Android runtime.
+ */
+object ConnectStageMachine {
+    const val CMD_GET_CONTACTS = 0x04
+    const val CMD_SET_DEVICE_TIME = 0x06
+
+    fun onOutgoingCommand(current: ConnectStage, commandOpcode: Int): ConnectStage = when {
+        current == ConnectStage.HELLO && commandOpcode == CMD_SET_DEVICE_TIME -> ConnectStage.HISTORY
+        (current == ConnectStage.HELLO || current == ConnectStage.HISTORY) &&
+            commandOpcode == CMD_GET_CONTACTS -> ConnectStage.DONE
+        else -> current
+    }
+
+    fun onSessionStatus(current: ConnectStage, status: SessionStatus): ConnectStage = when {
+        status == SessionStatus.READY && (current == ConnectStage.HELLO || current == ConnectStage.HISTORY) ->
+            ConnectStage.DONE
+        status == SessionStatus.DISCONNECTED &&
+            (current == ConnectStage.HELLO || current == ConnectStage.HISTORY || current == ConnectStage.DONE) ->
+            ConnectStage.IDLE
+        else -> current
+    }
+}
+
 @Immutable
 data class SelfInfo(
     val advType: Int,
@@ -36,8 +81,32 @@ data class SelfInfo(
     val name: String,
     val telemetryModeBase: Int = 0,
     val telemetryModeLocation: Int = 0,
-    val telemetryModeEnvironment: Int = 0
-)
+    val telemetryModeEnvironment: Int = 0,
+    val manualAddContacts: Int = 0,
+    val advertLocPolicy: Int = 0,
+    val multiAcks: Int = 0
+) {
+    /** Serializes in canonical Rust `SelfInfoRecord` camelCase JSON for `Session.resumeCached`. */
+    fun toJson(): String = JSONObject()
+        .put("advType", advType)
+        .put("txPower", txPower)
+        .put("maxTxPower", maxTxPower)
+        .put("publicKey", publicKey)
+        .put("lat", lat)
+        .put("lon", lon)
+        .put("multiAcks", multiAcks)
+        .put("advertLocPolicy", advertLocPolicy)
+        .put("telemetryModeBase", telemetryModeBase)
+        .put("telemetryModeLocation", telemetryModeLocation)
+        .put("telemetryModeEnvironment", telemetryModeEnvironment)
+        .put("manualAddContacts", manualAddContacts)
+        .put("frequencyKhz", frequencyKhz)
+        .put("bandwidthHz", bandwidthHz)
+        .put("spreadingFactor", spreadingFactor)
+        .put("codingRate", codingRate)
+        .put("name", name)
+        .toString()
+}
 
 @Immutable
 data class DeviceInfo(
@@ -48,8 +117,25 @@ data class DeviceInfo(
     val manufacturer: String,
     val firmwareVersion: String,
     val repeatEnabled: Boolean? = null,
-    val pathHashMode: Int? = null
-)
+    val pathHashMode: Int? = null,
+    val blePin: Int? = null
+) {
+    /**
+     * Serializes in canonical Rust `DeviceInfo` camelCase JSON for `Session.resumeCached`.
+     * Omits the BLE PIN (`0`) by default so the PIN is never persisted on disk (`link.ts`).
+     */
+    fun toJson(includeBlePin: Boolean = false): String = JSONObject()
+        .put("firmwareVerCode", firmwareVerCode)
+        .put("maxContacts", maxContacts)
+        .put("maxChannels", maxChannels)
+        .put("blePin", if (includeBlePin) (blePin ?: 0) else 0)
+        .put("buildDate", buildDate)
+        .put("manufacturer", manufacturer)
+        .put("firmwareVersion", firmwareVersion)
+        .put("repeatEnabled", repeatEnabled ?: JSONObject.NULL)
+        .put("pathHashMode", pathHashMode ?: JSONObject.NULL)
+        .toString()
+}
 
 @Immutable
 data class OwnStats(
@@ -148,6 +234,7 @@ data class NeighbourRecord(
 @Immutable
 data class NodeNeighboursMeta(
     val total: Int = 0,
+    val order: Int = 0,
     val atMs: Long = 0L
 )
 
@@ -208,14 +295,35 @@ data class ChannelRecord(
 
 enum class MessageDirection { IN, OUT }
 
-enum class MessageStatus { SENDING, SENT, DELIVERED, FAILED }
+enum class MessageStatus {
+    SENDING,
+    SENT,
+    DELIVERED,
+    FAILED,
+    QUEUED,
+    UNHEARD,
+    UNCONFIRMED
+}
+
+@Immutable
+data class MessageEcho(
+    val snr: Double,
+    val hops: Int,
+    val pathHex: String,
+    val path: List<String> = emptyList(),
+    val byName: String? = null
+)
 
 @Immutable
 data class ReactionRecord(
     val emoji: String,
     val by: String,
     val stamp: Long = 0L,
-    val mine: Boolean = false
+    val mine: Boolean = false,
+    val relays: Int = 0,
+    val unheard: Boolean = false,
+    val unread: Boolean = false,
+    val at: Long = 0L
 )
 
 @Immutable
@@ -272,9 +380,46 @@ data class MessageRecord(
     val ackTag: Long?,
     val roundTripMs: Long?,
     val error: String?,
-    val reactions: List<ReactionRecord> = emptyList()
+    val reactions: List<ReactionRecord> = emptyList(),
+    val echoes: List<MessageEcho> = emptyList(),
+    val routeHex: String? = null,
+    val flood: Boolean = false,
+    val original: String? = null,
+    val sentAt: Long = 0L,
+    val attempt: Int = 0,
+    val maxAttempts: Int = 0,
+    val nextRetryAt: Long? = null
 ) {
     companion object {
+        fun parseEchoesJson(raw: String?): List<MessageEcho> {
+            if (raw.isNullOrBlank() || raw == "[]") return emptyList()
+            val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
+            if (arr.length() == 0) return emptyList()
+            val out = ArrayList<MessageEcho>(arr.length())
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val pathArr = o.optJSONArray("path")
+                val pathList = if (pathArr != null && pathArr.length() > 0) {
+                    List(pathArr.length()) { idx -> pathArr.optString(idx) }.filter { it.isNotEmpty() }
+                } else {
+                    emptyList()
+                }
+                val byName = if (o.has("byName") && !o.isNull("byName")) {
+                    o.optString("byName").ifEmpty { null }
+                } else null
+                out.add(
+                    MessageEcho(
+                        snr = o.optDouble("snr", 0.0),
+                        hops = o.optInt("hops", pathList.size),
+                        pathHex = o.optString("pathHex", ""),
+                        path = pathList,
+                        byName = byName
+                    )
+                )
+            }
+            return out
+        }
+
         fun fromFfi(m: FfiMessage): MessageRecord = MessageRecord(
             id = m.id,
             conversation = m.conversation,
@@ -288,7 +433,11 @@ data class MessageRecord(
             status = when (m.status.toInt()) {
                 0 -> MessageStatus.SENDING
                 1 -> MessageStatus.SENT
+                2 -> MessageStatus.DELIVERED
                 3 -> MessageStatus.FAILED
+                4 -> MessageStatus.QUEUED
+                5 -> MessageStatus.UNHEARD
+                6 -> MessageStatus.UNCONFIRMED
                 else -> MessageStatus.DELIVERED
             },
             ackTag = m.ackTag?.toLong(),
@@ -302,19 +451,145 @@ data class MessageRecord(
                         emoji = r.emoji,
                         by = r.by,
                         stamp = r.stamp.toLong(),
-                        mine = r.mine
+                        mine = r.mine,
+                        relays = r.relays.toInt(),
+                        unheard = r.unheard,
+                        unread = r.unread,
+                        at = r.at
                     )
                 }
-            }
+            },
+            echoes = parseEchoesJson(m.echoesJson),
+            routeHex = m.routeHex,
+            flood = m.flood,
+            original = m.original,
+            sentAt = m.sentAt,
+            attempt = m.attempt.toInt(),
+            maxAttempts = m.maxAttempts.toInt(),
+            nextRetryAt = m.nextRetryAt
         )
     }
 }
 
 @Immutable
+data class ClockReadingRecord(
+    val drift: Long,
+    val atMs: Long,
+    val reset: Boolean = false
+)
+
+@Immutable
 data class LoginRecord(
     val ok: Boolean,
     val role: Int?,
+    val firmwareLevel: Int? = null,
+    val serverTime: Long? = null,
+    val clock: ClockReadingRecord? = null,
     val atMs: Long
+) {
+    /** A legacy "OK" sign-in names no role; it came from firmware that let only admins in. */
+    val isAdmin: Boolean get() = ok && (role == null || (role and 3) == 3)
+}
+
+@Immutable
+data class NodeStatsData(
+    val batteryMv: Int,
+    val txQueueLen: Int,
+    val noiseFloor: Int,
+    val lastRssi: Int,
+    val packetsRecv: Long,
+    val packetsSent: Long,
+    val airTimeSecs: Long,
+    val upTimeSecs: Long,
+    val sentFlood: Long,
+    val sentDirect: Long,
+    val recvFlood: Long,
+    val recvDirect: Long,
+    val errEvents: Int,
+    val lastSnr: Double,
+    val directDups: Int,
+    val floodDups: Int,
+    val rxAirTimeSecs: Long? = null,
+    val recvErrors: Long? = null,
+    val posted: Int? = null,
+    val postPushes: Int? = null
+)
+
+@Immutable
+data class NodeStatsRecord(
+    val stats: NodeStatsData,
+    val atMs: Long
+)
+
+@Immutable
+data class NodeRawStatusRecord(
+    val rawLen: Int,
+    val atMs: Long
+)
+
+@Immutable
+data class StatusSampleRecord(
+    val atMs: Long,
+    val batteryMv: Int? = null,
+    val noiseFloor: Int? = null
+)
+
+@Immutable
+data class BatterySampleRecord(
+    val atMs: Long,
+    val mv: Int,
+    val n: Int = 1
+)
+
+@Immutable
+data class ReadingSampleRecord(
+    val atMs: Long,
+    val value: Double
+)
+
+@Immutable
+data class OwnerInfoRecord(
+    val firmware: String,
+    val name: String,
+    val owner: String,
+    val atMs: Long
+)
+
+@Immutable
+data class NodeMcrsRecord(
+    val version: Int,
+    val board: Int,
+    val role: Int,
+    val counter: Long,
+    val caps: Long,
+    val productVersion: String,
+    val atMs: Long
+)
+
+@Immutable
+data class AccessEntryRecord(
+    val prefix: String,
+    val permissions: Int
+)
+
+@Immutable
+data class AccessListRecord(
+    val entries: List<AccessEntryRecord> = emptyList(),
+    val atMs: Long = 0L
+)
+
+@Immutable
+data class NodeSettingRecord(
+    val value: String,
+    val atMs: Long
+)
+
+@Immutable
+data class RemoteJobRecord(
+    val id: String,
+    val key: String,
+    val label: String,
+    val startedAtMs: Long
 )
 
 @Immutable
@@ -392,6 +667,276 @@ data class PeerDataRouteStatus(
 )
 
 @Immutable
+data class RegionSurveyEntry(
+    val name: String,
+    val repeaters: Int
+)
+
+@Immutable
+data class RegionSurveyState(
+    val phase: String,
+    val done: Int = 0,
+    val total: Int = 0,
+    val asked: Int = 0,
+    val answered: Int = 0,
+    val regions: List<RegionSurveyEntry> = emptyList(),
+    val error: String? = null
+) {
+    val busy: Boolean get() = phase == "listening" || phase == "asking"
+}
+
+@Immutable
+data class DiscoverHitRecord(
+    val keyHex: String,
+    val nodeType: Int,
+    val snrIn: Double,
+    val snrOut: Double,
+    val rssi: Int,
+    val atMs: Long
+)
+
+@Immutable
+data class WhoHearsState(
+    val listening: Boolean = false,
+    val startedAtMs: Long? = null,
+    val atMs: Long? = null,
+    val asks: List<Long> = emptyList(),
+    val error: String? = null
+) {
+    companion object {
+        const val LISTEN_MS = 10_000L
+        const val LIMIT = 4
+        const val WINDOW_MS = 120_000L
+    }
+
+    /** Remaining asks before repeaters stop answering (4 in 2 min) and when the next slot opens. */
+    fun asksLeft(nowMs: Long = System.currentTimeMillis()): Pair<Int, Long?> {
+        val recent = asks.filter { nowMs - it < WINDOW_MS }.sorted()
+        val left = (LIMIT - recent.size).coerceAtLeast(0)
+        val nextAt = if (recent.size >= LIMIT) recent.first() + WINDOW_MS else null
+        return left to nextAt
+    }
+}
+
+@Immutable
+data class AutoAddConfig(
+    val config: Int,
+    val maxHops: Int
+)
+
+@Immutable
+data class AllowedRepeatFreq(
+    val lowerKhz: Int,
+    val upperKhz: Int
+)
+
+@Immutable
+data class RadioTuning(
+    val rxDelayBase: Double,
+    val airtimeFactor: Double
+)
+
+@Immutable
+data class ResyncProgress(
+    val step: String,
+    val done: Int,
+    val total: Int,
+    val running: Boolean,
+    val newContacts: Int,
+    val newMessages: Int,
+    val error: String? = null
+)
+
+@Immutable
+data class RemovedContactRecord(
+    val contact: ContactRecord,
+    val atMs: Long,
+    val by: String
+)
+
+@Immutable
+data class WifiState(
+    val ssid: String? = null,
+    val enabled: Boolean = false,
+    val connected: Boolean = false,
+    val ip: String? = null,
+    val pending: Boolean = false,
+    val password: String? = null
+)
+
+@Immutable
+data class SensorSeriesPoint(
+    val atMs: Long,
+    val value: Double
+)
+
+@Immutable
+data class SensorSeriesChannel(
+    val channel: Int,
+    val lppType: Int,
+    val min: Double,
+    val max: Double,
+    val avg: Double,
+    val points: List<SensorSeriesPoint> = emptyList()
+)
+
+@Immutable
+data class SensorSeriesData(
+    val windowSecs: Int,
+    val time: Long,
+    val series: List<SensorSeriesChannel> = emptyList(),
+    val atMs: Long = 0L
+)
+
+@Immutable
+data class SensorThreshold(
+    val channel: Int,
+    val type: String,
+    val delta: Double
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("channel", channel)
+        .put("type", type)
+        .put("delta", delta)
+
+    companion object {
+        fun listToJson(thresholds: List<SensorThreshold>): String {
+            val arr = JSONArray()
+            for (t in thresholds) arr.put(t.toJson())
+            return arr.toString()
+        }
+    }
+}
+
+@Immutable
+data class SensorWatchData(
+    val tag: Long = 0L,
+    val thresholds: List<SensorThreshold> = emptyList(),
+    val state: String = "",
+    val untilMs: Long? = null,
+    val region: String? = null,
+    val askedAtMs: Long = 0L
+)
+
+@Immutable
+data class RawProtocolFrame(
+    val atMs: Long,
+    val direction: String,
+    val hex: String,
+    val kind: String
+) {
+    companion object {
+        fun parseListJson(raw: String?): List<RawProtocolFrame> {
+            if (raw.isNullOrBlank() || raw == "[]") return emptyList()
+            val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
+            val out = ArrayList<RawProtocolFrame>(arr.length())
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                out.add(
+                    RawProtocolFrame(
+                        atMs = o.optLong("atMs", 0L),
+                        direction = o.optString("direction", ""),
+                        hex = o.optString("hex", ""),
+                        kind = o.optString("kind", "")
+                    )
+                )
+            }
+            return out
+        }
+    }
+}
+
+@Immutable
+data class RestorePlanSummary(
+    val savedMs: Long,
+    val sameRadio: Boolean,
+    val radioName: String,
+    val radioKey: String,
+    val hasPrivateKey: Boolean,
+    val contactsToAdd: Int,
+    val room: Int?,
+    val overflow: Int,
+    val channelsToAdd: Int,
+    val totalChannels: Int,
+    val messages: Int,
+    val chats: Int,
+    val availableParts: List<String> = emptyList()
+) {
+    companion object {
+        fun fromJson(raw: String?): RestorePlanSummary? {
+            if (raw.isNullOrBlank()) return null
+            val o = runCatching { JSONObject(raw) }.getOrNull() ?: return null
+            val partsArr = o.optJSONArray("availableParts")
+            val parts = if (partsArr != null) {
+                List(partsArr.length()) { idx -> partsArr.optString(idx) }.filter { it.isNotEmpty() }
+            } else emptyList()
+            return RestorePlanSummary(
+                savedMs = o.optLong("savedMs", 0L),
+                sameRadio = o.optBoolean("sameRadio", false),
+                radioName = o.optString("radioName", ""),
+                radioKey = o.optString("radioKey", ""),
+                hasPrivateKey = o.optBoolean("hasPrivateKey", false),
+                contactsToAdd = o.optInt("contactsToAdd", 0),
+                room = if (o.has("room") && !o.isNull("room")) o.optInt("room") else null,
+                overflow = o.optInt("overflow", 0),
+                channelsToAdd = o.optInt("channelsToAdd", 0),
+                totalChannels = o.optInt("totalChannels", 0),
+                messages = o.optInt("messages", 0),
+                chats = o.optInt("chats", 0),
+                availableParts = parts
+            )
+        }
+    }
+}
+
+@Immutable
+data class SqliteImportResult(
+    val ok: Boolean,
+    val radioKey: String? = null,
+    val contactsAdded: Int = 0,
+    val channelsAdded: Int = 0,
+    val messagesAdded: Int = 0,
+    val consoleSkipped: Int = 0,
+    val error: String? = null
+) {
+    companion object {
+        fun fromJson(raw: String?): SqliteImportResult {
+            if (raw.isNullOrBlank()) return SqliteImportResult(ok = false, error = "empty response")
+            val o = runCatching { JSONObject(raw) }.getOrNull()
+                ?: return SqliteImportResult(ok = false, error = "invalid json")
+            return SqliteImportResult(
+                ok = o.optBoolean("ok", false),
+                radioKey = if (o.has("radioKey") && !o.isNull("radioKey")) o.optString("radioKey").ifEmpty { null } else null,
+                contactsAdded = o.optInt("contactsAdded", 0),
+                channelsAdded = o.optInt("channelsAdded", 0),
+                messagesAdded = o.optInt("messagesAdded", 0),
+                consoleSkipped = o.optInt("consoleSkipped", 0),
+                error = if (o.has("error") && !o.isNull("error")) o.optString("error").ifEmpty { null } else null
+            )
+        }
+    }
+}
+
+@Immutable
+data class LinkReconnectState(
+    val dropped: Boolean = false,
+    val reconnecting: Boolean = false,
+    val attempt: Int = 0,
+    val nextRetryAtMs: Long? = null,
+    val btOff: Boolean = false,
+    val needsPairing: Boolean = false,
+    val connectTry: Int = 0,
+    val connectMaxTries: Int = 3,
+    val lastError: String? = null
+)
+
+enum class RelayShareStatus {
+    OFF,
+    WAITING,
+    CONNECTED
+}
+
+@Immutable
 data class SessionSnapshot(
     val status: SessionStatus = SessionStatus.DISCONNECTED,
     val selfInfo: SelfInfo? = null,
@@ -409,14 +954,45 @@ data class SessionSnapshot(
     val consoles: Map<String, List<ConsoleEntryRecord>> = emptyMap(),
     val ownStats: OwnStats = OwnStats(),
     val telemetry: Map<String, TelemetryRecord> = emptyMap(),
+    val nodeStats: Map<String, NodeStatsRecord> = emptyMap(),
+    val nodeStatsRaw: Map<String, NodeRawStatusRecord> = emptyMap(),
+    val statusHistory: Map<String, List<StatusSampleRecord>> = emptyMap(),
+    val batteryHistory: Map<String, List<BatterySampleRecord>> = emptyMap(),
+    val readingHistory: Map<String, Map<String, List<ReadingSampleRecord>>> = emptyMap(),
+    val ownerInfo: Map<String, OwnerInfoRecord> = emptyMap(),
+    val nodeMcrs: Map<String, NodeMcrsRecord> = emptyMap(),
+    val accessLists: Map<String, AccessListRecord> = emptyMap(),
+    val nodeSettings: Map<String, Map<String, NodeSettingRecord>> = emptyMap(),
+    val remoteActive: RemoteJobRecord? = null,
     val floodRegion: String? = null,
+    val floodRegionLoaded: Boolean = false,
+    val channelRegions: Map<String, String> = emptyMap(),
+    val regionSurvey: RegionSurveyState? = null,
     val routing: RoutingConfigRecord = RoutingConfigRecord(),
     val nodeNeighbours: Map<String, List<NeighbourRecord>> = emptyMap(),
     val nodeNeighboursMeta: Map<String, NodeNeighboursMeta> = emptyMap(),
     val lastTrace: TraceRecord? = null,
     val lastPathDiscovery: PathDiscoveryRecord? = null,
     val advertPaths: Map<String, AdvertPathRecord> = emptyMap(),
-    val airPackets: List<AirPacketRecord> = emptyList()
+    val discoveredNodes: List<DiscoverHitRecord> = emptyList(),
+    val whoHears: WhoHearsState = WhoHearsState(),
+    val airPackets: List<AirPacketRecord> = emptyList(),
+    val exportedPrivateKey: String? = null,
+    val autoAddConfig: AutoAddConfig? = null,
+    val allowedRepeatFreqs: List<AllowedRepeatFreq>? = null,
+    val customVars: Map<String, String> = emptyMap(),
+    val tuning: RadioTuning? = null,
+    val sendTries: Int = 5,
+    val sharedAt: Long? = null,
+    val resyncProgress: ResyncProgress? = null,
+    val removedContacts: Map<String, RemovedContactRecord> = emptyMap(),
+    val wifiState: WifiState? = null,
+    val sensorSeries: Map<String, SensorSeriesData> = emptyMap(),
+    val sensorWatches: Map<String, SensorWatchData> = emptyMap(),
+    val unreadReactionCounts: Map<String, Int> = emptyMap(),
+    val unreadReactionMsgIds: Map<String, List<String>> = emptyMap(),
+    val contactsCursor: Int = 0,
+    val peer: String? = null
 ) {
     val totalUnread: Int get() = unread.values.sum()
     val supportsMiniApps: Boolean get() = mcrs != null && mcrs.version >= 2 && mcrs.supportsPeerData
@@ -424,6 +1000,20 @@ data class SessionSnapshot(
     companion object {
         private fun JSONObject.optNullableString(key: String): String? =
             if (isNull(key)) null else optString(key).ifEmpty { null }
+
+        private fun parseContactObject(o: JSONObject): ContactRecord = ContactRecord(
+            publicKey = o.optString("publicKey"),
+            type = o.optInt("type"),
+            flags = o.optInt("flags"),
+            outPathLen = o.optInt("outPathLen"),
+            outPath = o.optString("outPath"),
+            name = o.optString("name"),
+            lastAdvert = o.optLong("lastAdvert"),
+            lat = o.optDouble("lat", 0.0),
+            lon = o.optDouble("lon", 0.0),
+            lastMod = o.optLong("lastMod"),
+            pathSince = if (o.has("pathSince") && !o.isNull("pathSince")) o.optLong("pathSince") else null
+        )
 
         fun fromMetaJson(
             json: String,
@@ -453,7 +1043,10 @@ data class SessionSnapshot(
                     name = o.optString("name"),
                     telemetryModeBase = o.optInt("telemetryModeBase", 0),
                     telemetryModeLocation = o.optInt("telemetryModeLocation", 0),
-                    telemetryModeEnvironment = o.optInt("telemetryModeEnvironment", 0)
+                    telemetryModeEnvironment = o.optInt("telemetryModeEnvironment", 0),
+                    manualAddContacts = o.optInt("manualAddContacts", 0),
+                    advertLocPolicy = o.optInt("advertLocPolicy", 0),
+                    multiAcks = o.optInt("multiAcks", 0)
                 )
             }
             val deviceInfo = root.optJSONObject("deviceInfo")?.let { o ->
@@ -465,7 +1058,8 @@ data class SessionSnapshot(
                     manufacturer = o.optString("manufacturer"),
                     firmwareVersion = o.optString("firmwareVersion"),
                     repeatEnabled = if (o.isNull("repeatEnabled") || !o.has("repeatEnabled")) null else o.optBoolean("repeatEnabled"),
-                    pathHashMode = if (o.isNull("pathHashMode") || !o.has("pathHashMode")) null else o.optInt("pathHashMode")
+                    pathHashMode = if (o.isNull("pathHashMode") || !o.has("pathHashMode")) null else o.optInt("pathHashMode"),
+                    blePin = if (o.isNull("blePin") || !o.has("blePin")) null else o.optInt("blePin")
                 )
             }
             val mcrs = root.optJSONObject("mcrs")?.let { o ->
@@ -546,9 +1140,20 @@ data class SessionSnapshot(
                 while (keys.hasNext()) {
                     val k = keys.next()
                     val o = mapObj.optJSONObject(k) ?: continue
-                    logins[k] = LoginRecord(
+                    val clockObj = o.optJSONObject("clock")
+                    val clock = clockObj?.let { co ->
+                        ClockReadingRecord(
+                            drift = co.optLong("drift", 0L),
+                            atMs = co.optLong("atMs", 0L),
+                            reset = co.optBoolean("reset", false)
+                        )
+                    }
+                    logins[k.lowercase()] = LoginRecord(
                         ok = o.optBoolean("ok", false),
-                        role = if (o.isNull("role")) null else o.optInt("role"),
+                        role = if (o.isNull("role") || !o.has("role")) null else o.optInt("role"),
+                        firmwareLevel = if (o.isNull("firmwareLevel") || !o.has("firmwareLevel")) null else o.optInt("firmwareLevel"),
+                        serverTime = if (o.isNull("serverTime") || !o.has("serverTime")) null else o.optLong("serverTime"),
+                        clock = clock,
                         atMs = o.optLong("atMs", 0L)
                     )
                 }
@@ -559,7 +1164,7 @@ data class SessionSnapshot(
                 while (keys.hasNext()) {
                     val k = keys.next()
                     val arr = mapObj.optJSONArray(k) ?: continue
-                    consoles[k] = buildList {
+                    consoles[k.lowercase()] = buildList {
                         for (i in 0 until arr.length()) {
                             val o = arr.optJSONObject(i) ?: continue
                             add(
@@ -636,7 +1241,7 @@ data class SessionSnapshot(
                             }
                         }
                     }
-                    telemetry[k] = TelemetryRecord(
+                    telemetry[k.lowercase()] = TelemetryRecord(
                         readings = readings,
                         atMs = recObj.optLong("atMs", 0L)
                     )
@@ -696,9 +1301,216 @@ data class SessionSnapshot(
                     val o = mapObj.optJSONObject(k) ?: continue
                     nodeNeighboursMeta[k.lowercase()] = NodeNeighboursMeta(
                         total = o.optInt("total", 0),
+                        order = o.optInt("order", 0),
                         atMs = o.optLong("atMs", 0L)
                     )
                 }
+            }
+
+            val nodeStats = mutableMapOf<String, NodeStatsRecord>()
+            root.optJSONObject("nodeStats")?.let { mapObj ->
+                val keys = mapObj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val rec = mapObj.optJSONObject(k) ?: continue
+                    val s = rec.optJSONObject("stats") ?: continue
+                    nodeStats[k.lowercase()] = NodeStatsRecord(
+                        stats = NodeStatsData(
+                            batteryMv = s.optInt("batteryMv", 0),
+                            txQueueLen = s.optInt("txQueueLen", 0),
+                            noiseFloor = s.optInt("noiseFloor", 0),
+                            lastRssi = s.optInt("lastRssi", 0),
+                            packetsRecv = s.optLong("packetsRecv", 0L),
+                            packetsSent = s.optLong("packetsSent", 0L),
+                            airTimeSecs = s.optLong("airTimeSecs", 0L),
+                            upTimeSecs = s.optLong("upTimeSecs", 0L),
+                            sentFlood = s.optLong("sentFlood", 0L),
+                            sentDirect = s.optLong("sentDirect", 0L),
+                            recvFlood = s.optLong("recvFlood", 0L),
+                            recvDirect = s.optLong("recvDirect", 0L),
+                            errEvents = s.optInt("errEvents", 0),
+                            lastSnr = s.optDouble("lastSnr", 0.0),
+                            directDups = s.optInt("directDups", 0),
+                            floodDups = s.optInt("floodDups", 0),
+                            rxAirTimeSecs = if (s.has("rxAirTimeSecs") && !s.isNull("rxAirTimeSecs")) s.optLong("rxAirTimeSecs") else null,
+                            recvErrors = if (s.has("recvErrors") && !s.isNull("recvErrors")) s.optLong("recvErrors") else null,
+                            posted = if (s.has("posted") && !s.isNull("posted")) s.optInt("posted") else null,
+                            postPushes = if (s.has("postPushes") && !s.isNull("postPushes")) s.optInt("postPushes") else null
+                        ),
+                        atMs = rec.optLong("atMs", 0L)
+                    )
+                }
+            }
+
+            val nodeStatsRaw = mutableMapOf<String, NodeRawStatusRecord>()
+            root.optJSONObject("nodeStatsRaw")?.let { mapObj ->
+                val keys = mapObj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val o = mapObj.optJSONObject(k) ?: continue
+                    nodeStatsRaw[k.lowercase()] = NodeRawStatusRecord(
+                        rawLen = o.optInt("rawLen", 0),
+                        atMs = o.optLong("atMs", 0L)
+                    )
+                }
+            }
+
+            val statusHistory = mutableMapOf<String, List<StatusSampleRecord>>()
+            root.optJSONObject("statusHistory")?.let { mapObj ->
+                val keys = mapObj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val arr = mapObj.optJSONArray(k) ?: continue
+                    statusHistory[k.lowercase()] = buildList {
+                        for (i in 0 until arr.length()) {
+                            val o = arr.optJSONObject(i) ?: continue
+                            add(
+                                StatusSampleRecord(
+                                    atMs = o.optLong("atMs", 0L),
+                                    batteryMv = if (o.has("batteryMv") && !o.isNull("batteryMv")) o.optInt("batteryMv") else null,
+                                    noiseFloor = if (o.has("noiseFloor") && !o.isNull("noiseFloor")) o.optInt("noiseFloor") else null
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+
+            val batteryHistory = mutableMapOf<String, List<BatterySampleRecord>>()
+            root.optJSONObject("batteryHistory")?.let { mapObj ->
+                val keys = mapObj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val arr = mapObj.optJSONArray(k) ?: continue
+                    batteryHistory[k.lowercase()] = buildList {
+                        for (i in 0 until arr.length()) {
+                            val o = arr.optJSONObject(i) ?: continue
+                            add(
+                                BatterySampleRecord(
+                                    atMs = o.optLong("atMs", 0L),
+                                    mv = o.optInt("mv", 0),
+                                    n = o.optInt("n", 1)
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+
+            val readingHistory = mutableMapOf<String, Map<String, List<ReadingSampleRecord>>>()
+            root.optJSONObject("readingHistory")?.let { mapObj ->
+                val keys = mapObj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val linesObj = mapObj.optJSONObject(k) ?: continue
+                    val linesMap = mutableMapOf<String, List<ReadingSampleRecord>>()
+                    val lKeys = linesObj.keys()
+                    while (lKeys.hasNext()) {
+                        val lk = lKeys.next()
+                        val arr = linesObj.optJSONArray(lk) ?: continue
+                        linesMap[lk] = buildList {
+                            for (i in 0 until arr.length()) {
+                                val o = arr.optJSONObject(i) ?: continue
+                                add(
+                                    ReadingSampleRecord(
+                                        atMs = o.optLong("atMs", 0L),
+                                        value = o.optDouble("value", 0.0)
+                                    )
+                                )
+                            }
+                        }
+                    }
+                    readingHistory[k.lowercase()] = linesMap
+                }
+            }
+
+            val ownerInfo = mutableMapOf<String, OwnerInfoRecord>()
+            root.optJSONObject("ownerInfo")?.let { mapObj ->
+                val keys = mapObj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val o = mapObj.optJSONObject(k) ?: continue
+                    ownerInfo[k.lowercase()] = OwnerInfoRecord(
+                        firmware = o.optString("firmware"),
+                        name = o.optString("name"),
+                        owner = o.optString("owner"),
+                        atMs = o.optLong("atMs", 0L)
+                    )
+                }
+            }
+
+            val nodeMcrs = mutableMapOf<String, NodeMcrsRecord>()
+            root.optJSONObject("nodeMcrs")?.let { mapObj ->
+                val keys = mapObj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val o = mapObj.optJSONObject(k) ?: continue
+                    nodeMcrs[k.lowercase()] = NodeMcrsRecord(
+                        version = o.optInt("version", 0),
+                        board = o.optInt("board", 0),
+                        role = o.optInt("role", 0),
+                        counter = o.optLong("counter", 0L),
+                        caps = o.optLong("caps", 0L),
+                        productVersion = o.optString("productVersion"),
+                        atMs = o.optLong("atMs", 0L)
+                    )
+                }
+            }
+
+            val accessLists = mutableMapOf<String, AccessListRecord>()
+            root.optJSONObject("accessLists")?.let { mapObj ->
+                val keys = mapObj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val o = mapObj.optJSONObject(k) ?: continue
+                    val arr = o.optJSONArray("entries")
+                    val entries = buildList {
+                        if (arr != null) {
+                            for (i in 0 until arr.length()) {
+                                val eo = arr.optJSONObject(i) ?: continue
+                                add(
+                                    AccessEntryRecord(
+                                        prefix = eo.optString("prefix").lowercase(),
+                                        permissions = eo.optInt("permissions", 0)
+                                    )
+                                )
+                            }
+                        }
+                    }
+                    accessLists[k.lowercase()] = AccessListRecord(
+                        entries = entries,
+                        atMs = o.optLong("atMs", 0L)
+                    )
+                }
+            }
+
+            val nodeSettings = mutableMapOf<String, Map<String, NodeSettingRecord>>()
+            root.optJSONObject("nodeSettings")?.let { mapObj ->
+                val keys = mapObj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val sObj = mapObj.optJSONObject(k) ?: continue
+                    val sMap = mutableMapOf<String, NodeSettingRecord>()
+                    val sKeys = sObj.keys()
+                    while (sKeys.hasNext()) {
+                        val sk = sKeys.next()
+                        val vo = sObj.optJSONObject(sk) ?: continue
+                        sMap[sk] = NodeSettingRecord(
+                            value = vo.optString("value"),
+                            atMs = vo.optLong("atMs", 0L)
+                        )
+                    }
+                    nodeSettings[k.lowercase()] = sMap
+                }
+            }
+
+            val remoteActive = root.optJSONObject("remoteActive")?.let { o ->
+                RemoteJobRecord(
+                    id = o.optString("id"),
+                    key = o.optString("key").lowercase(),
+                    label = o.optString("label"),
+                    startedAtMs = o.optLong("startedAtMs", 0L)
+                )
             }
 
             val lastTrace = root.optJSONObject("lastTrace")?.let { o ->
@@ -780,6 +1592,268 @@ data class SessionSnapshot(
                 }
             }
 
+            val channelRegions = LinkedHashMap<String, String>()
+            root.optJSONObject("channelRegions")?.let { crObj ->
+                val keys = crObj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val v = crObj.optString(k)
+                    if (v.isNotEmpty()) channelRegions[k.lowercase()] = v
+                }
+            }
+
+            val regionSurvey = root.optJSONObject("regionSurvey")?.let { rsObj ->
+                val list = ArrayList<RegionSurveyEntry>()
+                rsObj.optJSONArray("regions")?.let { rArr ->
+                    for (i in 0 until rArr.length()) {
+                        val o = rArr.optJSONObject(i) ?: continue
+                        val name = o.optString("name")
+                        if (name.isNotEmpty()) {
+                            list.add(RegionSurveyEntry(name = name, repeaters = o.optInt("repeaters", 0)))
+                        }
+                    }
+                }
+                RegionSurveyState(
+                    phase = rsObj.optString("phase", "done"),
+                    done = rsObj.optInt("done", 0),
+                    total = rsObj.optInt("total", 0),
+                    asked = rsObj.optInt("asked", 0),
+                    answered = rsObj.optInt("answered", 0),
+                    regions = list,
+                    error = rsObj.optNullableString("error")
+                )
+            }
+
+            val discoveredNodes = buildList {
+                val arr = root.optJSONArray("discoveredNodes")
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val key = o.optString("keyHex").lowercase()
+                        if (key.isEmpty()) continue
+                        add(
+                            DiscoverHitRecord(
+                                keyHex = key,
+                                nodeType = o.optInt("nodeType", 2),
+                                snrIn = o.optDouble("snrIn", 0.0),
+                                snrOut = o.optDouble("snrOut", 0.0),
+                                rssi = o.optInt("rssi", 0),
+                                atMs = o.optLong("atMs", 0L)
+                            )
+                        )
+                    }
+                }
+            }
+
+            val whoHears = root.optJSONObject("whoHears")?.let { wh ->
+                val asksArr = wh.optJSONArray("asks")
+                val asksList = buildList {
+                    if (asksArr != null) {
+                        for (i in 0 until asksArr.length()) {
+                            add(asksArr.optLong(i, 0L))
+                        }
+                    }
+                }
+                WhoHearsState(
+                    listening = wh.optBoolean("listening", false),
+                    startedAtMs = if (wh.has("startedAtMs") && !wh.isNull("startedAtMs")) wh.optLong("startedAtMs") else null,
+                    atMs = if (wh.has("atMs") && !wh.isNull("atMs")) wh.optLong("atMs") else null,
+                    asks = asksList,
+                    error = wh.optNullableString("error")
+                )
+            } ?: WhoHearsState()
+
+            val exportedPrivateKey = root.optNullableString("exportedPrivateKey")
+
+            val autoAddConfig = root.optJSONObject("autoAddConfig")?.let { o ->
+                AutoAddConfig(
+                    config = o.optInt("config", 0),
+                    maxHops = o.optInt("maxHops", 0)
+                )
+            }
+
+            val allowedRepeatFreqs = if (root.has("allowedRepeatFreqs") && !root.isNull("allowedRepeatFreqs")) {
+                val arr = root.optJSONArray("allowedRepeatFreqs")
+                if (arr != null) {
+                    val list = ArrayList<AllowedRepeatFreq>(arr.length())
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        list.add(
+                            AllowedRepeatFreq(
+                                lowerKhz = o.optInt("lowerKhz", 0),
+                                upperKhz = o.optInt("upperKhz", 0)
+                            )
+                        )
+                    }
+                    list
+                } else null
+            } else null
+
+            val customVars = LinkedHashMap<String, String>()
+            root.optJSONObject("customVars")?.let { mapObj ->
+                val keys = mapObj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    if (!mapObj.isNull(k)) customVars[k] = mapObj.optString(k, "")
+                }
+            }
+
+            val tuning = root.optJSONObject("tuning")?.let { o ->
+                RadioTuning(
+                    rxDelayBase = o.optDouble("rxDelayBase", 0.0),
+                    airtimeFactor = o.optDouble("airtimeFactor", 0.0)
+                )
+            }
+
+            val sendTries = root.optInt("sendTries", 5)
+            val sharedAt = if (root.has("sharedAt") && !root.isNull("sharedAt")) root.optLong("sharedAt") else null
+
+            val resyncProgress = root.optJSONObject("resyncProgress")?.let { o ->
+                ResyncProgress(
+                    step = o.optString("step", ""),
+                    done = o.optInt("done", 0),
+                    total = o.optInt("total", 0),
+                    running = o.optBoolean("running", false),
+                    newContacts = o.optInt("newContacts", 0),
+                    newMessages = o.optInt("newMessages", 0),
+                    error = o.optNullableString("error")
+                )
+            }
+
+            val removedContacts = LinkedHashMap<String, RemovedContactRecord>()
+            root.optJSONObject("removedContacts")?.let { mapObj ->
+                val keys = mapObj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val ro = mapObj.optJSONObject(k) ?: continue
+                    val co = ro.optJSONObject("contact") ?: continue
+                    removedContacts[k.lowercase()] = RemovedContactRecord(
+                        contact = parseContactObject(co),
+                        atMs = ro.optLong("atMs", 0L),
+                        by = ro.optString("by", "you")
+                    )
+                }
+            }
+
+            val wifiState = root.optJSONObject("wifiState")?.let { o ->
+                WifiState(
+                    ssid = o.optNullableString("ssid"),
+                    enabled = o.optBoolean("enabled", false),
+                    connected = o.optBoolean("connected", false),
+                    ip = o.optNullableString("ip"),
+                    pending = o.optBoolean("pending", false),
+                    password = o.optNullableString("password")
+                )
+            }
+
+            val sensorSeries = LinkedHashMap<String, SensorSeriesData>()
+            root.optJSONObject("sensorSeries")?.let { mapObj ->
+                val keys = mapObj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val so = mapObj.optJSONObject(k) ?: continue
+                    val sArr = so.optJSONArray("series")
+                    val channelsList = buildList {
+                        if (sArr != null) {
+                            for (i in 0 until sArr.length()) {
+                                val co = sArr.optJSONObject(i) ?: continue
+                                val pArr = co.optJSONArray("points")
+                                val pts = buildList {
+                                    if (pArr != null) {
+                                        for (j in 0 until pArr.length()) {
+                                            val po = pArr.optJSONObject(j) ?: continue
+                                            add(
+                                                SensorSeriesPoint(
+                                                    atMs = po.optLong("atMs", 0L),
+                                                    value = po.optDouble("value", 0.0)
+                                                )
+                                            )
+                                        }
+                                    }
+                                }
+                                add(
+                                    SensorSeriesChannel(
+                                        channel = co.optInt("channel", 0),
+                                        lppType = co.optInt("lppType", 0),
+                                        min = co.optDouble("min", 0.0),
+                                        max = co.optDouble("max", 0.0),
+                                        avg = co.optDouble("avg", 0.0),
+                                        points = pts
+                                    )
+                                )
+                            }
+                        }
+                    }
+                    sensorSeries[k.lowercase()] = SensorSeriesData(
+                        windowSecs = so.optInt("windowSecs", 0),
+                        time = so.optLong("time", 0L),
+                        series = channelsList,
+                        atMs = so.optLong("atMs", 0L)
+                    )
+                }
+            }
+
+            val sensorWatches = LinkedHashMap<String, SensorWatchData>()
+            root.optJSONObject("sensorWatches")?.let { mapObj ->
+                val keys = mapObj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val wo = mapObj.optJSONObject(k) ?: continue
+                    val tArr = wo.optJSONArray("thresholds")
+                    val thresholds = buildList {
+                        if (tArr != null) {
+                            for (i in 0 until tArr.length()) {
+                                val to = tArr.optJSONObject(i) ?: continue
+                                add(
+                                    SensorThreshold(
+                                        channel = to.optInt("channel", 0),
+                                        type = to.optString("type", ""),
+                                        delta = to.optDouble("delta", 0.0)
+                                    )
+                                )
+                            }
+                        }
+                    }
+                    sensorWatches[k.lowercase()] = SensorWatchData(
+                        tag = wo.optLong("tag", 0L),
+                        thresholds = thresholds,
+                        state = wo.optString("state", ""),
+                        untilMs = if (wo.has("untilMs") && !wo.isNull("untilMs")) wo.optLong("untilMs") else null,
+                        region = wo.optNullableString("region"),
+                        askedAtMs = wo.optLong("askedAtMs", 0L)
+                    )
+                }
+            }
+
+            val unreadReactionCounts = LinkedHashMap<String, Int>()
+            root.optJSONObject("unreadReactionCounts")?.let { mapObj ->
+                val keys = mapObj.keys()
+                while (keys.hasNext()) {
+                    val conv = keys.next()
+                    val cnt = mapObj.optInt(conv, 0)
+                    if (cnt > 0) unreadReactionCounts[conv] = cnt
+                }
+            }
+
+            val unreadReactionMsgIds = LinkedHashMap<String, List<String>>()
+            root.optJSONObject("unreadReactionMsgIds")?.let { mapObj ->
+                val keys = mapObj.keys()
+                while (keys.hasNext()) {
+                    val conv = keys.next()
+                    val arr = mapObj.optJSONArray(conv) ?: continue
+                    val ids = buildList {
+                        for (i in 0 until arr.length()) {
+                            val id = arr.optString(i)
+                            if (id.isNotEmpty()) add(id)
+                        }
+                    }
+                    if (ids.isNotEmpty()) unreadReactionMsgIds[conv] = ids
+                }
+            }
+
+            val contactsCursor = root.optInt("contactsCursor", 0)
+            val peer = root.optNullableString("peer")
+
             return SessionSnapshot(
                 status = SessionStatus.parse(root.optString("status")),
                 selfInfo = selfInfo,
@@ -797,14 +1871,45 @@ data class SessionSnapshot(
                 consoles = consoles,
                 ownStats = ownStats,
                 telemetry = telemetry,
+                nodeStats = nodeStats,
+                nodeStatsRaw = nodeStatsRaw,
+                statusHistory = statusHistory,
+                batteryHistory = batteryHistory,
+                readingHistory = readingHistory,
+                ownerInfo = ownerInfo,
+                nodeMcrs = nodeMcrs,
+                accessLists = accessLists,
+                nodeSettings = nodeSettings,
+                remoteActive = remoteActive,
                 floodRegion = root.optNullableString("floodRegion"),
+                floodRegionLoaded = root.optBoolean("floodRegionLoaded", false),
+                channelRegions = channelRegions,
+                regionSurvey = regionSurvey,
                 routing = routing,
                 nodeNeighbours = nodeNeighbours,
                 nodeNeighboursMeta = nodeNeighboursMeta,
                 lastTrace = lastTrace,
                 lastPathDiscovery = lastPathDiscovery,
                 advertPaths = advertPaths,
-                airPackets = airPackets
+                discoveredNodes = discoveredNodes,
+                whoHears = whoHears,
+                airPackets = airPackets,
+                exportedPrivateKey = exportedPrivateKey,
+                autoAddConfig = autoAddConfig,
+                allowedRepeatFreqs = allowedRepeatFreqs,
+                customVars = customVars,
+                tuning = tuning,
+                sendTries = sendTries,
+                sharedAt = sharedAt,
+                resyncProgress = resyncProgress,
+                removedContacts = removedContacts,
+                wifiState = wifiState,
+                sensorSeries = sensorSeries,
+                sensorWatches = sensorWatches,
+                unreadReactionCounts = unreadReactionCounts,
+                unreadReactionMsgIds = unreadReactionMsgIds,
+                contactsCursor = contactsCursor,
+                peer = peer
             )
         }
     }

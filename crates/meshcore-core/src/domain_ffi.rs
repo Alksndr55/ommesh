@@ -388,6 +388,32 @@ pub fn domain_coverage_cell_polygon(lat: f64, lon: f64, cell_m: f64) -> Vec<f64>
     out
 }
 
+#[uniffi::export]
+pub fn domain_coverage_cell_of_json(lat: f64, lon: f64, size: f64) -> String {
+    serde_json::to_string(&coverage::cell_of(lat, lon, size)).unwrap_or_else(|_| "{}".to_string())
+}
+
+#[uniffi::export]
+pub fn domain_coverage_tiles_at_json(points_json: String, size: f64) -> String {
+    let pts: Vec<coverage::TonePoint> = serde_json::from_str(&points_json).unwrap_or_default();
+    serde_json::to_string(&coverage::tiles_at(&pts, size)).unwrap_or_else(|_| "[]".to_string())
+}
+
+#[uniffi::export]
+pub fn domain_coverage_level_at(map_zoom: f64, lat: f64) -> f64 {
+    coverage::level_at_tile_zoom(map_zoom, lat)
+}
+
+#[uniffi::export]
+pub fn domain_geohash(lat: f64, lon: f64, precision: u32) -> String {
+    coverage::geohash(lat, lon, precision.clamp(1, 16) as usize)
+}
+
+#[uniffi::export]
+pub fn domain_wardrive_author_message(sample_ids: Vec<String>) -> Vec<u8> {
+    coverage::wardrive_author_message(&sample_ids)
+}
+
 // ---- Extended Text (`meshcore_domain::text`) ----
 
 #[uniffi::export]
@@ -614,4 +640,9 @@ pub fn domain_channel_hashtag_secret_hex(name: String) -> String {
 #[uniffi::export]
 pub fn domain_frame_for_stream(payload: Vec<u8>) -> Option<Vec<u8>> {
     meshcore_protocol::framing::frame_for_stream(&payload).ok()
+}
+
+#[uniffi::export]
+pub fn domain_region_name(text: String) -> Option<String> {
+    meshcore_protocol::region::region_name(&text)
 }

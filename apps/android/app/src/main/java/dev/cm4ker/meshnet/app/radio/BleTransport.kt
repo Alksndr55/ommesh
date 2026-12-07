@@ -14,13 +14,25 @@ import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.location.LocationManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
+import android.os.SystemClock
+import androidx.core.location.LocationManagerCompat
+import dev.cm4ker.meshnet.app.text.OmmeshI18n
+import kotlinx.coroutines.suspendCancellableCoroutine
 import java.util.ArrayDeque
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 object BleScanner {
     val NUS_SERVICE: UUID = UUID.fromString("6E400001-B5A3-F393-E0A9-E50E24DCCA9E")
@@ -28,19 +40,105 @@ object BleScanner {
     val NUS_TX: UUID = UUID.fromString("6E400003-B5A3-F393-E0A9-E50E24DCCA9E")
     val CCCD: UUID = UUID.fromString("00002902-0000-1000-8000-00805F9B34FB")
 
-    private var activeCallback: ScanCallback? = null
+    private const val FALLBACK_RADIO_NAME = "MeshCore"
 
-    private fun cleanName(raw: String?): String? {
+    private var activeCallback: ScanCallback? = null
+    private val scanSeenNames = ConcurrentHashMap<String, String>()
+
+    internal fun cleanName(raw: String?): String? {
         val trimmed = raw?.trimEnd('\u0000')?.trim()
         return if (trimmed.isNullOrEmpty()) null else trimmed
     }
 
-    private fun isMeshCoreBonded(device: BluetoothDevice): Boolean {
+    /**
+     * Extracts Complete (0x09) or Shortened (0x08) Local Name from raw BLE advertisement
+     * bytes (ADV_IND + SCAN_RSP), recovering the live name when the OS cache is empty.
+     * Mirrors `apps/web/src/transports/capacitorBle.ts::advertisedName`.
+     */
+    fun advertisedName(raw: ByteArray?): String? {
+        if (raw == null || raw.isEmpty()) return null
+        var shortened: String? = null
+        var offset = 0
+        while (offset < raw.size) {
+            val length = raw[offset].toInt() and 0xFF
+            if (length == 0) break
+            val end = offset + 1 + length
+            if (end > raw.size) break
+            val type = raw[offset + 1].toInt() and 0xFF
+            if (type == 0x09 || type == 0x08) {
+                val name = cleanName(String(raw, offset + 2, length - 1, Charsets.UTF_8))
+                if (name != null) {
+                    if (type == 0x09) return name
+                    if (shortened == null) shortened = name
+                }
+            }
+            offset = end
+        }
+        return shortened
+    }
+
+    /**
+     * Classifies a BLE peripheral name as a MeshCore radio vs. a phone sharing its radio,
+     * matching `apps/web/src/transports/role.ts`.
+     */
+    fun detectDeviceRole(name: String?): BleDeviceRole {
+        val clean = cleanName(name) ?: return BleDeviceRole.RADIO
+        if (clean.startsWith("Ommesh", ignoreCase = true) ||
+            clean.contains("Relay", ignoreCase = true)
+        ) {
+            return BleDeviceRole.PHONE
+        }
+        if (clean.startsWith("MeshCore", ignoreCase = true) ||
+            clean.startsWith("Whisper", ignoreCase = true)
+        ) {
+            return BleDeviceRole.RADIO
+        }
+        return BleDeviceRole.PHONE
+    }
+
+    /** Whether a name from Android's system bonded/connected lists belongs to a MeshCore radio or Ommesh relay. */
+    fun isMeshCoreOrRelayName(name: String?): Boolean {
+        val clean = cleanName(name) ?: return false
+        return clean.startsWith("MeshCore", ignoreCase = true) ||
+            clean.startsWith("Whisper", ignoreCase = true) ||
+            clean.startsWith("Ommesh", ignoreCase = true) ||
+            clean.contains("Relay", ignoreCase = true)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun isMeshCoreOrRelayDevice(device: BluetoothDevice): Boolean {
         val uuids = runCatching { device.uuids }.getOrNull()
         if (uuids != null && uuids.any { it.uuid == NUS_SERVICE }) return true
-        val name = cleanName(runCatching { device.name }.getOrNull()) ?: return false
-        return name.startsWith("MeshCore", ignoreCase = true) ||
-            name.startsWith("Whisper", ignoreCase = true)
+        return isMeshCoreOrRelayName(runCatching { device.name }.getOrNull())
+    }
+
+    /**
+     * Lists MeshCore / Ommesh peripherals already connected to this phone over GATT
+     * (which stop advertising and would otherwise be invisible to BLE scans).
+     */
+    @SuppressLint("MissingPermission")
+    fun getConnectedMeshCoreDevices(context: Context): List<BleDeviceInfo> {
+        val manager = context.getSystemService(BluetoothManager::class.java) ?: return emptyList()
+        val adapter = manager.adapter ?: return emptyList()
+        if (!adapter.isEnabled) return emptyList()
+        val connected = runCatching {
+            manager.getConnectedDevices(BluetoothProfile.GATT)
+        }.getOrNull() ?: return emptyList()
+        val now = System.currentTimeMillis()
+        return connected.mapNotNull { device ->
+            if (!isMeshCoreOrRelayDevice(device)) return@mapNotNull null
+            val name = cleanName(runCatching { device.name }.getOrNull()) ?: FALLBACK_RADIO_NAME
+            val bonded = runCatching { device.bondState == BluetoothDevice.BOND_BONDED }.getOrDefault(false)
+            BleDeviceInfo(
+                address = device.address,
+                name = name,
+                rssi = null,
+                bonded = bonded,
+                role = detectDeviceRole(name),
+                connected = true,
+                seenAtMs = now
+            )
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -49,16 +147,64 @@ object BleScanner {
         val adapter = manager?.adapter ?: return emptyList()
         if (!adapter.isEnabled) return emptyList()
         val bonded = runCatching { adapter.bondedDevices }.getOrNull() ?: return emptyList()
+        val connectedAddresses = getConnectedMeshCoreDevices(context)
+            .map { it.address.uppercase() }
+            .toHashSet()
         return bonded.mapNotNull { device ->
-            if (!isMeshCoreBonded(device)) return@mapNotNull null
-            val name = cleanName(runCatching { device.name }.getOrNull()) ?: "MeshCore Radio"
+            if (!isMeshCoreOrRelayDevice(device)) return@mapNotNull null
+            val name = cleanName(runCatching { device.name }.getOrNull()) ?: FALLBACK_RADIO_NAME
             BleDeviceInfo(
                 address = device.address,
                 name = name,
                 rssi = null,
-                bonded = true
+                bonded = true,
+                role = detectDeviceRole(name),
+                connected = device.address.uppercase() in connectedAddresses,
+                seenAtMs = 0L
             )
         }
+    }
+
+    /**
+     * Observes system Bluetooth adapter on/off transitions.
+     * Returns an idempotent unregister lambda.
+     */
+    fun registerBluetoothStateReceiver(
+        context: Context,
+        onStateChanged: (enabled: Boolean) -> Unit
+    ): () -> Unit {
+        val appCtx = context.applicationContext
+        val unregistered = AtomicBoolean(false)
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                if (intent?.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
+                when (intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)) {
+                    BluetoothAdapter.STATE_ON -> onStateChanged(true)
+                    BluetoothAdapter.STATE_OFF, BluetoothAdapter.STATE_TURNING_OFF -> onStateChanged(false)
+                }
+            }
+        }
+        val filter = IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                appCtx.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                appCtx.registerReceiver(receiver, filter)
+            }
+        }
+        return {
+            if (unregistered.compareAndSet(false, true)) {
+                runCatching { appCtx.unregisterReceiver(receiver) }
+            }
+        }
+    }
+
+    /**
+     * Whether system Location is enabled (used on Android 10–11 to warn after an empty BLE scan).
+     */
+    fun isLocationEnabled(context: Context): Boolean {
+        val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return true
+        return runCatching { LocationManagerCompat.isLocationEnabled(lm) }.getOrDefault(true)
     }
 
     @SuppressLint("MissingPermission")
@@ -71,20 +217,47 @@ object BleScanner {
         val manager = context.getSystemService(BluetoothManager::class.java)
         val adapter: BluetoothAdapter? = manager?.adapter
         if (adapter == null || !adapter.isEnabled) {
-            onError("Bluetooth выключен или недоступен")
+            onError(OmmeshI18n.t("connect.error.bluetoothOff"))
             return
         }
         val scanner = adapter.bluetoothLeScanner
         if (scanner == null) {
-            onError("BLE-сканер недоступен")
+            onError(OmmeshI18n.t("connect.error.noGatt"))
             return
+        }
+        scanSeenNames.clear()
+        val connectedDevices = getConnectedMeshCoreDevices(context)
+        for (dev in connectedDevices) {
+            if (dev.name != FALLBACK_RADIO_NAME) {
+                scanSeenNames[dev.address.uppercase()] = dev.name
+            }
+            onResult(dev)
         }
         fun handleResult(result: ScanResult) {
             val device = result.device ?: return
-            val name = cleanName(result.scanRecord?.deviceName)
+            val addrKey = device.address.uppercase()
+            val previous = scanSeenNames[addrKey]
+            val liveName = advertisedName(result.scanRecord?.bytes)
+                ?: cleanName(result.scanRecord?.deviceName)
+            val resolvedName = liveName
+                ?: previous
                 ?: cleanName(runCatching { device.name }.getOrNull())
-                ?: "MeshCore Radio"
-            onResult(BleDeviceInfo(device.address, name, result.rssi, bonded = false))
+                ?: FALLBACK_RADIO_NAME
+            if (resolvedName != FALLBACK_RADIO_NAME) {
+                scanSeenNames[addrKey] = resolvedName
+            }
+            val bonded = runCatching { device.bondState == BluetoothDevice.BOND_BONDED }.getOrDefault(false)
+            onResult(
+                BleDeviceInfo(
+                    address = device.address,
+                    name = resolvedName,
+                    rssi = result.rssi,
+                    bonded = bonded,
+                    role = detectDeviceRole(resolvedName),
+                    connected = false,
+                    seenAtMs = System.currentTimeMillis()
+                )
+            )
         }
         val callback = object : ScanCallback() {
             override fun onScanResult(callbackType: Int, result: ScanResult) {
@@ -96,7 +269,13 @@ object BleScanner {
             }
 
             override fun onScanFailed(errorCode: Int) {
-                onError("Ошибка BLE-поиска (код $errorCode)")
+                onError(
+                    if (errorCode == SCAN_FAILED_APPLICATION_REGISTRATION_FAILED) {
+                        OmmeshI18n.t("connect.error.blePermission")
+                    } else {
+                        OmmeshI18n.t("common.error.refused", "reason" to "BLE scan ($errorCode)")
+                    }
+                )
             }
         }
         activeCallback = callback
@@ -108,8 +287,14 @@ object BleScanner {
             .build()
         runCatching {
             scanner.startScan(listOf(filter), settings, callback)
-        }.onFailure {
-            onError(it.message ?: "BLE scan error")
+        }.onFailure { err ->
+            activeCallback = null
+            val msg = if (err is SecurityException) {
+                OmmeshI18n.t("connect.error.blePermission")
+            } else {
+                err.message ?: OmmeshI18n.t("connect.error.linkDropped")
+            }
+            onError(msg)
         }
     }
 
@@ -124,14 +309,25 @@ object BleScanner {
 
 /**
  * Direct Android BLE GATT client for MeshCore Nordic UART Service.
+ *
+ * Includes:
+ * - Explicit bonding (`createBond`) before CCCD subscribe and on auth/encryption errors (40s wait).
+ * - Service discovery retries (up to 5x, 1s apart) and hung-CCCD retries (6s timeout, up to 3x).
+ * - Dynamic connection priority boost (`CONNECTION_PRIORITY_HIGH` while active, dropping to
+ *   `CONNECTION_PRIORITY_BALANCED` after 15s idle).
+ * - Live Bluetooth adapter state observation and typed localized errors.
  */
 @SuppressLint("MissingPermission")
 class BleTransport(
     private val context: Context,
     private val address: String,
-    deviceName: String
+    private val deviceName: String,
+    private val onError: ((Throwable) -> Unit)? = null
 ) : RadioTransport {
     override val label: String = "BLE $deviceName"
+
+    override var lastError: Throwable? = null
+        private set
 
     private val main = Handler(Looper.getMainLooper())
     private var gatt: BluetoothGatt? = null
@@ -140,19 +336,61 @@ class BleTransport(
     private var onConnectedCb: (() -> Unit)? = null
     private var onFrameCb: ((ByteArray) -> Unit)? = null
     private var onClosedCb: ((String?) -> Unit)? = null
+
     private var closed = false
     private var ready = false
     private var mtuAsked = false
     private var discoveryStarted = false
+    private var discoverRetries = 0
+    private var subscribeRetries = 0
+    private var remakingGatt = false
     private var writeRetries = 0
 
+    private var bondingAttempted = false
+    private var bondingInProgress = false
+    private var bondReceiver: BroadcastReceiver? = null
+    private var unregisterAdapterReceiver: (() -> Unit)? = null
+
+    private var lastHighPriorityAtMs = 0L
+
     private val mtuTimeout = Runnable {
+        val g = gatt ?: return@Runnable
         if (!closed && mtuAsked && !discoveryStarted) {
             mtuAsked = false
             discoveryStarted = true
-            gatt?.discoverServices()
+            g.discoverServices()
         }
     }
+
+    private val rediscoverRunnable = Runnable {
+        val g = gatt ?: return@Runnable
+        if (!closed && !ready) {
+            g.discoverServices()
+        }
+    }
+
+    private val subscribeTimeout = object : Runnable {
+        override fun run() {
+            val g = gatt ?: return
+            if (closed || ready) return
+            // A PIN prompt currently shown by Android pauses CCCD write; keep waiting while bonding.
+            if (runCatching { g.device.bondState }.getOrNull() == BluetoothDevice.BOND_BONDING) {
+                main.postDelayed(this, SUBSCRIBE_TIMEOUT_MS)
+                return
+            }
+            retryOrFailSubscribe()
+        }
+    }
+
+    private var bondTimeoutRunnable: Runnable? = null
+
+    private val easePriorityRunnable = Runnable {
+        lastHighPriorityAtMs = 0L
+        if (!closed) {
+            runCatching { gatt?.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_BALANCED) }
+        }
+    }
+
     private val retryWrite = Runnable { pumpWrites() }
 
     private data class PendingWrite(val data: ByteArray, val cb: (Boolean, String?) -> Unit)
@@ -167,27 +405,61 @@ class BleTransport(
         onConnectedCb = onConnected
         onFrameCb = onFrame
         onClosedCb = onClosed
+        lastError = null
 
         val manager = context.getSystemService(BluetoothManager::class.java)
         val adapter = manager?.adapter
         if (adapter == null || !adapter.isEnabled) {
-            onClosed("Bluetooth is off")
+            val err = BluetoothOffException(OmmeshI18n.t("connect.error.bluetoothOff"))
+            lastError = err
+            onError?.invoke(err)
+            onClosed(err.message)
             return
         }
         val device = runCatching { adapter.getRemoteDevice(address) }.getOrNull()
         if (device == null) {
-            onClosed("Unknown BLE device $address")
+            val err = TransportException(OmmeshI18n.t("connect.error.noGatt"))
+            lastError = err
+            onError?.invoke(err)
+            onClosed(err.message)
             return
         }
-        gatt = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+
+        unregisterAdapterReceiver = BleScanner.registerBluetoothStateReceiver(context) { enabled ->
+            if (!enabled) {
+                main.post {
+                    if (!closed) {
+                        failWith(BluetoothOffException(OmmeshI18n.t("connect.error.bluetoothOff")))
+                    }
+                }
+            }
+        }
+
+        connectGattInternal(device)
+    }
+
+    private fun connectGattInternal(device: BluetoothDevice) {
+        try {
+            val next = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+            if (next == null) {
+                failWith(TransportException(OmmeshI18n.t("connect.error.noGatt")))
+                return
+            }
+            gatt = next
+        } catch (se: SecurityException) {
+            failWith(TransportException(OmmeshI18n.t("connect.error.blePermission"), se))
+        } catch (t: Throwable) {
+            failWith(TransportException(t.message ?: OmmeshI18n.t("connect.error.linkDropped"), t))
+        }
     }
 
     override fun writeFrame(frame: ByteArray, onResult: (ok: Boolean, error: String?) -> Unit) {
         main.post {
             if (closed || !ready) {
-                onResult(false, "BLE link not ready")
+                onResult(false, OmmeshI18n.t("common.error.notConnected"))
                 return@post
             }
+            quickenPriority(gatt)
             writeQueue.add(PendingWrite(frame, onResult))
             pumpWrites()
         }
@@ -198,15 +470,207 @@ class BleTransport(
             if (closed) return@post
             closed = true
             ready = false
-            mtuAsked = false
-            discoveryStarted = false
-            main.removeCallbacks(mtuTimeout)
-            main.removeCallbacks(retryWrite)
-            failPendingWrites("BLE disconnected")
+            clearTimersAndReceivers()
+            failPendingWrites(OmmeshI18n.t("connect.error.connectionClosed"))
             runCatching { gatt?.disconnect() }
             runCatching { gatt?.close() }
             gatt = null
         }
+    }
+
+    private fun quickenPriority(g: BluetoothGatt?) {
+        main.removeCallbacks(easePriorityRunnable)
+        if (g == null || closed) return
+        main.postDelayed(easePriorityRunnable, PRIORITY_IDLE_MS)
+        val now = SystemClock.elapsedRealtime()
+        if (lastHighPriorityAtMs != 0L && now - lastHighPriorityAtMs < PRIORITY_REASK_MS) return
+        if (runCatching { g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH) }.getOrDefault(false)) {
+            lastHighPriorityAtMs = now
+        }
+    }
+
+    private fun isAuthOrEncryptionError(status: Int): Boolean =
+        status == BluetoothGatt.GATT_INSUFFICIENT_AUTHENTICATION ||
+            status == BluetoothGatt.GATT_INSUFFICIENT_ENCRYPTION ||
+            status == GATT_AUTH_FAIL
+
+    private fun cleanupBonding() {
+        bondingInProgress = false
+        bondTimeoutRunnable?.let { main.removeCallbacks(it) }
+        bondTimeoutRunnable = null
+        val r = bondReceiver
+        bondReceiver = null
+        if (r != null) {
+            runCatching { context.applicationContext.unregisterReceiver(r) }
+        }
+    }
+
+    private fun startBonding(g: BluetoothGatt, onBonded: () -> Unit) {
+        if (closed) return
+        if (bondingInProgress) return
+        if (bondingAttempted) {
+            failWith(
+                NeedsPairingException(
+                    OmmeshI18n.t("connect.error.phonePairing", "name" to deviceName),
+                    deviceName
+                )
+            )
+            return
+        }
+        val device = g.device
+        val currentState = runCatching { device.bondState }.getOrDefault(BluetoothDevice.BOND_NONE)
+        if (currentState == BluetoothDevice.BOND_BONDED) {
+            onBonded()
+            return
+        }
+
+        bondingAttempted = true
+        bondingInProgress = true
+
+        val timeout = Runnable {
+            if (!bondingInProgress || closed) return@Runnable
+            cleanupBonding()
+            failWith(
+                NeedsPairingException(
+                    OmmeshI18n.t("connect.error.phonePairing", "name" to deviceName),
+                    deviceName
+                )
+            )
+        }
+        bondTimeoutRunnable = timeout
+        main.postDelayed(timeout, PAIR_TIMEOUT_MS)
+
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                if (intent?.action != BluetoothDevice.ACTION_BOND_STATE_CHANGED) return
+                val extraDevice: BluetoothDevice? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+                }
+                if (extraDevice?.address?.equals(address, ignoreCase = true) != true) return
+                val state = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.ERROR)
+                val prev = intent.getIntExtra(BluetoothDevice.EXTRA_PREVIOUS_BOND_STATE, BluetoothDevice.ERROR)
+                main.post {
+                    if (!bondingInProgress || closed) return@post
+                    when (state) {
+                        BluetoothDevice.BOND_BONDED -> {
+                            cleanupBonding()
+                            onBonded()
+                        }
+                        BluetoothDevice.BOND_NONE -> {
+                            if (prev == BluetoothDevice.BOND_BONDING || prev == BluetoothDevice.BOND_BONDED) {
+                                cleanupBonding()
+                                failWith(
+                                    NeedsPairingException(
+                                        OmmeshI18n.t("connect.error.phonePairing", "name" to deviceName),
+                                        deviceName
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        bondReceiver = receiver
+        val filter = IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
+        val appCtx = context.applicationContext
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                appCtx.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                appCtx.registerReceiver(receiver, filter)
+            }
+        }
+
+        if (currentState == BluetoothDevice.BOND_NONE) {
+            val started = runCatching { device.createBond() }.getOrDefault(false)
+            if (!started) {
+                cleanupBonding()
+                failWith(
+                    NeedsPairingException(
+                        OmmeshI18n.t("connect.error.phonePairing", "name" to deviceName),
+                        deviceName
+                    )
+                )
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun subscribeToTx(g: BluetoothGatt, tx: BluetoothGattCharacteristic) {
+        if (closed || g !== gatt) return
+        g.setCharacteristicNotification(tx, true)
+        val cccd = tx.getDescriptor(BleScanner.CCCD)
+        if (cccd == null) {
+            markReady(g)
+            return
+        }
+        main.removeCallbacks(subscribeTimeout)
+        main.postDelayed(subscribeTimeout, SUBSCRIBE_TIMEOUT_MS)
+        val started = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            g.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) == BluetoothStatusCodes.SUCCESS
+        } else {
+            cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+            g.writeDescriptor(cccd)
+        }
+        if (!started) {
+            main.removeCallbacks(subscribeTimeout)
+            retryOrFailSubscribe()
+        }
+    }
+
+    private fun retryOrFailSubscribe() {
+        if (closed || ready) return
+        if (++subscribeRetries <= MAX_SUBSCRIBE_RETRIES) {
+            val old = gatt
+            val device = old?.device
+            if (device == null) {
+                failWith(
+                    TransportTimeoutException(
+                        OmmeshI18n.t("connect.error.noAnswer", "what" to deviceName, "seconds" to 18)
+                    )
+                )
+                return
+            }
+            remakingGatt = true
+            main.removeCallbacks(mtuTimeout)
+            main.removeCallbacks(rediscoverRunnable)
+            main.removeCallbacks(subscribeTimeout)
+            mtuAsked = false
+            discoveryStarted = false
+            discoverRetries = 0
+            rxChar = null
+            txChar = null
+            gatt = null
+            runCatching { old.disconnect() }
+            runCatching { old.close() }
+            main.postDelayed({
+                remakingGatt = false
+                if (!closed) connectGattInternal(device)
+            }, 250L)
+        } else {
+            failWith(
+                TransportTimeoutException(
+                    OmmeshI18n.t(
+                        "connect.error.noAnswer",
+                        "what" to deviceName,
+                        "seconds" to ((SUBSCRIBE_TIMEOUT_MS * MAX_SUBSCRIBE_RETRIES) / 1000L).toInt()
+                    )
+                )
+            )
+        }
+    }
+
+    private fun markReady(g: BluetoothGatt) {
+        if (closed || ready || g !== gatt) return
+        main.removeCallbacks(subscribeTimeout)
+        subscribeRetries = 0
+        ready = true
+        quickenPriority(g)
+        onConnectedCb?.invoke()
     }
 
     @Suppress("DEPRECATION")
@@ -216,10 +680,11 @@ class BleTransport(
         val g = gatt
         val rx = rxChar
         if (g == null || rx == null) {
-            next.cb(false, "BLE RX characteristic missing")
+            next.cb(false, OmmeshI18n.t("connect.error.noGatt"))
             pumpWrites()
             return
         }
+        quickenPriority(g)
         writing = next
         // Prefer WRITE_TYPE_DEFAULT (with response): MeshCore Nordic UART RX requires BLE encryption/bonding.
         val writeType = if ((rx.properties and BluetoothGattCharacteristic.PROPERTY_WRITE) != 0) {
@@ -236,14 +701,14 @@ class BleTransport(
         }
         if (started) {
             writeRetries = 0
-        } else if (++writeRetries < 25) {
+        } else if (++writeRetries < MAX_WRITE_RETRIES) {
             writing = null
             writeQueue.addFirst(next)
-            main.postDelayed(retryWrite, 20)
+            main.postDelayed(retryWrite, WRITE_RETRY_MS)
         } else {
             writeRetries = 0
             writing = null
-            next.cb(false, "BLE writeCharacteristic refused")
+            next.cb(false, OmmeshI18n.t("common.error.refused", "reason" to "BLE write"))
             pumpWrites()
         }
     }
@@ -259,34 +724,37 @@ class BleTransport(
     private val gattCallback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
             main.post {
-                if (closed) return@post
+                if (closed || g !== gatt) return@post
                 if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
+                    discoverRetries = 0
                     mtuAsked = true
                     discoveryStarted = false
+                    quickenPriority(g)
                     if (g.requestMtu(512)) {
-                        main.postDelayed(mtuTimeout, 2000)
+                        main.postDelayed(mtuTimeout, MTU_TIMEOUT_MS)
                     } else {
                         mtuAsked = false
                         discoveryStarted = true
                         g.discoverServices()
                     }
                 } else {
-                    closed = true
-                    ready = false
-                    mtuAsked = false
-                    discoveryStarted = false
-                    main.removeCallbacks(mtuTimeout)
-                    main.removeCallbacks(retryWrite)
-                    failPendingWrites("BLE disconnected ($status)")
-                    runCatching { g.close() }
-                    onClosedCb?.invoke("BLE disconnected ($status)")
+                    if (remakingGatt) return@post
+                    val err: Throwable = if (bondingInProgress || isAuthOrEncryptionError(status)) {
+                        NeedsPairingException(
+                            OmmeshI18n.t("connect.error.phonePairing", "name" to deviceName),
+                            deviceName
+                        )
+                    } else {
+                        TransportException(OmmeshI18n.t("connect.error.linkDropped"))
+                    }
+                    failWith(err)
                 }
             }
         }
 
         override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
             main.post {
-                if (closed || !mtuAsked || discoveryStarted) return@post
+                if (closed || g !== gatt || !mtuAsked || discoveryStarted) return@post
                 mtuAsked = false
                 discoveryStarted = true
                 main.removeCallbacks(mtuTimeout)
@@ -294,46 +762,76 @@ class BleTransport(
             }
         }
 
-        @Suppress("DEPRECATION")
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
             main.post {
-                if (closed || ready) return@post
-                if (status != BluetoothGatt.GATT_SUCCESS) {
-                    closeWithError("Service discovery failed ($status)")
-                    return@post
-                }
-                val svc = g.getService(BleScanner.NUS_SERVICE)
-                rxChar = svc?.getCharacteristic(BleScanner.NUS_RX)
-                txChar = svc?.getCharacteristic(BleScanner.NUS_TX)
-                val tx = txChar
-                if (rxChar == null || tx == null) {
-                    closeWithError("Nordic UART service not found")
-                    return@post
-                }
-                g.setCharacteristicNotification(tx, true)
-                val cccd = tx.getDescriptor(BleScanner.CCCD)
-                if (cccd != null) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        g.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+                if (closed || ready || g !== gatt) return@post
+                if (isAuthOrEncryptionError(status)) {
+                    val bondState = runCatching { g.device.bondState }.getOrDefault(BluetoothDevice.BOND_NONE)
+                    if (!bondingAttempted && bondState != BluetoothDevice.BOND_BONDED) {
+                        startBonding(g) {
+                            if (!closed && g === gatt) g.discoverServices()
+                        }
                     } else {
-                        cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                        g.writeDescriptor(cccd)
+                        failWith(
+                            NeedsPairingException(
+                                OmmeshI18n.t("connect.error.phonePairing", "name" to deviceName),
+                                deviceName
+                            )
+                        )
+                    }
+                    return@post
+                }
+                val svc = if (status == BluetoothGatt.GATT_SUCCESS) {
+                    g.getService(BleScanner.NUS_SERVICE)
+                } else {
+                    null
+                }
+                val rx = svc?.getCharacteristic(BleScanner.NUS_RX)
+                val tx = svc?.getCharacteristic(BleScanner.NUS_TX)
+                if (status != BluetoothGatt.GATT_SUCCESS || svc == null || rx == null || tx == null) {
+                    if (++discoverRetries < MAX_DISCOVER_RETRIES) {
+                        main.removeCallbacks(rediscoverRunnable)
+                        main.postDelayed(rediscoverRunnable, DISCOVER_RETRY_MS)
+                        return@post
+                    }
+                    failWith(TransportException(OmmeshI18n.t("connect.error.noGatt")))
+                    return@post
+                }
+                discoverRetries = 0
+                rxChar = rx
+                txChar = tx
+                if (runCatching { g.device.bondState }.getOrDefault(BluetoothDevice.BOND_NONE) != BluetoothDevice.BOND_BONDED) {
+                    startBonding(g) {
+                        subscribeToTx(g, tx)
                     }
                 } else {
-                    ready = true
-                    onConnectedCb?.invoke()
+                    subscribeToTx(g, tx)
                 }
             }
         }
 
         override fun onDescriptorWrite(g: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
             main.post {
-                if (closed || ready) return@post
-                if (status == BluetoothGatt.GATT_SUCCESS) {
-                    ready = true
-                    onConnectedCb?.invoke()
-                } else {
-                    closeWithError("CCCD write failed ($status)")
+                if (closed || ready || g !== gatt) return@post
+                if (descriptor.uuid != BleScanner.CCCD) return@post
+                main.removeCallbacks(subscribeTimeout)
+                when {
+                    status == BluetoothGatt.GATT_SUCCESS -> markReady(g)
+                    isAuthOrEncryptionError(status) -> {
+                        val tx = txChar
+                        val bondState = runCatching { g.device.bondState }.getOrDefault(BluetoothDevice.BOND_NONE)
+                        if (!bondingAttempted && tx != null && bondState != BluetoothDevice.BOND_BONDED) {
+                            startBonding(g) { subscribeToTx(g, tx) }
+                        } else {
+                            failWith(
+                                NeedsPairingException(
+                                    OmmeshI18n.t("connect.error.phonePairing", "name" to deviceName),
+                                    deviceName
+                                )
+                            )
+                        }
+                    }
+                    else -> retryOrFailSubscribe()
                 }
             }
         }
@@ -344,13 +842,28 @@ class BleTransport(
             status: Int
         ) {
             main.post {
+                if (g !== gatt) return@post
                 val done = writing
                 writing = null
                 if (done != null) {
                     if (status == BluetoothGatt.GATT_SUCCESS) {
                         done.cb(true, null)
+                    } else if (isAuthOrEncryptionError(status)) {
+                        val bondState = runCatching { g.device.bondState }.getOrDefault(BluetoothDevice.BOND_NONE)
+                        if (!bondingAttempted && bondState != BluetoothDevice.BOND_BONDED) {
+                            writeQueue.addFirst(done)
+                            startBonding(g) { pumpWrites() }
+                            return@post
+                        }
+                        val err = NeedsPairingException(
+                            OmmeshI18n.t("connect.error.phonePairing", "name" to deviceName),
+                            deviceName
+                        )
+                        done.cb(false, err.message)
+                        failWith(err)
+                        return@post
                     } else {
-                        done.cb(false, "BLE write failed ($status)")
+                        done.cb(false, OmmeshI18n.t("common.error.refused", "reason" to "BLE ($status)"))
                     }
                 }
                 pumpWrites()
@@ -362,9 +875,11 @@ class BleTransport(
             characteristic: BluetoothGattCharacteristic,
             value: ByteArray
         ) {
+            val copy = value.clone()
             main.post {
-                if (!closed && characteristic.uuid == BleScanner.NUS_TX) {
-                    onFrameCb?.invoke(value)
+                if (!closed && g === gatt && characteristic.uuid == BleScanner.NUS_TX) {
+                    quickenPriority(g)
+                    onFrameCb?.invoke(copy)
                 }
             }
         }
@@ -376,9 +891,10 @@ class BleTransport(
             characteristic: BluetoothGattCharacteristic
         ) {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-                val bytes = characteristic.value ?: return
+                val bytes = characteristic.value?.clone() ?: return
                 main.post {
-                    if (!closed && characteristic.uuid == BleScanner.NUS_TX) {
+                    if (!closed && g === gatt && characteristic.uuid == BleScanner.NUS_TX) {
+                        quickenPriority(g)
                         onFrameCb?.invoke(bytes)
                     }
                 }
@@ -386,16 +902,148 @@ class BleTransport(
         }
     }
 
+    private fun clearTimersAndReceivers() {
+        mtuAsked = false
+        discoveryStarted = false
+        lastHighPriorityAtMs = 0L
+        main.removeCallbacks(mtuTimeout)
+        main.removeCallbacks(rediscoverRunnable)
+        main.removeCallbacks(subscribeTimeout)
+        main.removeCallbacks(easePriorityRunnable)
+        main.removeCallbacks(retryWrite)
+        cleanupBonding()
+        unregisterAdapterReceiver?.invoke()
+        unregisterAdapterReceiver = null
+    }
+
+    private fun failWith(error: Throwable) {
+        if (closed) return
+        lastError = error
+        onError?.invoke(error)
+        closeWithError(error.message ?: OmmeshI18n.t("connect.error.linkDropped"))
+    }
+
     private fun closeWithError(msg: String) {
         closed = true
         ready = false
-        mtuAsked = false
-        discoveryStarted = false
-        main.removeCallbacks(mtuTimeout)
-        main.removeCallbacks(retryWrite)
+        clearTimersAndReceivers()
         failPendingWrites(msg)
+        runCatching { gatt?.disconnect() }
         runCatching { gatt?.close() }
         gatt = null
         onClosedCb?.invoke(msg)
+    }
+
+    companion object {
+        const val PAIR_TIMEOUT_MS = 40_000L
+        const val MTU_TIMEOUT_MS = 2_000L
+        const val DISCOVER_RETRY_MS = 1_000L
+        const val MAX_DISCOVER_RETRIES = 5
+        const val SUBSCRIBE_TIMEOUT_MS = 6_000L
+        const val MAX_SUBSCRIBE_RETRIES = 3
+        const val PRIORITY_IDLE_MS = 15_000L
+        const val PRIORITY_REASK_MS = 2_000L
+        private const val MAX_WRITE_RETRIES = 50
+        private const val WRITE_RETRY_MS = 20L
+        private const val GATT_AUTH_FAIL = 137
+
+        /**
+         * Ensures [device] is bonded before subscribing/writing, waiting up to [timeoutMs] (40s).
+         * Throws [NeedsPairingException] if bonding fails, is cancelled, or times out.
+         */
+        @SuppressLint("MissingPermission")
+        suspend fun ensureBonded(
+            context: Context,
+            device: BluetoothDevice,
+            deviceName: String = BleScanner.cleanName(runCatching { device.name }.getOrNull()) ?: "MeshCore",
+            timeoutMs: Long = PAIR_TIMEOUT_MS
+        ) {
+            val initialState = runCatching { device.bondState }.getOrDefault(BluetoothDevice.BOND_NONE)
+            if (initialState == BluetoothDevice.BOND_BONDED) return
+
+            suspendCancellableCoroutine<Unit> { cont ->
+                val appCtx = context.applicationContext
+                val mainHandler = Handler(Looper.getMainLooper())
+                val finished = AtomicBoolean(false)
+                var receiver: BroadcastReceiver? = null
+                val timeoutRunnable = Runnable {
+                    if (finished.compareAndSet(false, true)) {
+                        receiver?.let { runCatching { appCtx.unregisterReceiver(it) } }
+                        cont.resumeWithException(
+                            NeedsPairingException(
+                                OmmeshI18n.t("connect.error.phonePairing", "name" to deviceName),
+                                deviceName
+                            )
+                        )
+                    }
+                }
+
+                receiver = object : BroadcastReceiver() {
+                    override fun onReceive(ctx: Context?, intent: Intent?) {
+                        if (intent?.action != BluetoothDevice.ACTION_BOND_STATE_CHANGED) return
+                        val extraDevice: BluetoothDevice? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+                        } else {
+                            @Suppress("DEPRECATION")
+                            intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+                        }
+                        if (extraDevice?.address?.equals(device.address, ignoreCase = true) != true) return
+                        val state = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.ERROR)
+                        val prev = intent.getIntExtra(BluetoothDevice.EXTRA_PREVIOUS_BOND_STATE, BluetoothDevice.ERROR)
+                        if (state == BluetoothDevice.BOND_BONDED) {
+                            if (finished.compareAndSet(false, true)) {
+                                mainHandler.removeCallbacks(timeoutRunnable)
+                                runCatching { appCtx.unregisterReceiver(this) }
+                                cont.resume(Unit)
+                            }
+                        } else if (state == BluetoothDevice.BOND_NONE &&
+                            (prev == BluetoothDevice.BOND_BONDING || prev == BluetoothDevice.BOND_BONDED)
+                        ) {
+                            if (finished.compareAndSet(false, true)) {
+                                mainHandler.removeCallbacks(timeoutRunnable)
+                                runCatching { appCtx.unregisterReceiver(this) }
+                                cont.resumeWithException(
+                                    NeedsPairingException(
+                                        OmmeshI18n.t("connect.error.phonePairing", "name" to deviceName),
+                                        deviceName
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+
+                val filter = IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
+                runCatching {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        appCtx.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+                    } else {
+                        appCtx.registerReceiver(receiver, filter)
+                    }
+                }
+                mainHandler.postDelayed(timeoutRunnable, timeoutMs)
+
+                cont.invokeOnCancellation {
+                    if (finished.compareAndSet(false, true)) {
+                        mainHandler.removeCallbacks(timeoutRunnable)
+                        receiver?.let { runCatching { appCtx.unregisterReceiver(it) } }
+                    }
+                }
+
+                if (initialState == BluetoothDevice.BOND_NONE) {
+                    val started = runCatching { device.createBond() }.getOrDefault(false)
+                    if (!started && finished.compareAndSet(false, true)) {
+                        mainHandler.removeCallbacks(timeoutRunnable)
+                        receiver?.let { runCatching { appCtx.unregisterReceiver(it) } }
+                        cont.resumeWithException(
+                            NeedsPairingException(
+                                OmmeshI18n.t("connect.error.phonePairing", "name" to deviceName),
+                                deviceName
+                            )
+                        )
+                    }
+                }
+            }
+        }
     }
 }

@@ -1,7 +1,9 @@
 package dev.cm4ker.meshnet.app
 
 import dev.cm4ker.meshnet.app.model.McrsInfo
+import dev.cm4ker.meshnet.app.model.MessageEcho
 import dev.cm4ker.meshnet.app.model.MessageRecord
+import dev.cm4ker.meshnet.app.model.MessageStatus
 import dev.cm4ker.meshnet.app.model.ReactionRecord
 import dev.cm4ker.meshnet.app.model.SessionSnapshot
 import dev.cm4ker.meshnet.app.model.groupReactions
@@ -54,6 +56,7 @@ class ReactionsModelTest {
 
     @Test
     fun sessionSnapshotParsesReactionsAndUnreadReactions() {
+        val echoesJson = """[{"snr":7.25,"hops":2,"pathHex":"aabb","path":["aa","bb"],"byName":"Marksa"}]"""
         val ffiMsg = FfiMessage(
             id = "m-1",
             conversation = "ch:0",
@@ -64,14 +67,40 @@ class ReactionsModelTest {
             receivedAt = 1_730_000_000_000L,
             snr = null,
             hops = null,
-            status = 1u,
+            status = 6u,
             ackTag = null,
             roundTripMs = null,
             error = null,
             reactions = listOf(
-                FfiReaction(emoji = "❤️", by = "Alice", stamp = 1_730_000_010u, mine = false),
-                FfiReaction(emoji = "🔥", by = "Me", stamp = 1_730_000_015u, mine = true)
-            )
+                FfiReaction(
+                    emoji = "❤️",
+                    by = "Alice",
+                    stamp = 1_730_000_010u,
+                    mine = false,
+                    relays = 2u,
+                    unheard = false,
+                    unread = true,
+                    at = 1_730_000_010_000L
+                ),
+                FfiReaction(
+                    emoji = "🔥",
+                    by = "Me",
+                    stamp = 1_730_000_015u,
+                    mine = true,
+                    relays = 0u,
+                    unheard = true,
+                    unread = false,
+                    at = 1_730_000_015_000L
+                )
+            ),
+            echoesJson = echoesJson,
+            routeHex = "aabb",
+            flood = true,
+            original = "Привет",
+            sentAt = 1_730_000_001L,
+            attempt = 2u,
+            maxAttempts = 5u,
+            nextRetryAt = 1_730_000_030_000L
         )
         val json = """
             {
@@ -83,12 +112,46 @@ class ReactionsModelTest {
         val snap = SessionSnapshot.fromMetaJson(json, mapOf("ch:0" to listOf(MessageRecord.fromFfi(ffiMsg))))
         assertEquals("m-1", snap.unreadReactions["ch:0"])
         val msg = snap.messages["ch:0"]!!.single()
+        assertEquals(MessageStatus.UNCONFIRMED, msg.status)
         assertEquals(2, msg.reactions.size)
         assertEquals("❤️", msg.reactions[0].emoji)
         assertEquals("Alice", msg.reactions[0].by)
         assertFalse(msg.reactions[0].mine)
+        assertEquals(2, msg.reactions[0].relays)
+        assertFalse(msg.reactions[0].unheard)
+        assertTrue(msg.reactions[0].unread)
+        assertEquals(1_730_000_010_000L, msg.reactions[0].at)
         assertEquals("🔥", msg.reactions[1].emoji)
         assertTrue(msg.reactions[1].mine)
+        assertTrue(msg.reactions[1].unheard)
+
+        assertEquals(1, msg.echoes.size)
+        assertEquals(
+            MessageEcho(snr = 7.25, hops = 2, pathHex = "aabb", path = listOf("aa", "bb"), byName = "Marksa"),
+            msg.echoes[0]
+        )
+        assertEquals("aabb", msg.routeHex)
+        assertTrue(msg.flood)
+        assertEquals("Привет", msg.original)
+        assertEquals(1_730_000_001L, msg.sentAt)
+        assertEquals(2, msg.attempt)
+        assertEquals(5, msg.maxAttempts)
+        assertEquals(1_730_000_030_000L, msg.nextRetryAt)
+
+        // Verify all 7 status codes (0..6) map 1-to-1 with Rust session_ffi.rs
+        val expectedStatuses = listOf(
+            0u to MessageStatus.SENDING,
+            1u to MessageStatus.SENT,
+            2u to MessageStatus.DELIVERED,
+            3u to MessageStatus.FAILED,
+            4u to MessageStatus.QUEUED,
+            5u to MessageStatus.UNHEARD,
+            6u to MessageStatus.UNCONFIRMED
+        )
+        for ((code, expected) in expectedStatuses) {
+            val mapped = MessageRecord.fromFfi(ffiMsg.copy(status = code.toUByte()))
+            assertEquals(expected, mapped.status)
+        }
     }
 
     @Test

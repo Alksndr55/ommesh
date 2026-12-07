@@ -1,30 +1,40 @@
 package dev.cm4ker.meshnet.app.ui.theme
 
 import android.app.Activity
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.staticCompositionLocalOf
+import dev.cm4ker.meshnet.app.R
+import dev.cm4ker.meshnet.app.text.LocalOmmeshLang
+import dev.cm4ker.meshnet.app.text.OmmeshI18n
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import kotlin.math.PI
@@ -141,6 +151,95 @@ fun Modifier.ommeshClassicSunken(c: OmmeshColors): Modifier =
             drawLine(c.elevated, Offset(w - half, 0f), Offset(w - half, h), stroke)
         }
     }
+
+/**
+ * Olive LCD pixel grid + 24dp inset glass vignette matching `:root[data-look="lcd"] body::after`
+ * in `apps/web/src/styles/looks.css:84-94` (`box-shadow: inset 0 0 24px color-mix(in srgb, var(--text) 35%, transparent)`).
+ */
+fun Modifier.ommeshLcdGlass(c: OmmeshColors): Modifier =
+    if (c.look != ThemeLook.LCD) {
+        this
+    } else {
+        drawWithContent {
+            drawContent()
+            val step = 3.dp.toPx()
+            val gridColor = c.text.copy(alpha = 0.05f)
+            val stroke = 1f
+            var x = 0f
+            while (x < size.width) {
+                drawLine(gridColor, Offset(x, 0f), Offset(x, size.height), stroke)
+                x += step
+            }
+            var y = 0f
+            while (y < size.height) {
+                drawLine(gridColor, Offset(0f, y), Offset(size.width, y), stroke)
+                y += step
+            }
+            val depth = 24.dp.toPx().coerceAtMost(minOf(size.width, size.height) / 2f)
+            if (depth > 0f) {
+                val edge = c.text.copy(alpha = 0.24f)
+                val clear = Color.Transparent
+                // Top inset vignette
+                drawRect(
+                    brush = Brush.verticalGradient(listOf(edge, clear), startY = 0f, endY = depth),
+                    topLeft = Offset.Zero,
+                    size = Size(size.width, depth)
+                )
+                // Bottom inset vignette
+                drawRect(
+                    brush = Brush.verticalGradient(listOf(clear, edge), startY = size.height - depth, endY = size.height),
+                    topLeft = Offset(0f, size.height - depth),
+                    size = Size(size.width, depth)
+                )
+                // Left inset vignette
+                drawRect(
+                    brush = Brush.horizontalGradient(listOf(edge, clear), startX = 0f, endX = depth),
+                    topLeft = Offset.Zero,
+                    size = Size(depth, size.height)
+                )
+                // Right inset vignette
+                drawRect(
+                    brush = Brush.horizontalGradient(listOf(clear, edge), startX = size.width - depth, endX = size.width),
+                    topLeft = Offset(size.width - depth, 0f),
+                    size = Size(depth, size.height)
+                )
+            }
+        }
+    }
+
+/** Bundled pixel font (`Handjet`, weights 400..700) for Olive LCD theme (`looks.css:10-65`). */
+val HandjetLcdFont: FontFamily = FontFamily(
+    Font(R.font.handjet_regular, FontWeight.Normal),
+    Font(R.font.handjet_medium, FontWeight.Medium),
+    Font(R.font.handjet_semibold, FontWeight.SemiBold),
+    Font(R.font.handjet_bold, FontWeight.Bold)
+)
+
+/** Bundled handwritten accent font (`Caveat`) for the People / Thanks screen. */
+val CaveatThanksFont: FontFamily = FontFamily(
+    Font(R.font.caveat_thanks, FontWeight.Medium)
+)
+
+private val LcdTypography: Typography by lazy {
+    val base = Typography()
+    base.copy(
+        displayLarge = base.displayLarge.copy(fontFamily = HandjetLcdFont),
+        displayMedium = base.displayMedium.copy(fontFamily = HandjetLcdFont),
+        displaySmall = base.displaySmall.copy(fontFamily = HandjetLcdFont),
+        headlineLarge = base.headlineLarge.copy(fontFamily = HandjetLcdFont),
+        headlineMedium = base.headlineMedium.copy(fontFamily = HandjetLcdFont),
+        headlineSmall = base.headlineSmall.copy(fontFamily = HandjetLcdFont),
+        titleLarge = base.titleLarge.copy(fontFamily = HandjetLcdFont),
+        titleMedium = base.titleMedium.copy(fontFamily = HandjetLcdFont),
+        titleSmall = base.titleSmall.copy(fontFamily = HandjetLcdFont),
+        bodyLarge = base.bodyLarge.copy(fontFamily = HandjetLcdFont, fontWeight = FontWeight.Medium),
+        bodyMedium = base.bodyMedium.copy(fontFamily = HandjetLcdFont, fontWeight = FontWeight.Medium),
+        bodySmall = base.bodySmall.copy(fontFamily = HandjetLcdFont, fontWeight = FontWeight.Medium),
+        labelLarge = base.labelLarge.copy(fontFamily = HandjetLcdFont, fontWeight = FontWeight.Medium),
+        labelMedium = base.labelMedium.copy(fontFamily = HandjetLcdFont, fontWeight = FontWeight.Medium),
+        labelSmall = base.labelSmall.copy(fontFamily = HandjetLcdFont, fontWeight = FontWeight.Medium)
+    )
+}
 
 val OneDarkColors = OmmeshColors(
     id = "one-dark",
@@ -456,20 +555,45 @@ val AllOmmeshThemes: List<OmmeshColors> = listOf(
 fun findOmmeshTheme(id: String?): OmmeshColors =
     AllOmmeshThemes.find { it.id == id } ?: OneDarkColors
 
+fun OmmeshColors.localizedName(lang: String = OmmeshI18n.currentLang): String {
+    val key = when (id) {
+        "one-dark" -> "radio.themes.oneDark"
+        "one-light" -> "radio.themes.oneLight"
+        "catppuccin-mocha" -> "radio.themes.catppuccin"
+        "dusk" -> "radio.themes.dusk"
+        "grape" -> "radio.themes.grape"
+        "lagoon" -> "radio.themes.lagoon"
+        "onyx" -> "radio.themes.onyx"
+        "apricot" -> "radio.themes.apricot"
+        "berry" -> "radio.themes.berry"
+        "mint" -> "radio.themes.mint"
+        "olive" -> "radio.themes.olive"
+        "pebble" -> "radio.themes.pebble"
+        else -> return displayName
+    }
+    return OmmeshI18n.t(key, lang = lang)
+}
+
 val LocalOmmeshColors = staticCompositionLocalOf { OneDarkColors }
 
 @Composable
 fun OmmeshTheme(
     palette: OmmeshColors = OneDarkColors,
     textScale: Float = 1f,
+    followSystemTextSize: Boolean = false,
     content: @Composable () -> Unit
 ) {
     val view = LocalView.current
     val baseDensity = androidx.compose.ui.platform.LocalDensity.current
-    val scaledDensity = androidx.compose.runtime.remember(baseDensity, textScale) {
+    val effectiveFontScale = if (followSystemTextSize) {
+        baseDensity.fontScale.coerceIn(0.85f, 2.1f)
+    } else {
+        textScale.coerceIn(0.85f, 2.1f)
+    }
+    val scaledDensity = androidx.compose.runtime.remember(baseDensity, effectiveFontScale) {
         androidx.compose.ui.unit.Density(
             density = baseDensity.density,
-            fontScale = baseDensity.fontScale * textScale.coerceIn(0.8f, 1.4f)
+            fontScale = effectiveFontScale
         )
     }
     if (!view.isInEditMode) {
@@ -509,39 +633,26 @@ fun OmmeshTheme(
         )
     }
 
+    val activeLang by OmmeshI18n.activeLangFlow.collectAsState()
     CompositionLocalProvider(
         LocalOmmeshColors provides palette,
+        LocalOmmeshLang provides activeLang,
         androidx.compose.ui.platform.LocalDensity provides scaledDensity
     ) {
         MaterialTheme(
-            colorScheme = m3
+            colorScheme = m3,
+            typography = if (palette.look == ThemeLook.LCD) LcdTypography else MaterialTheme.typography
         ) {
-            val baseStyle = LocalTextStyle.current
+            val baseStyle = LocalTextStyle.current.copy(lineHeight = TextUnit.Unspecified)
             val lookStyle = when (palette.look) {
-                ThemeLook.LCD -> baseStyle.copy(fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Medium)
+                ThemeLook.LCD -> baseStyle.copy(fontFamily = HandjetLcdFont, fontWeight = FontWeight.Medium)
                 ThemeLook.CLASSIC -> baseStyle.copy(fontFamily = FontFamily.SansSerif)
                 null -> baseStyle
             }
             CompositionLocalProvider(LocalTextStyle provides lookStyle) {
                 if (palette.look == ThemeLook.LCD) {
-                    Box(modifier = Modifier.fillMaxSize()) {
+                    Box(modifier = Modifier.fillMaxSize().ommeshLcdGlass(palette)) {
                         content()
-                        // Subtle 3dp LCD pixel grid matching `:root[data-look="lcd"] body::after` in styles/looks.css.
-                        Canvas(modifier = Modifier.fillMaxSize()) {
-                            val step = 3.dp.toPx()
-                            val gridColor = palette.text.copy(alpha = 0.045f)
-                            val stroke = 1f
-                            var x = 0f
-                            while (x < size.width) {
-                                drawLine(gridColor, Offset(x, 0f), Offset(x, size.height), stroke)
-                                x += step
-                            }
-                            var y = 0f
-                            while (y < size.height) {
-                                drawLine(gridColor, Offset(0f, y), Offset(size.width, y), stroke)
-                                y += step
-                            }
-                        }
                     }
                 } else {
                     content()
@@ -595,13 +706,22 @@ fun oklchToColor(l: Double, c: Double, hDeg: Double): Color {
     return Color(linearToSrgb(rLin), linearToSrgb(gLin), linearToSrgb(bLin), 1f)
 }
 
-fun avatarBgColor(seed: String): Color = oklchToColor(0.62, 0.11, avatarHue(seed).toDouble())
+private val avatarBgLut: Array<Color> by lazy { Array(360) { h -> oklchToColor(0.62, 0.11, h.toDouble()) } }
+private val avatarFgLut: Array<Color> by lazy { Array(360) { h -> oklchToColor(0.20, 0.03, h.toDouble()) } }
+private val senderDarkLut: Array<Color> by lazy { Array(360) { h -> oklchToColor(0.78, 0.10, h.toDouble()) } }
+private val senderLightLut: Array<Color> by lazy { Array(360) { h -> oklchToColor(0.50, 0.14, h.toDouble()) } }
 
-fun avatarFgColor(seed: String): Color = oklchToColor(0.20, 0.03, avatarHue(seed).toDouble())
+private fun avatarHueIndex(seed: String): Int {
+    var h = 0u
+    for (i in seed.indices) {
+        h = h * 31u + seed[i].code.toUInt()
+    }
+    return (h % 360u).toInt()
+}
+
+fun avatarBgColor(seed: String): Color = avatarBgLut[avatarHueIndex(seed)]
+
+fun avatarFgColor(seed: String): Color = avatarFgLut[avatarHueIndex(seed)]
 
 fun senderNameColor(seed: String, darkBubble: Boolean): Color =
-    if (darkBubble) {
-        oklchToColor(0.78, 0.10, avatarHue(seed).toDouble())
-    } else {
-        oklchToColor(0.50, 0.14, avatarHue(seed).toDouble())
-    }
+    if (darkBubble) senderDarkLut[avatarHueIndex(seed)] else senderLightLut[avatarHueIndex(seed)]

@@ -54,17 +54,25 @@ pub enum FormatKind {
     Link,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PastedKey {
     Contact {
         public_key: String,
         name: Option<String>,
         kind: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lat: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lon: Option<f64>,
     },
     Channel {
         name: String,
         secret_hex: String,
+    },
+    PrivateKey {
+        #[serde(rename = "isPrivateKey", alias = "is_private_key")]
+        is_private_key: bool,
     },
 }
 
@@ -1289,96 +1297,165 @@ fn is_emoji_grapheme(g: &str) -> bool {
     has_emoji_cp
 }
 
-/// Parses a pasted 64-hex public key or `meshcore://...` contact/channel URI.
+/// Parses a pasted 64-hex public key, 32-hex channel secret, 128-hex private key,
+/// or `meshcore://...` contact/channel/advert URI — 1-to-1 with `apps/web/src/lib/pastedKey.ts`.
 pub fn parse_pasted_key(raw: &str) -> Option<PastedKey> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if let Some(body) = trimmed
-        .strip_prefix("meshcore://")
-        .or_else(|| trimmed.strip_prefix("MESHCORE://"))
-    {
+    if trimmed.len() >= 11 && trimmed[..11].eq_ignore_ascii_case("meshcore://") {
+        let body = &trimmed[11..];
+        let rest: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+        if !rest.is_empty() && rest.len() % 2 == 0 && rest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let bytes = meshcore_protocol::bytes::from_hex(&rest).ok()?;
+            let packet = meshcore_protocol::packet::parse_raw_packet(&bytes)?;
+            if packet.payload_type != meshcore_protocol::packet::PAYLOAD_TYPE_ADVERT {
+                return None;
+            }
+            let advert = meshcore_protocol::packet::parse_advert(&packet.payload)?;
+            let adv_kind = if (1..=4).contains(&advert.kind) {
+                advert.kind
+            } else {
+                1
+            };
+            return Some(PastedKey::Contact {
+                public_key: advert.key,
+                name: if advert.name.is_empty() {
+                    None
+                } else {
+                    Some(advert.name)
+                },
+                kind: Some(adv_kind),
+                lat: advert.lat,
+                lon: advert.lon,
+            });
+        }
+
         let (head, query) = body.split_once('?').unwrap_or((body, ""));
-        let head_clean = head.trim().trim_matches('/');
-        if head_clean.eq_ignore_ascii_case("channel") {
-            let mut name = String::new();
-            let mut secret = String::new();
-            for pair in query.split('&') {
-                if let Some((k, v)) = pair.split_once('=') {
-                    match k {
-                        "name" | "n" => name = url_decode(v),
-                        "secret" | "psk" | "key" | "s" => secret = v.trim().to_ascii_lowercase(),
-                        _ => {}
-                    }
-                }
-            }
-            if secret.len() == 32 && secret.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Some(PastedKey::Channel {
-                    name: if name.is_empty() {
-                        "Channel".into()
-                    } else {
-                        name
-                    },
-                    secret_hex: secret,
-                });
-            }
-        }
-        let mut key = String::new();
-        let mut name = None;
-        let mut kind = None;
+        let head_clean: String = head
+            .trim()
+            .trim_matches('/')
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+
+        let mut key_param = String::new();
+        let mut secret_param = String::new();
+        let mut name_param: Option<String> = None;
+        let mut kind_param: Option<u8> = None;
+        let mut lat_param: Option<f64> = None;
+        let mut lon_param: Option<f64> = None;
+
         if head_clean.len() == 64 && head_clean.bytes().all(|b| b.is_ascii_hexdigit()) {
-            key = head_clean.to_ascii_lowercase();
+            key_param = head_clean.to_ascii_lowercase();
         }
+
         for pair in query.split('&') {
             if let Some((k, v)) = pair.split_once('=') {
-                match k {
-                    "key" | "pk" | "pub" | "k" | "public_key" | "pubkey" => {
-                        let cand = v.trim();
-                        if cand.len() == 64 && cand.bytes().all(|b| b.is_ascii_hexdigit()) {
-                            key = cand.to_ascii_lowercase();
+                let k_trim = k.trim();
+                match k_trim {
+                    "public_key" | "pubkey" | "key" | "pk" | "pub" | "k" => {
+                        let cand: String = v
+                            .chars()
+                            .filter(|c| !c.is_whitespace())
+                            .collect::<String>()
+                            .to_ascii_lowercase();
+                        if !cand.is_empty() && key_param.is_empty() {
+                            key_param = cand;
+                        }
+                    }
+                    "secret" | "psk" | "s" => {
+                        let cand: String = v
+                            .chars()
+                            .filter(|c| !c.is_whitespace())
+                            .collect::<String>()
+                            .to_ascii_lowercase();
+                        if !cand.is_empty() && secret_param.is_empty() {
+                            secret_param = cand;
                         }
                     }
                     "name" | "n" => {
                         let dec = url_decode(v);
                         if !dec.is_empty() {
-                            name = Some(dec);
+                            name_param = Some(dec);
                         }
                     }
                     "type" | "t" => {
-                        kind = v.trim().parse::<u8>().ok();
+                        let parsed = v.trim().parse::<u8>().ok();
+                        kind_param = Some(match parsed {
+                            Some(n) if (1..=4).contains(&n) => n,
+                            _ => 1,
+                        });
+                    }
+                    "lat" => {
+                        if let Ok(n) = v.trim().parse::<f64>() {
+                            if n.is_finite() && (-90.0..=90.0).contains(&n) {
+                                lat_param = Some(n);
+                            }
+                        }
+                    }
+                    "lon" | "lng" => {
+                        if let Ok(n) = v.trim().parse::<f64>() {
+                            if n.is_finite() && (-180.0..=180.0).contains(&n) {
+                                lon_param = Some(n);
+                            }
+                        }
                     }
                     _ => {}
                 }
             }
         }
-        if key.len() == 64 {
+
+        if key_param.len() == 64 && key_param.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Some(PastedKey::Contact {
-                public_key: key,
-                name,
-                kind,
+                public_key: key_param,
+                name: name_param,
+                kind: kind_param,
+                lat: lat_param,
+                lon: lon_param,
             });
         }
+
+        let secret = if !secret_param.is_empty() {
+            secret_param
+        } else {
+            key_param
+        };
+        if secret.len() == 32 && secret.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some(PastedKey::Channel {
+                name: name_param.unwrap_or_default(),
+                secret_hex: secret,
+            });
+        }
+        return None;
     }
 
-    let hex_only: String = trimmed
+    let hex: String = trimmed
         .chars()
-        .filter(|c| c.is_ascii_hexdigit())
-        .collect();
-    if hex_only.len() == 64 {
-        return Some(PastedKey::Contact {
-            public_key: hex_only.to_ascii_lowercase(),
+        .filter(|c| !c.is_whitespace() && *c != ':' && *c != '-')
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    match hex.len() {
+        64 => Some(PastedKey::Contact {
+            public_key: hex,
             name: None,
             kind: None,
-        });
-    }
-    if trimmed.len() == 32 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Some(PastedKey::Channel {
+            lat: None,
+            lon: None,
+        }),
+        32 => Some(PastedKey::Channel {
             name: String::new(),
-            secret_hex: trimmed.to_ascii_lowercase(),
-        });
+            secret_hex: hex,
+        }),
+        128 => Some(PastedKey::PrivateKey {
+            is_private_key: true,
+        }),
+        _ => None,
     }
-    None
 }
 
 fn url_decode(s: &str) -> String {
@@ -1444,23 +1521,142 @@ mod tests {
 
     #[test]
     fn pasted_key_parses_hex_and_meshcore_uri() {
-        let key = "a".repeat(64);
+        let key = "4523c9e1a07b5f2d8e61b0c4a9d3f7e21c8b6a5d0e9f4c3b2a1d7e6f5c4b3a29".to_string();
+        let secret = "8f3a51c20d9e7b44a610e2f59c38d07b".to_string();
+
+        // Bare keys & formatting (spaces, dashes, colons, empty, short, private key, non-hex)
+        assert_eq!(parse_pasted_key("  "), None);
+        assert_eq!(
+            parse_pasted_key(&key),
+            Some(PastedKey::Contact {
+                public_key: key.clone(),
+                name: None,
+                kind: None,
+                lat: None,
+                lon: None,
+            })
+        );
+        let spaced = format!(
+            " {} \n",
+            key.to_ascii_uppercase()
+                .as_bytes()
+                .chunks(4)
+                .map(|c| std::str::from_utf8(c).unwrap())
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        assert_eq!(parse_pasted_key(&spaced), parse_pasted_key(&key));
+
+        let dashed_secret = secret
+            .as_bytes()
+            .chunks(8)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect::<Vec<_>>()
+            .join("-");
+        assert_eq!(
+            parse_pasted_key(&dashed_secret),
+            Some(PastedKey::Channel {
+                name: String::new(),
+                secret_hex: secret.clone(),
+            })
+        );
+        assert_eq!(
+            parse_pasted_key(&format!("{key}{key}")),
+            Some(PastedKey::PrivateKey {
+                is_private_key: true,
+            })
+        );
+        assert_eq!(parse_pasted_key(&key[..40]), None);
+        assert_eq!(parse_pasted_key("Sokol"), None);
+
+        // Contact & channel URIs (including channel/add and contact/add)
         assert_eq!(
             parse_pasted_key(&format!("meshcore://{key}?name=Omsk+Tower&type=2")),
             Some(PastedKey::Contact {
                 public_key: key.clone(),
                 name: Some("Omsk Tower".into()),
                 kind: Some(2),
+                lat: None,
+                lon: None,
             })
         );
         assert_eq!(
-            parse_pasted_key(&key),
+            parse_pasted_key(&format!(
+                "meshcore://contact/add?name=Hill%20top&public_key={key}&type=2"
+            )),
             Some(PastedKey::Contact {
-                public_key: key,
-                name: None,
-                kind: None,
+                public_key: key.clone(),
+                name: Some("Hill top".into()),
+                kind: Some(2),
+                lat: None,
+                lon: None,
             })
         );
+        assert_eq!(
+            parse_pasted_key(&format!(
+                "meshcore://contact/add?name=Sokol&public_key={key}&type=9"
+            )),
+            Some(PastedKey::Contact {
+                public_key: key.clone(),
+                name: Some("Sokol".into()),
+                kind: Some(1),
+                lat: None,
+                lon: None,
+            })
+        );
+        assert_eq!(
+            parse_pasted_key(&format!("meshcore://channel/add?name=Dacha&secret={secret}")),
+            Some(PastedKey::Channel {
+                name: "Dacha".into(),
+                secret_hex: secret.clone(),
+            })
+        );
+        assert_eq!(
+            parse_pasted_key(&format!("meshcore://channel?name=Ops&secret={secret}")),
+            Some(PastedKey::Channel {
+                name: "Ops".into(),
+                secret_hex: secret,
+            })
+        );
+        assert_eq!(parse_pasted_key("meshcore://contact/add?name=Sokol"), None);
+
+        // Raw advert packet card link (`meshcore://<advert-packet-hex>`)
+        let mut payload = meshcore_protocol::bytes::ByteWriter::new();
+        payload
+            .bytes(&meshcore_protocol::bytes::from_hex(&key).unwrap())
+            .u32(1_762_900_000)
+            .zeros(64)
+            .u8(0x93) // name(0x80) | lat/lon(0x10) | kind=3 (Room)
+            .i32(55_751_244)
+            .i32(37_618_423)
+            .string("Club");
+        let mut raw_pkt = meshcore_protocol::bytes::ByteWriter::new();
+        raw_pkt.u8(0x11).u8(0).bytes(&payload.into_bytes());
+        let card = format!(
+            "meshcore://{}",
+            meshcore_protocol::bytes::to_hex(&raw_pkt.into_bytes())
+        );
+        assert_eq!(
+            parse_pasted_key(&card),
+            Some(PastedKey::Contact {
+                public_key: key,
+                name: Some("Club".into()),
+                kind: Some(3),
+                lat: Some(55.751244),
+                lon: Some(37.618423),
+            })
+        );
+        assert_eq!(
+            parse_pasted_key(&format!("meshcore://1100{}", "00".repeat(20))),
+            None
+        );
+
+        // JSON shape check: PrivateKey exposes isPrivateKey: true, Contact includes lat/lon when present
+        let priv_json = serde_json::to_string(&PastedKey::PrivateKey {
+            is_private_key: true,
+        })
+        .unwrap();
+        assert!(priv_json.contains("\"isPrivateKey\":true"), "{priv_json}");
     }
 
     #[test]

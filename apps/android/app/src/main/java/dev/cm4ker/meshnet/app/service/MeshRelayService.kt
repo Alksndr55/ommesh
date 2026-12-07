@@ -15,31 +15,278 @@ import androidx.core.content.ContextCompat
 import dev.cm4ker.meshnet.app.MainActivity
 import dev.cm4ker.meshnet.app.OmmeshApp
 import dev.cm4ker.meshnet.app.R
+import dev.cm4ker.meshnet.app.text.OmmeshI18n
 
 /**
  * Foreground service keeping the BLE / Wi-Fi radio connection alive when the app
- * moves to the background on Android 8–16.
+ * moves to the background on Android 8–16, reflecting reconnecting / BLE relay sharing
+ * state, and holding location FGS status with a live chronometer notification while a
+ * coverage survey is running.
  */
 class MeshRelayService : Service() {
     companion object {
         const val CHANNEL_ID = "ommesh_relay"
+        const val SURVEY_CHANNEL_ID = "ommesh_survey"
+        const val EXTRA_OPEN_RUNNING_SURVEY = "open_running_survey"
+        const val SHARING_WAITING = "waiting"
+        const val SHARING_CONNECTED = "connected"
+
         private const val NOTIFICATION_ID = 1001
         private const val EXTRA_LABEL = "radio_label"
+        private const val EXTRA_RECONNECTING = "reconnecting"
+        private const val EXTRA_SHARING_STATE = "sharing_state"
+        private const val EXTRA_SURVEY_ACTIVE = "survey_active"
+        private const val EXTRA_SURVEY_TITLE = "survey_title"
+        private const val EXTRA_SURVEY_LINE = "survey_line"
+        private const val EXTRA_SURVEY_STARTED_AT = "survey_started_at"
         private const val ACTION_DISCONNECT = "dev.cm4ker.meshnet.app.ACTION_DISCONNECT"
 
-        fun start(context: Context, radioLabel: String) {
+        @Volatile
+        private var lastRadioLabel: String = ""
+        @Volatile
+        private var lastReconnecting: Boolean = false
+        @Volatile
+        private var lastSharingState: String? = null
+        @Volatile
+        private var surveyActive: Boolean = false
+        @Volatile
+        private var surveyTitle: String = ""
+        @Volatile
+        private var surveyLine: String = ""
+        @Volatile
+        private var surveyStartedAtMs: Long = 0L
+
+        private fun defaultRadioName(): String = OmmeshI18n.t("notices.android.relayTheRadio")
+
+        fun start(
+            context: Context,
+            radioLabel: String,
+            reconnecting: Boolean = false,
+            sharingState: String? = null
+        ) {
+            lastRadioLabel = radioLabel.trim()
+            lastReconnecting = reconnecting
+            lastSharingState = sharingState
             val intent = Intent(context, MeshRelayService::class.java).apply {
-                putExtra(EXTRA_LABEL, radioLabel)
+                putExtra(EXTRA_LABEL, lastRadioLabel)
+                putExtra(EXTRA_RECONNECTING, reconnecting)
+                putExtra(EXTRA_SHARING_STATE, sharingState)
+                putExtra(EXTRA_SURVEY_ACTIVE, surveyActive)
+                putExtra(EXTRA_SURVEY_TITLE, surveyTitle)
+                putExtra(EXTRA_SURVEY_LINE, surveyLine)
+                putExtra(EXTRA_SURVEY_STARTED_AT, surveyStartedAtMs)
             }
             runCatching {
                 ContextCompat.startForegroundService(context, intent)
             }
         }
 
+        /**
+         * Updates the ongoing notification in-place when radio link or BLE relay sharing
+         * state changes (without re-entering `startForegroundService`).
+         */
+        fun update(
+            context: Context,
+            radioLabel: String? = null,
+            reconnecting: Boolean = lastReconnecting,
+            sharingState: String? = lastSharingState
+        ) {
+            if (radioLabel != null) lastRadioLabel = radioLabel.trim()
+            lastReconnecting = reconnecting
+            lastSharingState = sharingState
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && !nm.areNotificationsEnabled()) return
+            ensureChannels(context)
+            val notification = if (surveyActive && surveyTitle.isNotBlank()) {
+                buildSurveyNotification(context, surveyTitle, surveyLine, surveyStartedAtMs)
+            } else {
+                buildRadioNotification(
+                    context = context,
+                    label = lastRadioLabel,
+                    reconnecting = lastReconnecting,
+                    sharingState = lastSharingState
+                )
+            }
+            runCatching { nm.notify(NOTIFICATION_ID, notification) }
+        }
+
+        fun updateSurvey(
+            context: Context,
+            radioLabel: String?,
+            title: String,
+            line: String,
+            startedAtMs: Long
+        ) {
+            if (!radioLabel.isNullOrBlank()) lastRadioLabel = radioLabel.trim()
+            surveyActive = true
+            surveyTitle = title
+            surveyLine = line
+            surveyStartedAtMs = startedAtMs
+            val intent = Intent(context, MeshRelayService::class.java).apply {
+                putExtra(EXTRA_LABEL, lastRadioLabel)
+                putExtra(EXTRA_RECONNECTING, lastReconnecting)
+                putExtra(EXTRA_SHARING_STATE, lastSharingState)
+                putExtra(EXTRA_SURVEY_ACTIVE, true)
+                putExtra(EXTRA_SURVEY_TITLE, title)
+                putExtra(EXTRA_SURVEY_LINE, line)
+                putExtra(EXTRA_SURVEY_STARTED_AT, startedAtMs)
+            }
+            runCatching {
+                ContextCompat.startForegroundService(context, intent)
+            }
+        }
+
+        fun clearSurvey(context: Context, radioLabel: String?, radioConnected: Boolean) {
+            if (!radioLabel.isNullOrBlank()) lastRadioLabel = radioLabel.trim()
+            surveyActive = false
+            surveyTitle = ""
+            surveyLine = ""
+            surveyStartedAtMs = 0L
+            if (radioConnected) {
+                start(context, lastRadioLabel, lastReconnecting, lastSharingState)
+            } else {
+                stop(context)
+            }
+        }
+
         fun stop(context: Context) {
+            surveyActive = false
+            lastReconnecting = false
+            lastSharingState = null
             runCatching {
                 context.stopService(Intent(context, MeshRelayService::class.java))
             }
+        }
+
+        private fun ensureChannels(context: Context) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            // Recreated with the same channel IDs so user settings stay while names follow active language.
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                OmmeshI18n.t("notices.android.relayChannel"),
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                description = OmmeshI18n.t("notices.android.relayChannelHint")
+                setShowBadge(false)
+            }
+            nm.createNotificationChannel(channel)
+
+            val surveyChannel = NotificationChannel(
+                SURVEY_CHANNEL_ID,
+                OmmeshI18n.t("notices.android.channelSurvey"),
+                NotificationManager.IMPORTANCE_DEFAULT
+            ).apply {
+                description = OmmeshI18n.t("notices.android.channelSurveyHint")
+                setSound(null, null)
+                enableVibration(false)
+                setShowBadge(false)
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            }
+            nm.createNotificationChannel(surveyChannel)
+        }
+
+        internal fun formatRadioNotificationText(
+            label: String,
+            reconnecting: Boolean,
+            sharingState: String?
+        ): Pair<String, String> {
+            val name = label.ifBlank { defaultRadioName() }
+            return when {
+                reconnecting -> {
+                    OmmeshI18n.t("notices.android.relayReconnecting", "name" to name) to
+                        OmmeshI18n.t("notices.android.relayWaitingRadio")
+                }
+                sharingState == SHARING_CONNECTED -> {
+                    OmmeshI18n.t("notices.android.relaySharing", "name" to name) to
+                        OmmeshI18n.t("notices.android.relayComputer")
+                }
+                sharingState == SHARING_WAITING -> {
+                    OmmeshI18n.t("notices.android.relaySharing", "name" to name) to
+                        OmmeshI18n.t("notices.android.relayWaitingComputer")
+                }
+                else -> {
+                    OmmeshI18n.t("notices.android.relayConnected", "name" to name) to
+                        OmmeshI18n.t("notices.android.relayAppClosed")
+                }
+            }
+        }
+
+        private fun buildRadioNotification(
+            context: Context,
+            label: String,
+            reconnecting: Boolean,
+            sharingState: String?
+        ): Notification {
+            val openIntent = Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            val openPi = PendingIntent.getActivity(
+                context,
+                0,
+                openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val disconnectIntent = Intent(context, MeshRelayService::class.java).apply {
+                action = ACTION_DISCONNECT
+            }
+            val disconnectPi = PendingIntent.getService(
+                context,
+                1,
+                disconnectIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val (title, body) = formatRadioNotificationText(label, reconnecting, sharingState)
+            return NotificationCompat.Builder(context, CHANNEL_ID)
+                .setSmallIcon(R.mipmap.ic_launcher)
+                .setContentTitle(title)
+                .setContentText(body)
+                .setOngoing(true)
+                .setSilent(true)
+                .setOnlyAlertOnce(true)
+                .setCategory(NotificationCompat.CATEGORY_SERVICE)
+                .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+                .setContentIntent(openPi)
+                .addAction(0, OmmeshI18n.t("radio.connection.disconnect"), disconnectPi)
+                .build()
+        }
+
+        private fun buildSurveyNotification(
+            context: Context,
+            title: String,
+            line: String,
+            startedAtMs: Long
+        ): Notification {
+            val openIntent = Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(EXTRA_OPEN_RUNNING_SURVEY, true)
+            }
+            val openPi = PendingIntent.getActivity(
+                context,
+                2,
+                openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val resolvedTitle = title.ifBlank { OmmeshI18n.t("notices.android.relaySurvey") }
+            return NotificationCompat.Builder(context, SURVEY_CHANNEL_ID)
+                .setSmallIcon(R.mipmap.ic_launcher)
+                .setContentTitle(resolvedTitle)
+                .setContentText(line)
+                .setOngoing(true)
+                .setSilent(true)
+                .setOnlyAlertOnce(true)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .setCategory(NotificationCompat.CATEGORY_PROGRESS)
+                .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+                .apply {
+                    if (startedAtMs > 0L) {
+                        setUsesChronometer(true)
+                        setShowWhen(true)
+                        setWhen(startedAtMs)
+                    }
+                }
+                .setContentIntent(openPi)
+                .build()
         }
     }
 
@@ -52,65 +299,58 @@ class MeshRelayService : Service() {
             return START_NOT_STICKY
         }
 
-        val label = intent?.getStringExtra(EXTRA_LABEL)?.ifBlank { "Радио" } ?: "Радио"
-        ensureChannel()
-        val notification = buildNotification(label)
-        runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(
-                    NOTIFICATION_ID,
-                    notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
-                )
+        val label = intent?.getStringExtra(EXTRA_LABEL)?.trim()?.ifBlank { lastRadioLabel } ?: lastRadioLabel
+        val reconnecting = intent?.getBooleanExtra(EXTRA_RECONNECTING, lastReconnecting) ?: lastReconnecting
+        val sharingState = if (intent?.hasExtra(EXTRA_SHARING_STATE) == true) {
+            intent.getStringExtra(EXTRA_SHARING_STATE)
+        } else {
+            lastSharingState
+        }
+        val isSurvey = intent?.getBooleanExtra(EXTRA_SURVEY_ACTIVE, surveyActive) ?: surveyActive
+        val sTitle = intent?.getStringExtra(EXTRA_SURVEY_TITLE) ?: surveyTitle
+        val sLine = intent?.getStringExtra(EXTRA_SURVEY_LINE) ?: surveyLine
+        val sStarted = intent?.getLongExtra(EXTRA_SURVEY_STARTED_AT, surveyStartedAtMs) ?: surveyStartedAtMs
+
+        lastRadioLabel = label
+        lastReconnecting = reconnecting
+        lastSharingState = sharingState
+
+        ensureChannels(this)
+        val notification = if (isSurvey && sTitle.isNotBlank()) {
+            buildSurveyNotification(this, sTitle, sLine, sStarted)
+        } else {
+            buildRadioNotification(this, label, reconnecting, sharingState)
+        }
+        if (!startForegroundSafe(notification, withLocation = isSurvey)) {
+            stopSelf()
+        }
+        // Not restarted by Android after the process dies: the radio link went with it.
+        return START_NOT_STICKY
+    }
+
+    private fun startForegroundSafe(notification: Notification, withLocation: Boolean): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val wanted = if (withLocation) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
             } else {
-                startForeground(NOTIFICATION_ID, notification)
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
             }
+            val started = runCatching {
+                startForeground(NOTIFICATION_ID, notification, wanted)
+            }.isSuccess
+            if (started) return true
+            if (withLocation) {
+                return runCatching {
+                    startForeground(
+                        NOTIFICATION_ID,
+                        notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+                    )
+                }.isSuccess
+            }
+            return false
         }
-        return START_STICKY
-    }
-
-    private fun ensureChannel() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-        if (nm.getNotificationChannel(CHANNEL_ID) != null) return
-        val channel = NotificationChannel(
-            CHANNEL_ID,
-            "Подключение к радио",
-            NotificationManager.IMPORTANCE_LOW
-        ).apply {
-            description = "Удерживает связь с LoRa-радио в фоне"
-            setShowBadge(false)
-        }
-        nm.createNotificationChannel(channel)
-    }
-
-    private fun buildNotification(label: String): Notification {
-        val openIntent = Intent(this, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-        }
-        val openPi = PendingIntent.getActivity(
-            this,
-            0,
-            openIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        val disconnectIntent = Intent(this, MeshRelayService::class.java).apply {
-            action = ACTION_DISCONNECT
-        }
-        val disconnectPi = PendingIntent.getService(
-            this,
-            1,
-            disconnectIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle("Ommesh · $label")
-            .setContentText("Радио подключено")
-            .setOngoing(true)
-            .setSilent(true)
-            .setContentIntent(openPi)
-            .addAction(0, "Отключить", disconnectPi)
-            .build()
+        return runCatching { startForeground(NOTIFICATION_ID, notification) }.isSuccess
     }
 }

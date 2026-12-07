@@ -1,5 +1,6 @@
 package dev.cm4ker.meshnet.app.ui.components
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -9,19 +10,17 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -37,12 +36,24 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.cm4ker.meshnet.app.location.LatLon
+import dev.cm4ker.meshnet.app.location.LosEngine
+import dev.cm4ker.meshnet.app.location.LosVerdict
+import dev.cm4ker.meshnet.app.location.toLinkRadio
 import dev.cm4ker.meshnet.app.model.ContactRecord
 import dev.cm4ker.meshnet.app.model.SessionSnapshot
 import dev.cm4ker.meshnet.app.model.SessionStatus
@@ -62,11 +73,21 @@ import dev.cm4ker.meshnet.app.routing.limitLabelRu
 import dev.cm4ker.meshnet.app.routing.relayOf
 import dev.cm4ker.meshnet.app.routing.routeExpiresAtMs
 import dev.cm4ker.meshnet.app.routing.sameRelays
+import dev.cm4ker.meshnet.app.text.LocalOmmeshLang
+import dev.cm4ker.meshnet.app.text.OmmeshI18n
+import dev.cm4ker.meshnet.app.text.i18n
 import dev.cm4ker.meshnet.app.ui.theme.LocalOmmeshColors
+import dev.cm4ker.meshnet.app.ui.theme.ThemeLook
+import dev.cm4ker.meshnet.app.ui.theme.ommeshClassicRaised
 import kotlinx.coroutines.delay
 
 private enum class PickMode { REPLACE, BEFORE }
 private data class RelayPickTarget(val mode: PickMode, val index: Int)
+
+private data class BlockedLegWarning(
+    val from: LosEnd,
+    val to: LosEnd
+)
 
 /**
  * Interactive Route Editor & Mode Selector Sheet over the live Mesh map.
@@ -80,9 +101,12 @@ fun RouteSheetPanel(
     routingEngine: RoutingEngine,
     onOpenLos: (LosEnd, LosEnd, MeasuredLeg?) -> Unit,
     onToast: (String) -> Unit,
-    onClose: () -> Unit
+    onClose: () -> Unit,
+    onUndoToast: ((msg: String, detail: String?, actionLabel: String?, action: (() -> Unit)?) -> Unit)? = null
 ) {
     val c = LocalOmmeshColors.current
+    val lang = LocalOmmeshLang.current
+    val context = LocalContext.current
     val routingState by routingEngine.state.collectAsState()
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(Unit) {
@@ -95,7 +119,11 @@ fun RouteSheetPanel(
     val contact = snapshot.contacts.find { it.publicKey.equals(tool.key, ignoreCase = true) }
     if (contact == null) {
         Column(modifier = Modifier.fillMaxWidth().padding(bottom = 16.dp)) {
-            ToolSheetHeader(title = "Маршрут", subtitle = "Этого контакта больше нет в радио.", onBack = onClose)
+            ToolSheetHeader(
+                title = i18n("tools.route.title"),
+                subtitle = i18n("tools.contactGone"),
+                onBack = onClose
+            )
         }
         return
     }
@@ -116,6 +144,8 @@ fun RouteSheetPanel(
     val p = routingState.pings[key]
     val draftPing = if (tool.draft != null && p?.via != null && sameRelays(p.via, tool.draft)) p else null
     val running = draftPing?.running == true
+    val saving = routingState.savingRoute
+    val routeError = routingState.lastRouteError
 
     fun nodeOf(k: String): ContactRecord? =
         snapshot.contacts.find { it.publicKey.equals(k, ignoreCase = true) }
@@ -134,44 +164,114 @@ fun RouteSheetPanel(
     var picking by remember { mutableStateOf<RelayPickTarget?>(null) }
     var hopActionIndex by remember { mutableStateOf<Int?>(null) }
     var settingsMenuOpen by remember { mutableStateOf(false) }
+    var pendingSaveAction by remember(key) { mutableStateOf<Pair<String, Boolean>?>(null) } // toastMsg to closeDraft
+
+    // Watch savingRoute completion so draft closes and success toast shows ONLY when save succeeds
+    LaunchedEffect(saving, routeError, pendingSaveAction) {
+        val pending = pendingSaveAction ?: return@LaunchedEffect
+        if (!saving) {
+            pendingSaveAction = null
+            if (routeError.isNullOrBlank()) {
+                if (pending.second) routingEngine.cancelRouteEdit()
+                onToast(pending.first)
+            }
+        }
+    }
+
+    // Compute LoS clearance per leg while editing to display terrain-blocked leg warnings (`route.legBlocked`)
+    var blockedLegs by remember(key) { mutableStateOf<List<BlockedLegWarning>>(emptyList()) }
+    LaunchedEffect(editing, hops, snapshot.selfInfo?.lat, snapshot.selfInfo?.lon, contact.lat, contact.lon) {
+        if (!editing) {
+            blockedLegs = emptyList()
+            return@LaunchedEffect
+        }
+        val selfInfo = snapshot.selfInfo
+        if (selfInfo == null || !hasValidPosition(selfInfo.lat, selfInfo.lon)) {
+            blockedLegs = emptyList()
+            return@LaunchedEffect
+        }
+        val radio = selfInfo.toLinkRadio()
+        val ends: List<LosEnd?> = buildList {
+            add(
+                LosEnd(
+                    name = selfInfo.name.ifBlank { OmmeshI18n.t("tools.you", lang = lang) },
+                    lat = selfInfo.lat,
+                    lon = selfInfo.lon,
+                    key = "self",
+                    defaultHeightM = 1.5
+                )
+            )
+            for (h in hops) {
+                add(nodeOf(h)?.let { contactLosEnd(it) })
+            }
+            add(contactLosEnd(contact))
+        }
+        val found = ArrayList<BlockedLegWarning>()
+        for (i in 0 until ends.lastIndex) {
+            val a = ends[i] ?: continue
+            val b = ends[i + 1] ?: continue
+            val prof = LosEngine.fetchProfile(context, LatLon(a.lat, a.lon), LatLon(b.lat, b.lon)).getOrNull() ?: continue
+            val res = LosEngine.compute(prof, resolveDefaultLosHeightM(a), resolveDefaultLosHeightM(b), radio)
+            if (res.verdict == LosVerdict.BLOCKED) {
+                found.add(BlockedLegWarning(a, b))
+            }
+        }
+        blockedLegs = found
+    }
 
     fun pickMode(next: RouteMode) {
-        if (next == shownMode) return
+        if (next == shownMode || saving) return
         if (editing && next != RouteMode.OWN) routingEngine.cancelRouteEdit()
         when (next) {
             RouteMode.AUTO -> {
+                pendingSaveAction = OmmeshI18n.t("tools.route.autoAgain", lang = lang) to false
                 routingEngine.useLearnedRoutes(key)
-                onToast("Путь снова выбирает радио")
             }
             RouteMode.DIRECT -> {
-                if (routingEngine.setRoute(key, emptyList())) {
-                    onToast("Маршрут: напрямую")
-                }
+                pendingSaveAction = OmmeshI18n.t("tools.route.setDirectDone", lang = lang) to false
+                routingEngine.setRoute(key, emptyList())
             }
             RouteMode.FLOOD -> {
+                val msg = OmmeshI18n.t(
+                    if (messaged) "tools.route.everyToItFloods" else "tools.route.everyRequestToItFloods",
+                    lang = lang
+                )
+                pendingSaveAction = msg to false
                 routingEngine.setFloodPinned(key, true)
-                onToast(if (messaged) "Все сообщения ему — по всей сети" else "Все запросы к нему — по всей сети")
             }
             RouteMode.OWN -> routingEngine.editRoute(key, hops)
         }
     }
 
     fun saveDraft() {
-        if (routingEngine.setRoute(key, hashes)) {
-            routingEngine.cancelRouteEdit()
-            onToast("Маршрут сохранён")
-        }
+        if (saving) return
+        pendingSaveAction = OmmeshI18n.t("tools.route.saved", lang = lang) to true
+        routingEngine.setRoute(key, hashes)
     }
 
-    val learnedHint = remember(held, contact.pathSince, expiresAt, nowMs, messaged) {
+    val learnedHint = remember(held, contact.pathSince, expiresAt, nowMs, messaged, lang) {
         if (held == null) {
-            if (messaged) "Пока неизвестен: сообщения идут по всей сети"
-            else "Пока неизвестен: запросы идут по всей сети"
+            OmmeshI18n.t(
+                if (messaged) "tools.route.nowUnknown" else "tools.route.nowUnknownRequests",
+                lang = lang
+            )
         } else {
-            val route = if (held.isEmpty()) "напрямую" else "через ${pluralRu(held.size, "ретранслятор", "ретранслятора", "ретрансляторов")}"
+            val route = if (held.isEmpty()) {
+                OmmeshI18n.t("tools.routeWords.direct", lang = lang)
+            } else {
+                OmmeshI18n.t("tools.viaRelays", count = held.size, lang = lang)
+            }
             val since = contact.pathSince
-            val said = if (since != null && since > 0L) "Сейчас $route · получен ${formatAgo(since / 1000L)}" else "Сейчас $route"
-            if (expiresAt != null) "$said · забудется ${inMinutesRu(expiresAt - nowMs)}" else said
+            val said = if (since != null && since > 0L) {
+                OmmeshI18n.t("tools.route.now", "route" to route, "time" to formatAgo(since / 1000L), lang = lang)
+            } else {
+                OmmeshI18n.t("tools.route.nowRoute", "route" to route, lang = lang)
+            }
+            if (expiresAt != null) {
+                "$said · ${OmmeshI18n.t("tools.route.forgotten", "when" to inMinutesRu(expiresAt - nowMs), lang = lang)}"
+            } else {
+                said
+            }
         }
     }
 
@@ -185,8 +285,8 @@ fun RouteSheetPanel(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         ToolSheetHeader(
-            title = "Маршрут до $name",
-            subtitle = if (editing) "Ещё не сохранён" else null,
+            title = i18n("tools.route.to", "name" to name),
+            subtitle = if (editing) i18n("tools.route.notSaved") else null,
             onBack = {
                 if (editing) routingEngine.cancelRouteEdit() else onClose()
             },
@@ -197,22 +297,57 @@ fun RouteSheetPanel(
             }
         )
 
+        if (!routeError.isNullOrBlank()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp)
+                    .clip(c.shape(8.dp))
+                    .background(c.dangerSubtle)
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OmmeshIcon(OmmeshIcons.Alert, tint = c.danger, size = 15.dp)
+                Text(routeError, color = c.text, fontSize = 12.5.sp, modifier = Modifier.weight(1f))
+            }
+        }
+
         OmmeshGroup {
             // 1. Automatic
             RouteModeRow(
-                label = "Автоматически",
-                hint = if (shownMode == RouteMode.AUTO) learnedHint else "Радио узнаёт путь само",
+                label = i18n("tools.route.mode.auto"),
+                hint = if (shownMode == RouteMode.AUTO) learnedHint else i18n("tools.route.mode.autoHint"),
                 checked = shownMode == RouteMode.AUTO,
-                enabled = online && !running,
+                enabled = online && !running && !saving,
                 onClick = { pickMode(RouteMode.AUTO) },
                 acts = {
                     if (shownMode == RouteMode.AUTO && held != null) {
                         SmallIconAction(
                             icon = OmmeshIcons.Refresh,
-                            enabled = online,
+                            enabled = online && !saving,
+                            busy = saving,
                             onClick = {
+                                val prevHeld = held
+                                val prevSince = contact.pathSince
                                 routingEngine.forgetRoute(key)
-                                onToast("Маршрут забыт")
+                                val msg = OmmeshI18n.t("tools.route.forgot", lang = lang)
+                                val detail = OmmeshI18n.t(
+                                    if (messaged) "tools.route.forgotMessage" else "tools.route.forgotRequest",
+                                    lang = lang
+                                )
+                                if (onUndoToast != null) {
+                                    onUndoToast(
+                                        msg,
+                                        detail,
+                                        OmmeshI18n.t("common.undo", lang = lang)
+                                    ) {
+                                        routingEngine.setRoute(key, prevHeld, prevSince)
+                                        onToast(OmmeshI18n.t("tools.route.putBack", lang = lang))
+                                    }
+                                } else {
+                                    onToast(msg)
+                                }
                             }
                         )
                     }
@@ -222,56 +357,49 @@ fun RouteSheetPanel(
 
             // 2. Direct
             RouteModeRow(
-                label = "Напрямую",
-                hint = "Без ретрансляторов",
+                label = i18n("tools.route.mode.direct"),
+                hint = i18n("tools.route.mode.directHint"),
                 checked = shownMode == RouteMode.DIRECT,
-                enabled = online && !running,
+                enabled = online && !running && !saving,
                 onClick = { pickMode(RouteMode.DIRECT) }
             )
             OmmeshRowDivider()
 
             // 3. My own way
             RouteModeRow(
-                label = "Свой путь",
-                hint = if (shownMode == RouteMode.OWN) null else "Через ретрансляторы, которые вы выберете",
+                label = i18n("tools.route.mode.own"),
+                hint = if (shownMode == RouteMode.OWN) null else i18n("tools.route.mode.ownHint"),
                 checked = shownMode == RouteMode.OWN,
-                enabled = online && !running,
+                enabled = online && !running && !saving,
                 onClick = { pickMode(RouteMode.OWN) },
                 acts = {
-                    if (shownMode == RouteMode.OWN) {
-                        if (editing) {
-                            if (running) {
+                    if (shownMode == RouteMode.OWN && editing) {
+                        if (running) {
+                            SmallIconAction(
+                                icon = OmmeshIcons.Stop,
+                                enabled = true,
+                                onClick = { routingEngine.stopPing(key) }
+                            )
+                        } else {
+                            if (!nothingToCheck) {
                                 SmallIconAction(
-                                    icon = OmmeshIcons.Close,
-                                    enabled = true,
-                                    onClick = { routingEngine.stopPing(key) }
-                                )
-                            } else {
-                                if (!nothingToCheck) {
-                                    SmallIconAction(
-                                        icon = OmmeshIcons.Waves,
-                                        primary = !cameBack,
-                                        enabled = online,
-                                        onClick = { routingEngine.ping(key, hashes) }
-                                    )
-                                }
-                                SmallIconAction(
-                                    icon = OmmeshIcons.Check,
-                                    primary = cameBack || nothingToCheck,
-                                    enabled = online,
-                                    onClick = { saveDraft() }
-                                )
-                                SmallIconAction(
-                                    icon = OmmeshIcons.Close,
-                                    enabled = true,
-                                    onClick = { routingEngine.cancelRouteEdit() }
+                                    icon = OmmeshIcons.Ping,
+                                    primary = !cameBack,
+                                    enabled = online && !saving,
+                                    onClick = { routingEngine.ping(key, hashes) }
                                 )
                             }
-                        } else {
                             SmallIconAction(
-                                icon = OmmeshIcons.Plus,
-                                enabled = online,
-                                onClick = { routingEngine.editRoute(key, hops) }
+                                icon = OmmeshIcons.Save,
+                                primary = cameBack || nothingToCheck,
+                                enabled = online && !saving,
+                                busy = saving,
+                                onClick = { saveDraft() }
+                            )
+                            SmallIconAction(
+                                icon = OmmeshIcons.Close,
+                                enabled = !saving,
+                                onClick = { routingEngine.cancelRouteEdit() }
                             )
                         }
                     }
@@ -281,66 +409,138 @@ fun RouteSheetPanel(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 14.dp, end = 14.dp, top = 2.dp, bottom = 12.dp),
+                        .padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    // Interactive chain pills: Вы › [Hop 1] › [Hop 2] › [+] › Контакт
+                    // Interactive chain: You › Hop 1 › Hop 2 › (+) › Contact (each › grouped with its item so it never orphans)
                     FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                         itemVerticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("Вы", color = c.textMuted, fontSize = 13.sp)
+                        Text(i18n("tools.you"), color = c.textMuted, fontSize = 13.sp)
                         hops.forEachIndexed { idx, hopKey ->
-                            Text("›", color = c.textFaint, fontSize = 13.sp)
                             val node = nodeOf(hopKey)
                             val onMap = node != null && contactLosEnd(node) != null
                             Row(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(c.panel)
-                                    .border(1.dp, c.borderStrong, RoundedCornerShape(8.dp))
-                                    .clickable(enabled = !running) {
-                                        if (!editing) routingEngine.editRoute(key, hops)
-                                        hopActionIndex = idx
-                                    }
-                                    .padding(horizontal = 8.dp, vertical = 4.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(5.dp)
                             ) {
-                                Text(
-                                    text = hopName(hopKey),
-                                    color = c.text,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Medium
-                                )
-                                if (!onMap) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(6.dp)
-                                            .clip(CircleShape)
-                                            .background(c.textFaint)
+                                Text("›", color = c.textFaint, fontSize = 13.sp)
+                                Row(
+                                    modifier = Modifier
+                                        .alpha(if (running || saving) 0.6f else 1f)
+                                        .clip(c.shape(6.dp))
+                                        .clickable(enabled = !running && !saving) {
+                                            if (!editing) routingEngine.editRoute(key, hops)
+                                            hopActionIndex = idx
+                                        }
+                                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Text(
+                                        text = hopName(hopKey),
+                                        color = c.text,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold
                                     )
+                                    if (!onMap) {
+                                        Canvas(modifier = Modifier.size(8.dp)) {
+                                            val strokeW = 1.5.dp.toPx()
+                                            val dash = PathEffect.dashPathEffect(floatArrayOf(2.5.dp.toPx(), 2.dp.toPx()))
+                                            val stroke = Stroke(width = strokeW, pathEffect = dash)
+                                            if (c.isSquareLook) {
+                                                drawRect(
+                                                    color = c.textMuted,
+                                                    topLeft = Offset(strokeW / 2f, strokeW / 2f),
+                                                    size = Size(size.width - strokeW, size.height - strokeW),
+                                                    style = stroke
+                                                )
+                                            } else {
+                                                drawCircle(
+                                                    color = c.textMuted,
+                                                    radius = (size.minDimension - strokeW) / 2f,
+                                                    style = stroke
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
-                        Text("›", color = c.textFaint, fontSize = 13.sp)
-                        Box(
-                            modifier = Modifier
-                                .size(26.dp)
-                                .clip(RoundedCornerShape(7.dp))
-                                .background(c.accentSubtle)
-                                .border(1.dp, c.accent.copy(alpha = 0.5f), RoundedCornerShape(7.dp))
-                                .clickable(enabled = !running) {
-                                    if (!editing) routingEngine.editRoute(key, hops)
-                                    picking = RelayPickTarget(PickMode.BEFORE, hops.size)
-                                },
-                            contentAlignment = Alignment.Center
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
                         ) {
-                            OmmeshIcon(OmmeshIcons.Plus, tint = c.accent, size = 14.dp)
+                            Text("›", color = c.textFaint, fontSize = 13.sp)
+                            Box(
+                                modifier = Modifier
+                                    .size(24.dp)
+                                    .alpha(if (running || saving) 0.6f else 1f)
+                                    .clip(c.shape(999.dp))
+                                    .drawBehind {
+                                        val strokeW = 1.5.dp.toPx()
+                                        val dash = PathEffect.dashPathEffect(floatArrayOf(3.5.dp.toPx(), 3.dp.toPx()))
+                                        val stroke = Stroke(width = strokeW, pathEffect = dash)
+                                        if (c.isSquareLook) {
+                                            drawRect(
+                                                color = c.accent,
+                                                topLeft = Offset(strokeW / 2f, strokeW / 2f),
+                                                size = Size(size.width - strokeW, size.height - strokeW),
+                                                style = stroke
+                                            )
+                                        } else {
+                                            drawCircle(
+                                                color = c.accent,
+                                                radius = (size.minDimension - strokeW) / 2f,
+                                                style = stroke
+                                            )
+                                        }
+                                    }
+                                    .clickable(enabled = !running && !saving) {
+                                        if (!editing) routingEngine.editRoute(key, hops)
+                                        picking = RelayPickTarget(PickMode.BEFORE, hops.size)
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                OmmeshIcon(OmmeshIcons.Plus, tint = c.accent, size = 14.dp)
+                            }
                         }
-                        Text("›", color = c.textFaint, fontSize = 13.sp)
-                        Text(name, color = c.textMuted, fontSize = 13.sp)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Text("›", color = c.textFaint, fontSize = 13.sp)
+                            Text(name, color = c.textMuted, fontSize = 13.sp)
+                        }
+                    }
+
+                    // Terrain-blocked leg warnings while editing (lean borderless `.tool-warn`)
+                    if (editing && blockedLegs.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            blockedLegs.forEach { leg ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(c.shape(6.dp))
+                                        .clickable { onOpenLos(leg.from, leg.to, null) }
+                                        .padding(vertical = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    OmmeshIcon(OmmeshIcons.Alert, tint = c.danger, size = 16.dp)
+                                    Text(
+                                        text = i18n("tools.route.legBlocked", "from" to leg.from.name, "to" to leg.to.name),
+                                        color = c.danger,
+                                        fontSize = 12.sp,
+                                        lineHeight = 16.sp,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    OmmeshIcon(OmmeshIcons.ChevronRight, tint = c.textFaint, size = 13.dp)
+                                }
+                            }
+                        }
                     }
 
                     if (editing && draftPing != null) {
@@ -363,7 +563,7 @@ fun RouteSheetPanel(
 
                     if (editing) {
                         Text(
-                            text = "Перетащите точку, нажимайте на репитеры на карте по порядку или «+». Сохранение записывает маршрут в радио и ничего не отправляет.",
+                            text = i18n("tools.route.hintEditing"),
                             color = c.textMuted,
                             fontSize = 12.sp,
                             lineHeight = 16.sp
@@ -375,10 +575,10 @@ fun RouteSheetPanel(
 
             // 4. Always flood
             RouteModeRow(
-                label = "Всегда по всей сети",
-                hint = if (messaged) "Каждое сообщение — по всей сети" else "Каждый запрос — по всей сети",
+                label = i18n("tools.route.alwaysFlood"),
+                hint = i18n(if (messaged) "tools.route.mode.floodHint" else "tools.route.mode.floodRequestsHint"),
                 checked = shownMode == RouteMode.FLOOD,
-                enabled = online && !running,
+                enabled = online && !running && !saving,
                 onClick = { pickMode(RouteMode.FLOOD) }
             )
         }
@@ -387,15 +587,14 @@ fun RouteSheetPanel(
             OmmeshGroup {
                 OmmeshLinkRow(
                     icon = OmmeshIcons.Radio,
-                    label = "Проверить отсюда до…",
-                    hint = "Как этот репитер и тот, что вы выберете на карте, слышат друг друга.",
+                    label = i18n("tools.route.checkFrom"),
+                    hint = i18n("tools.route.checkFromHint"),
                     onClick = { routingEngine.openSpan(key) }
                 )
                 OmmeshRowDivider()
                 OmmeshLinkRow(
                     icon = OmmeshIcons.Users,
-                    label = "Соседи $name",
-                    hint = "Кого репитер слышит напрямую и с каким сигналом",
+                    label = i18n("tools.nb.title", "name" to name),
                     onClick = { routingEngine.openNeighbours(key) }
                 )
             }
@@ -409,50 +608,56 @@ fun RouteSheetPanel(
             onDismissRequest = { hopActionIndex = null },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
             containerColor = c.elevated,
+            contentColor = c.text,
+            shape = c.sheetShape(),
             dragHandle = null
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .navigationBarsPadding()
-                    .padding(top = 12.dp, bottom = 18.dp)
+                    .padding(bottom = 20.dp)
             ) {
+                OmmeshSheetGrab()
                 Text(
                     text = hopName(hops[activeHopIdx]),
-                    color = c.textMuted,
-                    fontSize = 12.sp,
+                    color = c.text,
+                    fontSize = 15.sp,
                     fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 10.dp)
                 )
-                HorizontalDivider(color = c.border)
-                OmmeshLinkRow(
-                    label = "Заменить",
-                    showChevron = false,
-                    onClick = {
-                        hopActionIndex = null
-                        picking = RelayPickTarget(PickMode.REPLACE, activeHopIdx)
-                    }
-                )
-                HorizontalDivider(color = c.border)
-                OmmeshLinkRow(
-                    label = "Добавить перед ним",
-                    showChevron = false,
-                    onClick = {
-                        hopActionIndex = null
-                        picking = RelayPickTarget(PickMode.BEFORE, activeHopIdx)
-                    }
-                )
-                HorizontalDivider(color = c.border)
-                OmmeshLinkRow(
-                    label = "Убрать из маршрута",
-                    danger = true,
-                    showChevron = false,
-                    onClick = {
-                        hopActionIndex = null
-                        val next = hops.filterIndexed { i, _ -> i != activeHopIdx }
-                        routingEngine.editRoute(key, next)
-                    }
-                )
+                OmmeshGroup(onSheet = true) {
+                    OmmeshLinkRow(
+                        label = i18n("tools.route.hop.replace"),
+                        showChevron = false,
+                        onClick = {
+                            hopActionIndex = null
+                            picking = RelayPickTarget(PickMode.REPLACE, activeHopIdx)
+                        }
+                    )
+                    OmmeshRowDivider()
+                    OmmeshLinkRow(
+                        label = i18n("tools.route.hop.before"),
+                        showChevron = false,
+                        onClick = {
+                            hopActionIndex = null
+                            picking = RelayPickTarget(PickMode.BEFORE, activeHopIdx)
+                        }
+                    )
+                    OmmeshRowDivider()
+                    OmmeshLinkRow(
+                        label = i18n("tools.route.hop.remove"),
+                        danger = true,
+                        showChevron = false,
+                        onClick = {
+                            hopActionIndex = null
+                            val next = hops.filterIndexed { i, _ -> i != activeHopIdx }
+                            routingEngine.editRoute(key, next)
+                        }
+                    )
+                }
             }
         }
     }
@@ -485,47 +690,51 @@ fun RouteSheetPanel(
     // Route settings menu (per-contact expiration timer)
     if (settingsMenuOpen) {
         val ownReset = snapshot.routing.contacts[key]?.resetAfterMin
+        val defaultLimitText = limitLabelRu(snapshot.routing.resetAfterMin)
         ModalBottomSheet(
             onDismissRequest = { settingsMenuOpen = false },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
             containerColor = c.elevated,
+            contentColor = c.text,
+            shape = c.sheetShape(),
             dragHandle = null
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .navigationBarsPadding()
-                    .padding(top = 14.dp, bottom = 18.dp)
+                    .verticalScroll(rememberScrollState())
+                    .padding(bottom = 20.dp)
             ) {
+                OmmeshSheetGrab()
                 Text(
-                    text = "Забывать выученный маршрут",
-                    color = c.textMuted,
-                    fontSize = 12.sp,
+                    text = i18n("tools.route.settings"),
+                    color = c.text,
+                    fontSize = 15.sp,
                     fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 10.dp)
                 )
-                HorizontalDivider(color = c.border)
-                OmmeshLinkRow(
-                    label = "Как в настройках",
-                    value = if (ownReset == null) "✓" else null,
-                    showChevron = false,
-                    onClick = {
-                        routingEngine.setRouteReset(key, null, followDefault = true)
-                        settingsMenuOpen = false
-                    }
-                )
-                ROUTE_LIMIT_OPTIONS.forEach { opt ->
-                    HorizontalDivider(color = c.border)
-                    val selected = if (opt == null) ownReset == 0 else ownReset == opt
-                    OmmeshLinkRow(
-                        label = limitLabelRu(opt),
-                        value = if (selected) "✓" else null,
-                        showChevron = false,
-                        onClick = {
-                            routingEngine.setRouteReset(key, opt, followDefault = false)
+                OmmeshGroup(onSheet = true) {
+                    OmmeshChoiceRow(
+                        label = i18n("chats.notices.default", "level" to defaultLimitText),
+                        checked = ownReset == null,
+                        onSelect = {
+                            routingEngine.setRouteReset(key, null, followDefault = true)
                             settingsMenuOpen = false
                         }
                     )
+                    ROUTE_LIMIT_OPTIONS.forEach { opt ->
+                        OmmeshRowDivider()
+                        val selected = if (opt == null) ownReset == 0 else ownReset == opt
+                        OmmeshChoiceRow(
+                            label = limitLabelRu(opt),
+                            checked = selected,
+                            onSelect = {
+                                routingEngine.setRouteReset(key, opt, followDefault = false)
+                                settingsMenuOpen = false
+                            }
+                        )
+                    }
                 }
             }
         }
@@ -586,10 +795,11 @@ private fun RouteModeRow(
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .heightIn(min = 48.dp)
             .alpha(if (enabled) 1f else 0.5f)
             .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 11.dp),
-        verticalArrangement = Arrangement.spacedBy(3.dp)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -598,20 +808,21 @@ private fun RouteModeRow(
         ) {
             Text(
                 text = label,
-                color = if (checked) c.accent else c.text,
-                fontSize = 14.5.sp,
-                fontWeight = if (checked) FontWeight.SemiBold else FontWeight.Normal,
+                color = c.text,
+                fontSize = 14.sp,
+                lineHeight = 18.sp,
+                fontWeight = FontWeight.Normal,
                 modifier = Modifier.weight(1f)
             )
             if (acts != null) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     acts()
                 }
             }
-            Box(modifier = Modifier.size(18.dp), contentAlignment = Alignment.Center) {
+            Box(modifier = Modifier.size(16.dp), contentAlignment = Alignment.Center) {
                 if (checked) {
                     OmmeshIcon(OmmeshIcons.Check, tint = c.accent, size = 16.dp)
                 }
@@ -620,7 +831,7 @@ private fun RouteModeRow(
         if (!hint.isNullOrBlank()) {
             Text(
                 text = hint,
-                color = c.textMuted,
+                color = c.textFaint,
                 fontSize = 12.sp,
                 lineHeight = 16.sp
             )
@@ -633,24 +844,42 @@ private fun SmallIconAction(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     primary: Boolean = false,
     enabled: Boolean = true,
+    busy: Boolean = false,
     onClick: () -> Unit
 ) {
     val c = LocalOmmeshColors.current
+    val isClassic = c.look == ThemeLook.CLASSIC
+    val shape = c.shape(4.dp)
+    val bg = when {
+        primary -> c.accent
+        isClassic -> c.panel
+        else -> c.elevated
+    }
     Box(
         modifier = Modifier
-            .size(30.dp)
-            .alpha(if (enabled) 1f else 0.45f)
-            .clip(RoundedCornerShape(8.dp))
-            .background(if (primary) c.accent else c.panel)
-            .let { m -> if (!primary) m.border(1.dp, c.borderStrong, RoundedCornerShape(8.dp)) else m }
-            .clickable(enabled = enabled, onClick = onClick),
+            .size(24.dp)
+            .alpha(if (enabled || busy) 1f else 0.45f)
+            .clip(shape)
+            .background(bg)
+            .let { m ->
+                when {
+                    isClassic -> m.ommeshClassicRaised(c)
+                    !primary -> m.border(1.dp, c.borderStrong, shape)
+                    else -> m
+                }
+            }
+            .clickable(enabled = enabled && !busy, onClick = onClick),
         contentAlignment = Alignment.Center
     ) {
-        OmmeshIcon(
-            icon,
-            tint = if (primary) c.accentContrast else c.text,
-            size = 15.dp
-        )
+        if (busy) {
+            OmmeshSpinner(size = 12.dp, color = if (primary) c.accentContrast else c.accent)
+        } else {
+            OmmeshIcon(
+                icon,
+                tint = if (primary) c.accentContrast else c.text,
+                size = 16.dp
+            )
+        }
     }
 }
 
@@ -682,17 +911,19 @@ private fun RelayPickerSheet(
         )
     }
     val title = when {
-        pickTarget.mode == PickMode.REPLACE -> "Вместо ${hopName(hops.getOrElse(pickTarget.index) { "" })}"
-        pickTarget.index < hops.size -> "Перед ${hopName(hops[pickTarget.index])}"
-        prevName != null -> "После $prevName"
-        else -> "После вас"
+        pickTarget.mode == PickMode.REPLACE -> i18n("tools.route.pick.instead", "name" to hopName(hops.getOrElse(pickTarget.index) { "" }))
+        pickTarget.index < hops.size -> i18n("tools.route.pick.before", "name" to hopName(hops[pickTarget.index]))
+        prevName != null -> i18n("tools.route.pick.after", "name" to prevName)
+        else -> i18n("tools.route.pick.afterYou")
     }
     val targetName = target.name.ifBlank { target.publicKey.take(8) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        containerColor = c.bg,
+        containerColor = c.elevated,
+        contentColor = c.text,
+        shape = c.sheetShape(),
         dragHandle = null
     ) {
         Column(
@@ -700,17 +931,27 @@ private fun RelayPickerSheet(
                 .fillMaxWidth()
                 .heightIn(max = 560.dp)
                 .navigationBarsPadding()
-                .padding(top = 12.dp, bottom = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+                .imePadding()
+                .padding(bottom = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+            OmmeshSheetGrab()
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp),
+                    .padding(start = 16.dp, end = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text(title, color = c.text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                Text(
+                    text = title,
+                    color = c.text,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
                 OmmeshIconButton(onClick = onDismiss) {
                     OmmeshIcon(OmmeshIcons.Close, tint = c.textMuted, size = 18.dp)
                 }
@@ -719,13 +960,13 @@ private fun RelayPickerSheet(
                 OmmeshSearchField(
                     value = query,
                     onValueChange = { query = it },
-                    placeholder = "Имя или хеш",
+                    placeholder = i18n("tools.route.pick.find"),
                     modifier = Modifier.fillMaxWidth()
                 )
             }
             if (choices.near.isEmpty() && choices.rest.isEmpty()) {
                 Text(
-                    text = if (query.isNotBlank()) "Нет ретранслятора с таким именем или хешем." else "Пока некого добавить.",
+                    text = i18n(if (query.isNotBlank()) "tools.route.pick.noneNamed" else "tools.route.pick.none"),
                     color = c.textMuted,
                     fontSize = 13.sp,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)
@@ -735,7 +976,11 @@ private fun RelayPickerSheet(
                     if (choices.near.isNotEmpty()) {
                         item {
                             Text(
-                                text = if (prevName != null) "СЛЫШАЛИ РЯДОМ С $prevName".uppercase() else "СЛЫШИТ ВАШЕ РАДИО",
+                                text = (if (prevName != null) {
+                                    i18n("tools.route.pick.near", "name" to prevName)
+                                } else {
+                                    i18n("tools.route.pick.nearYou")
+                                }).uppercase(),
                                 color = c.textFaint,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.SemiBold,
@@ -750,7 +995,7 @@ private fun RelayPickerSheet(
                         if (choices.near.isNotEmpty()) {
                             item {
                                 Text(
-                                    text = "ОСТАЛЬНЫЕ",
+                                    text = i18n("tools.route.pick.rest").uppercase(),
                                     color = c.textFaint,
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.SemiBold,
@@ -776,11 +1021,14 @@ private fun RelayChoiceRow(
     onClick: () -> Unit
 ) {
     val c = LocalOmmeshColors.current
-    val bits = buildList {
-        if (choice.nearEnd) add("рядом с $targetName")
-        if (!choice.placed) add("Нет на карте")
+    val lang = LocalOmmeshLang.current
+    val nearEndText = if (choice.nearEnd) {
+        OmmeshI18n.t("tools.route.pick.nearEnd", "name" to targetName, lang = lang)
+    } else null
+    val restBits = buildList {
+        if (!choice.placed) add(OmmeshI18n.t("tools.route.offMap", lang = lang))
         val adv = choice.contact?.lastAdvert ?: 0L
-        if (adv > 0L) add("слышно ${formatAgo(adv)}")
+        if (adv > 0L) add(OmmeshI18n.t("tools.route.pick.heard", "time" to formatAgo(adv), lang = lang))
     }
     Row(
         modifier = Modifier
@@ -797,17 +1045,30 @@ private fun RelayChoiceRow(
         )
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(
-                text = choice.contact?.name?.ifBlank { choice.key.take(8) } ?: "Имя неизвестно",
+                text = choice.contact?.name?.ifBlank { choice.key.take(8) } ?: i18n("tools.route.pick.unknown"),
                 color = c.text,
                 fontSize = 14.sp,
                 fontWeight = FontWeight.Medium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
-            if (bits.isNotEmpty()) {
+            if (nearEndText != null || restBits.isNotEmpty()) {
+                val subText = buildAnnotatedString {
+                    if (nearEndText != null) {
+                        withStyle(SpanStyle(color = c.accent, fontWeight = FontWeight.SemiBold)) {
+                            append(nearEndText)
+                        }
+                        if (restBits.isNotEmpty()) {
+                            append(" · ")
+                        }
+                    }
+                    if (restBits.isNotEmpty()) {
+                        append(restBits.joinToString(" · "))
+                    }
+                }
                 Text(
-                    text = bits.joinToString(" · "),
-                    color = if (choice.nearEnd) c.accent else c.textMuted,
+                    text = subText,
+                    color = c.textMuted,
                     fontSize = 12.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
@@ -815,9 +1076,9 @@ private fun RelayChoiceRow(
             }
         }
         Text(
-            text = choice.key.take(sizeBytes * 2),
-            color = c.textMuted,
-            fontSize = 12.sp,
+            text = choice.key.take(sizeBytes * 2).uppercase(),
+            color = c.textFaint,
+            fontSize = 11.5.sp,
             fontFamily = FontFamily.Monospace
         )
     }

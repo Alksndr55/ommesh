@@ -112,16 +112,16 @@ const COMPONENT_PARITY: ParityRow[] = [
   {
     area: "Слайдер с метками",
     web: "MarkedSlider (1 или 2 ползунка, точки сигнала)",
-    android: "—",
-    status: "only",
-    notes: "Специализированный компонент для Web-фильтров (ui/Slider.tsx).",
+    android: "OmmeshMarkedSlider (OmmeshComponents.kt)",
+    status: "match",
+    notes: "1 или 2 ползунка (22dp, зазор 0.02), 3 ряда цветных точек распределения, риски на шкале и моноширинные подписи.",
   },
   {
     area: "График телеметрии",
     web: "Sparkline (SVG с hover-подсказкой)",
-    android: "—",
-    status: "only",
-    notes: "Интерактивный SVG-график с hover-точкой (components/node/Sparkline.tsx).",
+    android: "OmmeshSparkline (Canvas с touch-scrubbing)",
+    status: "match",
+    notes: "Общая геометрия (38dp, область 12%, линия 2dp, конечная точка, скраббинг по касанию и подпись диапазона).",
   },
 ];
 
@@ -167,7 +167,10 @@ export function ParityMatrix({ query }: { query: string }) {
             </div>
             <div className="sc-card-body">
               <div style={{ fontSize: "var(--text-xl)", fontWeight: 700 }}>0 визуальных расхождений</div>
-              <span className="muted small">Точные размеры (24/32/40dp), тосты, бейджи, поля и строки совпадают. {onlyWebComponents} спец-виджета остаются Web-only.</span>
+              <span className="muted small">
+                Точные размеры (24/32/40dp), тосты, бейджи, поля, строки и графики совпадают.
+                {onlyWebComponents > 0 ? ` ${onlyWebComponents} спец-виджета остаются Web-only.` : " Все UI-примитивы синхронизированы 1-в-1."}
+              </span>
             </div>
           </div>
 

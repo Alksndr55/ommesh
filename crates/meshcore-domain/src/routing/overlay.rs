@@ -197,6 +197,10 @@ pub struct MessagePingState {
     pub ms: Option<i64>,
     #[serde(default)]
     pub error: Option<String>,
+    #[serde(default)]
+    pub try_no: u32,
+    #[serde(default)]
+    pub tries: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -228,6 +232,8 @@ pub struct RoutingUiSnapshot {
     pub neighbour_sort: NeighbourSort,
     #[serde(default)]
     pub active_tool: Option<MeshRoutingTool>,
+    #[serde(default)]
+    pub has_previous_tool: bool,
 }
 
 pub fn span_key(from: &str, to: &str) -> String {

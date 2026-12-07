@@ -124,3 +124,27 @@
   border-radius: 50%;
   background: var(--success);
 }
+
+/* Regions found by asking repeaters nearby (RegionSheet.tsx): the counts line up in one
+   left-aligned column, and an unscoped InfoRow keeps room for the choices' check mark. */
+.region-found .group-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  column-gap: var(--space-3);
+}
+.region-found .line {
+  display: grid;
+  grid-template-columns: subgrid;
+  grid-column: 1 / -1;
+  align-items: center;
+}
+.region-found .line-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.region-found .line-value {
+  max-width: none;
+  text-align: left;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}

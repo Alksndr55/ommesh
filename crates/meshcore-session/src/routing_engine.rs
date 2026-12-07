@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use meshcore_domain::routing::{
     compute_active_map_overlay, contact_hash_bytes, contact_route, direct_key, direct_of,
     encode_route, hashes_of_nodes, is_flood_pinned, is_route_set_by_hand, link_id, neighbour_rows,
-    plan_way, relay_choices, same_relays, span_ends, span_path, trace_legs, way_links,
+    plan_way, relay_choices, same_relays, span_ends, span_key, span_path, trace_legs, way_links,
     DiscoveryState, LinkBook, LinkGraph, MapOverlay, MeasuredLeg, MeshRoutingTool,
     MessagePingState, NeighbourFetchState, NeighbourFilter, NeighbourInfo, NeighbourRow,
     NeighbourSort, PingBroken, PingRun, PingStage, PingState, PingWay, QuickPingWhy, RelayChoices,
@@ -35,7 +35,7 @@ const ADVERT_PATH_TIMEOUT_MS: u64 = 3_000;
 const DISCOVERY_TIMEOUT_MS: u64 = 12_000;
 const NEIGHBOUR_PAGE_TIMEOUT_MS: u64 = 8_000;
 const NEIGHBOUR_PAGE_GAP_MS: u64 = 200;
-const MESSAGE_PING_TIMEOUT_MS: u64 = 30_000;
+const MESSAGE_PING_TIMEOUT_MS: u64 = 15 * 60_000;
 const LINK_BOOK_SAVE_INTERVAL_MS: i64 = 30_000;
 
 /// Read-only view of [`crate::MeshSession`] passed into [`RoutingEngine`] transitions.
@@ -226,6 +226,7 @@ pub struct RoutingEngine {
     pub state: RoutingUiSnapshot,
     pub link_book: LinkBook,
     pub radio_key: Option<String>,
+    tool_stack: Vec<MeshRoutingTool>,
     looks: HashMap<String, LookState>,
     ping_jobs: HashMap<String, ActivePingJob>,
     discovery_jobs: HashMap<String, ActiveDiscoveryJob>,
@@ -246,6 +247,7 @@ impl RoutingEngine {
             state: RoutingUiSnapshot::default(),
             link_book: LinkBook::new(),
             radio_key: None,
+            tool_stack: Vec::new(),
             looks: HashMap::new(),
             ping_jobs: HashMap::new(),
             discovery_jobs: HashMap::new(),
@@ -509,34 +511,110 @@ impl RoutingEngine {
 
     // ---- Tool UI management ----
 
+    fn sync_tool_stack_flag(&mut self) {
+        self.state.has_previous_tool = !self.tool_stack.is_empty();
+    }
+
+    fn stop_active_tool_ping(&mut self, cmds: &mut Vec<RoutingCmd>) {
+        let key_to_stop = match self.state.active_tool.as_ref() {
+            Some(MeshRoutingTool::Neighbours {
+                key,
+                link: Some(link),
+                ..
+            }) => Some(span_key(key, link)),
+            Some(MeshRoutingTool::Span { from, to: Some(to) }) => Some(span_key(from, to)),
+            _ => None,
+        };
+        if let Some(k) = key_to_stop {
+            self.stop_ping(&k, cmds);
+        }
+    }
+
     pub fn open_route(&mut self, key: &str, draft: Option<Vec<String>>, cmds: &mut Vec<RoutingCmd>) {
+        self.stop_active_tool_ping(cmds);
+        self.tool_stack.clear();
         self.state.active_tool = Some(MeshRoutingTool::Route {
             key: key.to_ascii_lowercase(),
             draft,
         });
+        self.sync_tool_stack_flag();
         cmds.push(RoutingCmd::EmitRoutingChanged);
     }
 
     pub fn edit_route(&mut self, key: &str, draft: Vec<String>, cmds: &mut Vec<RoutingCmd>) {
+        if !matches!(self.state.active_tool, Some(MeshRoutingTool::Route { .. })) {
+            self.stop_active_tool_ping(cmds);
+            self.tool_stack.clear();
+        }
         self.state.active_tool = Some(MeshRoutingTool::Route {
             key: key.to_ascii_lowercase(),
             draft: Some(draft),
         });
+        self.sync_tool_stack_flag();
         cmds.push(RoutingCmd::EmitRoutingChanged);
     }
 
     pub fn cancel_route_edit(&mut self, cmds: &mut Vec<RoutingCmd>) {
-        if let Some(MeshRoutingTool::Route { draft, .. }) = self.state.active_tool.as_mut() {
-            *draft = None;
-            cmds.push(RoutingCmd::EmitRoutingChanged);
+        let key_to_clear = match self.state.active_tool.as_mut() {
+            Some(MeshRoutingTool::Route { key, draft }) => {
+                *draft = None;
+                let k = key.clone();
+                if self
+                    .state
+                    .pings
+                    .get(&k)
+                    .and_then(|p| p.via.as_ref())
+                    .is_some()
+                {
+                    Some(k)
+                } else {
+                    None
+                }
+            }
+            _ => return,
+        };
+        if let Some(k) = key_to_clear {
+            self.clear_ping(&k, cmds);
         }
+        cmds.push(RoutingCmd::EmitRoutingChanged);
     }
 
     pub fn open_span(&mut self, from: &str, to: Option<String>, cmds: &mut Vec<RoutingCmd>) {
+        let from_k = from.to_ascii_lowercase();
+        let to_k = to.map(|s| s.to_ascii_lowercase());
+        match self.state.active_tool.take() {
+            Some(MeshRoutingTool::Route { key, .. }) => {
+                self.tool_stack.push(MeshRoutingTool::Route {
+                    key,
+                    draft: None,
+                });
+            }
+            Some(MeshRoutingTool::Span {
+                from: prev_from,
+                to: Some(prev_to),
+            }) => {
+                if prev_from != from_k || Some(prev_to.as_str()) != to_k.as_deref() {
+                    self.stop_ping(&span_key(&prev_from, &prev_to), cmds);
+                }
+            }
+            Some(MeshRoutingTool::Span { .. }) => {}
+            Some(MeshRoutingTool::Neighbours {
+                key,
+                link: Some(old_link),
+                ..
+            }) => {
+                self.stop_ping(&span_key(&key, &old_link), cmds);
+                self.tool_stack.clear();
+            }
+            Some(MeshRoutingTool::Neighbours { .. }) | None => {
+                self.tool_stack.clear();
+            }
+        }
         self.state.active_tool = Some(MeshRoutingTool::Span {
-            from: from.to_ascii_lowercase(),
-            to: to.map(|s| s.to_ascii_lowercase()),
+            from: from_k,
+            to: to_k,
         });
+        self.sync_tool_stack_flag();
         cmds.push(RoutingCmd::EmitRoutingChanged);
     }
 
@@ -549,19 +627,61 @@ impl RoutingEngine {
         cmds: &mut Vec<RoutingCmd>,
     ) {
         let k = key.to_ascii_lowercase();
-        let prev_filter = match self.state.active_tool.as_ref() {
+        let next_link = link.map(|s| s.to_ascii_lowercase());
+        let filter = match self.state.active_tool.take() {
             Some(MeshRoutingTool::Neighbours {
                 key: prev_k,
+                link: prev_link,
                 filter,
-                ..
-            }) if prev_k == &k => filter.clone(),
-            _ => NeighbourFilter::default(),
+            }) if prev_k == k => {
+                if let Some(old_link) = prev_link {
+                    if Some(old_link.as_str()) != next_link.as_deref() {
+                        self.stop_ping(&span_key(&prev_k, &old_link), cmds);
+                    }
+                }
+                filter
+            }
+            // Stepping into a neighbour's own neighbours from its link card keeps the
+            // link card on the stack and carries the active filter across both lists.
+            Some(MeshRoutingTool::Neighbours {
+                key: prev_k,
+                link: Some(prev_link),
+                filter,
+            }) => {
+                self.stop_ping(&span_key(&prev_k, &prev_link), cmds);
+                let carried = filter.clone();
+                self.tool_stack.push(MeshRoutingTool::Neighbours {
+                    key: prev_k,
+                    link: Some(prev_link),
+                    filter,
+                });
+                carried
+            }
+            Some(MeshRoutingTool::Route { key: route_key, .. }) => {
+                self.tool_stack.push(MeshRoutingTool::Route {
+                    key: route_key,
+                    draft: None,
+                });
+                NeighbourFilter::default()
+            }
+            Some(MeshRoutingTool::Span { from, to }) => {
+                if let Some(t) = to {
+                    self.stop_ping(&span_key(&from, &t), cmds);
+                }
+                self.tool_stack.clear();
+                NeighbourFilter::default()
+            }
+            Some(MeshRoutingTool::Neighbours { .. }) | None => {
+                self.tool_stack.clear();
+                NeighbourFilter::default()
+            }
         };
         self.state.active_tool = Some(MeshRoutingTool::Neighbours {
             key: k.clone(),
-            link: link.map(|s| s.to_ascii_lowercase()),
-            filter: prev_filter,
+            link: next_link,
+            filter,
         });
+        self.sync_tool_stack_flag();
         cmds.push(RoutingCmd::EmitRoutingChanged);
 
         let existing_len = ctx.node_neighbours.get(&k).map(|v| v.len()).unwrap_or(0);
@@ -575,11 +695,23 @@ impl RoutingEngine {
     }
 
     pub fn set_neighbour_link(&mut self, link: Option<String>, cmds: &mut Vec<RoutingCmd>) {
+        let next = link.map(|s| s.to_ascii_lowercase());
+        let old_span = match self.state.active_tool.as_ref() {
+            Some(MeshRoutingTool::Neighbours {
+                key,
+                link: Some(old),
+                ..
+            }) if Some(old.as_str()) != next.as_deref() => Some(span_key(key, old)),
+            _ => None,
+        };
+        if let Some(sk) = old_span {
+            self.stop_ping(&sk, cmds);
+        }
         if let Some(MeshRoutingTool::Neighbours {
             link: ref mut cur, ..
         }) = self.state.active_tool
         {
-            *cur = link.map(|s| s.to_ascii_lowercase());
+            *cur = next;
             cmds.push(RoutingCmd::EmitRoutingChanged);
         }
     }
@@ -601,19 +733,59 @@ impl RoutingEngine {
     }
 
     pub fn close_tool(&mut self, cmds: &mut Vec<RoutingCmd>) {
-        match self.state.active_tool.as_mut() {
-            Some(MeshRoutingTool::Neighbours { link, .. }) if link.is_some() => {
-                *link = None;
+        match self.state.active_tool.take() {
+            Some(MeshRoutingTool::Neighbours {
+                key,
+                link: Some(old_link),
+                filter,
+            }) => {
+                self.stop_ping(&span_key(&key, &old_link), cmds);
+                self.state.active_tool = Some(MeshRoutingTool::Neighbours {
+                    key,
+                    link: None,
+                    filter,
+                });
             }
-            _ => {
-                self.state.active_tool = None;
+            Some(MeshRoutingTool::Neighbours { filter, .. }) => {
+                // Stepping back from a neighbour's neighbours preserves filter changes.
+                self.state.active_tool = match self.tool_stack.pop() {
+                    Some(MeshRoutingTool::Neighbours { key, link, .. }) => {
+                        Some(MeshRoutingTool::Neighbours { key, link, filter })
+                    }
+                    prev => prev,
+                };
+            }
+            Some(MeshRoutingTool::Span { from, to }) => {
+                if let Some(t) = to {
+                    self.stop_ping(&span_key(&from, &t), cmds);
+                }
+                self.state.active_tool = self.tool_stack.pop();
+            }
+            Some(MeshRoutingTool::Route { key, .. }) => {
+                if self
+                    .state
+                    .pings
+                    .get(&key)
+                    .and_then(|p| p.via.as_ref())
+                    .is_some()
+                {
+                    self.clear_ping(&key, cmds);
+                }
+                self.state.active_tool = self.tool_stack.pop();
+            }
+            None => {
+                self.tool_stack.clear();
             }
         }
+        self.sync_tool_stack_flag();
         cmds.push(RoutingCmd::EmitRoutingChanged);
     }
 
     pub fn close_all_tools(&mut self, cmds: &mut Vec<RoutingCmd>) {
+        self.stop_active_tool_ping(cmds);
+        self.tool_stack.clear();
         self.state.active_tool = None;
+        self.sync_tool_stack_flag();
         cmds.push(RoutingCmd::EmitRoutingChanged);
     }
 
@@ -2161,6 +2333,8 @@ impl RoutingEngine {
                 ok: false,
                 ms: None,
                 error: None,
+                try_no: 1,
+                tries: 1,
             },
         );
         self.message_ping_jobs.insert(
@@ -2189,15 +2363,51 @@ impl RoutingEngine {
         }
     }
 
+    pub fn on_message_retry_progress(
+        &mut self,
+        conversation: &str,
+        msg_id: &str,
+        try_no: u32,
+        tries: u32,
+        cmds: &mut Vec<RoutingCmd>,
+    ) {
+        let Some(k) = conversation.strip_prefix("c:") else {
+            return;
+        };
+        let matches = self
+            .message_ping_jobs
+            .get(k)
+            .map(|j| j.msg_id.as_deref() == Some(msg_id) || j.msg_id.is_none())
+            .unwrap_or(false);
+        if !matches {
+            return;
+        }
+        if let Some(mp) = self.state.message_pings.get_mut(k) {
+            if mp.running && (mp.try_no != try_no || mp.tries != tries) {
+                mp.try_no = try_no;
+                mp.tries = tries.max(try_no);
+                cmds.push(RoutingCmd::EmitRoutingChanged);
+            }
+        }
+    }
+
     pub fn on_message_status(
         &mut self,
         conversation: &str,
         msg_id: &str,
         status: MessageStatus,
+        more_retries: bool,
         now_ms: i64,
         cmds: &mut Vec<RoutingCmd>,
     ) {
-        if !matches!(status, MessageStatus::Delivered | MessageStatus::Failed) {
+        let finished = match status {
+            MessageStatus::Delivered => true,
+            MessageStatus::Failed | MessageStatus::Unconfirmed | MessageStatus::Unheard => {
+                !more_retries
+            }
+            _ => false,
+        };
+        if !finished {
             return;
         }
         let Some(k) = conversation.strip_prefix("c:") else {
@@ -2218,6 +2428,12 @@ impl RoutingEngine {
             token: RoutingTimerToken::MessagePing(job.key.clone()),
         });
         let ok = status == MessageStatus::Delivered;
+        let (prev_try_no, prev_tries) = self
+            .state
+            .message_pings
+            .get(&job.key)
+            .map(|m| (m.try_no, m.tries))
+            .unwrap_or((1, 1));
         self.state.message_pings.insert(
             job.key.clone(),
             MessagePingState {
@@ -2235,6 +2451,8 @@ impl RoutingEngine {
                 } else {
                     Some("Сообщением · не дошло".to_string())
                 },
+                try_no: prev_try_no,
+                tries: prev_tries,
             },
         );
         cmds.push(RoutingCmd::EmitRoutingChanged);
@@ -2439,6 +2657,12 @@ impl RoutingEngine {
                 let Some(job) = self.message_ping_jobs.remove(&k) else {
                     return;
                 };
+                let (prev_try_no, prev_tries) = self
+                    .state
+                    .message_pings
+                    .get(&k)
+                    .map(|m| (m.try_no, m.tries))
+                    .unwrap_or((1, 1));
                 self.state.message_pings.insert(
                     k.clone(),
                     MessagePingState {
@@ -2448,6 +2672,8 @@ impl RoutingEngine {
                         ok: false,
                         ms: None,
                         error: Some("Сообщением · не дошло".to_string()),
+                        try_no: prev_try_no,
+                        tries: prev_tries,
                     },
                 );
                 cmds.push(RoutingCmd::EmitRoutingChanged);

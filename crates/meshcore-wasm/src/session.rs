@@ -385,6 +385,29 @@ impl WasmSession {
         to_js(&self.inner.focus(conversation))
     }
 
+    #[wasm_bindgen(js_name = setViewing)]
+    pub fn set_viewing(
+        &mut self,
+        conversation: Option<String>,
+        at_bottom: bool,
+    ) -> Result<JsValue, JsError> {
+        to_js(&self.inner.set_viewing(conversation, at_bottom))
+    }
+
+    #[wasm_bindgen(js_name = markReadUpTo)]
+    pub fn mark_read_up_to(
+        &mut self,
+        conversation: &str,
+        message_id: &str,
+    ) -> Result<JsValue, JsError> {
+        to_js(&self.inner.mark_read_up_to(conversation, message_id))
+    }
+
+    #[wasm_bindgen(js_name = markRead)]
+    pub fn mark_read(&mut self, conversation: &str) -> Result<JsValue, JsError> {
+        to_js(&self.inner.mark_read(conversation))
+    }
+
     #[wasm_bindgen(js_name = sendDirect)]
     pub fn send_direct(
         &mut self,

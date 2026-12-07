@@ -29,6 +29,7 @@ mod format;
 pub mod frames;
 mod legacy;
 pub mod mux;
+mod official_db;
 mod session_ffi;
 mod store;
 pub mod survey;

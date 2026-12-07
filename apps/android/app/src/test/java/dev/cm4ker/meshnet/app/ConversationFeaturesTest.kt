@@ -1,0 +1,416 @@
+package dev.cm4ker.meshnet.app
+
+import dev.cm4ker.meshnet.app.location.LatLon
+import dev.cm4ker.meshnet.app.model.LppReadingRecord
+import dev.cm4ker.meshnet.app.model.MessageDirection
+import dev.cm4ker.meshnet.app.model.MessageEcho
+import dev.cm4ker.meshnet.app.model.MessageRecord
+import dev.cm4ker.meshnet.app.model.MessageStatus
+import dev.cm4ker.meshnet.app.model.ReactionRecord
+import dev.cm4ker.meshnet.app.model.SelfInfo
+import dev.cm4ker.meshnet.app.model.TelemetryRecord
+import dev.cm4ker.meshnet.app.session.OmmeshAppPrefs
+import dev.cm4ker.meshnet.app.text.BodySegment
+import dev.cm4ker.meshnet.app.text.ComposerFormatChoice
+import dev.cm4ker.meshnet.app.text.TextFormat
+import dev.cm4ker.meshnet.app.ui.components.ChatDisplayItem
+import dev.cm4ker.meshnet.app.ui.components.LinkPreviewUiState
+import dev.cm4ker.meshnet.app.ui.components.MathFormulaParser
+import dev.cm4ker.meshnet.app.ui.components.MathNode
+import dev.cm4ker.meshnet.app.ui.components.VisibleItemMetric
+import dev.cm4ker.meshnet.app.ui.components.buildChatDisplayItems
+import dev.cm4ker.meshnet.app.ui.components.buildUiReactors
+import dev.cm4ker.meshnet.app.ui.components.chatBackdropAlphaByte
+import dev.cm4ker.meshnet.app.ui.components.chatBackdropAssetPath
+import dev.cm4ker.meshnet.app.ui.components.chatBackdropTileWidthPx
+import dev.cm4ker.meshnet.app.ui.components.computeMessageSpread
+import dev.cm4ker.meshnet.app.ui.components.firstUnreadIncomingIndex
+import dev.cm4ker.meshnet.app.ui.components.formatPlaceWords
+import dev.cm4ker.meshnet.app.ui.components.formatRetryCountdown
+import dev.cm4ker.meshnet.app.ui.components.furthestSeenMessageIdForRead
+import dev.cm4ker.meshnet.app.ui.components.groupUiReactions
+import dev.cm4ker.meshnet.app.ui.components.isDirectMessageGaveUp
+import dev.cm4ker.meshnet.app.ui.components.isDirectMessageTrying
+import dev.cm4ker.meshnet.app.ui.components.isMessageRetryLooping
+import dev.cm4ker.meshnet.app.ui.components.parseRouteHashes
+import dev.cm4ker.meshnet.app.ui.components.placeBearingDeg
+import dev.cm4ker.meshnet.app.ui.components.placeDistanceKm
+import dev.cm4ker.meshnet.app.ui.components.resolveRadioGpsPosition
+import dev.cm4ker.meshnet.app.ui.screens.jumboEmojiFontSp
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ConversationFeaturesTest {
+
+    private fun sampleMsg(
+        id: String,
+        direction: MessageDirection = MessageDirection.IN,
+        sender: String? = "Alice",
+        status: MessageStatus = MessageStatus.DELIVERED,
+        attempt: Int = 0,
+        maxAttempts: Int = 0,
+        nextRetryAt: Long? = null
+    ) = MessageRecord(
+        id = id,
+        conversation = "ch:0",
+        direction = direction,
+        text = "msg $id",
+        senderName = sender,
+        timestamp = 1_700_000_000L,
+        receivedAt = 1_700_000_000_000L,
+        snr = 4.5,
+        hops = 1,
+        status = status,
+        ackTag = null,
+        roundTripMs = null,
+        error = null,
+        attempt = attempt,
+        maxAttempts = maxAttempts,
+        nextRetryAt = nextRetryAt
+    )
+
+    @Test
+    fun mathFormulaParserHandlesCommonLatexAndFallback() {
+        val simple = MathFormulaParser.parse("E = mc^2")
+        assertNotNull(simple)
+        assertFalse(MathFormulaParser.hasStructuralNodes(simple!!))
+
+        val greek = MathFormulaParser.parse("\\alpha + \\beta \\le \\gamma")
+        assertNotNull(greek)
+        assertFalse(MathFormulaParser.hasStructuralNodes(greek!!))
+
+        val frac = MathFormulaParser.parse("\\frac{a + b}{c^2}")
+        assertNotNull(frac)
+        assertTrue(MathFormulaParser.hasStructuralNodes(frac!!))
+
+        val sqrt = MathFormulaParser.parse("\\sqrt[3]{x^2 + 1}")
+        assertNotNull(sqrt)
+        assertTrue(MathFormulaParser.hasStructuralNodes(sqrt!!))
+
+        val sum = MathFormulaParser.parse("\\sum_{i=1}^{n} i^2")
+        assertNotNull(sum)
+        assertTrue(MathFormulaParser.hasStructuralNodes(sum!!))
+
+        val matrix = MathFormulaParser.parse("\\begin{pmatrix} 1 & 2 \\\\ 3 & 4 \\end{pmatrix}")
+        assertNotNull(matrix)
+        assertTrue(MathFormulaParser.hasStructuralNodes(matrix!!))
+        assertTrue(matrix is MathNode.Matrix || (matrix is MathNode.Row && matrix.items.any { it is MathNode.Matrix }))
+
+        // Invalid syntax returns null for raw fallback
+        assertNull(MathFormulaParser.parse("\\frac{a}"))
+        assertNull(MathFormulaParser.parse("{unclosed"))
+        assertNull(MathFormulaParser.parse("\\begin{matrix} 1 \\end{pmatrix}"))
+        assertNull(MathFormulaParser.parse("   "))
+    }
+
+    @Test
+    fun textFormatExtractsBareWwwBalancedParensAndNoThreeUrlCap() {
+        val text = "Look at www.example.com/a, (https://en.wikipedia.org/wiki/Mesh_(network)), " +
+            "https://a.example.org/1 https://b.example.org/2 https://c.example.org/3 https://d.example.org/4"
+        val links = TextFormat.extractWebLinks(text)
+        assertEquals(6, links.size)
+        assertEquals("https://www.example.com/a", links[0].href)
+        assertEquals("www.example.com/a", links[0].text)
+        assertEquals("https://en.wikipedia.org/wiki/Mesh_(network)", links[1].href)
+
+        val previewUrls = TextFormat.extractPreviewUrls(text)
+        assertEquals(6, previewUrls.size)
+        assertTrue(TextFormat.extractPreviewUrls("https://internal.test/secret").isEmpty())
+        assertTrue(TextFormat.hasFormattingOrTokens("visit www.ommesh.ru now"))
+        assertTrue(TextFormat.hasFormattingOrTokens("meet at geo:55.7558,37.6173"))
+    }
+
+    @Test
+    fun textFormatSplitsCodeAndMathBlocksCleanly() {
+        val msg = "Before\n```kotlin\nval x = 1\n```\nMiddle\n\$\$\\frac{1}{2}\$\$\nAfter"
+        assertTrue(TextFormat.needsBlockLayout(msg))
+        val segs = TextFormat.splitBodySegments(msg)
+        val codeBlocks = segs.filterIsInstance<BodySegment.CodeBlock>()
+        val mathBlocks = segs.filterIsInstance<BodySegment.MathBlock>()
+        assertEquals(1, codeBlocks.size)
+        assertTrue(codeBlocks[0].code.contains("val x = 1"))
+        assertEquals(1, mathBlocks.size)
+        assertEquals("\\frac{1}{2}", mathBlocks[0].tex)
+        assertTrue(mathBlocks[0].display)
+    }
+
+    @Test
+    fun textFormatSelectionToggleWrapsAndUnwrapsMathAndStyles() {
+        val wrappedMath = TextFormat.toggleSelectionFormat("hello x+1 world", 6, 9, ComposerFormatChoice.MATH)
+        assertNotNull(wrappedMath)
+        assertEquals("hello \$\$x+1\$\$ world", wrappedMath!!.text)
+        assertTrue(TextFormat.isSelectionFormatted(wrappedMath.text, wrappedMath.start, wrappedMath.end, ComposerFormatChoice.MATH))
+
+        val unwrappedMath = TextFormat.toggleSelectionFormat(
+            wrappedMath.text,
+            wrappedMath.start,
+            wrappedMath.end,
+            ComposerFormatChoice.MATH
+        )
+        assertNotNull(unwrappedMath)
+        assertEquals("hello x+1 world", unwrappedMath!!.text)
+        assertFalse(TextFormat.isSelectionFormatted(unwrappedMath.text, unwrappedMath.start, unwrappedMath.end, ComposerFormatChoice.MATH))
+
+        val wrappedBold = TextFormat.toggleSelectionFormat("hi there", 3, 8, ComposerFormatChoice.BOLD)
+        assertNotNull(wrappedBold)
+        assertEquals("hi **there**", wrappedBold!!.text)
+        assertTrue(TextFormat.isSelectionFormatted(wrappedBold.text, wrappedBold.start, wrappedBold.end, ComposerFormatChoice.BOLD))
+    }
+
+    @Test
+    fun chatBackdropHelpersHandleAllNinePatternsStrengthAndScale() {
+        assertNull(chatBackdropAssetPath("none", isDark = true))
+        for (id in listOf("doodles", "planets", "botanical", "science", "blocks", "expedition", "damask", "confetti")) {
+            assertEquals("backgrounds/$id-dark.webp", chatBackdropAssetPath(id, isDark = true))
+            assertEquals("backgrounds/$id-light.webp", chatBackdropAssetPath(id, isDark = false))
+        }
+        assertEquals("backgrounds/doodles-dark.webp", chatBackdropAssetPath("mesh", isDark = true))
+        assertEquals(0, chatBackdropAlphaByte(0))
+        assertEquals(255, chatBackdropAlphaByte(100))
+        assertTrue(chatBackdropTileWidthPx(160, 2f) > chatBackdropTileWidthPx(80, 2f))
+    }
+
+    @Test
+    fun messageSpreadAndRouteHashParsingMatchWebEchoes() {
+        val echoes = listOf(
+            MessageEcho(snr = -2.0, hops = 1, pathHex = "aa", path = listOf("aa")),
+            MessageEcho(snr = 6.5, hops = 1, pathHex = "bb", path = listOf("bb")),
+            MessageEcho(snr = 1.0, hops = 2, pathHex = "aa cc", path = listOf("aa", "cc")),
+            MessageEcho(snr = -4.0, hops = 3, pathHex = "bb dd ee", path = listOf("bb", "dd", "ee"))
+        )
+        val spread = computeMessageSpread(echoes)
+        assertEquals(listOf("bb", "aa"), spread.first.map { it.hash })
+        assertEquals(6.5, spread.first[0].snr!!, 0.001)
+        assertEquals(listOf("cc", "dd", "ee"), spread.further)
+        assertEquals(3, spread.farthest)
+        assertEquals(2, spread.chains.size)
+
+        assertNull(parseRouteHashes(null))
+        assertEquals(emptyList<String>(), parseRouteHashes(""))
+        assertEquals(listOf("ab", "cd", "ef"), parseRouteHashes("AB  cd ef"))
+    }
+
+    @Test
+    fun firstUnreadIncomingIndexCountsOnlyIncomingMessages() {
+        val msgs = listOf(
+            sampleMsg("1", MessageDirection.IN),
+            sampleMsg("2", MessageDirection.OUT),
+            sampleMsg("3", MessageDirection.IN),
+            sampleMsg("4", MessageDirection.OUT),
+            sampleMsg("5", MessageDirection.IN)
+        )
+        assertEquals(4, firstUnreadIncomingIndex(msgs, 1))
+        assertEquals(2, firstUnreadIncomingIndex(msgs, 2))
+        assertEquals(0, firstUnreadIncomingIndex(msgs, 3))
+        assertEquals(-1, firstUnreadIncomingIndex(msgs, 0))
+    }
+
+    @Test
+    fun retryCountdownAndStatusPredicates() {
+        assertEquals("0:00", formatRetryCountdown(0))
+        assertEquals("0:06", formatRetryCountdown(5_100))
+        assertEquals("2:05", formatRetryCountdown(125_000))
+
+        val loopingDm = sampleMsg(
+            "m1",
+            direction = MessageDirection.OUT,
+            status = MessageStatus.UNCONFIRMED,
+            attempt = 1,
+            maxAttempts = 5,
+            nextRetryAt = 9_999_999_999_000L
+        )
+        assertTrue(isMessageRetryLooping(loopingDm))
+        assertTrue(isDirectMessageTrying(loopingDm, isDirect = true))
+        assertFalse(isDirectMessageGaveUp(loopingDm, isDirect = true))
+
+        val gaveUpDm = sampleMsg(
+            "m2",
+            direction = MessageDirection.OUT,
+            status = MessageStatus.UNCONFIRMED,
+            attempt = 4,
+            maxAttempts = 5,
+            nextRetryAt = null
+        )
+        assertFalse(isMessageRetryLooping(gaveUpDm))
+        assertFalse(isDirectMessageTrying(gaveUpDm, isDirect = true))
+        assertTrue(isDirectMessageGaveUp(gaveUpDm, isDirect = true))
+    }
+
+    @Test
+    fun hiddenRunsFoldAndExpandBlockedSenders() {
+        val msgs = listOf(
+            sampleMsg("a", sender = "Alice"),
+            sampleMsg("b", sender = "Spam"),
+            sampleMsg("c", sender = "Spam"),
+            sampleMsg("d", sender = "Bob")
+        )
+        val folded = buildChatDisplayItems(msgs, isBlocked = { it.senderName == "Spam" }, unfoldedRunIds = emptySet())
+        assertEquals(3, folded.size)
+        val run = folded[1] as ChatDisplayItem.HiddenRunItem
+        assertEquals("b", run.id)
+        assertEquals(2, run.count)
+        assertEquals(listOf("Spam"), run.names)
+        assertFalse(run.open)
+
+        val unfolded = buildChatDisplayItems(msgs, isBlocked = { it.senderName == "Spam" }, unfoldedRunIds = setOf("b"))
+        assertEquals(5, unfolded.size)
+        assertTrue((unfolded[2] as ChatDisplayItem.MessageItem).fromHidden)
+        assertTrue((unfolded[3] as ChatDisplayItem.MessageItem).fromHidden)
+    }
+
+    @Test
+    fun reactionsGroupingPreservesRelaysUnheardWaitingAndFiltersBlocked() {
+        val recs = listOf(
+            ReactionRecord(emoji = "👍", by = "Me", mine = true, relays = 0, unheard = true, unread = false),
+            ReactionRecord(emoji = "👍", by = "Spam", mine = false, relays = 0, unheard = false, unread = false),
+            ReactionRecord(emoji = "🔥", by = "Alice", mine = false, relays = 2, unheard = false, unread = true)
+        )
+        val groups = groupUiReactions(recs, selfName = "Me", isChannel = true, isBlocked = { it == "Spam" })
+        assertEquals(2, groups.size)
+        assertEquals("👍", groups[0].emoji)
+        assertEquals(1, groups[0].count)
+        assertTrue(groups[0].mine)
+        assertTrue(groups[0].unheard)
+        assertEquals("🔥", groups[1].emoji)
+        assertTrue(groups[1].unread)
+
+        val reactors = buildUiReactors(recs, selfName = "Me", isChannel = true, isBlocked = { it == "Spam" })
+        assertEquals(2, reactors.size)
+        assertTrue(reactors[0].mine)
+        assertEquals("Alice", reactors[1].name)
+    }
+
+    @Test
+    fun radioGpsResolutionAndPlaceGeoMath() {
+        val self = SelfInfo(
+            advType = 1, txPower = 20, maxTxPower = 22, publicKey = "abcd",
+            lat = 55.75, lon = 37.61, frequencyKhz = 869525, bandwidthHz = 250000,
+            spreadingFactor = 11, codingRate = 5, name = "Radio"
+        )
+        val lpp = TelemetryRecord(
+            readings = listOf(LppReadingRecord(channel = 1, type = "gps", lat = 55.80, lon = 37.70)),
+            atMs = 1_000L
+        )
+        val withGps = resolveRadioGpsPosition(self, mapOf("gps" to "1"), lpp)
+        assertTrue(withGps.hasGps)
+        assertEquals(55.80, withGps.position!!.lat, 1e-6)
+
+        val noGps = resolveRadioGpsPosition(self, emptyMap(), null)
+        assertFalse(noGps.hasGps)
+        assertEquals(55.75, noGps.position!!.lat, 1e-6)
+
+        val dist = placeDistanceKm(55.0, 37.0, 56.0, 37.0)
+        assertTrue(dist in 110.0..112.0)
+        assertEquals(0.0, placeBearingDeg(55.0, 37.0, 56.0, 37.0), 1.0)
+        assertEquals(90.0, placeBearingDeg(0.0, 0.0, 0.0, 1.0), 1.0)
+
+        val wordsNoMe = formatPlaceWords(55.7558, 37.6173, rough = false, accuracyM = null, me = null, isOutgoing = false, lang = "en")
+        assertEquals("55.75580, 37.61730", wordsNoMe.head)
+        val wordsNear = formatPlaceWords(55.7558, 37.6173, rough = false, accuracyM = 10.0, me = LatLon(55.7558, 37.6173), isOutgoing = true, lang = "en")
+        assertTrue(wordsNear.head.isNotBlank())
+    }
+
+    @Test
+    fun linkPreviewUiStateAndJumboSizes() {
+        val url = "https://example.com/test"
+        assertTrue(LinkPreviewUiState.isShown("m1", url, OmmeshAppPrefs.PREVIEW_AUTO))
+        LinkPreviewUiState.fold("m1", url)
+        assertFalse(LinkPreviewUiState.isShown("m1", url, OmmeshAppPrefs.PREVIEW_AUTO))
+        LinkPreviewUiState.open("m1", url)
+        assertTrue(LinkPreviewUiState.isShown("m1", url, OmmeshAppPrefs.PREVIEW_AUTO))
+
+        assertFalse(LinkPreviewUiState.isShown("m2", url, OmmeshAppPrefs.PREVIEW_TAP))
+        LinkPreviewUiState.open("m2", url)
+        assertTrue(LinkPreviewUiState.isShown("m2", url, OmmeshAppPrefs.PREVIEW_TAP))
+
+        assertEquals(52, jumboEmojiFontSp(1))
+        assertEquals(40, jumboEmojiFontSp(2))
+        assertEquals(32, jumboEmojiFontSp(3))
+    }
+
+    @Test
+    fun furthestSeenMessageIdForReadHandlesThresholdsBottomAndHiddenRuns() {
+        val msgs = listOf(
+            sampleMsg("m1", MessageDirection.IN, "Alice"),
+            sampleMsg("m2", MessageDirection.IN, "Alice"),
+            sampleMsg("m3", MessageDirection.IN, "Spammer"),
+            sampleMsg("m4", MessageDirection.IN, "Spammer"),
+            sampleMsg("m5", MessageDirection.IN, "Bob"),
+            sampleMsg("m6", MessageDirection.OUT, null)
+        )
+        val items = buildChatDisplayItems(
+            messages = msgs,
+            isBlocked = { it.senderName == "Spammer" },
+            unfoldedRunIds = emptySet()
+        )
+        // items: [m1 (0), m2 (1), hidden(m3..m4) (2), m5 (3), m6 (4)]
+        assertEquals(5, items.size)
+
+        // Item 1 (m2) barely peeks 10px out of 100px at bottom (viewport 0..1000) -> only m1 counts as seen!
+        val peekSeen = furthestSeenMessageIdForRead(
+            displayItems = items,
+            visibleItems = listOf(
+                VisibleItemMetric(index = 0, offset = 850, size = 100),
+                VisibleItemMetric(index = 1, offset = 990, size = 100)
+            ),
+            viewportStartOffset = 0,
+            viewportEndOffset = 1000,
+            canScrollForward = true
+        )
+        assertEquals("m1", peekSeen)
+
+        // Scrolling past a folded HiddenRunItem advances through its last hidden message (m4).
+        val hiddenSeen = furthestSeenMessageIdForRead(
+            displayItems = items,
+            visibleItems = listOf(
+                VisibleItemMetric(index = 1, offset = 700, size = 100),
+                VisibleItemMetric(index = 2, offset = 820, size = 80)
+            ),
+            viewportStartOffset = 0,
+            viewportEndOffset = 1000,
+            canScrollForward = true
+        )
+        assertEquals("m4", hiddenSeen)
+
+        // A very tall message (1600px > 1000px viewport) counts once >= viewportHeight/4 (250px) is in sight.
+        val tallNotYet = furthestSeenMessageIdForRead(
+            displayItems = items,
+            visibleItems = listOf(
+                VisibleItemMetric(index = 2, offset = 700, size = 80),
+                VisibleItemMetric(index = 3, offset = 800, size = 1600)
+            ),
+            viewportStartOffset = 0,
+            viewportEndOffset = 1000,
+            canScrollForward = true
+        )
+        assertEquals("m4", tallNotYet)
+        val tallSeen = furthestSeenMessageIdForRead(
+            displayItems = items,
+            visibleItems = listOf(
+                VisibleItemMetric(index = 2, offset = 600, size = 80),
+                VisibleItemMetric(index = 3, offset = 720, size = 1600)
+            ),
+            viewportStartOffset = 0,
+            viewportEndOffset = 1000,
+            canScrollForward = true
+        )
+        assertEquals("m5", tallSeen)
+
+        // At bottom (!canScrollForward) even trailing outgoing item marks through the very end.
+        val atBottom = furthestSeenMessageIdForRead(
+            displayItems = items,
+            visibleItems = listOf(
+                VisibleItemMetric(index = 3, offset = 800, size = 100),
+                VisibleItemMetric(index = 4, offset = 910, size = 100)
+            ),
+            viewportStartOffset = 0,
+            viewportEndOffset = 1000,
+            canScrollForward = false
+        )
+        assertEquals("m6", atBottom)
+    }
+}

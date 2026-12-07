@@ -1,7 +1,8 @@
 package dev.cm4ker.meshnet.app.ui.screens
 
 import android.content.Context
-import android.content.SharedPreferences
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -23,27 +24,26 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.tween
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -70,10 +70,17 @@ import dev.cm4ker.meshnet.app.model.MessageDirection
 import dev.cm4ker.meshnet.app.model.MessageRecord
 import dev.cm4ker.meshnet.app.model.SessionSnapshot
 import dev.cm4ker.meshnet.app.model.SessionStatus
+import dev.cm4ker.meshnet.app.session.AppSettingsStore
+import dev.cm4ker.meshnet.app.session.NewBuildState
+import dev.cm4ker.meshnet.app.session.OmmeshAppPrefs
+import dev.cm4ker.meshnet.app.session.ReleaseInfo
+import dev.cm4ker.meshnet.app.session.UpdateChecker
+import dev.cm4ker.meshnet.app.text.LocalOmmeshLang
+import dev.cm4ker.meshnet.app.text.OmmeshI18n
 import dev.cm4ker.meshnet.app.text.SharedDomainText
 import dev.cm4ker.meshnet.app.text.TextFormat
+import dev.cm4ker.meshnet.app.text.i18n
 import dev.cm4ker.meshnet.app.ui.components.ChannelAccess
-import dev.cm4ker.meshnet.app.ui.components.MuteDurationSheet
 import dev.cm4ker.meshnet.app.ui.components.OmmeshAvatar
 import dev.cm4ker.meshnet.app.ui.components.OmmeshBadge
 import dev.cm4ker.meshnet.app.ui.components.OmmeshButton
@@ -85,23 +92,66 @@ import dev.cm4ker.meshnet.app.ui.components.OmmeshRadioTag
 import dev.cm4ker.meshnet.app.ui.components.OmmeshReactionBadge
 import dev.cm4ker.meshnet.app.ui.components.OmmeshSearchField
 import dev.cm4ker.meshnet.app.ui.components.OmmeshSwitch
-import dev.cm4ker.meshnet.app.ui.components.OmmeshTextInput
 import dev.cm4ker.meshnet.app.ui.components.OmmeshToastBanner
 import dev.cm4ker.meshnet.app.ui.components.channelAccessOf
 import dev.cm4ker.meshnet.app.ui.components.copyToClipboard
 import dev.cm4ker.meshnet.app.ui.components.formatAgo
-import dev.cm4ker.meshnet.app.ui.components.nodeKindRu
-import dev.cm4ker.meshnet.app.ui.components.pluralRu
 import dev.cm4ker.meshnet.app.ui.components.readBatteryChemistry
 import dev.cm4ker.meshnet.app.ui.theme.LocalOmmeshColors
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.math.roundToInt
 
-enum class ChatSortOrder(val shortLabel: String, val fullLabel: String) {
-    RECENT("Недавние", "По последнему сообщению"),
-    NAME("По имени", "По имени"),
-    UNREAD("Непрочитанные", "Сначала непрочитанные")
+private const val SEARCH_PAGE_SIZE = 40
+private const val TWO_APPS_WINDOW_MS = 5L * 60_000L
+private const val KEYLESS_CHANNEL_INDEX = 255
+private val MENTION_TOKEN_REGEX = Regex("@\\[([^\\]]+)]")
+
+/**
+ * Available APK/app update banner descriptor passed to [ChatsScreen].
+ * Bridge from [NewBuildState] via [UpdateReleaseInfo.from].
+ */
+@Immutable
+data class UpdateReleaseInfo(
+    val version: String,
+    val hasNews: Boolean = false,
+    val news: ReleaseInfo? = null
+) {
+    companion object {
+        fun from(state: NewBuildState, nowMs: Long = System.currentTimeMillis()): UpdateReleaseInfo? {
+            val latest = state.latest?.takeIf { it.isNotBlank() } ?: return null
+            if (!UpdateChecker.isStripShown(state, nowMs)) return null
+            return UpdateReleaseInfo(
+                version = latest,
+                hasNews = state.news != null,
+                news = state.news
+            )
+        }
+    }
+}
+
+enum class ChatSortOrder(val shortKey: String, val fullKey: String, val storeKey: String) {
+    RECENT("chats.order.latestShort", "chats.order.latest", "latest"),
+    NAME("chats.order.nameShort", "chats.order.name", "name"),
+    UNREAD("chats.order.unreadShort", "chats.order.unread", "unread");
+
+    val shortLabel: String get() = OmmeshI18n.t(shortKey)
+    val fullLabel: String get() = OmmeshI18n.t(fullKey)
+
+    companion object {
+        fun parse(raw: String?): ChatSortOrder = when (raw?.trim()?.lowercase(Locale.US)) {
+            "name" -> NAME
+            "unread" -> UNREAD
+            else -> RECENT
+        }
+    }
 }
 
 data class ChatListItem(
@@ -114,13 +164,253 @@ data class ChatListItem(
     val preview: String,
     val lastTimestamp: Long,
     val unread: Int,
-    val hasUnreadReaction: Boolean = false
+    val hasUnreadReaction: Boolean = false,
+    val unreadReactions: Int = if (hasUnreadReaction) 1 else 0,
+    val staysListed: Boolean = isChannel
 )
 
-private data class MessageSearchHit(
+internal data class MessageSearchHit(
     val message: MessageRecord,
     val chat: ChatListItem
 )
+
+internal fun normalizeBlockedSenders(
+    storeBlocked: Set<String>,
+    extraBlocked: Set<String>
+): Set<String> {
+    if (storeBlocked.isEmpty() && extraBlocked.isEmpty()) return emptySet()
+    val out = LinkedHashSet<String>(storeBlocked.size + extraBlocked.size)
+    out.addAll(storeBlocked)
+    for (raw in extraBlocked) {
+        AppSettingsStore.normalizeBlockId(raw)?.let { out.add(it) }
+    }
+    return out
+}
+
+internal fun isMessageFromBlockedSender(
+    convId: String,
+    msg: MessageRecord,
+    blocked: Set<String>,
+    contactType: Int = 0
+): Boolean {
+    if (blocked.isEmpty() || msg.direction == MessageDirection.OUT) return false
+    val sender = msg.senderName?.takeIf { it.isNotBlank() } ?: return false
+    if (convId.startsWith("ch:")) {
+        val id = AppSettingsStore.channelBlockId(sender) ?: return false
+        return id in blocked
+    }
+    if (contactType == 3) {
+        val keyId = AppSettingsStore.roomBlockId(sender)
+        if (keyId != null && keyId in blocked) return true
+        val nameId = AppSettingsStore.channelBlockId(sender)
+        if (nameId != null && nameId in blocked) return true
+    }
+    return false
+}
+
+internal fun foldChatSearchText(raw: String): String {
+    if (raw.isEmpty()) return ""
+    return SharedDomainText.decodeLookalikes(raw)
+        .lowercase(Locale.ROOT)
+        .replace('ё', 'е')
+}
+
+internal fun buildSearchSnippet(text: String, queryFolded: String, lead: Int = 24): String {
+    if (queryFolded.isEmpty()) return text
+    val first = foldChatSearchText(text).indexOf(queryFolded)
+    if (first < 0 || first <= lead) return text
+    val back = (first - 16).coerceAtLeast(0)
+    val slice = text.substring(back, first)
+    val spaceIdx = slice.indexOfFirst { it.isWhitespace() }
+    var from = if (spaceIdx >= 0 && back + spaceIdx + 1 < first) back + spaceIdx + 1 else back
+    if (from in text.indices && Character.isLowSurrogate(text[from]) && from + 1 < text.length) {
+        from++
+    }
+    return "…${text.substring(from)}"
+}
+
+internal fun buildChatListItems(
+    snapshot: SessionSnapshot,
+    blocked: Set<String>,
+    lang: String
+): List<ChatListItem> {
+    val list = ArrayList<ChatListItem>(snapshot.channels.size + snapshot.messages.size)
+    val included = HashSet<String>()
+    val contactsByKey = snapshot.contacts.associateBy { it.publicKey.lowercase(Locale.ROOT) }
+
+    fun visibleUnreadReactions(convId: String, msgs: List<MessageRecord>): Int {
+        if (blocked.isEmpty() || !convId.startsWith("ch:") || msgs.isEmpty()) {
+            return snapshot.unreadReactionCounts[convId]
+                ?: if (snapshot.unreadReactions.containsKey(convId)) 1 else 0
+        }
+        var count = 0
+        for (m in msgs) {
+            for (r in m.reactions) {
+                if (!r.unread) continue
+                val id = AppSettingsStore.channelBlockId(r.by)
+                if (id == null || id !in blocked) count++
+            }
+        }
+        return count
+    }
+
+    fun formatPreviewLine(msg: MessageRecord, isChannel: Boolean, contactType: Int): String {
+        val body = formatChatPreviewText(msg.text, lang)
+        return when {
+            msg.direction == MessageDirection.OUT ->
+                OmmeshI18n.t("chats.conversation.you", "text" to body, lang = lang)
+            (isChannel || contactType == 3) && !msg.senderName.isNullOrBlank() ->
+                "${msg.senderName}: $body"
+            else -> body
+        }
+    }
+
+    for (ch in snapshot.channels) {
+        val convId = ch.conversationId
+        included.add(convId)
+        val msgs = snapshot.messages[convId].orEmpty()
+        val last = msgs.lastOrNull { !isMessageFromBlockedSender(convId, it, blocked, contactType = 0) }
+        val preview = last?.let { formatPreviewLine(it, isChannel = true, contactType = 0) }
+            ?: OmmeshI18n.t("chats.row.quiet", lang = lang)
+        val reactCount = visibleUnreadReactions(convId, msgs)
+        list.add(
+            ChatListItem(
+                conversationId = convId,
+                title = ch.name.ifBlank { OmmeshI18n.t("chats.conversation.channel", "index" to ch.index, lang = lang) },
+                isChannel = true,
+                channelAccess = channelAccessOf(ch.index, ch.name),
+                nodeType = 0,
+                isFavourite = false,
+                preview = preview,
+                lastTimestamp = last?.timestamp ?: 0L,
+                unread = snapshot.unread[convId] ?: 0,
+                hasUnreadReaction = reactCount > 0,
+                unreadReactions = reactCount,
+                staysListed = true
+            )
+        )
+    }
+
+    for ((convId, msgs) in snapshot.messages) {
+        if (convId in included || msgs.isEmpty()) continue
+        included.add(convId)
+        when {
+            convId.startsWith("ch:") -> {
+                val idx = convId.removePrefix("ch:").toIntOrNull() ?: 0
+                val last = msgs.lastOrNull { !isMessageFromBlockedSender(convId, it, blocked, contactType = 0) }
+                val title = if (idx == KEYLESS_CHANNEL_INDEX) {
+                    OmmeshI18n.t("chats.conversation.keyless", lang = lang)
+                } else {
+                    OmmeshI18n.t("chats.conversation.channel", "index" to idx, lang = lang)
+                }
+                val access = if (idx == KEYLESS_CHANNEL_INDEX) ChannelAccess.KEYLESS else ChannelAccess.PUBLIC
+                val reactCount = visibleUnreadReactions(convId, msgs)
+                list.add(
+                    ChatListItem(
+                        conversationId = convId,
+                        title = title,
+                        isChannel = true,
+                        channelAccess = access,
+                        nodeType = 0,
+                        isFavourite = false,
+                        preview = last?.let { formatPreviewLine(it, isChannel = true, contactType = 0) }
+                            ?: OmmeshI18n.t("chats.row.quiet", lang = lang),
+                        lastTimestamp = last?.timestamp ?: 0L,
+                        unread = snapshot.unread[convId] ?: 0,
+                        hasUnreadReaction = reactCount > 0,
+                        unreadReactions = reactCount,
+                        staysListed = false
+                    )
+                )
+            }
+            convId.startsWith("c:") -> {
+                val key = convId.removePrefix("c:").lowercase(Locale.ROOT)
+                val contact = contactsByKey[key] ?: snapshot.removedContacts[key]?.contact
+                val nodeType = contact?.type ?: 1
+                val last = msgs.lastOrNull { !isMessageFromBlockedSender(convId, it, blocked, contactType = nodeType) }
+                val reactCount = visibleUnreadReactions(convId, msgs)
+                list.add(
+                    ChatListItem(
+                        conversationId = convId,
+                        title = contact?.name?.ifBlank { key.take(12) } ?: key.take(12),
+                        isChannel = false,
+                        channelAccess = null,
+                        nodeType = nodeType,
+                        isFavourite = contact != null && (contact.flags and 1) != 0,
+                        preview = last?.let { formatPreviewLine(it, isChannel = false, contactType = nodeType) } ?: "",
+                        lastTimestamp = last?.timestamp ?: 0L,
+                        unread = snapshot.unread[convId] ?: 0,
+                        hasUnreadReaction = reactCount > 0,
+                        unreadReactions = reactCount,
+                        staysListed = false
+                    )
+                )
+            }
+            else -> {
+                val prefix = convId.removePrefix("p:").take(12)
+                val last = msgs.lastOrNull { !isMessageFromBlockedSender(convId, it, blocked, contactType = 1) }
+                val reactCount = visibleUnreadReactions(convId, msgs)
+                list.add(
+                    ChatListItem(
+                        conversationId = convId,
+                        title = last?.senderName?.takeIf { it.isNotBlank() }
+                            ?: OmmeshI18n.t("chats.conversation.unknown", "prefix" to prefix, lang = lang),
+                        isChannel = false,
+                        channelAccess = null,
+                        nodeType = 1,
+                        isFavourite = false,
+                        preview = last?.let { formatPreviewLine(it, isChannel = false, contactType = 1) } ?: "",
+                        lastTimestamp = last?.timestamp ?: 0L,
+                        unread = snapshot.unread[convId] ?: 0,
+                        hasUnreadReaction = reactCount > 0,
+                        unreadReactions = reactCount,
+                        staysListed = false
+                    )
+                )
+            }
+        }
+    }
+
+    return list
+}
+
+internal fun searchMessagesAcrossChats(
+    messagesByConv: Map<String, List<MessageRecord>>,
+    chats: List<ChatListItem>,
+    query: String,
+    blocked: Set<String>
+): List<MessageSearchHit> {
+    val q = foldChatSearchText(query.trim())
+    if (q.length < 2) return emptyList()
+    val byId = chats.associateBy { it.conversationId }
+    val hits = ArrayList<MessageSearchHit>(64)
+    for ((convId, msgs) in messagesByConv) {
+        val chat = byId[convId] ?: continue
+        for (i in msgs.lastIndex downTo 0) {
+            val m = msgs[i]
+            if (isMessageFromBlockedSender(convId, m, blocked, chat.nodeType)) continue
+            val foldedText = foldChatSearchText(m.text)
+            if (foldedText.contains(q) ||
+                (m.senderName != null && foldChatSearchText(m.senderName).contains(q))
+            ) {
+                hits.add(MessageSearchHit(m, chat))
+            }
+        }
+    }
+    hits.sortByDescending { maxOf(it.message.receivedAt, it.message.timestamp * 1000L) }
+    return hits
+}
+
+private fun formatClockAhead(targetMs: Long, nowMs: Long, locale: Locale): String {
+    val timeFmt = SimpleDateFormat("HH:mm", locale)
+    val clock = timeFmt.format(Date(targetMs))
+    return if (targetMs - nowMs < 86_400_000L) {
+        clock
+    } else {
+        val dayFmt = SimpleDateFormat("EEE", locale)
+        "${dayFmt.format(Date(targetMs))} $clock"
+    }
+}
 
 @OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable
@@ -138,45 +428,71 @@ fun ChatsScreen(
     onOpenConversation: (String) -> Unit,
     onOpenProfile: (String) -> Unit = {},
     onOpenChannelInfo: (Int) -> Unit = {},
-    onOpenSettings: () -> Unit
+    onOpenSettings: () -> Unit,
+    onOpenConversationAtMessage: ((String, String) -> Unit)? = null,
+    onOpenQuietSettings: () -> Unit = {},
+    onOpenNews: () -> Unit = {},
+    onOpenUpdate: () -> Unit = {},
+    onOpenRestore: () -> Unit = {},
+    onOpenNodeProfile: ((String) -> Unit)? = null,
+    onAddContactByKeyFull: ((key: String, name: String, kind: Int, lat: Double?, lon: Double?) -> Unit)? = null,
+    availableUpdate: UpdateReleaseInfo? = null,
+    unseenNews: String? = null,
+    onDismissNews: () -> Unit = {},
+    onDismissUpdate: () -> Unit = {},
+    blockedSenders: Set<String> = emptySet(),
+    showBlankRadioStrip: Boolean = false,
+    onDismissBlankRadio: () -> Unit = {}
 ) {
     val c = LocalOmmeshColors.current
+    val lang = LocalOmmeshLang.current
+    val locale = remember(lang) { if (lang == OmmeshI18n.LANG_RU) Locale.forLanguageTag("ru") else Locale.US }
     val context = LocalContext.current
-    val prefs = remember(context) { context.getSharedPreferences("ommesh_prefs", Context.MODE_PRIVATE) }
+    val prefs = remember(context) { context.getSharedPreferences(AppSettingsStore.PREFS_NAME, Context.MODE_PRIVATE) }
+    LaunchedEffect(context) {
+        AppSettingsStore.currentOrLoad(context)
+    }
+    val appPrefs by AppSettingsStore.prefs.collectAsState()
 
     var query by rememberSaveable { mutableStateOf("") }
-    var sortOrder by remember {
-        val saved = prefs.getString("chat_sort_order", ChatSortOrder.RECENT.name)
-        mutableStateOf(ChatSortOrder.entries.find { it.name == saved } ?: ChatSortOrder.RECENT)
-    }
-    var channelsFirst by remember {
-        mutableStateOf(prefs.getBoolean("chat_channels_first", false))
-    }
+    var searchLimit by remember { mutableIntStateOf(SEARCH_PAGE_SIZE) }
     var sortMenuOpen by remember { mutableStateOf(false) }
     var newChatOpen by remember { mutableStateOf(false) }
+    var twoAppsInfoOpen by remember { mutableStateOf(false) }
+    var blankDismissed by remember(snapshot.selfInfo?.publicKey) { mutableStateOf(false) }
     var menuTarget by remember { mutableStateOf<ChatListItem?>(null) }
     var muteTarget by remember { mutableStateOf<ChatListItem?>(null) }
     var deleteTarget by remember { mutableStateOf<ChatListItem?>(null) }
-    var deletedDmIds by remember { mutableStateOf(emptySet<String>()) }
     var toastMsg by remember { mutableStateOf<String?>(null) }
-    var quietUntil by remember { mutableStateOf(prefs.getLong("quiet_until", 0L)) }
-    var batteryChem by remember(snapshot.selfInfo?.publicKey) {
-        mutableStateOf(readBatteryChemistry(prefs, snapshot.selfInfo?.publicKey))
-    }
     var quietMenuOpen by remember { mutableStateOf(false) }
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
 
-    DisposableEffect(prefs, snapshot.selfInfo?.publicKey) {
-        quietUntil = prefs.getLong("quiet_until", 0L)
-        batteryChem = readBatteryChemistry(prefs, snapshot.selfInfo?.publicKey)
-        val listener = SharedPreferences.OnSharedPreferenceChangeListener { p, key ->
-            when {
-                key == "quiet_until" -> quietUntil = p.getLong("quiet_until", 0L)
-                key == "battery_chemistry" || key?.startsWith("battery_type_") == true ->
-                    batteryChem = readBatteryChemistry(p, snapshot.selfInfo?.publicKey)
-            }
+    val sortOrder = remember(appPrefs.chatSortOrder) { ChatSortOrder.parse(appPrefs.chatSortOrder) }
+    val channelsFirst = appPrefs.chatChannelsFirst
+    val batteryChem = remember(prefs, snapshot.selfInfo?.publicKey, appPrefs) {
+        readBatteryChemistry(prefs, snapshot.selfInfo?.publicKey)
+    }
+
+    // Auto-refresh ticker for QuietChip expiry, scheduled quiet hours, timed chat mutes, and TwoAppsStrip
+    LaunchedEffect(appPrefs, snapshot.sharedAt, nowMs) {
+        val now = System.currentTimeMillis()
+        val nextQuiet = appPrefs.nextQuietTurnAt(now)
+        val nextMuteExpiry = appPrefs.muteUntil.values.filter { it > now }.minOrNull()
+        val nextTwoAppsExpiry = snapshot.sharedAt?.let { at ->
+            val end = at + TWO_APPS_WINDOW_MS
+            if (end > now) end else null
         }
-        prefs.registerOnSharedPreferenceChangeListener(listener)
-        onDispose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+        val nextWake = listOfNotNull(nextQuiet, nextMuteExpiry, nextTwoAppsExpiry).minOrNull()
+        if (nextWake != null) {
+            val waitMs = (nextWake - now).coerceAtLeast(50L).coerceAtMost(3_600_000L) + 100L
+            delay(waitMs)
+            AppSettingsStore.expireMutes(System.currentTimeMillis())
+            nowMs = System.currentTimeMillis()
+        }
+    }
+
+    LaunchedEffect(query) {
+        searchLimit = SEARCH_PAGE_SIZE
     }
 
     LaunchedEffect(toastMsg) {
@@ -186,90 +502,27 @@ fun ChatsScreen(
         }
     }
 
-    val allItems = remember(snapshot, deletedDmIds) {
-        val list = mutableListOf<ChatListItem>()
-        val included = mutableSetOf<String>()
-        for (ch in snapshot.channels) {
-            included.add(ch.conversationId)
-            val msgs = snapshot.messages[ch.conversationId].orEmpty()
-            val last = msgs.lastOrNull()
-            val preview = when {
-                last == null -> "Пока тихо."
-                !last.senderName.isNullOrBlank() -> "${last.senderName}: ${formatChatPreviewText(last.text)}"
-                else -> formatChatPreviewText(last.text)
-            }
-            val access = channelAccessOf(ch.index, ch.name)
-            list.add(
-                ChatListItem(
-                    conversationId = ch.conversationId,
-                    title = ch.name.ifBlank { "Канал ${ch.index}" },
-                    isChannel = true,
-                    channelAccess = access,
-                    nodeType = 0,
-                    isFavourite = false,
-                    preview = preview,
-                    lastTimestamp = last?.timestamp ?: 0L,
-                    unread = snapshot.unread[ch.conversationId] ?: 0,
-                    hasUnreadReaction = snapshot.unreadReactions.containsKey(ch.conversationId)
-                )
-            )
-        }
-        for (contact in snapshot.contacts) {
-            val msgs = snapshot.messages[contact.conversationId].orEmpty()
-            if (contact.conversationId in deletedDmIds && msgs.isEmpty()) continue
-            if (msgs.isEmpty() && contact.type != 1) continue
-            included.add(contact.conversationId)
-            val last = msgs.lastOrNull()
-            list.add(
-                ChatListItem(
-                    conversationId = contact.conversationId,
-                    title = contact.name.ifBlank { contact.publicKey.take(8) },
-                    isChannel = false,
-                    channelAccess = null,
-                    nodeType = contact.type,
-                    isFavourite = (contact.flags and 1) != 0,
-                    preview = last?.let { formatChatPreviewText(it.text) } ?: "Пока тихо.",
-                    lastTimestamp = last?.timestamp ?: contact.lastAdvert,
-                    unread = snapshot.unread[contact.conversationId] ?: 0,
-                    hasUnreadReaction = snapshot.unreadReactions.containsKey(contact.conversationId)
-                )
-            )
-        }
-        for ((convId, msgs) in snapshot.messages) {
-            if (convId in included || msgs.isEmpty()) continue
-            val last = msgs.last()
-            val label = convId.removePrefix("p:").removePrefix("c:").take(12).uppercase()
-            list.add(
-                ChatListItem(
-                    conversationId = convId,
-                    title = last.senderName?.ifBlank { label } ?: label,
-                    isChannel = false,
-                    channelAccess = null,
-                    nodeType = 1,
-                    isFavourite = false,
-                    preview = formatChatPreviewText(last.text),
-                    lastTimestamp = last.timestamp,
-                    unread = snapshot.unread[convId] ?: 0,
-                    hasUnreadReaction = snapshot.unreadReactions.containsKey(convId)
-                )
-            )
-        }
-        list
+    val effectiveBlocked = remember(appPrefs.globalBlockedSenders, blockedSenders) {
+        normalizeBlockedSenders(appPrefs.globalBlockedSenders, blockedSenders)
+    }
+
+    val allItems = remember(snapshot, effectiveBlocked, lang) {
+        buildChatListItems(snapshot, effectiveBlocked, lang)
     }
 
     val comparator = remember(sortOrder) {
         when (sortOrder) {
             ChatSortOrder.RECENT -> compareByDescending<ChatListItem> { it.lastTimestamp }
-                .thenBy { it.title.trimStart('#').lowercase() }
-            ChatSortOrder.NAME -> compareBy<ChatListItem> { it.title.trimStart('#').lowercase() }
+                .thenBy { it.title.trimStart('#').lowercase(Locale.ROOT) }
+            ChatSortOrder.NAME -> compareBy<ChatListItem> { it.title.trimStart('#').lowercase(Locale.ROOT) }
                 .thenByDescending { it.lastTimestamp }
             ChatSortOrder.UNREAD -> compareByDescending<ChatListItem> { it.unread > 0 }
                 .thenByDescending { it.lastTimestamp }
-                .thenBy { it.title.trimStart('#').lowercase() }
+                .thenBy { it.title.trimStart('#').lowercase(Locale.ROOT) }
         }
     }
 
-    val q = query.trim().lowercase()
+    val q = remember(query) { foldChatSearchText(query.trim()) }
     val pinnedRows = remember(allItems, pinnedIds, comparator) {
         allItems.filter { it.conversationId in pinnedIds }.sortedWith(comparator)
     }
@@ -286,43 +539,63 @@ fun ChatsScreen(
 
     val matchedChats = remember(allItems, q, comparator) {
         if (q.isEmpty()) emptyList()
-        else allItems.filter { it.title.contains(q, ignoreCase = true) }.sortedWith(comparator)
+        else allItems.filter { foldChatSearchText(it.title).contains(q) }.sortedWith(comparator)
     }
-    // Off-UI-thread debounced global message search with zero-allocation ignoreCase matching
-    var matchedMessages by remember { mutableStateOf<List<MessageSearchHit>>(emptyList()) }
-    LaunchedEffect(snapshot.messages, allItems, q) {
+
+    // Off-UI-thread debounced global message search with blocked-sender exclusion and pagination
+    var allMatchedMessages by remember { mutableStateOf<List<MessageSearchHit>>(emptyList()) }
+    LaunchedEffect(snapshot.messages, allItems, q, effectiveBlocked) {
         if (q.length < 2) {
-            matchedMessages = emptyList()
+            allMatchedMessages = emptyList()
             return@LaunchedEffect
         }
         delay(45)
-        matchedMessages = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+        allMatchedMessages = withContext(Dispatchers.Default) {
             val byId = allItems.associateBy { it.conversationId }
-            val hits = ArrayList<MessageSearchHit>(48)
+            val hits = ArrayList<MessageSearchHit>(64)
             var checked = 0
             for ((convId, msgs) in snapshot.messages) {
                 val chat = byId[convId] ?: continue
-                var convHits = 0
                 for (i in msgs.lastIndex downTo 0) {
                     if ((++checked and 1023) == 0) {
-                        kotlinx.coroutines.currentCoroutineContext().let { ctx ->
-                            if (ctx[kotlinx.coroutines.Job]?.isActive == false) return@withContext emptyList()
-                        }
+                        if (currentCoroutineContext()[Job]?.isActive == false) return@withContext emptyList()
                     }
                     val m = msgs[i]
-                    val decoded = SharedDomainText.decodeLookalikes(m.text)
-                    if (decoded.contains(q, ignoreCase = true) ||
-                        (m.senderName?.contains(q, ignoreCase = true) == true)
-                    ) {
+                    if (isMessageFromBlockedSender(convId, m, effectiveBlocked, chat.nodeType)) continue
+                    val folded = foldChatSearchText(m.text)
+                    if (folded.contains(q) || (m.senderName != null && foldChatSearchText(m.senderName).contains(q))) {
                         hits.add(MessageSearchHit(m, chat))
-                        if (++convHits >= 40) break
                     }
                 }
             }
-            hits.sortByDescending { it.message.timestamp }
-            if (hits.size > 40) hits.subList(0, 40) else hits
+            hits.sortByDescending { maxOf(it.message.receivedAt, it.message.timestamp * 1000L) }
+            hits
         }
     }
+    val visibleMessageHits = remember(allMatchedMessages, searchLimit) {
+        if (allMatchedMessages.size > searchLimit) allMatchedMessages.subList(0, searchLimit) else allMatchedMessages
+    }
+
+    fun isRowQuietBadgeShown(convId: String): Boolean {
+        val until = appPrefs.muteUntil[convId]
+        val timedActive = until == null || until <= 0L || until > nowMs
+        val own = if (timedActive) appPrefs.perChatNoticeLevel[convId] else null
+        return (convId in mutedIds && timedActive) ||
+            own == OmmeshAppPrefs.LEVEL_OFF ||
+            own == OmmeshAppPrefs.LEVEL_MENTIONS
+    }
+
+    fun isRowMuted(convId: String): Boolean {
+        val until = appPrefs.muteUntil[convId]
+        val timedActive = until == null || until <= 0L || until > nowMs
+        val own = if (timedActive) appPrefs.perChatNoticeLevel[convId] else null
+        return (convId in mutedIds && timedActive) || own == OmmeshAppPrefs.LEVEL_OFF
+    }
+
+    val quietEnds = remember(appPrefs, nowMs) { appPrefs.quietEndsAt(nowMs) }
+    val showTwoApps = snapshot.sharedAt != null && nowMs - snapshot.sharedAt < TWO_APPS_WINDOW_MS
+    val showBlankStrip = showBlankRadioStrip && !blankDismissed &&
+        snapshot.contacts.isEmpty() && snapshot.channels.size <= 1
 
     Box(
         modifier = Modifier
@@ -341,25 +614,23 @@ fun ChatsScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Text(
-                    text = "Чаты",
+                    text = i18n("chats.list.title"),
                     color = c.text,
                     fontSize = 22.sp,
                     fontWeight = FontWeight.SemiBold,
                     letterSpacing = (-0.2).sp
                 )
-                val nowMs = System.currentTimeMillis()
-                if (quietUntil > nowMs) {
-                    val forever = quietUntil >= Long.MAX_VALUE / 2
-                    val untilLabel = if (forever) null else {
-                        java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()).format(java.util.Date(quietUntil))
-                    }
+                if (quietEnds != null) {
+                    val forever = quietEnds >= OmmeshAppPrefs.QUIET_FOREVER
+                    val untilLabel = if (forever) null else formatClockAhead(quietEnds, nowMs, locale)
+                    val chipShape = c.shape(14.dp)
                     Surface(
                         color = c.panel,
-                        shape = RoundedCornerShape(14.dp),
+                        shape = chipShape,
                         border = BorderStroke(1.dp, c.borderStrong),
                         modifier = Modifier
                             .height(28.dp)
-                            .clip(RoundedCornerShape(14.dp))
+                            .clip(chipShape)
                             .clickable { quietMenuOpen = true }
                     ) {
                         Row(
@@ -367,7 +638,7 @@ fun ChatsScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
-                            OmmeshIcon(OmmeshIcons.BellOff, tint = c.accent, size = 14.dp)
+                            OmmeshIcon(OmmeshIcons.Moon, tint = c.accent, size = 14.dp)
                             if (untilLabel != null) {
                                 Text(untilLabel, color = c.textMuted, fontSize = 11.5.sp)
                             }
@@ -377,14 +648,19 @@ fun ChatsScreen(
                 Spacer(Modifier.weight(1f))
                 if (snapshot.selfInfo != null) {
                     OmmeshRadioTag(
-                        name = snapshot.selfInfo.name.ifBlank { "Радио" },
+                        name = snapshot.selfInfo.name.ifBlank { i18n("connect.rail.theRadio") },
                         batteryPercent = snapshot.battery?.percent(batteryChem),
                         online = snapshot.status == SessionStatus.READY,
                         onClick = onOpenSettings
                     )
                 }
                 OmmeshIconButton(onClick = { newChatOpen = true }) {
-                    OmmeshIcon(OmmeshIcons.Plus, tint = c.textMuted, size = 20.dp)
+                    OmmeshIcon(
+                        OmmeshIcons.Plus,
+                        tint = c.textMuted,
+                        size = 20.dp,
+                        contentDescription = i18n("chats.newChat.title")
+                    )
                 }
             }
 
@@ -392,11 +668,55 @@ fun ChatsScreen(
             OmmeshSearchField(
                 value = query,
                 onValueChange = { query = it },
-                placeholder = "Найти",
+                placeholder = i18n("chats.list.find"),
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(start = 12.dp, end = 12.dp, bottom = 8.dp)
             )
+
+            // Top Strips matching ChatList.tsx:124-127
+            if (showTwoApps) {
+                ChatNoticeStrip(
+                    text = i18n("chats.twoApps.strip"),
+                    actionLabel = i18n("chats.twoApps.more"),
+                    onAction = { twoAppsInfoOpen = true }
+                )
+            }
+            if (!unseenNews.isNullOrBlank()) {
+                ChatNoticeStrip(
+                    text = i18n("app.news.strip", "version" to unseenNews),
+                    actionLabel = i18n("app.news.open"),
+                    onAction = onOpenNews,
+                    onClose = onDismissNews,
+                    closeLabel = i18n("app.news.hide")
+                )
+            }
+            if (availableUpdate != null) {
+                val hasNews = availableUpdate.hasNews || availableUpdate.news != null
+                ChatNoticeStrip(
+                    text = if (hasNews) {
+                        i18n("app.newBuild.out", "version" to availableUpdate.version)
+                    } else {
+                        i18n("app.newBuild.strip", "version" to availableUpdate.version)
+                    },
+                    actionLabel = if (hasNews) i18n("app.news.open") else i18n("app.newBuild.download"),
+                    onAction = onOpenUpdate,
+                    onClose = onDismissUpdate,
+                    closeLabel = i18n("app.newBuild.hide")
+                )
+            }
+            if (showBlankStrip) {
+                ChatNoticeStrip(
+                    text = i18n("radio.backup.blank"),
+                    actionLabel = i18n("radio.backup.restore"),
+                    onAction = onOpenRestore,
+                    onClose = {
+                        blankDismissed = true
+                        onDismissBlankRadio()
+                    },
+                    closeLabel = i18n("common.close")
+                )
+            }
 
             if (allItems.isEmpty()) {
                 Box(
@@ -404,15 +724,15 @@ fun ChatsScreen(
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = "Пока нет чатов и каналов",
+                        text = i18n("chats.list.empty"),
                         color = c.textMuted,
                         fontSize = 14.sp
                     )
                 }
             } else if (q.isNotEmpty()) {
-                // Search results mode (chats + messages, just like ChatList.tsx)
+                // Search results mode (chats + paginated messages, matching ChatList.tsx:130-157)
                 LazyColumn(modifier = Modifier.fillMaxSize()) {
-                    if (matchedChats.isEmpty() && matchedMessages.isEmpty()) {
+                    if (matchedChats.isEmpty() && allMatchedMessages.isEmpty()) {
                         item {
                             Box(
                                 modifier = Modifier
@@ -420,19 +740,19 @@ fun ChatsScreen(
                                     .padding(32.dp),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Text("Ничего не нашлось", color = c.textMuted, fontSize = 14.sp)
+                                Text(i18n("chats.list.noMatch"), color = c.textMuted, fontSize = 14.sp)
                             }
                         }
                     }
                     if (matchedChats.isNotEmpty()) {
-                        item {
-                            ListGroupLabel("ЧАТЫ")
+                        item(key = "sc-hdr") {
+                            ListGroupLabel(i18n("chats.search.chats").uppercase())
                         }
                         items(matchedChats, key = { "sc:${it.conversationId}" }, contentType = { "chat" }) { item ->
                             SwipeableChatRow(
                                 item = item,
                                 pinned = item.conversationId in pinnedIds,
-                                muted = item.conversationId in mutedIds,
+                                quietBadge = isRowQuietBadgeShown(item.conversationId),
                                 draft = drafts[item.conversationId],
                                 onClick = { onOpenConversation(item.conversationId) },
                                 onLongClick = { menuTarget = item },
@@ -440,16 +760,24 @@ fun ChatsScreen(
                             )
                         }
                     }
-                    if (matchedMessages.isNotEmpty()) {
-                        item {
-                            ListGroupLabel("СООБЩЕНИЯ · ${matchedMessages.size}")
+                    if (allMatchedMessages.isNotEmpty()) {
+                        item(key = "sm-hdr") {
+                            ListGroupLabel(
+                                i18n("chats.search.messages", "count" to allMatchedMessages.size).uppercase()
+                            )
                         }
-                        items(matchedMessages, key = { "sm:${it.message.id}" }, contentType = { "msg_hit" }) { hit ->
+                        items(visibleMessageHits, key = { "sm:${it.message.id}" }, contentType = { "msg_hit" }) { hit ->
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .heightIn(min = 64.dp)
-                                    .clickable { onOpenConversation(hit.chat.conversationId) }
+                                    .clickable {
+                                        if (onOpenConversationAtMessage != null) {
+                                            onOpenConversationAtMessage(hit.chat.conversationId, hit.message.id)
+                                        } else {
+                                            onOpenConversation(hit.chat.conversationId)
+                                        }
+                                    }
                                     .padding(horizontal = 12.dp, vertical = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -485,13 +813,24 @@ fun ChatsScreen(
                                         )
                                     }
                                     val prefix = when {
-                                        hit.message.direction == MessageDirection.OUT -> "Вы: "
-                                        hit.chat.isChannel && !hit.message.senderName.isNullOrBlank() -> "${hit.message.senderName}: "
+                                        hit.message.direction == MessageDirection.OUT -> "${i18n("chats.search.you")} "
+                                        (hit.chat.isChannel || hit.chat.nodeType == 3) && !hit.message.senderName.isNullOrBlank() ->
+                                            "${hit.message.senderName}: "
                                         else -> ""
                                     }
-                                    val snippetText = prefix + hit.message.text
+                                    val plainBody = remember(hit.message.text, lang) {
+                                        TextFormat.plainText(
+                                            PlaceFormat.textWithPlaces(
+                                                SharedDomainText.decodeLookalikes(hit.message.text),
+                                                OmmeshI18n.t("chats.place.preview", lang = lang)
+                                            )
+                                        )
+                                    }
+                                    val snippetText = remember(prefix, plainBody, q) {
+                                        prefix + buildSearchSnippet(plainBody, q)
+                                    }
                                     val highlighted = remember(snippetText, q, c) {
-                                        buildHighlightedSnippet(snippetText, q, c.text, c.accentSubtle)
+                                        buildHighlightedSnippet(snippetText, q, c.text, c.warning.copy(alpha = 0.34f))
                                     }
                                     Text(
                                         text = highlighted,
@@ -499,6 +838,25 @@ fun ChatsScreen(
                                         fontSize = 12.5.sp,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                        if (allMatchedMessages.size > visibleMessageHits.size) {
+                            val remaining = minOf(SEARCH_PAGE_SIZE, allMatchedMessages.size - visibleMessageHits.size)
+                            item(key = "sm-more") {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 44.dp)
+                                        .clickable { searchLimit += SEARCH_PAGE_SIZE },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = i18n("chats.search.more", "count" to remaining),
+                                        color = c.accent,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Medium
                                     )
                                 }
                             }
@@ -517,10 +875,10 @@ fun ChatsScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             val countStr = buildString {
-                                append(pluralRu(allItems.size, "чат", "чата", "чатов"))
+                                append(i18n("chats.list.count", count = allItems.size))
                                 if (unreadChatsCount > 0) {
                                     append(" · ")
-                                    append(pluralRu(unreadChatsCount, "непрочитанный", "непрочитанных", "непрочитанных"))
+                                    append(i18n("chats.list.unread", count = unreadChatsCount))
                                 }
                             }
                             Text(
@@ -533,7 +891,7 @@ fun ChatsScreen(
                             Row(
                                 modifier = Modifier
                                     .height(28.dp)
-                                    .clip(RoundedCornerShape(4.dp))
+                                    .clip(c.shape(4.dp))
                                     .clickable { sortMenuOpen = true }
                                     .padding(horizontal = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -545,7 +903,7 @@ fun ChatsScreen(
                                     size = 14.dp
                                 )
                                 Text(
-                                    text = sortOrder.shortLabel,
+                                    text = i18n(sortOrder.shortKey),
                                     color = if (changed) c.accent else c.textMuted,
                                     fontSize = 11.5.sp,
                                     fontWeight = FontWeight.Medium
@@ -569,13 +927,15 @@ fun ChatsScreen(
                     // Pinned group
                     if (pinnedRows.isNotEmpty()) {
                         if (showChannelGroupTitles) {
-                            item(key = "hdr-pinned") { ListGroupLabel("ЗАКРЕПЛЁННЫЕ") }
+                            item(key = "hdr-pinned") {
+                                ListGroupLabel(i18n("chats.order.pinnedGroup").uppercase())
+                            }
                         }
                         items(pinnedRows, key = { it.conversationId }) { item ->
                             SwipeableChatRow(
                                 item = item,
                                 pinned = true,
-                                muted = item.conversationId in mutedIds,
+                                quietBadge = isRowQuietBadgeShown(item.conversationId),
                                 draft = drafts[item.conversationId],
                                 onClick = { onOpenConversation(item.conversationId) },
                                 onLongClick = { menuTarget = item },
@@ -592,13 +952,15 @@ fun ChatsScreen(
                     if (channelsFirst) {
                         if (regularChannels.isNotEmpty()) {
                             if (showChannelGroupTitles) {
-                                item(key = "hdr-channels") { ListGroupLabel("КАНАЛЫ") }
+                                item(key = "hdr-channels") {
+                                    ListGroupLabel(i18n("chats.order.channelsGroup").uppercase())
+                                }
                             }
                             items(regularChannels, key = { it.conversationId }) { item ->
                                 SwipeableChatRow(
                                     item = item,
                                     pinned = false,
-                                    muted = item.conversationId in mutedIds,
+                                    quietBadge = isRowQuietBadgeShown(item.conversationId),
                                     draft = drafts[item.conversationId],
                                     onClick = { onOpenConversation(item.conversationId) },
                                     onLongClick = { menuTarget = item },
@@ -608,13 +970,15 @@ fun ChatsScreen(
                         }
                         if (regularDirect.isNotEmpty()) {
                             if (showChannelGroupTitles) {
-                                item(key = "hdr-direct") { ListGroupLabel("ЛИЧНЫЕ") }
+                                item(key = "hdr-direct") {
+                                    ListGroupLabel(i18n("chats.order.directGroup").uppercase())
+                                }
                             }
                             items(regularDirect, key = { it.conversationId }) { item ->
                                 SwipeableChatRow(
                                     item = item,
                                     pinned = false,
-                                    muted = item.conversationId in mutedIds,
+                                    quietBadge = isRowQuietBadgeShown(item.conversationId),
                                     draft = drafts[item.conversationId],
                                     onClick = { onOpenConversation(item.conversationId) },
                                     onLongClick = { menuTarget = item },
@@ -623,12 +987,11 @@ fun ChatsScreen(
                             }
                         }
                     } else {
-                        // Regular chats (one unified list)
                         items(regularRows, key = { it.conversationId }) { item ->
                             SwipeableChatRow(
                                 item = item,
                                 pinned = false,
-                                muted = item.conversationId in mutedIds,
+                                quietBadge = isRowQuietBadgeShown(item.conversationId),
                                 draft = drafts[item.conversationId],
                                 onClick = { onOpenConversation(item.conversationId) },
                                 onLongClick = { menuTarget = item },
@@ -649,21 +1012,54 @@ fun ChatsScreen(
         )
     }
 
-    // Exact web "Сортировка чатов" Bottom Sheet (`openSortMenu` in ChatList.tsx:290-313)
+    // TwoAppsStrip details dialog (ChatList.tsx:234-237)
+    if (twoAppsInfoOpen) {
+        AlertDialog(
+            onDismissRequest = { twoAppsInfoOpen = false },
+            shape = c.shape(12.dp),
+            containerColor = c.elevated,
+            titleContentColor = c.text,
+            textContentColor = c.textMuted,
+            title = { Text(i18n("chats.twoApps.strip"), fontSize = 15.sp, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = i18n("chats.twoApps.body", "name" to (snapshot.selfInfo?.name ?: "")),
+                        fontSize = 13.sp,
+                        lineHeight = 18.sp
+                    )
+                    Text(
+                        text = i18n("chats.twoApps.body2"),
+                        fontSize = 13.sp,
+                        lineHeight = 18.sp
+                    )
+                }
+            },
+            confirmButton = {
+                OmmeshButton(onClick = { twoAppsInfoOpen = false }) {
+                    Text(i18n("common.ok"), color = c.text, fontSize = 13.sp)
+                }
+            }
+        )
+    }
+
+    // Exact web Sort chats Bottom Sheet (`openSortMenu` in ChatList.tsx:290-313)
     if (sortMenuOpen) {
         val (cornerBottomPad, _) = rememberBottomCornerClearance()
+        val sheetShape = if (c.isSquareLook) c.shape(0.dp) else RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp)
+        val cardShape = c.shape(12.dp)
         ModalBottomSheet(
             onDismissRequest = { sortMenuOpen = false },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
             containerColor = c.elevated,
-            shape = RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp),
+            shape = sheetShape,
             dragHandle = {
                 Box(
                     modifier = Modifier
                         .padding(top = 10.dp, bottom = 6.dp)
                         .width(38.dp)
                         .height(4.dp)
-                        .clip(RoundedCornerShape(999.dp))
+                        .clip(c.shape(999.dp))
                         .background(c.borderStrong)
                 )
             }
@@ -676,7 +1072,7 @@ fun ChatsScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text(
-                    text = "Сортировка чатов",
+                    text = i18n("chats.order.menuTitle"),
                     color = c.text,
                     fontSize = 18.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -687,9 +1083,9 @@ fun ChatsScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
+                        .clip(cardShape)
                         .background(c.panel)
-                        .border(1.dp, c.border, RoundedCornerShape(12.dp))
+                        .border(1.dp, c.border, cardShape)
                 ) {
                     ChatSortOrder.entries.forEachIndexed { idx, order ->
                         if (idx > 0) {
@@ -700,8 +1096,7 @@ fun ChatsScreen(
                                 .fillMaxWidth()
                                 .heightIn(min = 52.dp)
                                 .clickable {
-                                    sortOrder = order
-                                    prefs.edit().putString("chat_sort_order", order.name).apply()
+                                    AppSettingsStore.update { it.copy(chatSortOrder = order.storeKey) }
                                     sortMenuOpen = false
                                 }
                                 .padding(horizontal = 16.dp, vertical = 14.dp),
@@ -709,7 +1104,7 @@ fun ChatsScreen(
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Text(
-                                text = order.fullLabel,
+                                text = i18n(order.fullKey),
                                 color = c.text,
                                 fontSize = 15.5.sp
                             )
@@ -720,16 +1115,15 @@ fun ChatsScreen(
                     }
                 }
 
-                // Card 2: "Каналы сверху" toggle card (stays open when flipped, just like web!)
+                // Card 2: Channels on top toggle card (stays open when flipped, matching web)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
+                        .clip(cardShape)
                         .background(c.panel)
-                        .border(1.dp, c.border, RoundedCornerShape(12.dp))
+                        .border(1.dp, c.border, cardShape)
                         .clickable {
-                            channelsFirst = !channelsFirst
-                            prefs.edit().putBoolean("chat_channels_first", channelsFirst).apply()
+                            AppSettingsStore.update { it.copy(chatChannelsFirst = !it.chatChannelsFirst) }
                         }
                         .padding(horizontal = 16.dp, vertical = 13.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -740,15 +1134,15 @@ fun ChatsScreen(
                         verticalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
                         Text(
-                            text = "Каналы сверху",
+                            text = i18n("chats.order.channelsFirst"),
                             color = c.text,
                             fontSize = 15.5.sp
                         )
                         Text(
                             text = if (channelsFirst) {
-                                "Сначала каналы, потом личные чаты, в порядке выше"
+                                i18n("chats.order.channelsFirstOn")
                             } else {
-                                "Один список, в порядке выше"
+                                i18n("chats.order.channelsFirstOff")
                             },
                             color = c.textMuted,
                             fontSize = 12.5.sp,
@@ -758,8 +1152,7 @@ fun ChatsScreen(
                     OmmeshSwitch(
                         checked = channelsFirst,
                         onCheckedChange = { next ->
-                            channelsFirst = next
-                            prefs.edit().putBoolean("chat_channels_first", next).apply()
+                            AppSettingsStore.update { it.copy(chatChannelsFirst = next) }
                         }
                     )
                 }
@@ -767,13 +1160,15 @@ fun ChatsScreen(
         }
     }
 
-    // Long-press chat actions sheet (full ChatList.tsx parity)
+    // Long-press chat actions sheet (full ChatList.tsx:411-429 parity)
     val target = menuTarget
     if (target != null) {
+        val sheetShape = if (c.isSquareLook) c.shape(0.dp) else RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp)
         ModalBottomSheet(
             onDismissRequest = { menuTarget = null },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
             containerColor = c.elevated,
+            shape = sheetShape,
             dragHandle = null
         ) {
             Column(
@@ -791,12 +1186,12 @@ fun ChatsScreen(
                 )
                 HorizontalDivider(color = c.border)
                 val isPinned = target.conversationId in pinnedIds
-                val isMuted = target.conversationId in mutedIds
+                val isMuted = isRowMuted(target.conversationId)
 
-                if (target.unread > 0) {
+                if (target.unread > 0 || target.unreadReactions > 0) {
                     ChatMenuSheetRow(
                         icon = OmmeshIcons.Check,
-                        label = "Отметить прочитанным",
+                        label = i18n("chats.row.markRead"),
                         onClick = {
                             onMarkRead(target.conversationId)
                             menuTarget = null
@@ -806,13 +1201,13 @@ fun ChatsScreen(
                 }
                 ChatMenuSheetRow(
                     icon = if (isMuted) OmmeshIcons.Bell else OmmeshIcons.BellOff,
-                    label = if (isMuted) "Включить уведомления" else "Без уведомлений…",
+                    label = if (isMuted) i18n("chats.row.unmute") else i18n("chats.row.mute"),
                     onClick = {
                         menuTarget = null
                         if (isMuted) {
-                            onToggleMute(target.conversationId)
-                            prefs.edit().remove("mute_until_${target.conversationId}").apply()
-                            toastMsg = "Уведомления включены"
+                            AppSettingsStore.unmuteChat(target.conversationId)
+                            if (target.conversationId in mutedIds) onToggleMute(target.conversationId)
+                            toastMsg = OmmeshI18n.t("chats.row.unmute", lang = lang)
                         } else {
                             muteTarget = target
                         }
@@ -820,11 +1215,14 @@ fun ChatsScreen(
                 )
                 HorizontalDivider(color = c.border)
                 ChatMenuSheetRow(
-                    icon = OmmeshIcons.Pin,
-                    label = if (isPinned) "Открепить" else "Закрепить",
+                    icon = if (isPinned) OmmeshIcons.PinOff else OmmeshIcons.Pin,
+                    label = if (isPinned) i18n("chats.row.unpin") else i18n("chats.row.pin"),
                     onClick = {
                         onTogglePin(target.conversationId)
-                        toastMsg = if (isPinned) "Откреплено" else "Закреплено"
+                        toastMsg = OmmeshI18n.t(
+                            if (isPinned) "chats.list.unpinned" else "chats.list.pinned",
+                            lang = lang
+                        )
                         menuTarget = null
                     }
                 )
@@ -833,8 +1231,8 @@ fun ChatsScreen(
                     if (chIdx != null) {
                         HorizontalDivider(color = c.border)
                         ChatMenuSheetRow(
-                            icon = OmmeshIcons.Settings,
-                            label = "О канале",
+                            icon = OmmeshIcons.Hash,
+                            label = i18n("chats.channel.title"),
                             onClick = {
                                 menuTarget = null
                                 onOpenChannelInfo(chIdx)
@@ -845,28 +1243,30 @@ fun ChatsScreen(
                     HorizontalDivider(color = c.border)
                     ChatMenuSheetRow(
                         icon = OmmeshIcons.Person,
-                        label = "Профиль",
+                        label = i18n("chats.row.profile"),
                         onClick = {
                             val key = target.conversationId.removePrefix("c:")
                             menuTarget = null
-                            onOpenProfile(key)
+                            if (onOpenNodeProfile != null) onOpenNodeProfile(key) else onOpenProfile(key)
+                        }
+                    )
+                }
+                if (target.isChannel || target.conversationId.startsWith("c:")) {
+                    HorizontalDivider(color = c.border)
+                    ChatMenuSheetRow(
+                        icon = OmmeshIcons.Copy,
+                        label = if (target.isChannel) i18n("chats.row.copyChannelName") else i18n("common.copyName"),
+                        onClick = {
+                            copyToClipboard(context, "name", target.title)
+                            toastMsg = OmmeshI18n.t("common.copied", lang = lang)
+                            menuTarget = null
                         }
                     )
                 }
                 HorizontalDivider(color = c.border)
                 ChatMenuSheetRow(
-                    icon = OmmeshIcons.Copy,
-                    label = if (target.isChannel) "Скопировать название" else "Скопировать имя",
-                    onClick = {
-                        copyToClipboard(context, "name", target.title)
-                        toastMsg = "Скопировано: ${target.title}"
-                        menuTarget = null
-                    }
-                )
-                HorizontalDivider(color = c.border)
-                ChatMenuSheetRow(
                     icon = OmmeshIcons.Trash,
-                    label = if (target.isChannel) "Очистить сообщения" else "Удалить чат",
+                    label = if (target.staysListed) i18n("chats.row.clearMessages") else i18n("chats.row.deleteChat"),
                     danger = true,
                     onClick = {
                         menuTarget = null
@@ -877,89 +1277,15 @@ fun ChatsScreen(
         }
     }
 
-    // Mute duration picker (1h / 8h / 2d / Forever) matching ChatList.tsx
+    // Localized Mute duration picker (1h / 8h / 2d / Always) matching ChatList.tsx:347-370
     val mTarget = muteTarget
     if (mTarget != null) {
-        MuteDurationSheet(
-            title = "Без уведомлений · ${mTarget.title}",
-            muted = mTarget.conversationId in mutedIds,
-            onUnmute = {
-                prefs.edit().remove("mute_until_${mTarget.conversationId}").apply()
-                if (mTarget.conversationId in mutedIds) onToggleMute(mTarget.conversationId)
-                toastMsg = "Уведомления включены"
-            },
-            onMuteForMs = { durMs ->
-                val until = if (durMs >= Long.MAX_VALUE / 2) durMs else System.currentTimeMillis() + durMs
-                prefs.edit().putLong("mute_until_${mTarget.conversationId}", until).apply()
-                if (mTarget.conversationId !in mutedIds) onToggleMute(mTarget.conversationId)
-                toastMsg = "Уведомления выключены"
-            },
-            onDismiss = { muteTarget = null }
-        )
-    }
-
-    // Confirm clear / delete conversation dialog
-    val toDelete = deleteTarget
-    if (toDelete != null) {
-        val isChannel = toDelete.isChannel
-        AlertDialog(
-            onDismissRequest = { deleteTarget = null },
-            containerColor = c.elevated,
-            titleContentColor = c.text,
-            textContentColor = c.textMuted,
-            title = {
-                Text(
-                    text = if (isChannel) "Очистить «${toDelete.title}»?" else "Удалить чат «${toDelete.title}»?",
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-            },
-            text = {
-                Text(
-                    text = if (isChannel) {
-                        "Сообщения канала на этом телефоне будут скрыты. Сам канал останется на радио."
-                    } else {
-                        "Переписка исчезнет из списка чатов. Новые сообщения от этого контакта откроют чат снова."
-                    },
-                    fontSize = 13.sp,
-                    lineHeight = 18.sp
-                )
-            },
-            confirmButton = {
-                OmmeshButton(
-                    onClick = {
-                        onDeleteConversation(toDelete.conversationId)
-                        if (isChannel) {
-                            onMarkRead(toDelete.conversationId)
-                            toastMsg = "Сообщения очищены"
-                        } else {
-                            deletedDmIds = deletedDmIds + toDelete.conversationId
-                            if (toDelete.conversationId in pinnedIds) onTogglePin(toDelete.conversationId)
-                            onMarkRead(toDelete.conversationId)
-                            toastMsg = "Чат удалён"
-                        }
-                        deleteTarget = null
-                    },
-                    variant = OmmeshButtonVariant.DANGER
-                ) {
-                    Text(if (isChannel) "Очистить" else "Удалить", color = c.danger, fontSize = 13.sp)
-                }
-            },
-            dismissButton = {
-                OmmeshButton(onClick = { deleteTarget = null }) {
-                    Text("Отмена", color = c.text, fontSize = 13.sp)
-                }
-            }
-        )
-    }
-
-    // QuietChip quick menu (matches QuietChip in ChatList.tsx)
-    if (quietMenuOpen) {
-        val forever = quietUntil >= Long.MAX_VALUE / 2
+        val sheetShape = if (c.isSquareLook) c.shape(0.dp) else RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp)
         ModalBottomSheet(
-            onDismissRequest = { quietMenuOpen = false },
+            onDismissRequest = { muteTarget = null },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
             containerColor = c.elevated,
+            shape = sheetShape,
             dragHandle = null
         ) {
             Column(
@@ -969,7 +1295,139 @@ fun ChatsScreen(
                     .padding(vertical = 12.dp)
             ) {
                 Text(
-                    text = if (forever) "Не беспокоить · включено" else "Не беспокоить",
+                    text = "${i18n("chats.row.muteTitle")} · ${mTarget.title}",
+                    color = c.textMuted,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                )
+                val options = listOf(
+                    i18n("chats.row.muteHour") to OmmeshAppPrefs.HOUR_MS,
+                    i18n("chats.row.muteHours") to 8L * OmmeshAppPrefs.HOUR_MS,
+                    i18n("chats.row.muteDays") to 48L * OmmeshAppPrefs.HOUR_MS,
+                    i18n("chats.row.muteAlways") to null
+                )
+                options.forEach { (label, durMs) ->
+                    HorizontalDivider(color = c.border)
+                    ChatMenuSheetRow(
+                        icon = OmmeshIcons.BellOff,
+                        label = label,
+                        onClick = {
+                            val now = System.currentTimeMillis()
+                            val until = durMs?.let { now + it }
+                            AppSettingsStore.setPerChatNoticeLevel(
+                                mTarget.conversationId,
+                                OmmeshAppPrefs.LEVEL_OFF,
+                                until
+                            )
+                            if (mTarget.conversationId !in mutedIds) {
+                                onToggleMute(mTarget.conversationId)
+                            }
+                            nowMs = now
+                            toastMsg = if (until != null) {
+                                OmmeshI18n.t(
+                                    "chats.row.mutedUntil",
+                                    "time" to formatClockAhead(until, now, locale),
+                                    lang = lang
+                                )
+                            } else {
+                                OmmeshI18n.t("chats.row.noticesOff", lang = lang)
+                            }
+                            muteTarget = null
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    // Confirm clear / delete conversation dialog (ChatList.tsx:179-202)
+    val toDelete = deleteTarget
+    if (toDelete != null) {
+        val stays = toDelete.staysListed
+        AlertDialog(
+            onDismissRequest = { deleteTarget = null },
+            shape = c.shape(12.dp),
+            containerColor = c.elevated,
+            titleContentColor = c.text,
+            textContentColor = c.textMuted,
+            title = {
+                Text(
+                    text = when {
+                        stays -> i18n("chats.list.clearTitle", "name" to toDelete.title)
+                        toDelete.isChannel -> i18n("chats.list.dropTitle", "name" to toDelete.title)
+                        else -> i18n("chats.list.deleteTitle", "name" to toDelete.title)
+                    },
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            },
+            text = {
+                Text(
+                    text = when {
+                        stays -> i18n("chats.list.clearBody")
+                        toDelete.isChannel -> i18n("chats.list.dropBody")
+                        else -> i18n("chats.list.deleteBody")
+                    },
+                    fontSize = 13.sp,
+                    lineHeight = 18.sp
+                )
+            },
+            confirmButton = {
+                OmmeshButton(
+                    onClick = {
+                        onDeleteConversation(toDelete.conversationId)
+                        if (!stays && toDelete.conversationId in pinnedIds) {
+                            onTogglePin(toDelete.conversationId)
+                        }
+                        onMarkRead(toDelete.conversationId)
+                        toastMsg = OmmeshI18n.t(
+                            if (stays) "chats.list.cleared" else "chats.list.deleted",
+                            lang = lang
+                        )
+                        deleteTarget = null
+                    },
+                    variant = OmmeshButtonVariant.DANGER
+                ) {
+                    Text(
+                        text = if (stays) i18n("common.clear") else i18n("common.delete"),
+                        color = c.danger,
+                        fontSize = 13.sp
+                    )
+                }
+            },
+            dismissButton = {
+                OmmeshButton(onClick = { deleteTarget = null }) {
+                    Text(i18n("common.cancel"), color = c.text, fontSize = 13.sp)
+                }
+            }
+        )
+    }
+
+    // QuietChip quick menu (matches QuietChip in ChatList.tsx:319-344)
+    if (quietMenuOpen && quietEnds != null) {
+        val forever = quietEnds >= OmmeshAppPrefs.QUIET_FOREVER
+        val sheetShape = if (c.isSquareLook) c.shape(0.dp) else RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp)
+        val quietHeader = if (forever) {
+            i18n("radio.quiet.titleAlways")
+        } else {
+            i18n("radio.quiet.titleUntil", "time" to formatClockAhead(quietEnds, nowMs, locale))
+        }
+        ModalBottomSheet(
+            onDismissRequest = { quietMenuOpen = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = c.elevated,
+            shape = sheetShape,
+            dragHandle = null
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(vertical = 12.dp)
+            ) {
+                Text(
+                    text = quietHeader,
                     color = c.textMuted,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -978,10 +1436,10 @@ fun ChatsScreen(
                 HorizontalDivider(color = c.border)
                 ChatMenuSheetRow(
                     icon = OmmeshIcons.Bell,
-                    label = "Выключить",
+                    label = i18n("radio.quiet.turnOff"),
                     onClick = {
-                        quietUntil = 0L
-                        prefs.edit().putLong("quiet_until", 0L).apply()
+                        AppSettingsStore.setQuietOff()
+                        nowMs = System.currentTimeMillis()
                         quietMenuOpen = false
                     }
                 )
@@ -989,15 +1447,23 @@ fun ChatsScreen(
                     HorizontalDivider(color = c.border)
                     ChatMenuSheetRow(
                         icon = OmmeshIcons.Plus,
-                        label = "Ещё на 1 час",
+                        label = i18n("radio.quiet.more"),
                         onClick = {
-                            val next = maxOf(quietUntil, System.currentTimeMillis()) + 3_600_000L
-                            quietUntil = next
-                            prefs.edit().putLong("quiet_until", next).apply()
+                            AppSettingsStore.extendQuietOneHour()
+                            nowMs = System.currentTimeMillis()
                             quietMenuOpen = false
                         }
                     )
                 }
+                HorizontalDivider(color = c.border)
+                ChatMenuSheetRow(
+                    icon = OmmeshIcons.Moon,
+                    label = i18n("radio.quiet.setUp"),
+                    onClick = {
+                        quietMenuOpen = false
+                        onOpenQuietSettings()
+                    }
+                )
             }
         }
     }
@@ -1007,13 +1473,73 @@ fun ChatsScreen(
         NewChatSheet(
             snapshot = snapshot,
             onDismiss = { newChatOpen = false },
-            onOpenConversation = { convId ->
-                deletedDmIds = deletedDmIds - convId
-                onOpenConversation(convId)
-            },
+            onOpenConversation = onOpenConversation,
             onCreateChannel = onCreateChannel,
-            onAddContactByKey = onAddContactByKey
+            onAddContactByKey = onAddContactByKey,
+            onAddContactByKeyFull = onAddContactByKeyFull,
+            onOpenProfile = onOpenNodeProfile ?: onOpenProfile,
+            online = snapshot.status == SessionStatus.READY
         )
+    }
+}
+
+@Composable
+private fun ChatNoticeStrip(
+    text: String,
+    actionLabel: String,
+    onAction: () -> Unit,
+    onClose: (() -> Unit)? = null,
+    closeLabel: String? = null
+) {
+    val c = LocalOmmeshColors.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 12.dp, end = 12.dp, bottom = 6.dp)
+            .clip(c.shape(10.dp))
+            .background(c.accentSubtle)
+            .padding(
+                start = 12.dp,
+                end = if (onClose != null) 6.dp else 12.dp,
+                top = 8.dp,
+                bottom = 8.dp
+            ),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Text(
+            text = text,
+            color = c.text,
+            fontSize = 13.sp,
+            lineHeight = 17.sp,
+            modifier = Modifier.weight(1f)
+        )
+        Text(
+            text = actionLabel,
+            color = c.accent,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier
+                .clip(c.shape(4.dp))
+                .clickable(onClick = onAction)
+                .padding(horizontal = 4.dp, vertical = 4.dp)
+        )
+        if (onClose != null) {
+            Box(
+                modifier = Modifier
+                    .size(28.dp)
+                    .clip(c.shape(4.dp))
+                    .clickable(onClick = onClose),
+                contentAlignment = Alignment.Center
+            ) {
+                OmmeshIcon(
+                    imageVector = OmmeshIcons.Close,
+                    tint = c.textMuted,
+                    size = 16.dp,
+                    contentDescription = closeLabel
+                )
+            }
+        }
     }
 }
 
@@ -1045,14 +1571,14 @@ private fun ChatMenuSheetRow(
 
 /**
  * Exact `.swipe` / `.swipe-action` from `ChatList.tsx:489-561`:
- * Pulling left reveals an 88dp red "Очистить" / "Удалить" button behind the row.
+ * Pulling left reveals an 88dp red Clear / Delete button behind the row.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun SwipeableChatRow(
     item: ChatListItem,
     pinned: Boolean,
-    muted: Boolean,
+    quietBadge: Boolean,
     draft: String? = null,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
@@ -1086,7 +1612,7 @@ private fun SwipeableChatRow(
                 contentAlignment = Alignment.Center
             ) {
                 Text(
-                    text = if (item.isChannel) "Очистить" else "Удалить",
+                    text = if (item.staysListed) i18n("common.clear") else i18n("common.delete"),
                     color = c.onFill,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Medium
@@ -1123,7 +1649,7 @@ private fun SwipeableChatRow(
             ChatRow(
                 item = item,
                 pinned = pinned,
-                muted = muted,
+                quietBadge = quietBadge,
                 draft = draft,
                 onClick = {
                     if (offsetX.value < -4f) {
@@ -1143,7 +1669,7 @@ private fun SwipeableChatRow(
 private fun ChatRow(
     item: ChatListItem,
     pinned: Boolean,
-    muted: Boolean,
+    quietBadge: Boolean,
     draft: String? = null,
     onClick: () -> Unit,
     onLongClick: () -> Unit
@@ -1184,12 +1710,13 @@ private fun ChatRow(
                         fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
                     )
                     if (item.isFavourite) {
                         OmmeshIcon(OmmeshIcons.StarFilled, tint = c.warning, size = 12.dp)
                     }
-                    if (muted) {
+                    if (quietBadge) {
                         OmmeshIcon(OmmeshIcons.BellOff, tint = c.textFaint, size = 13.dp)
                     }
                 }
@@ -1210,10 +1737,11 @@ private fun ChatRow(
             ) {
                 val draftTrimmed = draft?.trim().orEmpty()
                 if (draftTrimmed.isNotEmpty()) {
+                    val draftLabel = i18n("chats.row.draft")
                     Text(
                         text = buildAnnotatedString {
                             withStyle(SpanStyle(color = c.danger, fontWeight = FontWeight.Medium)) {
-                                append("Черновик: ")
+                                append("$draftLabel ")
                             }
                             append(draftTrimmed)
                         },
@@ -1233,14 +1761,14 @@ private fun ChatRow(
                         modifier = Modifier.weight(1f)
                     )
                 }
-                if (item.hasUnreadReaction) {
+                if (item.hasUnreadReaction || item.unreadReactions > 0) {
                     Spacer(Modifier.width(6.dp))
                     OmmeshReactionBadge()
                 }
                 if (item.unread > 0) {
                     Spacer(Modifier.width(8.dp))
                     OmmeshBadge(count = item.unread)
-                } else if (!item.hasUnreadReaction && pinned) {
+                } else if (!item.hasUnreadReaction && item.unreadReactions == 0 && pinned) {
                     Spacer(Modifier.width(8.dp))
                     OmmeshIcon(OmmeshIcons.Pin, tint = c.textFaint, size = 13.dp)
                 }
@@ -1251,27 +1779,31 @@ private fun ChatRow(
 
 private fun buildHighlightedSnippet(
     text: String,
-    queryLower: String,
+    queryFolded: String,
     highlightText: Color,
     highlightBg: Color
 ) = buildAnnotatedString {
-    if (queryLower.isEmpty()) {
+    if (queryFolded.isEmpty()) {
         append(text)
         return@buildAnnotatedString
     }
-    val lower = text.lowercase()
+    val folded = foldChatSearchText(text)
+    if (folded.length != text.length) {
+        append(text)
+        return@buildAnnotatedString
+    }
     var cursor = 0
     while (cursor < text.length) {
-        val idx = lower.indexOf(queryLower, cursor)
+        val idx = folded.indexOf(queryFolded, cursor)
         if (idx < 0) {
             append(text.substring(cursor))
             break
         }
         if (idx > cursor) append(text.substring(cursor, idx))
         withStyle(SpanStyle(color = highlightText, background = highlightBg, fontWeight = FontWeight.SemiBold)) {
-            append(text.substring(idx, idx + queryLower.length))
+            append(text.substring(idx, (idx + queryFolded.length).coerceAtMost(text.length)))
         }
-        cursor = idx + queryLower.length
+        cursor = idx + queryFolded.length
     }
 }
 
@@ -1288,13 +1820,17 @@ private fun ListGroupLabel(text: String) {
     )
 }
 
-private fun formatChatPreviewText(raw: String): String {
+private fun formatChatPreviewText(raw: String, lang: String): String {
     val trimmed = raw.trim()
-    if (trimmed.isEmpty()) return "Пока тихо."
+    if (trimmed.isEmpty()) return OmmeshI18n.t("chats.row.quiet", lang = lang)
     val shown = SharedDomainText.decodeLookalikes(trimmed)
-    val place = PlaceFormat.placeMessage(shown)
+    val head = SharedDomainText.parseReplyHead(shown)
+    val own = if (head?.quote != null && head.body.isNotBlank()) head.body else shown
+    val placeLabel = OmmeshI18n.t("chats.place.preview", lang = lang)
+    val place = PlaceFormat.placeMessage(own)
     if (place != null) {
-        return if (place.caption.isNotBlank()) "📍 Место · ${place.caption}" else "📍 Место"
+        return if (place.caption.isNotBlank()) "📍 $placeLabel · ${place.caption}" else "📍 $placeLabel"
     }
-    return TextFormat.plainText(PlaceFormat.textWithPlaces(shown, "Место"))
+    val demarked = MENTION_TOKEN_REGEX.replace(own, "@$1")
+    return TextFormat.plainText(PlaceFormat.textWithPlaces(demarked, placeLabel))
 }

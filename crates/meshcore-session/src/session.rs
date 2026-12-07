@@ -9,31 +9,48 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use meshcore_protocol::{
-    airtime::AirtimeRadio,
-    bytes::{from_hex, to_hex},
+    airtime::{reply_budget_ms, sealed_bytes, AirtimeRadio, ReplySize, ReplyWay},
+    bytes::{from_hex, from_utf8_nul, path_byte_length, to_hex, ByteReader},
     codes::{
-        ADV_TYPE_CHAT, CTL_NODE_DISCOVER_RESP, PUB_KEY_PREFIX_SIZE, REACTION_DATA_TYPE,
-        STATS_TYPE_CORE, STATS_TYPE_PACKETS, STATS_TYPE_RADIO, TXT_TYPE_CLI_DATA, TXT_TYPE_PLAIN,
+        ADV_TYPE_CHAT, ADV_TYPE_REPEATER, ADV_TYPE_ROOM, CMD_MCRS, CMD_SEND_CHANNEL_DATA,
+        CMD_SEND_CHANNEL_TXT_MSG, CMD_SEND_TXT_MSG, CMD_SET_CHANNEL, CONTACT_FLAG_REMOTE_CLI,
+        CONTACT_FLAG_TELEMETRY_BASE, CONTACT_FLAG_TELEMETRY_ENVIRONMENT,
+        CONTACT_FLAG_TELEMETRY_LOCATION, CTL_NODE_DISCOVER_RESP, MAX_FRAME_SIZE,
+        OUT_PATH_UNKNOWN, PUB_KEY_PREFIX_SIZE, REACTION_DATA_TYPE, STATS_TYPE_CORE,
+        STATS_TYPE_PACKETS, STATS_TYPE_RADIO, TXT_TYPE_CLI_DATA, TXT_TYPE_PLAIN,
     },
     commands,
     frames::{
-        read_neighbours, read_node_stats, Contact, DeviceInfo, Frame, NodeStats, SelfInfo,
+        decode_frame, read_access_list, read_avg_min_max, read_neighbours, read_node_stats,
+        read_owner_info, Contact, DeviceInfo, Frame, FreqRange, NodeStats, SelfInfo, SeriesSummary,
     },
-    lpp::LppReading,
+    group::{group_data_payload, group_text_payload, heard_group_text_payload, relays_audible},
+    lpp::{LppReading, LPP_CHANNEL_SELF},
     mcrs::{
         encode_send_peer_data_body, has_mcrs_cap, is_meshcore_rs_version, read_mcrs_info,
         read_peer_data_frame, read_peer_data_sent, McrsInfo, CAP_PEER_DATA, SUB_INFO,
         SUB_PEER_DATA_WAITING, SUB_SEND_PEER_DATA, SUB_SYNC_PEER_DATA,
     },
-    packet::{parse_raw_packet, PAYLOAD_TYPE_ADVERT},
+    packet::{
+        parse_raw_packet, PAYLOAD_TYPE_ADVERT, PAYLOAD_TYPE_GROUP_DATA, PAYLOAD_TYPE_GROUP_TEXT,
+        PAYLOAD_TYPE_TXT_MSG,
+    },
+    peer::{
+        peer_entry, peer_keep, peer_saved, read_mark_of, read_mark_value, text_hash, PeerSide,
+        ReadMark, READ_MARK_PREFIX,
+    },
+    push::{
+        read_pushed, read_subscribe_answer, subscribe_request, unsubscribe_request, PushThreshold,
+        PUSH_MAX_SECS,
+    },
     reaction::{
         decode_reaction, direct_reaction_text, encode_reaction, message_hash,
         parse_direct_reaction, parse_text_reaction, Reaction,
     },
-    region::{region_key, region_name},
+    region::{read_region_list, region_key, regions_request, REGION_NAME_MAX, UNSCOPED},
 };
 use meshcore_domain::routing::{
-    MapOverlay, NeighbourFilter, NeighbourRow, NeighbourSort, PingWay, RelayChoices,
+    contact_route, MapOverlay, NeighbourFilter, NeighbourRow, NeighbourSort, PingWay, RelayChoices,
     RoutingUiSnapshot,
 };
 use serde::{Deserialize, Serialize};
@@ -238,6 +255,21 @@ pub enum MessageStatus {
     Sent,
     Delivered,
     Failed,
+    Queued,
+    Unheard,
+    Unconfirmed,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageEchoRecord {
+    pub snr: f64,
+    pub hops: usize,
+    pub path_hex: String,
+    #[serde(default)]
+    pub path: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by_name: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -249,6 +281,14 @@ pub struct ReactionRecord {
     pub stamp: u32,
     #[serde(default)]
     pub mine: bool,
+    #[serde(default)]
+    pub relays: u32,
+    #[serde(default)]
+    pub unheard: bool,
+    #[serde(default)]
+    pub unread: bool,
+    #[serde(default)]
+    pub at: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -271,6 +311,118 @@ pub struct MessageRecord {
     pub reactions: Vec<ReactionRecord>,
     #[serde(default)]
     pub attempt: u8,
+    #[serde(default)]
+    pub echoes: Vec<MessageEchoRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_hex: Option<String>,
+    #[serde(default)]
+    pub flood: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original: Option<String>,
+    #[serde(default)]
+    pub sent_at: i64,
+    #[serde(default)]
+    pub max_attempts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_retry_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub past_ack_tags: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub past_stamps: Vec<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoAddConfigRecord {
+    pub config: u8,
+    pub max_hops: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TuningParamsRecord {
+    pub rx_delay_base: f64,
+    pub airtime_factor: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemovedContactRecord {
+    pub contact: ContactRecord,
+    pub at_ms: i64,
+    /// `"you"` | `"tidy"` | `"radio"`
+    pub by: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RadioWifiRecord {
+    pub ssid: Option<String>,
+    pub enabled: bool,
+    pub connected: bool,
+    pub ip: Option<String>,
+    pub pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SensorSeriesRecord {
+    pub window_secs: u32,
+    pub time: u32,
+    pub series: Vec<SeriesSummary>,
+    pub at_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SensorWatchRecord {
+    pub tag: u32,
+    pub thresholds: Vec<PushThreshold>,
+    /// `"asking"` | `"on"` | `"refused"` | `"silent"`
+    pub state: String,
+    pub until_ms: Option<i64>,
+    pub region: Option<String>,
+    pub asked_at_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResyncProgressRecord {
+    /// `"device"` | `"self"` | `"clock"` | `"contacts"` | `"channels"` | `"autoAdd"` | `"messages"` | `"battery"` | `"done"`
+    pub step: String,
+    pub done: u8,
+    pub total: u8,
+    pub running: bool,
+    pub new_contacts: u32,
+    pub new_messages: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordedFrameRecord {
+    pub at_ms: i64,
+    /// `"in"` | `"out"`
+    pub direction: String,
+    pub hex: String,
+    pub kind: String,
+}
+
+fn default_send_tries() -> u8 {
+    DEFAULT_SEND_TRIES
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClockReading {
+    /// Seconds the node's clock was behind ours; negative when ahead.
+    pub drift: i64,
+    pub at_ms: i64,
+    #[serde(default)]
+    pub reset: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -282,7 +434,109 @@ pub struct LoginRecord {
     pub firmware_level: Option<u8>,
     #[serde(default)]
     pub server_time: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock: Option<ClockReading>,
     pub at_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatusSampleRecord {
+    pub at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_mv: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub noise_floor: Option<i16>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatterySampleRecord {
+    pub at_ms: i64,
+    pub mv: u16,
+    #[serde(default = "default_sample_n")]
+    pub n: u32,
+}
+
+fn default_sample_n() -> u32 {
+    1
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadingSampleRecord {
+    pub at_ms: i64,
+    pub value: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OwnerInfoRecord {
+    pub firmware: String,
+    pub name: String,
+    pub owner: String,
+    pub at_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeMcrsRecord {
+    pub version: u8,
+    pub board: u8,
+    pub role: u8,
+    pub counter: u32,
+    pub caps: u32,
+    pub product_version: String,
+    pub at_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccessEntryRecord {
+    pub prefix: String,
+    pub permissions: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccessListRecord {
+    pub entries: Vec<AccessEntryRecord>,
+    pub at_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeSettingRecord {
+    pub value: String,
+    pub at_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeRawStatusRecord {
+    pub raw_len: usize,
+    pub at_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteJobRecord {
+    pub id: String,
+    pub key: String,
+    pub label: String,
+    pub started_at_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeptReadingsBackup {
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery: Option<Vec<BatterySampleRecord>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<Vec<StatusSampleRecord>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readings: Option<BTreeMap<String, Vec<ReadingSampleRecord>>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -297,6 +551,28 @@ pub struct ConsoleEntryRecord {
     #[serde(default)]
     pub error: Option<String>,
     pub at_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegionSurveyEntry {
+    pub name: String,
+    pub repeaters: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegionSurveySnapshot {
+    /// `"listening"` | `"asking"` | `"done"` | `"error"`
+    pub phase: String,
+    pub done: u32,
+    pub total: u32,
+    pub asked: u32,
+    pub answered: u32,
+    #[serde(default)]
+    pub regions: Vec<RegionSurveyEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -326,6 +602,24 @@ pub struct MetaSnapshot {
     #[serde(default)]
     pub node_stats: BTreeMap<String, NodeStatsRecord>,
     #[serde(default)]
+    pub node_stats_raw: BTreeMap<String, NodeRawStatusRecord>,
+    #[serde(default)]
+    pub status_history: BTreeMap<String, Vec<StatusSampleRecord>>,
+    #[serde(default)]
+    pub battery_history: BTreeMap<String, Vec<BatterySampleRecord>>,
+    #[serde(default)]
+    pub reading_history: BTreeMap<String, BTreeMap<String, Vec<ReadingSampleRecord>>>,
+    #[serde(default)]
+    pub owner_info: BTreeMap<String, OwnerInfoRecord>,
+    #[serde(default)]
+    pub node_mcrs: BTreeMap<String, NodeMcrsRecord>,
+    #[serde(default)]
+    pub access_lists: BTreeMap<String, AccessListRecord>,
+    #[serde(default)]
+    pub node_settings: BTreeMap<String, BTreeMap<String, NodeSettingRecord>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_active: Option<RemoteJobRecord>,
+    #[serde(default)]
     pub node_neighbours: BTreeMap<String, Vec<NeighbourRecord>>,
     #[serde(default)]
     pub node_neighbours_meta: BTreeMap<String, NodeNeighboursMeta>,
@@ -340,13 +634,51 @@ pub struct MetaSnapshot {
     #[serde(default)]
     pub discovered_nodes: Vec<DiscoverHitRecord>,
     #[serde(default)]
+    pub who_hears: WhoHearsSnapshot,
+    #[serde(default)]
     pub air_packets: Vec<AirPacketRecord>,
     #[serde(default)]
     pub own_stats: OwnStatsRecord,
     #[serde(default)]
     pub flood_region: Option<String>,
     #[serde(default)]
+    pub flood_region_loaded: bool,
+    #[serde(default)]
+    pub channel_regions: BTreeMap<String, String>,
+    #[serde(default)]
+    pub region_survey: Option<RegionSurveySnapshot>,
+    #[serde(default)]
     pub exported_private_key: Option<String>,
+    #[serde(default)]
+    pub auto_add_config: Option<AutoAddConfigRecord>,
+    #[serde(default)]
+    pub allowed_repeat_freqs: Option<Vec<FreqRange>>,
+    #[serde(default)]
+    pub custom_vars: BTreeMap<String, String>,
+    #[serde(default)]
+    pub tuning: Option<TuningParamsRecord>,
+    #[serde(default = "default_send_tries")]
+    pub send_tries: u8,
+    #[serde(default)]
+    pub shared_at: Option<i64>,
+    #[serde(default)]
+    pub resync_progress: Option<ResyncProgressRecord>,
+    #[serde(default)]
+    pub removed_contacts: BTreeMap<String, RemovedContactRecord>,
+    #[serde(default)]
+    pub wifi_state: Option<RadioWifiRecord>,
+    #[serde(default)]
+    pub sensor_series: BTreeMap<String, SensorSeriesRecord>,
+    #[serde(default)]
+    pub sensor_watches: BTreeMap<String, SensorWatchRecord>,
+    #[serde(default)]
+    pub unread_reaction_counts: BTreeMap<String, u32>,
+    #[serde(default)]
+    pub unread_reaction_msg_ids: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub contacts_cursor: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<PeerSide>,
 }
 
 impl Default for MetaSnapshot {
@@ -368,6 +700,15 @@ impl Default for MetaSnapshot {
             own_console: Vec::new(),
             telemetry: BTreeMap::new(),
             node_stats: BTreeMap::new(),
+            node_stats_raw: BTreeMap::new(),
+            status_history: BTreeMap::new(),
+            battery_history: BTreeMap::new(),
+            reading_history: BTreeMap::new(),
+            owner_info: BTreeMap::new(),
+            node_mcrs: BTreeMap::new(),
+            access_lists: BTreeMap::new(),
+            node_settings: BTreeMap::new(),
+            remote_active: None,
             node_neighbours: BTreeMap::new(),
             node_neighbours_meta: BTreeMap::new(),
             last_trace: None,
@@ -375,10 +716,29 @@ impl Default for MetaSnapshot {
             advert_paths: BTreeMap::new(),
             routing: RoutingConfigRecord::default(),
             discovered_nodes: Vec::new(),
+            who_hears: WhoHearsSnapshot::default(),
             air_packets: Vec::new(),
             own_stats: OwnStatsRecord::default(),
             flood_region: None,
+            flood_region_loaded: false,
+            channel_regions: BTreeMap::new(),
+            region_survey: None,
             exported_private_key: None,
+            auto_add_config: None,
+            allowed_repeat_freqs: None,
+            custom_vars: BTreeMap::new(),
+            tuning: None,
+            send_tries: DEFAULT_SEND_TRIES,
+            shared_at: None,
+            resync_progress: None,
+            removed_contacts: BTreeMap::new(),
+            wifi_state: None,
+            sensor_series: BTreeMap::new(),
+            sensor_watches: BTreeMap::new(),
+            unread_reaction_counts: BTreeMap::new(),
+            unread_reaction_msg_ids: BTreeMap::new(),
+            contacts_cursor: 0,
+            peer: None,
         }
     }
 }
@@ -409,6 +769,8 @@ pub struct NeighbourRecord {
 #[serde(rename_all = "camelCase")]
 pub struct NodeNeighboursMeta {
     pub total: u16,
+    #[serde(default)]
+    pub order: u8,
     pub at_ms: i64,
 }
 
@@ -456,6 +818,20 @@ pub struct DiscoverHitRecord {
     pub snr_out: f64,
     pub rssi: i8,
     pub at_ms: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WhoHearsSnapshot {
+    pub listening: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_ms: Option<i64>,
+    #[serde(default)]
+    pub asks: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -520,6 +896,24 @@ pub struct SessionSnapshot {
     #[serde(default)]
     pub node_stats: BTreeMap<String, NodeStatsRecord>,
     #[serde(default)]
+    pub node_stats_raw: BTreeMap<String, NodeRawStatusRecord>,
+    #[serde(default)]
+    pub status_history: BTreeMap<String, Vec<StatusSampleRecord>>,
+    #[serde(default)]
+    pub battery_history: BTreeMap<String, Vec<BatterySampleRecord>>,
+    #[serde(default)]
+    pub reading_history: BTreeMap<String, BTreeMap<String, Vec<ReadingSampleRecord>>>,
+    #[serde(default)]
+    pub owner_info: BTreeMap<String, OwnerInfoRecord>,
+    #[serde(default)]
+    pub node_mcrs: BTreeMap<String, NodeMcrsRecord>,
+    #[serde(default)]
+    pub access_lists: BTreeMap<String, AccessListRecord>,
+    #[serde(default)]
+    pub node_settings: BTreeMap<String, BTreeMap<String, NodeSettingRecord>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_active: Option<RemoteJobRecord>,
+    #[serde(default)]
     pub node_neighbours: BTreeMap<String, Vec<NeighbourRecord>>,
     #[serde(default)]
     pub node_neighbours_meta: BTreeMap<String, NodeNeighboursMeta>,
@@ -534,13 +928,51 @@ pub struct SessionSnapshot {
     #[serde(default)]
     pub discovered_nodes: Vec<DiscoverHitRecord>,
     #[serde(default)]
+    pub who_hears: WhoHearsSnapshot,
+    #[serde(default)]
     pub air_packets: Vec<AirPacketRecord>,
     #[serde(default)]
     pub own_stats: OwnStatsRecord,
     #[serde(default)]
     pub flood_region: Option<String>,
     #[serde(default)]
+    pub flood_region_loaded: bool,
+    #[serde(default)]
+    pub channel_regions: BTreeMap<String, String>,
+    #[serde(default)]
+    pub region_survey: Option<RegionSurveySnapshot>,
+    #[serde(default)]
     pub exported_private_key: Option<String>,
+    #[serde(default)]
+    pub auto_add_config: Option<AutoAddConfigRecord>,
+    #[serde(default)]
+    pub allowed_repeat_freqs: Option<Vec<FreqRange>>,
+    #[serde(default)]
+    pub custom_vars: BTreeMap<String, String>,
+    #[serde(default)]
+    pub tuning: Option<TuningParamsRecord>,
+    #[serde(default = "default_send_tries")]
+    pub send_tries: u8,
+    #[serde(default)]
+    pub shared_at: Option<i64>,
+    #[serde(default)]
+    pub resync_progress: Option<ResyncProgressRecord>,
+    #[serde(default)]
+    pub removed_contacts: BTreeMap<String, RemovedContactRecord>,
+    #[serde(default)]
+    pub wifi_state: Option<RadioWifiRecord>,
+    #[serde(default)]
+    pub sensor_series: BTreeMap<String, SensorSeriesRecord>,
+    #[serde(default)]
+    pub sensor_watches: BTreeMap<String, SensorWatchRecord>,
+    #[serde(default)]
+    pub unread_reaction_counts: BTreeMap<String, u32>,
+    #[serde(default)]
+    pub unread_reaction_msg_ids: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub contacts_cursor: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<PeerSide>,
 }
 
 impl Default for SessionSnapshot {
@@ -563,6 +995,15 @@ impl Default for SessionSnapshot {
             own_console: Vec::new(),
             telemetry: BTreeMap::new(),
             node_stats: BTreeMap::new(),
+            node_stats_raw: BTreeMap::new(),
+            status_history: BTreeMap::new(),
+            battery_history: BTreeMap::new(),
+            reading_history: BTreeMap::new(),
+            owner_info: BTreeMap::new(),
+            node_mcrs: BTreeMap::new(),
+            access_lists: BTreeMap::new(),
+            node_settings: BTreeMap::new(),
+            remote_active: None,
             node_neighbours: BTreeMap::new(),
             node_neighbours_meta: BTreeMap::new(),
             last_trace: None,
@@ -570,10 +1011,29 @@ impl Default for SessionSnapshot {
             advert_paths: BTreeMap::new(),
             routing: RoutingConfigRecord::default(),
             discovered_nodes: Vec::new(),
+            who_hears: WhoHearsSnapshot::default(),
             air_packets: Vec::new(),
             own_stats: OwnStatsRecord::default(),
             flood_region: None,
+            flood_region_loaded: false,
+            channel_regions: BTreeMap::new(),
+            region_survey: None,
             exported_private_key: None,
+            auto_add_config: None,
+            allowed_repeat_freqs: None,
+            custom_vars: BTreeMap::new(),
+            tuning: None,
+            send_tries: DEFAULT_SEND_TRIES,
+            shared_at: None,
+            resync_progress: None,
+            removed_contacts: BTreeMap::new(),
+            wifi_state: None,
+            sensor_series: BTreeMap::new(),
+            sensor_watches: BTreeMap::new(),
+            unread_reaction_counts: BTreeMap::new(),
+            unread_reaction_msg_ids: BTreeMap::new(),
+            contacts_cursor: 0,
+            peer: None,
         }
     }
 }
@@ -623,10 +1083,116 @@ pub enum SessionEffect {
     UnreadChanged { conversation: String, count: u32 },
     PeerDataReceived { packet: PeerDataPacketRecord },
     PeerDataDelivery { update: PeerDataDeliveryRecord },
+    PeerEntry { key: String, value: Vec<u8> },
+    PeerReady,
     RoutingChanged,
     LinkBookLoadRequired { radio_key: String },
     LinkBookPersist { radio_key: String },
+    SurveyAskResult {
+        ok: bool,
+        replies: Vec<DiscoverHitRecord>,
+    },
+    SurveyCheckResult {
+        key: String,
+        ok: bool,
+        refused: bool,
+        snrs: Vec<f64>,
+    },
+    SignResult {
+        request_id: u64,
+        signature: Option<Vec<u8>>,
+        error: Option<String>,
+    },
     Log { line: String },
+}
+
+#[derive(Clone, Debug)]
+enum QuietCliKind {
+    WifiSsid,
+    WifiEnabled { ssid: Option<String> },
+    WifiStatus { ssid: Option<String>, enabled: bool },
+    WifiIp { ssid: Option<String>, enabled: bool, connected: bool },
+    WifiPassword,
+    WifiSetSsid { ssid: String, password: String },
+    WifiSetPwd { ssid: String },
+    WifiSetEnabled { on: bool },
+    TzGet { target_hours: i32 },
+    TzSet { target_hours: i32 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResyncStage {
+    Device,
+    SelfInfo,
+    Clock,
+    Contacts,
+    Channels,
+    AutoAdd,
+    Messages,
+    Battery,
+}
+
+impl ResyncStage {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Device => "device",
+            Self::SelfInfo => "self",
+            Self::Clock => "clock",
+            Self::Contacts => "contacts",
+            Self::Channels => "channels",
+            Self::AutoAdd => "autoAdd",
+            Self::Messages => "messages",
+            Self::Battery => "battery",
+        }
+    }
+
+    fn index(self) -> u8 {
+        match self {
+            Self::Device => 0,
+            Self::SelfInfo => 1,
+            Self::Clock => 2,
+            Self::Contacts => 3,
+            Self::Channels => 4,
+            Self::AutoAdd => 5,
+            Self::Messages => 6,
+            Self::Battery => 7,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ActiveResync {
+    stage: ResyncStage,
+    contacts_before: HashSet<String>,
+    in_messages_before: HashSet<String>,
+    channels_remaining: u8,
+}
+
+#[derive(Clone, Debug)]
+struct EchoWatchEntry {
+    conversation: String,
+    message_id: String,
+    at_ms: i64,
+    incoming: bool,
+}
+
+#[derive(Clone, Debug)]
+struct HeardPacket {
+    at_ms: i64,
+    snr: f64,
+    payload_type: u8,
+    path: Vec<String>,
+    payload: Vec<u8>,
+    payload_hex: String,
+}
+
+#[derive(Clone, Debug)]
+struct ReactionWatchEntry {
+    conversation: String,
+    message_id: String,
+    emoji: String,
+    at_ms: i64,
+    paths: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -634,16 +1200,19 @@ enum PendingOp {
     AppStart,
     DeviceQuery,
     SetTime,
-    GetContacts,
+    SyncOwnClock { slack_secs: u32 },
+    GetContacts { full: bool },
     GetChannel(u8),
+    FetchChannel(u8),
     SyncNextMessage,
     GetBattery,
-    SendDirect { message_id: String, conversation: String },
+    SendDirect { message_id: String, conversation: String, route_hex: Option<String> },
     SendChannel { message_id: String, conversation: String },
     SendReaction {
         conversation: String,
         message_id: String,
         prev_reactions: Vec<ReactionRecord>,
+        watch_channel: Option<(u8, String, Vec<u8>)>,
     },
     SendAdvert,
     SetAdvertName(String),
@@ -658,11 +1227,20 @@ enum PendingOp {
     SetAdvertLatLon { lat: f64, lon: f64 },
     SetPathHashMode(u8),
     SetOtherParams(commands::OtherParams),
+    SetAutoAddConfig { config: u8, max_hops: u8 },
+    GetAutoAddConfig,
+    GetAllowedRepeatFreq,
+    GetTuningParams,
+    SetTuningParams { rx_delay_base: f64, airtime_factor: f64 },
+    GetCustomVars,
+    SetCustomVar { name: String, value: String },
     SetDefaultFloodScope(Option<String>),
-    SetDevicePin(u32),
+    SetDevicePin { pin: u32, reboot: bool },
     ExportPrivateKey,
-    ImportPrivateKey,
+    ImportPrivateKey { name: Option<String>, reboot: bool },
     FactoryReset,
+    PowerOff,
+    QuietCli { kind: QuietCliKind, tag: String },
     AddUpdateContact(ContactRecord),
     ShareContact(String),
     ResetPath(String),
@@ -670,13 +1248,25 @@ enum PendingOp {
     SetChannel { index: u8, name: String, secret_hex: String },
     Reboot,
     SendLogin { key: String },
+    RelearnTempRoute,
+    RelearnRestoreRoute,
     Logout { key: String },
     SendCli { key: String, entry_id: String },
     RunOwnCli { key: Option<String>, entry_id: String, tag: String },
     SendTelemetryReq { target: String },
     SendStatusReq { key: String },
-    SendNeighboursReq { key: String, prefix_len: usize, offset: u16 },
+    SendNeighboursReq { key: String, prefix_len: usize, offset: u16, order: u8 },
+    SendBinaryAccessList { key: String },
+    SendBinaryOwnerInfo { key: String },
+    SendBinaryNodeMcrs { key: String },
+    SendBinaryAvgMinMax { key: String, window_secs: u32 },
+    SendBinarySubscribe { key: String, tag: u32 },
+    SendBinaryUnsubscribe { key: String },
     SendTracePath { tag: u32, path_hex: String },
+    SurveyCheck { tag: u32, key: String },
+    SignStart { request_id: u64 },
+    SignData { request_id: u64 },
+    SignFinish { request_id: u64 },
     SendPathDiscovery { key: String },
     GetAdvertPath { key: String },
     SendNodeDiscover { tag: u32 },
@@ -684,6 +1274,12 @@ enum PendingOp {
     GetStatsRadio,
     GetStatsPackets,
     GetDefaultFloodScope,
+    SetTempFloodScope,
+    ClearTempFloodScope,
+    RegionSurveyDiscover { tag: u32, listen_ms: u64 },
+    RegionSurveyTempRoute,
+    RegionSurveyAnonReq { key: String },
+    RegionSurveyRestoreRoute,
     GetMcrsInfo,
     SyncPeerData,
     SendPeerData {
@@ -692,10 +1288,36 @@ enum PendingOp {
         peer_prefix: String,
         attempt: u8,
     },
+    ResyncDevice,
+    ResyncSelf,
+    ResyncClock,
+    ResyncClockSet,
+    ResyncContacts,
+    ResyncChannel(u8),
+    ResyncAutoAdd,
+    ResyncMessage,
+    ResyncBattery,
 }
 
 const DEFAULT_APP_NAME: &str = "Ommesh";
 const DEFAULT_MAX_CHANNELS: u8 = 8;
+const DEFAULT_SEND_TRIES: u8 = 5;
+const DIRECT_LADDER_MS: [u64; 6] = [0, 0, 45_000, 120_000, 300_000, 720_000];
+const SILENCE_MS: u64 = 20_000;
+const ECHO_WINDOW_MS: i64 = 15 * 60_000;
+const IN_ECHO_WINDOW_MS: i64 = 60_000;
+const HEARD_WINDOW_MS: i64 = 30_000;
+const DM_MATCH_MS: i64 = 5_000;
+const HEARD_LIMIT: usize = 64;
+const MAX_ECHO_WATCH: usize = 256;
+const MAX_REACTION_WATCH: usize = 128;
+const REMOVED_KEEP_MS: i64 = 90 * 24 * 3600 * 1000;
+const MAX_RECORDED_FRAMES: usize = 300;
+const WIFI_SSID_MAX: usize = 32;
+const WIFI_PASSWORD_MAX: usize = 63;
+const TRUSTED_FLAGS: u8 = CONTACT_FLAG_TELEMETRY_BASE
+    | CONTACT_FLAG_TELEMETRY_LOCATION
+    | CONTACT_FLAG_TELEMETRY_ENVIRONMENT;
 const MAX_AIR_PACKETS: usize = 80;
 const CONSOLE_LIMIT: usize = 200;
 const REACTION_WAIT_MS: i64 = 60_000;
@@ -703,6 +1325,69 @@ const MAX_PENDING_REACTIONS: usize = 64;
 const REACTION_REACH: usize = 200;
 const MAX_SEEN_PEER_DATA: usize = 256;
 const MAX_PEER_DATA_DEFERS: u8 = 6;
+const REGION_ANSWER_BYTES: usize = 48;
+const REGION_ANSWER_HOLD_MS: f64 = 300.0;
+const REGION_LISTEN_MS: u64 = 10_000;
+const REGION_ASK_MAX: usize = 6;
+const WHO_HEARS_LISTEN_MS: u64 = 10_000;
+const WHO_HEARS_LIMIT: usize = 4;
+const WHO_HEARS_WINDOW_MS: i64 = 120_000;
+const HISTORY_MS: i64 = 7 * 24 * 3600 * 1000;
+const DAY_MS: i64 = 24 * 3600 * 1000;
+const MAX_HISTORY_SAMPLES: usize = 256;
+const CLOCK_RESET_TIME: i64 = 1_715_770_351;
+const REMOTE_JOB_TIMEOUT_MS: u64 = 15_000;
+
+#[derive(Clone, Debug)]
+enum PendingBinaryOp {
+    Neighbours {
+        key: String,
+        prefix_len: usize,
+        offset: u16,
+        order: u8,
+    },
+    AccessList {
+        key: String,
+    },
+    OwnerInfo {
+        key: String,
+    },
+    NodeMcrs {
+        key: String,
+    },
+    AvgMinMax {
+        key: String,
+        window_secs: u32,
+    },
+    Subscribe {
+        key: String,
+        tag: u32,
+    },
+    Unsubscribe {
+        key: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChannelFloodOverride {
+    None,
+    Unscoped,
+    Scoped([u8; 16]),
+}
+
+#[derive(Clone, Debug)]
+struct ActiveRegionSurvey {
+    discover_tag: Option<u32>,
+    /// `key_hex -> (node_type, known, heard_them_snr)`
+    heard: HashMap<String, (u8, bool, f64)>,
+    queue: Vec<String>,
+    cursor: usize,
+    answered: u32,
+    counts: BTreeMap<String, u32>,
+    awaiting_tag: Option<u32>,
+    reset_path_key: Option<String>,
+    timer_id: Option<u64>,
+}
 
 #[derive(Clone, Debug)]
 enum TimerTarget {
@@ -710,6 +1395,49 @@ enum TimerTarget {
     PeerDataPump { peer_prefix: String },
     PeerDataRetry { peer_prefix: String, packet_id: String },
     Routing { token: RoutingTimerToken },
+    RegionSurveyListen,
+    RegionSurveyWait { tag: u32 },
+    NodeDiscover { tag: u32 },
+    SurveyCheck { tag: u32 },
+    RemoteActivity { id: String },
+    MessageAck { conversation: String, message_id: String },
+    MessageRetry { conversation: String, message_id: String },
+    ChannelSilence { conversation: String, message_id: String },
+    ReactionSilence { conversation: String, message_id: String, emoji: String },
+    ReadMark { conversation: String },
+}
+
+const KEEP_VERSION: u8 = 2;
+const MARK_DELAY_MS: u64 = 500;
+const PENDING_MARK_MS: i64 = 60 * 60 * 1000;
+const MIRRORED_RETRY_S: u32 = 60 * 60;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct PeerKeeping {
+    taken: u32,
+    told: u32,
+    mirrors: u32,
+    mirrors_told: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingReadMark {
+    mark: ReadMark,
+    until_ms: i64,
+}
+
+#[derive(Clone, Debug)]
+struct ActiveSurveyCheck {
+    tag: u32,
+    key: String,
+    timer_id: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+struct ActiveSign {
+    request_id: u64,
+    data: Vec<u8>,
+    offset: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -765,6 +1493,16 @@ pub struct MeshSession {
     own_console: Vec<ConsoleEntryRecord>,
     telemetry: BTreeMap<String, TelemetryRecord>,
     node_stats: BTreeMap<String, NodeStatsRecord>,
+    node_stats_raw: BTreeMap<String, NodeRawStatusRecord>,
+    status_history: BTreeMap<String, Vec<StatusSampleRecord>>,
+    battery_history: BTreeMap<String, Vec<BatterySampleRecord>>,
+    reading_history: BTreeMap<String, BTreeMap<String, Vec<ReadingSampleRecord>>>,
+    owner_info: BTreeMap<String, OwnerInfoRecord>,
+    node_mcrs: BTreeMap<String, NodeMcrsRecord>,
+    access_lists: BTreeMap<String, AccessListRecord>,
+    node_settings: BTreeMap<String, BTreeMap<String, NodeSettingRecord>>,
+    remote_active: Option<RemoteJobRecord>,
+    remote_timer_id: Option<u64>,
     node_neighbours: BTreeMap<String, Vec<NeighbourRecord>>,
     node_neighbours_meta: BTreeMap<String, NodeNeighboursMeta>,
     last_trace: Option<TraceRecord>,
@@ -772,14 +1510,52 @@ pub struct MeshSession {
     advert_paths: BTreeMap<String, AdvertPathRecord>,
     routing: RoutingConfigRecord,
     discovered_nodes: Vec<DiscoverHitRecord>,
+    who_hears: WhoHearsSnapshot,
     air_packets: Vec<AirPacketRecord>,
     own_stats: OwnStatsRecord,
     flood_region: Option<String>,
+    flood_region_loaded: bool,
+    cleared_temp_flood_scope: bool,
+    channel_regions: BTreeMap<String, String>,
+    region_survey: Option<RegionSurveySnapshot>,
+    active_region_survey: Option<ActiveRegionSurvey>,
     exported_private_key: Option<String>,
-    pending_binary: HashMap<u32, (String, usize, u16)>,
+    auto_add_config: Option<AutoAddConfigRecord>,
+    allowed_repeat_freqs: Option<Vec<FreqRange>>,
+    custom_vars: BTreeMap<String, String>,
+    tuning: Option<TuningParamsRecord>,
+    send_tries: u8,
+    shared_at: Option<i64>,
+    resync_progress: Option<ResyncProgressRecord>,
+    active_resync: Option<ActiveResync>,
+    removed_contacts: BTreeMap<String, RemovedContactRecord>,
+    wifi_state: Option<RadioWifiRecord>,
+    sensor_series: BTreeMap<String, SensorSeriesRecord>,
+    sensor_watches: BTreeMap<String, SensorWatchRecord>,
+    contacts_cursor: u32,
+    record_frames: bool,
+    recent_frames: VecDeque<RecordedFrameRecord>,
+    echo_watch: HashMap<String, EchoWatchEntry>,
+    echo_watch_order: VecDeque<String>,
+    heard_packets: VecDeque<HeardPacket>,
+    claimed_heard: HashSet<String>,
+    reaction_watch: HashMap<String, ReactionWatchEntry>,
+    reaction_watch_order: VecDeque<String>,
+    msg_ack_timers: HashMap<String, u64>,
+    msg_retry_timers: HashMap<String, u64>,
+    msg_silence_timers: HashMap<String, u64>,
+    reaction_silence_timers: HashMap<String, u64>,
+    pending_binary: HashMap<u32, PendingBinaryOp>,
+    cli_stamps: HashMap<String, u32>,
     active_discover_tag: Option<u32>,
+    active_discover_timer_id: Option<u64>,
+    active_discover_is_survey: bool,
+    active_survey_check: Option<ActiveSurveyCheck>,
+    active_sign: Option<ActiveSign>,
     pending_trace_path: HashMap<u32, (String, i64)>,
     focused: Option<String>,
+    focused_scroll_read: bool,
+    focused_at_bottom: bool,
     error: Option<String>,
     pending: HashMap<RequestId, PendingOp>,
     pending_acks: HashMap<u32, (String, String)>,
@@ -801,6 +1577,14 @@ pub struct MeshSession {
     draining_messages: bool,
     draining_peer_data: bool,
     sync_channels_remaining: u8,
+    probed_empty_channels: HashSet<u8>,
+    peer: Option<PeerSide>,
+    peer_keeping: Option<PeerKeeping>,
+    peer_ready_emitted: bool,
+    peer_backlog: Vec<(String, Vec<u8>)>,
+    mark_timers: HashMap<String, u64>,
+    marks_told: HashMap<String, String>,
+    pending_marks: HashMap<String, PendingReadMark>,
 }
 
 impl MeshSession {
@@ -823,6 +1607,16 @@ impl MeshSession {
             own_console: Vec::new(),
             telemetry: BTreeMap::new(),
             node_stats: BTreeMap::new(),
+            node_stats_raw: BTreeMap::new(),
+            status_history: BTreeMap::new(),
+            battery_history: BTreeMap::new(),
+            reading_history: BTreeMap::new(),
+            owner_info: BTreeMap::new(),
+            node_mcrs: BTreeMap::new(),
+            access_lists: BTreeMap::new(),
+            node_settings: BTreeMap::new(),
+            remote_active: None,
+            remote_timer_id: None,
             node_neighbours: BTreeMap::new(),
             node_neighbours_meta: BTreeMap::new(),
             last_trace: None,
@@ -830,14 +1624,52 @@ impl MeshSession {
             advert_paths: BTreeMap::new(),
             routing: RoutingConfigRecord::default(),
             discovered_nodes: Vec::new(),
+            who_hears: WhoHearsSnapshot::default(),
             air_packets: Vec::new(),
             own_stats: OwnStatsRecord::default(),
             flood_region: None,
+            flood_region_loaded: false,
+            cleared_temp_flood_scope: false,
+            channel_regions: BTreeMap::new(),
+            region_survey: None,
+            active_region_survey: None,
             exported_private_key: None,
+            auto_add_config: None,
+            allowed_repeat_freqs: None,
+            custom_vars: BTreeMap::new(),
+            tuning: None,
+            send_tries: DEFAULT_SEND_TRIES,
+            shared_at: None,
+            resync_progress: None,
+            active_resync: None,
+            removed_contacts: BTreeMap::new(),
+            wifi_state: None,
+            sensor_series: BTreeMap::new(),
+            sensor_watches: BTreeMap::new(),
+            contacts_cursor: 0,
+            record_frames: false,
+            recent_frames: VecDeque::new(),
+            echo_watch: HashMap::new(),
+            echo_watch_order: VecDeque::new(),
+            heard_packets: VecDeque::new(),
+            claimed_heard: HashSet::new(),
+            reaction_watch: HashMap::new(),
+            reaction_watch_order: VecDeque::new(),
+            msg_ack_timers: HashMap::new(),
+            msg_retry_timers: HashMap::new(),
+            msg_silence_timers: HashMap::new(),
+            reaction_silence_timers: HashMap::new(),
             pending_binary: HashMap::new(),
+            cli_stamps: HashMap::new(),
             active_discover_tag: None,
+            active_discover_timer_id: None,
+            active_discover_is_survey: false,
+            active_survey_check: None,
+            active_sign: None,
             pending_trace_path: HashMap::new(),
             focused: None,
+            focused_scroll_read: false,
+            focused_at_bottom: false,
             error: None,
             pending: HashMap::new(),
             pending_acks: HashMap::new(),
@@ -859,6 +1691,14 @@ impl MeshSession {
             draining_messages: false,
             draining_peer_data: false,
             sync_channels_remaining: 0,
+            probed_empty_channels: HashSet::new(),
+            peer: None,
+            peer_keeping: None,
+            peer_ready_emitted: false,
+            peer_backlog: Vec::new(),
+            mark_timers: HashMap::new(),
+            marks_told: HashMap::new(),
+            pending_marks: HashMap::new(),
         }
     }
 
@@ -885,6 +1725,15 @@ impl MeshSession {
             own_console: meta.own_console,
             telemetry: meta.telemetry,
             node_stats: meta.node_stats,
+            node_stats_raw: meta.node_stats_raw,
+            status_history: meta.status_history,
+            battery_history: meta.battery_history,
+            reading_history: meta.reading_history,
+            owner_info: meta.owner_info,
+            node_mcrs: meta.node_mcrs,
+            access_lists: meta.access_lists,
+            node_settings: meta.node_settings,
+            remote_active: None,
             node_neighbours: meta.node_neighbours,
             node_neighbours_meta: meta.node_neighbours_meta,
             last_trace: meta.last_trace,
@@ -892,10 +1741,29 @@ impl MeshSession {
             advert_paths: meta.advert_paths,
             routing: meta.routing,
             discovered_nodes: meta.discovered_nodes,
+            who_hears: WhoHearsSnapshot::default(),
             air_packets: meta.air_packets,
             own_stats: meta.own_stats,
             flood_region: meta.flood_region,
+            flood_region_loaded: false,
+            channel_regions: meta.channel_regions,
+            region_survey: None,
             exported_private_key: meta.exported_private_key,
+            auto_add_config: meta.auto_add_config,
+            allowed_repeat_freqs: meta.allowed_repeat_freqs,
+            custom_vars: meta.custom_vars,
+            tuning: meta.tuning,
+            send_tries: meta.send_tries,
+            shared_at: None,
+            resync_progress: None,
+            removed_contacts: meta.removed_contacts,
+            wifi_state: meta.wifi_state,
+            sensor_series: meta.sensor_series,
+            sensor_watches: meta.sensor_watches,
+            unread_reaction_counts: meta.unread_reaction_counts,
+            unread_reaction_msg_ids: meta.unread_reaction_msg_ids,
+            contacts_cursor: meta.contacts_cursor,
+            peer: None,
         });
     }
 
@@ -924,11 +1792,17 @@ impl MeshSession {
                     if msg.error.is_none() {
                         msg.error = Some("Interrupted before send completed".into());
                     }
-                } else if msg.direction == MessageDirection::Out && msg.status == MessageStatus::Sent {
+                } else if msg.direction == MessageDirection::Out
+                    && matches!(msg.status, MessageStatus::Sent | MessageStatus::Unconfirmed)
+                {
                     if let Some(tag) = msg.ack_tag {
                         self.pending_acks.insert(tag, (conv.clone(), msg.id.clone()));
                     }
+                    for &ptag in &msg.past_ack_tags {
+                        self.pending_acks.insert(ptag, (conv.clone(), msg.id.clone()));
+                    }
                 }
+                msg.next_retry_at = None;
             }
         }
         self.unread = snapshot.unread;
@@ -950,12 +1824,47 @@ impl MeshSession {
         }
         self.telemetry = snapshot.telemetry;
         self.node_stats = snapshot.node_stats;
+        self.node_stats_raw = snapshot.node_stats_raw;
+        self.status_history = snapshot.status_history;
+        self.battery_history = snapshot.battery_history;
+        self.reading_history = snapshot.reading_history;
+        self.owner_info = snapshot.owner_info;
+        self.node_mcrs = snapshot.node_mcrs;
+        self.access_lists = snapshot.access_lists;
+        self.node_settings = snapshot.node_settings;
+        self.remote_active = None;
+        self.remote_timer_id = None;
         self.node_neighbours = snapshot.node_neighbours;
         self.node_neighbours_meta = snapshot.node_neighbours_meta;
         self.last_path_discovery = snapshot.last_path_discovery;
         self.advert_paths = snapshot.advert_paths;
         self.routing = snapshot.routing;
         self.flood_region = snapshot.flood_region;
+        self.flood_region_loaded = false;
+        self.cleared_temp_flood_scope = false;
+        self.channel_regions = snapshot.channel_regions;
+        self.region_survey = None;
+        self.active_region_survey = None;
+        self.exported_private_key = snapshot.exported_private_key;
+        self.auto_add_config = snapshot.auto_add_config;
+        self.allowed_repeat_freqs = snapshot.allowed_repeat_freqs;
+        self.custom_vars = snapshot.custom_vars;
+        self.tuning = snapshot.tuning;
+        self.send_tries = snapshot.send_tries.clamp(1, 8);
+        self.shared_at = None;
+        self.resync_progress = None;
+        self.active_resync = None;
+        self.removed_contacts = snapshot.removed_contacts;
+        self.wifi_state = snapshot.wifi_state;
+        self.sensor_series = snapshot.sensor_series;
+        self.sensor_watches = snapshot.sensor_watches;
+        self.contacts_cursor = snapshot.contacts_cursor;
+        self.who_hears = WhoHearsSnapshot::default();
+        self.active_discover_tag = None;
+        self.active_discover_timer_id = None;
+        self.active_discover_is_survey = false;
+        self.active_survey_check = None;
+        self.active_sign = None;
         // On restart no conversation is open yet until the UI explicitly focuses one.
         self.focused = None;
         self.next_msg_seq = self
@@ -989,16 +1898,53 @@ impl MeshSession {
         for (k, v) in snapshot.logins {
             self.logins.entry(k).or_insert(v);
         }
+        for (secret, region) in snapshot.channel_regions {
+            self.channel_regions
+                .entry(secret.to_ascii_lowercase())
+                .or_insert(region);
+        }
         out.push(SessionEffect::PersistRequired);
         out.push(SessionEffect::MetaChanged);
         out.push(SessionEffect::StateChanged);
         out
     }
 
+    fn compute_unread_reactions(&self) -> (BTreeMap<String, u32>, BTreeMap<String, Vec<String>>) {
+        let mut counts = BTreeMap::new();
+        let mut msg_ids = BTreeMap::new();
+        for (conv, list) in &self.messages {
+            let mut found: Vec<(String, i64, usize)> = Vec::new();
+            let mut total = 0u32;
+            for (order, msg) in list.iter().enumerate() {
+                let mut msg_unread = 0u32;
+                let mut latest = i64::MIN;
+                for r in &msg.reactions {
+                    if r.unread {
+                        msg_unread += 1;
+                        if r.at > latest {
+                            latest = r.at;
+                        }
+                    }
+                }
+                if msg_unread > 0 {
+                    total += msg_unread;
+                    found.push((msg.id.clone(), latest, order));
+                }
+            }
+            if total > 0 {
+                found.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+                counts.insert(conv.clone(), total);
+                msg_ids.insert(conv.clone(), found.into_iter().map(|f| f.0).collect());
+            }
+        }
+        (counts, msg_ids)
+    }
+
     pub fn meta_snapshot(&self) -> MetaSnapshot {
         let mut contacts: Vec<ContactRecord> = self.contacts.values().cloned().collect();
         contacts.sort_by(|a, b| b.last_advert.cmp(&a.last_advert).then_with(|| a.name.cmp(&b.name)));
         let channels: Vec<ChannelRecord> = self.channels.values().cloned().collect();
+        let (unread_reaction_counts, unread_reaction_msg_ids) = self.compute_unread_reactions();
         MetaSnapshot {
             status: self.status,
             self_info: self.self_info.clone(),
@@ -1016,6 +1962,15 @@ impl MeshSession {
             own_console: self.own_console.clone(),
             telemetry: self.telemetry.clone(),
             node_stats: self.node_stats.clone(),
+            node_stats_raw: self.node_stats_raw.clone(),
+            status_history: self.status_history.clone(),
+            battery_history: self.battery_history.clone(),
+            reading_history: self.reading_history.clone(),
+            owner_info: self.owner_info.clone(),
+            node_mcrs: self.node_mcrs.clone(),
+            access_lists: self.access_lists.clone(),
+            node_settings: self.node_settings.clone(),
+            remote_active: self.remote_active.clone(),
             node_neighbours: self.node_neighbours.clone(),
             node_neighbours_meta: self.node_neighbours_meta.clone(),
             last_trace: self.last_trace.clone(),
@@ -1023,10 +1978,29 @@ impl MeshSession {
             advert_paths: self.advert_paths.clone(),
             routing: self.routing.clone(),
             discovered_nodes: self.discovered_nodes.clone(),
+            who_hears: self.who_hears.clone(),
             air_packets: self.air_packets.clone(),
             own_stats: self.own_stats.clone(),
             flood_region: self.flood_region.clone(),
+            flood_region_loaded: self.flood_region_loaded,
+            channel_regions: self.channel_regions.clone(),
+            region_survey: self.region_survey.clone(),
             exported_private_key: self.exported_private_key.clone(),
+            auto_add_config: self.auto_add_config,
+            allowed_repeat_freqs: self.allowed_repeat_freqs.clone(),
+            custom_vars: self.custom_vars.clone(),
+            tuning: self.tuning,
+            send_tries: self.send_tries,
+            shared_at: self.shared_at,
+            resync_progress: self.resync_progress.clone(),
+            removed_contacts: self.removed_contacts.clone(),
+            wifi_state: self.wifi_state.clone(),
+            sensor_series: self.sensor_series.clone(),
+            sensor_watches: self.sensor_watches.clone(),
+            unread_reaction_counts,
+            unread_reaction_msg_ids,
+            contacts_cursor: self.contacts_cursor,
+            peer: self.peer,
         }
     }
 
@@ -1054,6 +2028,15 @@ impl MeshSession {
             own_console: meta.own_console,
             telemetry: meta.telemetry,
             node_stats: meta.node_stats,
+            node_stats_raw: meta.node_stats_raw,
+            status_history: meta.status_history,
+            battery_history: meta.battery_history,
+            reading_history: meta.reading_history,
+            owner_info: meta.owner_info,
+            node_mcrs: meta.node_mcrs,
+            access_lists: meta.access_lists,
+            node_settings: meta.node_settings,
+            remote_active: meta.remote_active,
             node_neighbours: meta.node_neighbours,
             node_neighbours_meta: meta.node_neighbours_meta,
             last_trace: meta.last_trace,
@@ -1061,10 +2044,29 @@ impl MeshSession {
             advert_paths: meta.advert_paths,
             routing: meta.routing,
             discovered_nodes: meta.discovered_nodes,
+            who_hears: meta.who_hears,
             air_packets: meta.air_packets,
             own_stats: meta.own_stats,
             flood_region: meta.flood_region,
+            flood_region_loaded: meta.flood_region_loaded,
+            channel_regions: meta.channel_regions,
+            region_survey: meta.region_survey,
             exported_private_key: meta.exported_private_key,
+            auto_add_config: meta.auto_add_config,
+            allowed_repeat_freqs: meta.allowed_repeat_freqs,
+            custom_vars: meta.custom_vars,
+            tuning: meta.tuning,
+            send_tries: meta.send_tries,
+            shared_at: meta.shared_at,
+            resync_progress: meta.resync_progress,
+            removed_contacts: meta.removed_contacts,
+            wifi_state: meta.wifi_state,
+            sensor_series: meta.sensor_series,
+            sensor_watches: meta.sensor_watches,
+            unread_reaction_counts: meta.unread_reaction_counts,
+            unread_reaction_msg_ids: meta.unread_reaction_msg_ids,
+            contacts_cursor: meta.contacts_cursor,
+            peer: meta.peer,
         }
     }
 
@@ -1077,10 +2079,53 @@ impl MeshSession {
         self.drop_peer_data_queues("reconnecting", &mut out);
         self.cancel_all_timers(&mut out);
         self.pending.clear();
+        self.pending_binary.clear();
+        self.remote_active = None;
+        self.remote_timer_id = None;
         self.mcrs = None;
+        self.flood_region_loaded = false;
+        self.cleared_temp_flood_scope = false;
+        self.active_region_survey = None;
+        self.region_survey = None;
+        self.active_discover_tag = None;
+        self.active_discover_timer_id = None;
+        if self.active_discover_is_survey {
+            self.active_discover_is_survey = false;
+            out.push(SessionEffect::SurveyAskResult {
+                ok: false,
+                replies: Vec::new(),
+            });
+        }
+        if let Some(check) = self.active_survey_check.take() {
+            out.push(SessionEffect::SurveyCheckResult {
+                key: check.key,
+                ok: false,
+                refused: true,
+                snrs: Vec::new(),
+            });
+        }
+        if let Some(sign) = self.active_sign.take() {
+            out.push(SessionEffect::SignResult {
+                request_id: sign.request_id,
+                signature: None,
+                error: Some("reconnecting".into()),
+            });
+        }
+        self.who_hears.listening = false;
         self.draining_messages = false;
         self.draining_peer_data = false;
         self.sync_channels_remaining = 0;
+        self.probed_empty_channels.clear();
+        self.peer = None;
+        self.peer_keeping = None;
+        self.peer_ready_emitted = false;
+        self.peer_backlog.clear();
+        self.mark_timers.clear();
+        self.marks_told.clear();
+        self.pending_marks.clear();
+        self.shared_at = None;
+        self.active_resync = None;
+        self.resync_progress = None;
         self.error = None;
         self.status = SessionStatus::Connecting;
 
@@ -1113,10 +2158,69 @@ impl MeshSession {
         self.drop_peer_data_queues(&drop_msg, &mut out);
         self.cancel_all_timers(&mut out);
         self.pending.clear();
+        self.pending_binary.clear();
+        self.remote_active = None;
+        self.remote_timer_id = None;
         self.mcrs = None;
+        self.flood_region_loaded = false;
+        self.cleared_temp_flood_scope = false;
+        self.active_region_survey = None;
+        self.region_survey = None;
+        self.active_resync = None;
+        if let Some(rp) = self.resync_progress.as_mut() {
+            if rp.running {
+                rp.running = false;
+                rp.error = Some(drop_msg.clone());
+            }
+        }
+        self.active_discover_tag = None;
+        self.active_discover_timer_id = None;
+        if self.active_discover_is_survey {
+            self.active_discover_is_survey = false;
+            out.push(SessionEffect::SurveyAskResult {
+                ok: false,
+                replies: Vec::new(),
+            });
+        }
+        if let Some(check) = self.active_survey_check.take() {
+            out.push(SessionEffect::SurveyCheckResult {
+                key: check.key,
+                ok: false,
+                refused: true,
+                snrs: Vec::new(),
+            });
+        }
+        if let Some(sign) = self.active_sign.take() {
+            out.push(SessionEffect::SignResult {
+                request_id: sign.request_id,
+                signature: None,
+                error: Some(drop_msg),
+            });
+        }
+        self.who_hears.listening = false;
         self.draining_messages = false;
         self.draining_peer_data = false;
         self.sync_channels_remaining = 0;
+        self.probed_empty_channels.clear();
+        self.peer = None;
+        self.peer_keeping = None;
+        self.peer_ready_emitted = false;
+        self.peer_backlog.clear();
+        self.mark_timers.clear();
+        self.marks_told.clear();
+        self.pending_marks.clear();
+        self.shared_at = None;
+        // Hold any active DM auto-retry countdowns while offline; reconnect resumes them.
+        for list in self.messages.values_mut() {
+            for msg in list.iter_mut() {
+                if msg.next_retry_at.is_some() {
+                    msg.next_retry_at = None;
+                    out.push(SessionEffect::MessageUpdated {
+                        message: msg.clone(),
+                    });
+                }
+            }
+        }
         self.status = SessionStatus::Disconnected;
         if reason.is_some() {
             self.error = reason;
@@ -1126,7 +2230,151 @@ impl MeshSession {
         out
     }
 
+    /// Loads cached radio identity into the session while remaining disconnected so the UI
+    /// can open the workspace immediately offline and queue outgoing messages.
+    pub fn resume_cached(
+        &mut self,
+        self_info: Option<SelfInfoRecord>,
+        device_info: Option<DeviceInfo>,
+    ) -> Vec<SessionEffect> {
+        let mut out = Vec::new();
+        if self.status != SessionStatus::Disconnected {
+            return out;
+        }
+        if let Some(si) = self_info {
+            let pk = si.public_key.clone();
+            self.self_info = Some(si);
+            if let Some(radio_key) = self.routing_engine.on_self_key(&pk) {
+                out.push(SessionEffect::LinkBookLoadRequired { radio_key });
+            }
+        }
+        if let Some(di) = device_info {
+            self.device_info = Some(di);
+        }
+        out.push(SessionEffect::MetaChanged);
+        out.push(SessionEffect::StateChanged);
+        out
+    }
+
+    /// Wipes all state for the current radio in memory (caller flushes `StorageOp::ForgetRadio`).
+    pub fn forget_radio(&mut self, now_ms: i64) -> Vec<SessionEffect> {
+        let mut out = self.disconnect(None, now_ms);
+        self.self_info = None;
+        self.device_info = None;
+        self.mcrs = None;
+        self.battery = None;
+        self.contacts.clear();
+        self.channels.clear();
+        self.messages.clear();
+        self.unread.clear();
+        self.unread_reactions.clear();
+        self.logins.clear();
+        self.consoles.clear();
+        self.own_console.clear();
+        self.telemetry.clear();
+        self.node_stats.clear();
+        self.node_stats_raw.clear();
+        self.status_history.clear();
+        self.battery_history.clear();
+        self.reading_history.clear();
+        self.owner_info.clear();
+        self.node_mcrs.clear();
+        self.access_lists.clear();
+        self.node_settings.clear();
+        self.node_neighbours.clear();
+        self.node_neighbours_meta.clear();
+        self.last_trace = None;
+        self.last_path_discovery = None;
+        self.advert_paths.clear();
+        self.routing = RoutingConfigRecord::default();
+        self.discovered_nodes.clear();
+        self.air_packets.clear();
+        self.own_stats = OwnStatsRecord::default();
+        self.flood_region = None;
+        self.flood_region_loaded = false;
+        self.channel_regions.clear();
+        self.exported_private_key = None;
+        self.auto_add_config = None;
+        self.allowed_repeat_freqs = None;
+        self.custom_vars.clear();
+        self.tuning = None;
+        self.shared_at = None;
+        self.resync_progress = None;
+        self.active_resync = None;
+        self.removed_contacts.clear();
+        self.wifi_state = None;
+        self.sensor_series.clear();
+        self.sensor_watches.clear();
+        self.contacts_cursor = 0;
+        self.echo_watch.clear();
+        self.echo_watch_order.clear();
+        self.heard_packets.clear();
+        self.claimed_heard.clear();
+        self.reaction_watch.clear();
+        self.reaction_watch_order.clear();
+        self.pending_acks.clear();
+        self.pending_reactions.clear();
+        self.focused = None;
+        self.error = None;
+        self.routing_engine = RoutingEngine::new();
+        out.push(SessionEffect::RoutingChanged);
+        out.push(SessionEffect::MetaChanged);
+        out.push(SessionEffect::StateChanged);
+        out
+    }
+
+    pub fn set_record_frames(&mut self, enabled: bool) {
+        self.record_frames = enabled;
+        if !enabled {
+            self.recent_frames.clear();
+        }
+    }
+
+    pub fn is_recording_frames(&self) -> bool {
+        self.record_frames
+    }
+
+    pub fn recent_frames(&self) -> Vec<RecordedFrameRecord> {
+        self.recent_frames.iter().cloned().collect()
+    }
+
+    fn record_frame_entry(&mut self, direction: &str, bytes: &[u8], now_ms: i64) {
+        if !self.record_frames {
+            return;
+        }
+        let kind = if direction == "in" {
+            let f = decode_frame(bytes);
+            format!("{:?}", FrameKind::of(&f))
+        } else {
+            format!("cmd 0x{:02x}", bytes.first().copied().unwrap_or(0))
+        };
+        if self.recent_frames.len() >= MAX_RECORDED_FRAMES {
+            self.recent_frames.pop_front();
+        }
+        self.recent_frames.push_back(RecordedFrameRecord {
+            at_ms: now_ms,
+            direction: direction.to_string(),
+            hex: to_hex(bytes),
+            kind,
+        });
+    }
+
+    pub fn set_send_tries(&mut self, tries: u8) -> Vec<SessionEffect> {
+        let clamped = tries.clamp(1, 8);
+        if self.send_tries != clamped {
+            self.send_tries = clamped;
+            vec![
+                SessionEffect::PersistRequired,
+                SessionEffect::MetaChanged,
+                SessionEffect::StateChanged,
+            ]
+        } else {
+            Vec::new()
+        }
+    }
+
     pub fn on_frame(&mut self, bytes: &[u8], now_ms: i64) -> Vec<SessionEffect> {
+        self.record_frame_entry("in", bytes, now_ms);
         let mut out = Vec::new();
         let Some(client) = self.client.as_mut() else {
             return out;
@@ -1139,6 +2387,7 @@ impl MeshSession {
     pub fn on_frames_batch(&mut self, frames: &[Vec<u8>], now_ms: i64) -> Vec<SessionEffect> {
         let mut out = Vec::with_capacity(frames.len() * 2);
         for frame in frames {
+            self.record_frame_entry("in", frame, now_ms);
             let Some(client) = self.client.as_mut() else {
                 break;
             };
@@ -1206,6 +2455,129 @@ impl MeshSession {
                 });
                 self.apply_routing_cmds(cmds, now_ms, &mut out);
             }
+            TimerTarget::RegionSurveyListen => {
+                self.on_region_survey_listen_done(timer_id, now_ms, &mut out);
+            }
+            TimerTarget::RegionSurveyWait { tag } => {
+                self.on_region_survey_wait_timeout(timer_id, tag, now_ms, &mut out);
+            }
+            TimerTarget::NodeDiscover { tag } => {
+                if self.active_discover_tag == Some(tag)
+                    && self.active_discover_timer_id == Some(timer_id)
+                {
+                    self.active_discover_tag = None;
+                    self.active_discover_timer_id = None;
+                    self.who_hears.listening = false;
+                    let is_survey = std::mem::take(&mut self.active_discover_is_survey);
+                    out.push(SessionEffect::Log {
+                        line: format!("{} repeater(s) answered", self.discovered_nodes.len()),
+                    });
+                    if is_survey {
+                        let replies = self
+                            .discovered_nodes
+                            .iter()
+                            .filter(|h| h.node_type == ADV_TYPE_REPEATER)
+                            .cloned()
+                            .collect();
+                        out.push(SessionEffect::SurveyAskResult { ok: true, replies });
+                    }
+                    out.push(SessionEffect::MetaChanged);
+                    out.push(SessionEffect::StateChanged);
+                }
+            }
+            TimerTarget::SurveyCheck { tag } => {
+                if self
+                    .active_survey_check
+                    .as_ref()
+                    .is_some_and(|c| c.tag == tag && c.timer_id == Some(timer_id))
+                {
+                    if let Some(check) = self.active_survey_check.take() {
+                        out.push(SessionEffect::SurveyCheckResult {
+                            key: check.key,
+                            ok: false,
+                            refused: false,
+                            snrs: Vec::new(),
+                        });
+                    }
+                }
+            }
+            TimerTarget::RemoteActivity { id } => {
+                if self.remote_active.as_ref().is_some_and(|j| j.id == id) {
+                    self.remote_active = None;
+                    self.remote_timer_id = None;
+                    out.push(SessionEffect::MetaChanged);
+                    out.push(SessionEffect::StateChanged);
+                }
+            }
+            TimerTarget::MessageAck {
+                conversation,
+                message_id,
+            } => {
+                if self.msg_ack_timers.get(&message_id) == Some(&timer_id) {
+                    self.msg_ack_timers.remove(&message_id);
+                    self.on_message_ack_timeout(&conversation, &message_id, now_ms, &mut out);
+                }
+            }
+            TimerTarget::MessageRetry {
+                conversation,
+                message_id,
+            } => {
+                if self.msg_retry_timers.get(&message_id) == Some(&timer_id) {
+                    self.msg_retry_timers.remove(&message_id);
+                    self.execute_auto_retry(&conversation, &message_id, now_ms, &mut out);
+                }
+            }
+            TimerTarget::ChannelSilence {
+                conversation,
+                message_id,
+            } => {
+                if self.msg_silence_timers.get(&message_id) == Some(&timer_id) {
+                    self.msg_silence_timers.remove(&message_id);
+                    if let Some(list) = self.messages.get_mut(&conversation) {
+                        if let Some(msg) = list.iter_mut().rev().find(|m| m.id == message_id) {
+                            if msg.status == MessageStatus::Sent && msg.echoes.is_empty() {
+                                msg.status = MessageStatus::Unheard;
+                                out.push(SessionEffect::MessageUpdated {
+                                    message: msg.clone(),
+                                });
+                                out.push(SessionEffect::StateChanged);
+                            }
+                        }
+                    }
+                }
+            }
+            TimerTarget::ReactionSilence {
+                conversation,
+                message_id,
+                emoji,
+            } => {
+                if self.reaction_silence_timers.get(&message_id) == Some(&timer_id) {
+                    self.reaction_silence_timers.remove(&message_id);
+                    if let Some(list) = self.messages.get_mut(&conversation) {
+                        if let Some(msg) = list.iter_mut().rev().find(|m| m.id == message_id) {
+                            if let Some(r) = msg
+                                .reactions
+                                .iter_mut()
+                                .find(|r| r.mine && r.emoji == emoji)
+                            {
+                                if r.relays == 0 && !r.unheard {
+                                    r.unheard = true;
+                                    out.push(SessionEffect::MessageUpdated {
+                                        message: msg.clone(),
+                                    });
+                                    out.push(SessionEffect::StateChanged);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            TimerTarget::ReadMark { conversation } => {
+                if self.mark_timers.get(&conversation) == Some(&timer_id) {
+                    self.mark_timers.remove(&conversation);
+                    self.tell_mark(&conversation, now_ms, &mut out);
+                }
+            }
         }
         out
     }
@@ -1214,15 +2586,18 @@ impl MeshSession {
         let mut out = Vec::new();
         let changed = self.focused != conversation;
         self.focused = conversation.clone();
+        self.focused_scroll_read = false;
+        self.focused_at_bottom = conversation.is_some();
         let mut cleared_conv: Option<String> = None;
         let mut cleared_react = false;
-        if let Some(conv) = conversation {
-            if self.unread.remove(&conv).is_some() {
+        if let Some(ref conv) = conversation {
+            if self.unread.remove(conv).is_some() {
                 cleared_conv = Some(conv.clone());
             }
-            if self.unread_reactions.remove(&conv).is_some() {
+            if self.unread_reactions.remove(conv).is_some() {
                 cleared_react = true;
             }
+            self.mark_later(conv, &mut out);
         }
         if let Some(conv) = cleared_conv {
             out.push(SessionEffect::UnreadChanged {
@@ -1245,10 +2620,132 @@ impl MeshSession {
         out
     }
 
+    /// Sets the conversation currently visible on screen in scroll-based read mode.
+    ///
+    /// Unlike [`Self::focus`], this does not clear `unread` on entry: the UI advances
+    /// the read watermark via [`Self::mark_read_up_to`] as messages scroll into view.
+    /// While `at_bottom` is true and no unread backlog remains, newly arriving messages
+    /// stay read immediately without badge flicker; otherwise they increment `unread`
+    /// until scrolled into sight.
+    pub fn set_viewing(
+        &mut self,
+        conversation: Option<String>,
+        at_bottom: bool,
+    ) -> Vec<SessionEffect> {
+        let mut out = Vec::new();
+        let next_at_bottom = conversation.is_some() && at_bottom;
+        let changed = self.focused != conversation;
+        self.focused = conversation;
+        self.focused_scroll_read = true;
+        self.focused_at_bottom = next_at_bottom;
+        if changed {
+            out.push(SessionEffect::MetaChanged);
+            out.push(SessionEffect::StateChanged);
+        }
+        out
+    }
+
+    /// Advances the read watermark of `conversation` through `message_id` (inclusive).
+    ///
+    /// Strictly monotonic: scrolling back up to an older message never re-adds unread
+    /// messages. Schedules a debounced peer `ReadMark` reflecting the new watermark.
+    pub fn mark_read_up_to(
+        &mut self,
+        conversation: &str,
+        message_id: &str,
+    ) -> Vec<SessionEffect> {
+        let mut out = Vec::new();
+        let cur = *self.unread.get(conversation).unwrap_or(&0);
+        if cur == 0 {
+            return out;
+        }
+        let Some(list) = self.messages.get(conversation) else {
+            return out;
+        };
+        let Some(pos) = list.iter().rposition(|m| m.id == message_id) else {
+            return out;
+        };
+        let remaining = list[pos + 1..]
+            .iter()
+            .filter(|m| m.direction == MessageDirection::In)
+            .count() as u32;
+        if remaining >= cur {
+            return out;
+        }
+        if remaining > 0 {
+            self.unread.insert(conversation.to_string(), remaining);
+        } else {
+            self.unread.remove(conversation);
+        }
+        self.mark_later(conversation, &mut out);
+        out.push(SessionEffect::UnreadChanged {
+            conversation: conversation.to_string(),
+            count: remaining,
+        });
+        out.push(SessionEffect::MetaChanged);
+        out.push(SessionEffect::StateChanged);
+        out
+    }
+
+    /// Explicitly marks an entire conversation read: clears unread messages and
+    /// unread reactions together, and schedules a peer `ReadMark`.
+    pub fn mark_read(&mut self, conversation: &str) -> Vec<SessionEffect> {
+        let mut out = Vec::new();
+        let had_unread = self.unread.remove(conversation).is_some();
+        if had_unread {
+            self.mark_later(conversation, &mut out);
+            out.push(SessionEffect::UnreadChanged {
+                conversation: conversation.to_string(),
+                count: 0,
+            });
+        }
+        let react_effects = self.mark_reactions_read(conversation, &[]);
+        let react_emitted_meta = !react_effects.is_empty();
+        out.extend(react_effects);
+        if had_unread && !react_emitted_meta {
+            out.push(SessionEffect::MetaChanged);
+            out.push(SessionEffect::StateChanged);
+        }
+        out
+    }
+
+    fn record_incoming_unread(&mut self, conversation: &str, out: &mut Vec<SessionEffect>) {
+        let auto_read = self.focused.as_deref() == Some(conversation)
+            && (!self.focused_scroll_read
+                || (self.focused_at_bottom && *self.unread.get(conversation).unwrap_or(&0) == 0));
+        if !auto_read {
+            let count = {
+                let entry = self.unread.entry(conversation.to_string()).or_insert(0);
+                *entry += 1;
+                *entry
+            };
+            out.push(SessionEffect::UnreadChanged {
+                conversation: conversation.to_string(),
+                count,
+            });
+        } else {
+            self.mark_later(conversation, out);
+        }
+    }
+
     pub fn send_direct(
         &mut self,
         contact_pub_key_hex: &str,
         text: &str,
+        now_ms: i64,
+    ) -> Vec<SessionEffect> {
+        self.send_direct_options(contact_pub_key_hex, text, false, None, now_ms)
+    }
+
+    /// Sends a direct message with explicit `flood` override and optional pre-packed `original` text.
+    /// When disconnected from a known/cached radio, queues the message as `MessageStatus::Queued`
+    /// and transmits it automatically when the link returns to `Ready`.
+    pub fn send_direct_options(
+        &mut self,
+        contact_pub_key_hex: &str,
+        text: &str,
+        flood: bool,
+        original: Option<&str>,
         now_ms: i64,
     ) -> Vec<SessionEffect> {
         let mut out = Vec::new();
@@ -1269,7 +2766,6 @@ impl MeshSession {
             });
             return out;
         }
-        out.extend(self.ensure_fresh_route_for(&key_hex, now_ms));
         let timestamp = (now_ms / 1000).max(0) as u32;
         let cmd = match commands::send_text_message(
             &key_bytes[..PUB_KEY_PREFIX_SIZE],
@@ -1287,10 +2783,33 @@ impl MeshSession {
             }
         };
 
+        let is_room = self
+            .contacts
+            .get(&key_hex)
+            .is_some_and(|c| c.kind == ADV_TYPE_ROOM);
+        let max_attempts = if is_room {
+            1
+        } else {
+            u32::from(self.send_tries.clamp(1, 8))
+        };
         let conversation = contact_conversation(&key_hex);
         let msg_id = self.alloc_msg_id(now_ms);
         let sender_name = self.self_info.as_ref().map(|s| s.name.clone());
-        let mut record = MessageRecord {
+        let orig_opt = original
+            .map(str::trim)
+            .filter(|o| !o.is_empty() && *o != trimmed)
+            .map(str::to_string);
+
+        let has_client = self.client.is_some();
+        let (initial_status, initial_error) = if has_client {
+            (MessageStatus::Sending, None)
+        } else if self.self_info.is_some() {
+            (MessageStatus::Queued, None)
+        } else {
+            (MessageStatus::Failed, Some("Radio disconnected".into()))
+        };
+
+        let record = MessageRecord {
             id: msg_id.clone(),
             conversation: conversation.clone(),
             direction: MessageDirection::Out,
@@ -1300,34 +2819,56 @@ impl MeshSession {
             received_at: now_ms,
             snr: None,
             hops: None,
-            status: MessageStatus::Sending,
+            status: initial_status,
             ack_tag: None,
             round_trip_ms: None,
-            error: None,
+            error: initial_error,
             reactions: Vec::new(),
             attempt: 0,
+            echoes: Vec::new(),
+            route_hex: None,
+            flood: !has_client && flood,
+            original: orig_opt,
+            sent_at: i64::from(timestamp),
+            max_attempts,
+            next_retry_at: None,
+            past_ack_tags: Vec::new(),
+            past_stamps: Vec::new(),
         };
-        let has_client = self.client.is_some();
-        if !has_client {
-            record.status = MessageStatus::Failed;
-            record.error = Some("Radio disconnected".into());
-        }
         self.messages
             .entry(conversation.clone())
             .or_default()
             .push(record.clone());
         out.push(SessionEffect::MessageAdded { message: record });
 
-        if let Some(client) = self.client.as_mut() {
-            let (id, client_effects) = client.enqueue_send_text_message(cmd, now_ms);
-            self.pending.insert(
-                id,
-                PendingOp::SendDirect {
-                    message_id: msg_id,
-                    conversation,
-                },
-            );
-            self.translate_client_effects(client_effects, now_ms, &mut out);
+        if has_client {
+            if flood
+                && self
+                    .contacts
+                    .get(&key_hex)
+                    .is_some_and(|c| c.out_path_len != OUT_PATH_UNKNOWN)
+            {
+                out.extend(self.reset_contact_path(&key_hex, now_ms));
+            } else {
+                out.extend(self.ensure_fresh_route_for(&key_hex, now_ms));
+            }
+            let route_hex = if flood {
+                None
+            } else {
+                self.current_route_hex_for(&key_hex)
+            };
+            if let Some(client) = self.client.as_mut() {
+                let (id, client_effects) = client.enqueue_send_text_message(cmd, now_ms);
+                self.pending.insert(
+                    id,
+                    PendingOp::SendDirect {
+                        message_id: msg_id,
+                        conversation,
+                        route_hex,
+                    },
+                );
+                self.translate_client_effects(client_effects, now_ms, &mut out);
+            }
         }
 
         out.push(SessionEffect::StateChanged);
@@ -1338,6 +2879,19 @@ impl MeshSession {
         &mut self,
         channel_index: u8,
         text: &str,
+        now_ms: i64,
+    ) -> Vec<SessionEffect> {
+        self.send_channel_options(channel_index, text, None, now_ms)
+    }
+
+    /// Sends a channel message with optional pre-packed `original` text.
+    /// When disconnected from a known/cached radio, queues as `MessageStatus::Queued`
+    /// and transmits automatically upon reconnect.
+    pub fn send_channel_options(
+        &mut self,
+        channel_index: u8,
+        text: &str,
+        original: Option<&str>,
         now_ms: i64,
     ) -> Vec<SessionEffect> {
         let mut out = Vec::new();
@@ -1364,7 +2918,20 @@ impl MeshSession {
 
         let conversation = channel_conversation(channel_index);
         let msg_id = self.alloc_msg_id(now_ms);
-        let mut record = MessageRecord {
+        let orig_opt = original
+            .map(str::trim)
+            .filter(|o| !o.is_empty() && *o != trimmed)
+            .map(str::to_string);
+        let has_client = self.client.is_some();
+        let (initial_status, initial_error) = if has_client {
+            (MessageStatus::Sending, None)
+        } else if self.self_info.is_some() {
+            (MessageStatus::Queued, None)
+        } else {
+            (MessageStatus::Failed, Some("Radio disconnected".into()))
+        };
+
+        let record = MessageRecord {
             id: msg_id.clone(),
             conversation: conversation.clone(),
             direction: MessageDirection::Out,
@@ -1374,38 +2941,544 @@ impl MeshSession {
             received_at: now_ms,
             snr: None,
             hops: None,
-            status: MessageStatus::Sending,
+            status: initial_status,
             ack_tag: None,
             round_trip_ms: None,
-            error: None,
+            error: initial_error,
             reactions: Vec::new(),
             attempt: 0,
+            echoes: Vec::new(),
+            route_hex: None,
+            flood: true,
+            original: orig_opt,
+            sent_at: i64::from(timestamp),
+            max_attempts: 1,
+            next_retry_at: None,
+            past_ack_tags: Vec::new(),
+            past_stamps: Vec::new(),
         };
-        let has_client = self.client.is_some();
-        if !has_client {
-            record.status = MessageStatus::Failed;
-            record.error = Some("Radio disconnected".into());
-        }
         self.messages
             .entry(conversation.clone())
             .or_default()
             .push(record.clone());
         out.push(SessionEffect::MessageAdded { message: record });
 
-        if let Some(client) = self.client.as_mut() {
-            let (id, client_effects) = client.enqueue(RequestSpec::ok("sendChannelTextMessage", cmd));
-            self.pending.insert(
-                id,
+        if has_client {
+            self.register_channel_echo_watch(channel_index, &conversation, &msg_id, timestamp, trimmed, now_ms);
+            self.enqueue_channel_scoped_request(
+                channel_index,
+                RequestSpec::ok("sendChannelTextMessage", cmd),
                 PendingOp::SendChannel {
                     message_id: msg_id,
                     conversation,
                 },
+                now_ms,
+                &mut out,
             );
-            self.translate_client_effects(client_effects, now_ms, &mut out);
         }
 
         out.push(SessionEffect::StateChanged);
         out
+    }
+
+    /// Cancels and removes a `Queued` outgoing message that has not yet been transmitted.
+    pub fn discard_queued_message(
+        &mut self,
+        conversation: &str,
+        message_id: &str,
+    ) -> Vec<SessionEffect> {
+        let Some(list) = self.messages.get_mut(conversation) else {
+            return Vec::new();
+        };
+        let before = list.len();
+        list.retain(|m| !(m.id == message_id && m.status == MessageStatus::Queued));
+        if list.len() != before {
+            vec![
+                SessionEffect::MessageDeleted {
+                    conversation: conversation.to_string(),
+                    message_id: message_id.to_string(),
+                },
+                SessionEffect::StateChanged,
+            ]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Cancels automatic retry scheduling for an outgoing message without deleting it.
+    pub fn cancel_message_retry(
+        &mut self,
+        conversation: &str,
+        message_id: &str,
+        now_ms: i64,
+    ) -> Vec<SessionEffect> {
+        let mut out = Vec::new();
+        if let Some(tid) = self.msg_retry_timers.remove(message_id) {
+            self.cancel_timer_id(tid, &mut out);
+        }
+        let mut updated_status = None;
+        if let Some(list) = self.messages.get_mut(conversation) {
+            if let Some(msg) = list.iter_mut().rev().find(|m| m.id == message_id) {
+                msg.next_retry_at = None;
+                msg.max_attempts = u32::from(msg.attempt) + 1;
+                updated_status = Some(msg.status);
+                out.push(SessionEffect::MessageUpdated {
+                    message: msg.clone(),
+                });
+                out.push(SessionEffect::StateChanged);
+            }
+        }
+        if let Some(status) = updated_status {
+            let mut rcmds = Vec::new();
+            self.routing_engine.on_message_status(
+                conversation,
+                message_id,
+                status,
+                false,
+                now_ms,
+                &mut rcmds,
+            );
+            self.apply_routing_cmds(rcmds, now_ms, &mut out);
+        }
+        out
+    }
+
+    fn current_route_hex_for(&self, key_hex: &str) -> Option<String> {
+        let c = self.contacts.get(&key_hex.to_ascii_lowercase())?;
+        let relays = contact_route(c.out_path_len as i32, &c.out_path)?;
+        Some(relays.join(" "))
+    }
+
+    fn register_channel_echo_watch(
+        &mut self,
+        channel_index: u8,
+        conversation: &str,
+        msg_id: &str,
+        timestamp: u32,
+        text: &str,
+        now_ms: i64,
+    ) {
+        let Some(ch) = self.channels.get(&channel_index) else {
+            return;
+        };
+        let Some(sender_name) = self.self_info.as_ref().map(|s| s.name.as_str()) else {
+            return;
+        };
+        let Ok(secret_bytes) = from_hex(&ch.secret) else {
+            return;
+        };
+        if secret_bytes.len() != 16 {
+            return;
+        }
+        let mut secret = [0u8; 16];
+        secret.copy_from_slice(&secret_bytes);
+        let payload = group_text_payload(&secret, timestamp, sender_name, text);
+        self.insert_echo_watch(
+            to_hex(&payload),
+            EchoWatchEntry {
+                conversation: conversation.to_string(),
+                message_id: msg_id.to_string(),
+                at_ms: now_ms,
+                incoming: false,
+            },
+            now_ms,
+        );
+    }
+
+    fn insert_echo_watch(&mut self, key: String, entry: EchoWatchEntry, now_ms: i64) {
+        // O(1) amortized FIFO eviction & expiry check so message bursts stay strictly linear.
+        while let Some(front) = self.echo_watch_order.front() {
+            let expired = self.echo_watch.get(front).is_none_or(|w| {
+                let max_age = if w.incoming {
+                    IN_ECHO_WINDOW_MS
+                } else {
+                    ECHO_WINDOW_MS
+                };
+                now_ms - w.at_ms > max_age
+            });
+            if expired || self.echo_watch.len() >= MAX_ECHO_WATCH {
+                if let Some(old_k) = self.echo_watch_order.pop_front() {
+                    self.echo_watch.remove(&old_k);
+                }
+            } else {
+                break;
+            }
+        }
+        if !self.echo_watch.contains_key(&key) {
+            self.echo_watch_order.push_back(key.clone());
+        }
+        self.echo_watch.insert(key, entry);
+    }
+
+    fn on_became_ready(&mut self, now_ms: i64, out: &mut Vec<SessionEffect>) {
+        // Apply any peer entries buffered before the session became ready.
+        let backlog = std::mem::take(&mut self.peer_backlog);
+        for (key, value) in backlog {
+            self.take_peer_entry(&key, &value, now_ms, out);
+        }
+        if !self.draining_messages {
+            self.maybe_emit_peer_ready(now_ms, out);
+        }
+        // Flush queued offline messages (oldest first) and resume held DM auto-retries.
+        let mut queued: Vec<(i64, String, String)> = Vec::new();
+        let mut held_retries: Vec<(String, String)> = Vec::new();
+        for (conv, list) in &self.messages {
+            for msg in list {
+                if msg.direction != MessageDirection::Out {
+                    continue;
+                }
+                if msg.status == MessageStatus::Queued {
+                    queued.push((msg.received_at, conv.clone(), msg.id.clone()));
+                } else if msg.status == MessageStatus::Unconfirmed
+                    && conv.starts_with("c:")
+                    && msg.next_retry_at.is_none()
+                    && !self.msg_retry_timers.contains_key(&msg.id)
+                    && !self.msg_ack_timers.contains_key(&msg.id)
+                    && u32::from(msg.attempt) + 1 < msg.max_attempts
+                {
+                    let key_hex = conv.trim_start_matches("c:");
+                    let is_room = self
+                        .contacts
+                        .get(key_hex)
+                        .is_some_and(|c| c.kind == ADV_TYPE_ROOM);
+                    if !is_room {
+                        held_retries.push((conv.clone(), msg.id.clone()));
+                    }
+                }
+            }
+        }
+        queued.sort_by_key(|q| q.0);
+        let mut last_ts = 0u32;
+        for (_, conv, msg_id) in queued {
+            self.transmit_queued_message(&conv, &msg_id, &mut last_ts, now_ms, out);
+        }
+        for (conv, msg_id) in held_retries {
+            self.execute_auto_retry(&conv, &msg_id, now_ms, out);
+        }
+    }
+
+    fn transmit_queued_message(
+        &mut self,
+        conversation: &str,
+        message_id: &str,
+        last_ts: &mut u32,
+        now_ms: i64,
+        out: &mut Vec<SessionEffect>,
+    ) {
+        if self.client.is_none() {
+            return;
+        }
+        let Some((text, attempt, old_ts, want_flood)) = self
+            .messages
+            .get(conversation)
+            .and_then(|list| list.iter().find(|m| m.id == message_id && m.status == MessageStatus::Queued))
+            .map(|m| (m.text.clone(), m.attempt, m.timestamp, m.flood))
+        else {
+            return;
+        };
+        let is_channel = conversation.starts_with("ch:");
+        let keep_stamp = attempt > 0 && !is_channel;
+        let now_sec = (now_ms / 1000).max(0) as u32;
+        let timestamp = if keep_stamp {
+            old_ts
+        } else {
+            let min_next = if attempt > 0 { old_ts.saturating_add(1) } else { old_ts };
+            now_sec.max(last_ts.saturating_add(1)).max(min_next)
+        };
+        *last_ts = timestamp;
+        if let Some(list) = self.messages.get_mut(conversation) {
+            if let Some(msg) = list.iter_mut().find(|m| m.id == message_id) {
+                if attempt > 0 && timestamp != old_ts && !msg.past_stamps.contains(&old_ts) {
+                    msg.past_stamps.push(old_ts);
+                }
+                msg.status = MessageStatus::Sending;
+                msg.timestamp = timestamp;
+                msg.sent_at = i64::from(now_sec.max(timestamp));
+                msg.error = None;
+                out.push(SessionEffect::MessageUpdated {
+                    message: msg.clone(),
+                });
+            }
+        }
+        if let Some(key_hex) = conversation.strip_prefix("c:") {
+            if want_flood
+                && self
+                    .contacts
+                    .get(key_hex)
+                    .is_some_and(|c| c.out_path_len != OUT_PATH_UNKNOWN)
+            {
+                out.extend(self.reset_contact_path(key_hex, now_ms));
+            } else {
+                out.extend(self.ensure_fresh_route_for(key_hex, now_ms));
+            }
+            let route_hex = if want_flood {
+                None
+            } else {
+                self.current_route_hex_for(key_hex)
+            };
+            if let Ok(key_bytes) = from_hex(key_hex) {
+                if key_bytes.len() >= PUB_KEY_PREFIX_SIZE {
+                    let wire_attempt = if text.len() > 158 && attempt > 3 {
+                        attempt & 3
+                    } else {
+                        attempt
+                    };
+                    if let Ok(cmd) = commands::send_text_message(
+                        &key_bytes[..PUB_KEY_PREFIX_SIZE],
+                        &text,
+                        TXT_TYPE_PLAIN,
+                        wire_attempt,
+                        timestamp,
+                    ) {
+                        if let Some(client) = self.client.as_mut() {
+                            let (id, effs) = client.enqueue_send_text_message(cmd, now_ms);
+                            self.pending.insert(
+                                id,
+                                PendingOp::SendDirect {
+                                    message_id: message_id.to_string(),
+                                    conversation: conversation.to_string(),
+                                    route_hex,
+                                },
+                            );
+                            self.translate_client_effects(effs, now_ms, out);
+                        }
+                    }
+                }
+            }
+        } else if let Some(ch_str) = conversation.strip_prefix("ch:") {
+            if let Ok(ch_idx) = ch_str.parse::<u8>() {
+                let sender_name = self.self_info.as_ref().map(|s| s.name.clone());
+                if let Ok(cmd) = commands::send_channel_text_message(
+                    ch_idx,
+                    &text,
+                    timestamp,
+                    sender_name.as_deref(),
+                ) {
+                    self.register_channel_echo_watch(
+                        ch_idx,
+                        conversation,
+                        message_id,
+                        timestamp,
+                        &text,
+                        now_ms,
+                    );
+                    self.enqueue_channel_scoped_request(
+                        ch_idx,
+                        RequestSpec::ok("sendChannelTextMessage", cmd),
+                        PendingOp::SendChannel {
+                            message_id: message_id.to_string(),
+                            conversation: conversation.to_string(),
+                        },
+                        now_ms,
+                        out,
+                    );
+                }
+            }
+        }
+        out.push(SessionEffect::StateChanged);
+    }
+
+    fn on_message_ack_timeout(
+        &mut self,
+        conversation: &str,
+        message_id: &str,
+        now_ms: i64,
+        out: &mut Vec<SessionEffect>,
+    ) {
+        let is_direct = conversation.starts_with("c:");
+        let is_room = conversation
+            .strip_prefix("c:")
+            .and_then(|k| self.contacts.get(k))
+            .is_some_and(|c| c.kind == ADV_TYPE_ROOM);
+
+        let Some((made, _max_att, should_retry)) = self
+            .messages
+            .get_mut(conversation)
+            .and_then(|list| list.iter_mut().rev().find(|m| m.id == message_id))
+            .and_then(|msg| {
+                if msg.status != MessageStatus::Sent {
+                    return None;
+                }
+                msg.status = MessageStatus::Unconfirmed;
+                let made = u32::from(msg.attempt) + 1;
+                let max_att = if is_room {
+                    made
+                } else if msg.max_attempts == 0 {
+                    u32::from(self.send_tries.clamp(1, 8))
+                } else {
+                    msg.max_attempts
+                };
+                msg.max_attempts = max_att;
+                let more = is_direct && !is_room && made < max_att;
+                if !more {
+                    msg.next_retry_at = None;
+                }
+                out.push(SessionEffect::MessageUpdated {
+                    message: msg.clone(),
+                });
+                Some((made, max_att, more))
+            })
+        else {
+            return;
+        };
+
+        out.push(SessionEffect::StateChanged);
+        let mut rcmds = Vec::new();
+        self.routing_engine.on_message_status(
+            conversation,
+            message_id,
+            MessageStatus::Unconfirmed,
+            should_retry,
+            now_ms,
+            &mut rcmds,
+        );
+        self.apply_routing_cmds(rcmds, now_ms, out);
+
+        if should_retry && self.client.is_some() {
+            let delay_ms = *DIRECT_LADDER_MS
+                .get(made as usize)
+                .unwrap_or(DIRECT_LADDER_MS.last().unwrap());
+            if delay_ms == 0 {
+                self.execute_auto_retry(conversation, message_id, now_ms, out);
+            } else {
+                let next_at = now_ms + delay_ms as i64;
+                if let Some(list) = self.messages.get_mut(conversation) {
+                    if let Some(msg) = list.iter_mut().rev().find(|m| m.id == message_id) {
+                        msg.next_retry_at = Some(next_at);
+                        out.push(SessionEffect::MessageUpdated {
+                            message: msg.clone(),
+                        });
+                    }
+                }
+                if let Some(prev) = self.msg_retry_timers.remove(message_id) {
+                    self.cancel_timer_id(prev, out);
+                }
+                let tid = self.alloc_timer(
+                    TimerTarget::MessageRetry {
+                        conversation: conversation.to_string(),
+                        message_id: message_id.to_string(),
+                    },
+                    delay_ms,
+                    out,
+                );
+                self.msg_retry_timers.insert(message_id.to_string(), tid);
+            }
+        }
+    }
+
+    fn execute_auto_retry(
+        &mut self,
+        conversation: &str,
+        message_id: &str,
+        now_ms: i64,
+        out: &mut Vec<SessionEffect>,
+    ) {
+        if self.client.is_none() {
+            return;
+        }
+        let Some(key_hex) = conversation.strip_prefix("c:") else {
+            return;
+        };
+        let is_room = self
+            .contacts
+            .get(key_hex)
+            .is_some_and(|c| c.kind == ADV_TYPE_ROOM);
+        if is_room {
+            return;
+        }
+        let should_flood = !self.is_route_manual(key_hex);
+        let Some((text, timestamp, next_attempt, max_att, drop_route)) = self
+            .messages
+            .get_mut(conversation)
+            .and_then(|list| list.iter_mut().rev().find(|m| m.id == message_id))
+            .and_then(|msg| {
+                if !matches!(msg.status, MessageStatus::Unconfirmed | MessageStatus::Failed) {
+                    return None;
+                }
+                let next_attempt = msg.attempt.saturating_add(1);
+                let max_att = if msg.max_attempts == 0 {
+                    u32::from(self.send_tries.clamp(1, 8))
+                } else {
+                    msg.max_attempts
+                };
+                if u32::from(next_attempt) >= max_att {
+                    msg.next_retry_at = None;
+                    return None;
+                }
+                let drop = !msg.flood && should_flood;
+                if let Some(old_tag) = msg.ack_tag.take() {
+                    if !msg.past_ack_tags.contains(&old_tag) {
+                        msg.past_ack_tags.push(old_tag);
+                    }
+                }
+                msg.attempt = next_attempt;
+                msg.status = MessageStatus::Sending;
+                msg.error = None;
+                msg.next_retry_at = None;
+                msg.route_hex = None;
+                let now_sec = (now_ms / 1000).max(0) as u32;
+                msg.sent_at = i64::from(now_sec.max(msg.timestamp));
+                let updated = msg.clone();
+                out.push(SessionEffect::MessageUpdated { message: updated });
+                Some((msg.text.clone(), msg.timestamp, next_attempt, max_att, drop))
+            })
+        else {
+            return;
+        };
+
+        let mut rcmds = Vec::new();
+        self.routing_engine.on_message_retry_progress(
+            conversation,
+            message_id,
+            u32::from(next_attempt) + 1,
+            max_att,
+            &mut rcmds,
+        );
+        self.apply_routing_cmds(rcmds, now_ms, out);
+
+        if drop_route
+            && self
+                .contacts
+                .get(key_hex)
+                .is_some_and(|c| c.out_path_len != OUT_PATH_UNKNOWN)
+        {
+            out.extend(self.reset_contact_path(key_hex, now_ms));
+        }
+        let route_hex = if drop_route {
+            None
+        } else {
+            self.current_route_hex_for(key_hex)
+        };
+        if let Ok(key_bytes) = from_hex(key_hex) {
+            if key_bytes.len() >= PUB_KEY_PREFIX_SIZE {
+                let wire_attempt = if text.len() > 158 && next_attempt > 3 {
+                    next_attempt & 3
+                } else {
+                    next_attempt
+                };
+                if let Ok(cmd) = commands::send_text_message(
+                    &key_bytes[..PUB_KEY_PREFIX_SIZE],
+                    &text,
+                    TXT_TYPE_PLAIN,
+                    wire_attempt,
+                    timestamp,
+                ) {
+                    if let Some(client) = self.client.as_mut() {
+                        let (id, effs) = client.enqueue_send_text_message(cmd, now_ms);
+                        self.pending.insert(
+                            id,
+                            PendingOp::SendDirect {
+                                message_id: message_id.to_string(),
+                                conversation: conversation.to_string(),
+                                route_hex,
+                            },
+                        );
+                        self.translate_client_effects(effs, now_ms, out);
+                    }
+                }
+            }
+        }
+        out.push(SessionEffect::StateChanged);
     }
 
     pub fn send_advert(&mut self, flood: bool, now_ms: i64) -> Vec<SessionEffect> {
@@ -1633,6 +3706,11 @@ impl MeshSession {
         let mut out = Vec::new();
         let removed_msgs = self.messages.remove(conversation).is_some();
         let removed_unread = self.unread.remove(conversation).is_some();
+        self.marks_told.remove(conversation);
+        self.pending_marks.remove(conversation);
+        if let Some(tid) = self.mark_timers.remove(conversation) {
+            self.cancel_timer_id(tid, &mut out);
+        }
         if removed_msgs {
             self.pending_acks.retain(|_, (conv, _)| conv != conversation);
             out.push(SessionEffect::ConversationCleared {
@@ -1650,6 +3728,61 @@ impl MeshSession {
             out.push(SessionEffect::StateChanged);
         }
         out
+    }
+
+    fn start_remote_activity(
+        &mut self,
+        key: &str,
+        label: &str,
+        now_ms: i64,
+        out: &mut Vec<SessionEffect>,
+    ) {
+        if let Some(prev) = self.remote_timer_id.take() {
+            self.cancel_timer_id(prev, out);
+        }
+        let job_id = self.alloc_msg_id(now_ms);
+        self.remote_active = Some(RemoteJobRecord {
+            id: job_id.clone(),
+            key: key.to_ascii_lowercase(),
+            label: label.to_string(),
+            started_at_ms: now_ms,
+        });
+        let tid = self.alloc_timer(
+            TimerTarget::RemoteActivity { id: job_id },
+            REMOTE_JOB_TIMEOUT_MS,
+            out,
+        );
+        self.remote_timer_id = Some(tid);
+        out.push(SessionEffect::MetaChanged);
+        out.push(SessionEffect::StateChanged);
+    }
+
+    fn clear_remote_activity_for(
+        &mut self,
+        key: &str,
+        out: &mut Vec<SessionEffect>,
+    ) -> bool {
+        let matches = self
+            .remote_active
+            .as_ref()
+            .is_some_and(|j| j.key.eq_ignore_ascii_case(key));
+        if matches {
+            self.remote_active = None;
+            if let Some(tid) = self.remote_timer_id.take() {
+                self.cancel_timer_id(tid, out);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn next_cli_stamp(&mut self, key: &str, now_ms: i64) -> u32 {
+        let base = (now_ms / 1000).max(0) as u32;
+        let prev = self.cli_stamps.get(key).copied().unwrap_or(0);
+        let stamp = base.max(prev.saturating_add(1));
+        self.cli_stamps.insert(key.to_string(), stamp);
+        stamp
     }
 
     pub fn send_login(
@@ -1670,8 +3803,78 @@ impl MeshSession {
             return out;
         };
         let (id, client_effects) = client.enqueue(RequestSpec::one("sendLogin", cmd, FrameKind::Sent));
-        self.pending.insert(id, PendingOp::SendLogin { key: key_hex });
+        self.pending.insert(id, PendingOp::SendLogin { key: key_hex.clone() });
         self.translate_client_effects(client_effects, now_ms, &mut out);
+        self.start_remote_activity(&key_hex, "sign in", now_ms, &mut out);
+        out
+    }
+
+    /// Sends a login by flood so a remote node forgets a stale return path and learns a fresh one,
+    /// then restores our outgoing path to the node immediately afterwards.
+    pub fn relearn_return_path(
+        &mut self,
+        public_key_hex: &str,
+        password: &str,
+        now_ms: i64,
+    ) -> Vec<SessionEffect> {
+        let mut out = Vec::new();
+        let key_hex = public_key_hex.to_ascii_lowercase();
+        let Ok(key_bytes) = from_hex(&key_hex) else {
+            return out;
+        };
+        let Ok(login_cmd) = commands::send_login(&key_bytes, password) else {
+            return out;
+        };
+        let saved_contact = self.contacts.get(&key_hex).cloned();
+        let needs_temp_flood = saved_contact
+            .as_ref()
+            .is_some_and(|c| c.out_path_len != OUT_PATH_UNKNOWN);
+        let reset_cmd = if needs_temp_flood {
+            commands::reset_path(&key_bytes).ok()
+        } else {
+            None
+        };
+        let restore_cmd = if needs_temp_flood {
+            saved_contact.as_ref().and_then(|c| {
+                let path_bytes = from_hex(&c.out_path).ok()?;
+                commands::add_update_contact(&commands::ContactRecordInput {
+                    public_key: key_bytes.clone(),
+                    kind: c.kind,
+                    flags: c.flags,
+                    out_path_len: c.out_path_len,
+                    out_path: path_bytes,
+                    name: c.name.clone(),
+                    last_advert: c.last_advert,
+                    lat: c.lat,
+                    lon: c.lon,
+                    last_mod: Some(c.last_mod),
+                })
+                .ok()
+            })
+        } else {
+            None
+        };
+        let Some(client) = self.client.as_mut() else {
+            return out;
+        };
+        let mut all_effs = Vec::new();
+        if let Some(rcmd) = reset_cmd {
+            let (id, effs) = client.enqueue(RequestSpec::ok("relearnTempReset", rcmd));
+            self.pending.insert(id, PendingOp::RelearnTempRoute);
+            all_effs.extend(effs);
+        }
+        let (login_id, login_effs) =
+            client.enqueue(RequestSpec::one("sendLogin", login_cmd, FrameKind::Sent));
+        self.pending
+            .insert(login_id, PendingOp::SendLogin { key: key_hex.clone() });
+        all_effs.extend(login_effs);
+        if let Some(rcmd) = restore_cmd {
+            let (id, effs) = client.enqueue(RequestSpec::ok("relearnRestoreRoute", rcmd));
+            self.pending.insert(id, PendingOp::RelearnRestoreRoute);
+            all_effs.extend(effs);
+        }
+        self.translate_client_effects(all_effs, now_ms, &mut out);
+        self.start_remote_activity(&key_hex, "sign in by flood", now_ms, &mut out);
         out
     }
 
@@ -1695,8 +3898,23 @@ impl MeshSession {
         }
         let tag = self.alloc_cli_tag();
         let wire_cmd = format!("{tag}|{prepared}");
-        let timestamp = (now_ms / 1000).max(0) as u32;
-        let Ok(cmd) = commands::send_cli_command(&key_bytes[..PUB_KEY_PREFIX_SIZE], &wire_cmd, timestamp) else {
+        let timestamp = self.next_cli_stamp(&key_hex, now_ms);
+        let is_chat = self
+            .contacts
+            .get(&key_hex)
+            .is_some_and(|c| c.kind == ADV_TYPE_CHAT);
+        let cmd_res = if is_chat {
+            commands::send_text_message(
+                &key_bytes[..PUB_KEY_PREFIX_SIZE],
+                &wire_cmd,
+                TXT_TYPE_CLI_DATA,
+                0,
+                timestamp,
+            )
+        } else {
+            commands::send_cli_command(&key_bytes[..PUB_KEY_PREFIX_SIZE], &wire_cmd, timestamp)
+        };
+        let Ok(cmd) = cmd_res else {
             return out;
         };
         let entry_id = self.alloc_msg_id(now_ms);
@@ -1708,7 +3926,7 @@ impl MeshSession {
         }
         list.push(ConsoleEntryRecord {
             id: entry_id.clone(),
-            command: display_cmd,
+            command: display_cmd.clone(),
             tag,
             reply: None,
             status: if self.client.is_some() { "waiting" } else { "failed" }.into(),
@@ -1717,8 +3935,28 @@ impl MeshSession {
         });
         if let Some(client) = self.client.as_mut() {
             let (id, client_effects) = client.enqueue(RequestSpec::one("sendCli", cmd, FrameKind::Sent));
-            self.pending.insert(id, PendingOp::SendCli { key: key_hex, entry_id });
+            self.pending.insert(id, PendingOp::SendCli { key: key_hex.clone(), entry_id });
             self.translate_client_effects(client_effects, now_ms, &mut out);
+            self.start_remote_activity(&key_hex, &display_cmd, now_ms, &mut out);
+        }
+        out.push(SessionEffect::PersistRequired);
+        out.push(SessionEffect::MetaChanged);
+        out.push(SessionEffect::StateChanged);
+        out
+    }
+
+    /// Sends `clkreboot` to reset a remote node's ahead clock back to 15 May 2024 and reboot it.
+    pub fn reset_node_clock(&mut self, public_key_hex: &str, now_ms: i64) -> Vec<SessionEffect> {
+        let key_hex = public_key_hex.to_ascii_lowercase();
+        let mut out = self.send_cli(&key_hex, "clkreboot", now_ms);
+        if let Some(login) = self.logins.get_mut(&key_hex) {
+            if login.ok {
+                login.clock = Some(ClockReading {
+                    drift: (now_ms / 1000) - CLOCK_RESET_TIME,
+                    at_ms: now_ms,
+                    reset: true,
+                });
+            }
         }
         out.push(SessionEffect::PersistRequired);
         out.push(SessionEffect::MetaChanged);
@@ -1751,15 +3989,55 @@ impl MeshSession {
     }
 
     pub fn clear_unread_reactions(&mut self, conversation: &str) -> Vec<SessionEffect> {
-        if self.unread_reactions.remove(conversation).is_some() {
-            vec![
-                SessionEffect::PersistRequired,
-                SessionEffect::MetaChanged,
-                SessionEffect::StateChanged,
-            ]
-        } else {
-            Vec::new()
+        self.mark_reactions_read(conversation, &[])
+    }
+
+    /// Marks unread reactions in `conversation` as read (on specific `message_ids`,
+    /// or across the whole conversation when `message_ids` is empty).
+    pub fn mark_reactions_read(
+        &mut self,
+        conversation: &str,
+        message_ids: &[String],
+    ) -> Vec<SessionEffect> {
+        let mut out = Vec::new();
+        let all = message_ids.is_empty();
+        let id_set: HashSet<&str> = message_ids.iter().map(String::as_str).collect();
+        let mut touched_any = false;
+        let mut remaining_unread = false;
+        if let Some(list) = self.messages.get_mut(conversation) {
+            for msg in list.iter_mut() {
+                let target = all || id_set.contains(msg.id.as_str());
+                let mut msg_changed = false;
+                if target {
+                    for r in &mut msg.reactions {
+                        if r.unread {
+                            r.unread = false;
+                            msg_changed = true;
+                        }
+                    }
+                }
+                if msg.reactions.iter().any(|r| r.unread) {
+                    remaining_unread = true;
+                }
+                if msg_changed {
+                    touched_any = true;
+                    out.push(SessionEffect::MessageUpdated {
+                        message: msg.clone(),
+                    });
+                }
+            }
         }
+        let legacy_removed = if !remaining_unread {
+            self.unread_reactions.remove(conversation).is_some()
+        } else {
+            false
+        };
+        if touched_any || legacy_removed {
+            out.push(SessionEffect::PersistRequired);
+            out.push(SessionEffect::MetaChanged);
+            out.push(SessionEffect::StateChanged);
+        }
+        out
     }
 
     /// Whether a message can take a reaction: channel on the radio or DM with a chat contact,
@@ -1781,7 +4059,10 @@ impl MeshSession {
             return false;
         }
         msg.direction == MessageDirection::In
-            || matches!(msg.status, MessageStatus::Sent | MessageStatus::Delivered)
+            || matches!(
+                msg.status,
+                MessageStatus::Sent | MessageStatus::Delivered | MessageStatus::Unheard | MessageStatus::Unconfirmed
+            )
     }
 
     /// Toggles or replaces our emoji reaction and transmits it over LoRa
@@ -1791,6 +4072,28 @@ impl MeshSession {
         conversation: &str,
         message_id: &str,
         emoji: &str,
+        now_ms: i64,
+    ) -> Vec<SessionEffect> {
+        self.send_reaction_inner(conversation, message_id, emoji, false, now_ms)
+    }
+
+    /// Re-transmits our existing reaction without toggling it off (e.g. after going unheard).
+    pub fn retry_reaction(
+        &mut self,
+        conversation: &str,
+        message_id: &str,
+        emoji: &str,
+        now_ms: i64,
+    ) -> Vec<SessionEffect> {
+        self.send_reaction_inner(conversation, message_id, emoji, true, now_ms)
+    }
+
+    fn send_reaction_inner(
+        &mut self,
+        conversation: &str,
+        message_id: &str,
+        emoji: &str,
+        force_send: bool,
         now_ms: i64,
     ) -> Vec<SessionEffect> {
         let mut out = Vec::new();
@@ -1842,12 +4145,13 @@ impl MeshSession {
         let stamp = now_sec.max(self.reaction_stamp.saturating_add(1));
         self.reaction_stamp = stamp;
 
-        let wire_emoji = if existing_same || emoji.is_empty() {
+        let wire_emoji = if (!force_send && existing_same) || emoji.is_empty() {
             ""
         } else {
             emoji
         };
 
+        let mut watch_channel: Option<(u8, String, Vec<u8>)> = None;
         let send_plan = if let Some(ch_str) = conversation.strip_prefix("ch:") {
             let Ok(ch_idx) = ch_str.parse::<u8>() else {
                 return out;
@@ -1882,7 +4186,10 @@ impl MeshSession {
                     return out;
                 }
             };
-            Some((true, cmd))
+            if !wire_emoji.is_empty() {
+                watch_channel = Some((ch_idx, wire_emoji.to_string(), payload));
+            }
+            Some((Some(ch_idx), cmd))
         } else if let Some(key_hex) = conversation.strip_prefix("c:") {
             let Ok(key_bytes) = from_hex(key_hex) else {
                 return out;
@@ -1904,14 +4211,18 @@ impl MeshSession {
                     return out;
                 }
             };
-            Some((false, cmd))
+            Some((None, cmd))
         } else {
             None
         };
 
-        let Some((is_channel, cmd)) = send_plan else {
+        let Some((channel_idx, cmd)) = send_plan else {
             return out;
         };
+
+        if let Some(prev_tid) = self.reaction_silence_timers.remove(message_id) {
+            self.cancel_timer_id(prev_tid, &mut out);
+        }
 
         if let Some(list) = self.messages.get_mut(conversation) {
             if let Some(msg) = list.iter_mut().find(|m| m.id == message_id) {
@@ -1922,6 +4233,10 @@ impl MeshSession {
                         by: me,
                         stamp,
                         mine: true,
+                        relays: 0,
+                        unheard: false,
+                        unread: false,
+                        at: now_ms,
                     });
                 }
                 out.push(SessionEffect::MessageUpdated {
@@ -1930,18 +4245,33 @@ impl MeshSession {
             }
         }
 
-        if let Some(client) = self.client.as_mut() {
-            let (id, effs) = if is_channel {
-                client.enqueue(RequestSpec::ok("sendChannelReaction", cmd))
-            } else {
-                client.enqueue_sent("sendDirectReaction", cmd, Some(0), now_ms)
-            };
+        if let Some(ch_idx) = channel_idx {
+            if let Some((idx, ref em, ref raw_payload)) = watch_channel {
+                self.register_reaction_watch(idx, conversation, message_id, em, raw_payload, now_ms);
+            }
+            if self.client.is_some() {
+                self.enqueue_channel_scoped_request(
+                    ch_idx,
+                    RequestSpec::ok("sendChannelReaction", cmd),
+                    PendingOp::SendReaction {
+                        conversation: conversation.to_string(),
+                        message_id: message_id.to_string(),
+                        prev_reactions,
+                        watch_channel,
+                    },
+                    now_ms,
+                    &mut out,
+                );
+            }
+        } else if let Some(client) = self.client.as_mut() {
+            let (id, effs) = client.enqueue_sent("sendDirectReaction", cmd, Some(0), now_ms);
             self.pending.insert(
                 id,
                 PendingOp::SendReaction {
                     conversation: conversation.to_string(),
                     message_id: message_id.to_string(),
                     prev_reactions,
+                    watch_channel: None,
                 },
             );
             self.translate_client_effects(effs, now_ms, &mut out);
@@ -1952,25 +4282,85 @@ impl MeshSession {
         out
     }
 
+    fn register_reaction_watch(
+        &mut self,
+        channel_index: u8,
+        conversation: &str,
+        message_id: &str,
+        emoji: &str,
+        raw_payload: &[u8],
+        now_ms: i64,
+    ) {
+        let Some(ch) = self.channels.get(&channel_index) else {
+            return;
+        };
+        let Ok(secret_bytes) = from_hex(&ch.secret) else {
+            return;
+        };
+        if secret_bytes.len() != 16 {
+            return;
+        }
+        let mut secret = [0u8; 16];
+        secret.copy_from_slice(&secret_bytes);
+        let encrypted = group_data_payload(&secret, REACTION_DATA_TYPE, raw_payload);
+        let key = to_hex(&encrypted);
+        while let Some(front) = self.reaction_watch_order.front() {
+            let expired = self
+                .reaction_watch
+                .get(front)
+                .is_none_or(|w| now_ms - w.at_ms > ECHO_WINDOW_MS);
+            if expired || self.reaction_watch.len() >= MAX_REACTION_WATCH {
+                if let Some(old_k) = self.reaction_watch_order.pop_front() {
+                    self.reaction_watch.remove(&old_k);
+                }
+            } else {
+                break;
+            }
+        }
+        if !self.reaction_watch.contains_key(&key) {
+            self.reaction_watch_order.push_back(key.clone());
+        }
+        self.reaction_watch.insert(
+            key,
+            ReactionWatchEntry {
+                conversation: conversation.to_string(),
+                message_id: message_id.to_string(),
+                emoji: emoji.to_string(),
+                at_ms: now_ms,
+                paths: Vec::new(),
+            },
+        );
+    }
+
     pub fn delete_message(&mut self, conversation: &str, message_id: &str) -> Vec<SessionEffect> {
+        let mut out = Vec::new();
+        if let Some(tid) = self.msg_ack_timers.remove(message_id) {
+            self.cancel_timer_id(tid, &mut out);
+        }
+        if let Some(tid) = self.msg_retry_timers.remove(message_id) {
+            self.cancel_timer_id(tid, &mut out);
+        }
+        if let Some(tid) = self.msg_silence_timers.remove(message_id) {
+            self.cancel_timer_id(tid, &mut out);
+        }
+        if let Some(tid) = self.reaction_silence_timers.remove(message_id) {
+            self.cancel_timer_id(tid, &mut out);
+        }
         let Some(list) = self.messages.get_mut(conversation) else {
-            return Vec::new();
+            return out;
         };
         let before = list.len();
         list.retain(|m| m.id != message_id);
         if list.len() != before {
             self.pending_acks
                 .retain(|_, (conv, id)| !(conv == conversation && id == message_id));
-            vec![
-                SessionEffect::MessageDeleted {
-                    conversation: conversation.to_string(),
-                    message_id: message_id.to_string(),
-                },
-                SessionEffect::StateChanged,
-            ]
-        } else {
-            Vec::new()
+            out.push(SessionEffect::MessageDeleted {
+                conversation: conversation.to_string(),
+                message_id: message_id.to_string(),
+            });
+            out.push(SessionEffect::StateChanged);
         }
+        out
     }
 
     pub fn retry_message(
@@ -1981,26 +4371,69 @@ impl MeshSession {
         now_ms: i64,
     ) -> Vec<SessionEffect> {
         let mut out = Vec::new();
-        let Some(list) = self.messages.get_mut(conversation) else {
+        if let Some(tid) = self.msg_ack_timers.remove(message_id) {
+            self.cancel_timer_id(tid, &mut out);
+        }
+        if let Some(tid) = self.msg_retry_timers.remove(message_id) {
+            self.cancel_timer_id(tid, &mut out);
+        }
+        if let Some(tid) = self.msg_silence_timers.remove(message_id) {
+            self.cancel_timer_id(tid, &mut out);
+        }
+        let is_channel = conversation.starts_with("ch:");
+        let is_room = conversation
+            .strip_prefix("c:")
+            .and_then(|k| self.contacts.get(k))
+            .is_some_and(|c| c.kind == ADV_TYPE_ROOM);
+        let send_tries = u32::from(self.send_tries.clamp(1, 8));
+        let Some((text, next_attempt, timestamp)) = self
+            .messages
+            .get_mut(conversation)
+            .and_then(|list| list.iter_mut().find(|m| m.id == message_id))
+            .map(|msg| {
+                let next_attempt = msg.attempt.saturating_add(1).min(3);
+                if let Some(old_tag) = msg.ack_tag.take() {
+                    if !msg.past_ack_tags.contains(&old_tag) {
+                        msg.past_ack_tags.push(old_tag);
+                    }
+                }
+                let now_sec = (now_ms / 1000).max(0) as u32;
+                let old_ts = msg.timestamp;
+                let timestamp = if is_channel {
+                    now_sec.max(old_ts.saturating_add(1))
+                } else {
+                    now_sec
+                };
+                if timestamp != old_ts && !msg.past_stamps.contains(&old_ts) {
+                    msg.past_stamps.push(old_ts);
+                }
+                msg.attempt = next_attempt;
+                msg.status = MessageStatus::Sending;
+                msg.error = None;
+                msg.timestamp = timestamp;
+                msg.sent_at = i64::from(now_sec.max(timestamp));
+                msg.next_retry_at = None;
+                msg.route_hex = None;
+                if !is_channel && !is_room {
+                    msg.max_attempts = (u32::from(next_attempt) + send_tries).max(send_tries);
+                }
+                let updated = msg.clone();
+                out.push(SessionEffect::MessageUpdated { message: updated });
+                (msg.text.clone(), next_attempt, timestamp)
+            })
+        else {
             return out;
         };
-        let Some(msg) = list.iter_mut().find(|m| m.id == message_id) else {
-            return out;
-        };
-        let text = msg.text.clone();
-        let next_attempt = msg.attempt.saturating_add(1).min(3);
-        msg.attempt = next_attempt;
-        msg.status = MessageStatus::Sending;
-        msg.error = None;
-        let timestamp = (now_ms / 1000).max(0) as u32;
-        msg.timestamp = timestamp;
-        let updated = msg.clone();
-        out.push(SessionEffect::MessageUpdated { message: updated });
 
         if let Some(key_hex) = conversation.strip_prefix("c:") {
             if flood {
                 out.extend(self.reset_contact_path(key_hex, now_ms));
             }
+            let route_hex = if flood {
+                None
+            } else {
+                self.current_route_hex_for(key_hex)
+            };
             if let Ok(key_bytes) = from_hex(key_hex) {
                 if key_bytes.len() >= PUB_KEY_PREFIX_SIZE {
                     if let Ok(cmd) = commands::send_text_message(
@@ -2017,6 +4450,7 @@ impl MeshSession {
                                 PendingOp::SendDirect {
                                     message_id: message_id.to_string(),
                                     conversation: conversation.to_string(),
+                                    route_hex,
                                 },
                             );
                             self.translate_client_effects(effs, now_ms, &mut out);
@@ -2039,17 +4473,25 @@ impl MeshSession {
                     timestamp,
                     sender_name.as_deref(),
                 ) {
-                    if let Some(client) = self.client.as_mut() {
-                        let (id, effs) =
-                            client.enqueue(RequestSpec::ok("sendChannelTextMessage", cmd));
-                        self.pending.insert(
-                            id,
+                    if self.client.is_some() {
+                        self.register_channel_echo_watch(
+                            ch_idx,
+                            conversation,
+                            message_id,
+                            timestamp,
+                            &text,
+                            now_ms,
+                        );
+                        self.enqueue_channel_scoped_request(
+                            ch_idx,
+                            RequestSpec::ok("sendChannelTextMessage", cmd),
                             PendingOp::SendChannel {
                                 message_id: message_id.to_string(),
                                 conversation: conversation.to_string(),
                             },
+                            now_ms,
+                            &mut out,
                         );
-                        self.translate_client_effects(effs, now_ms, &mut out);
                     } else {
                         self.mark_message_failed(
                             conversation,
@@ -2162,6 +4604,107 @@ impl MeshSession {
         self.push_contact_record(rec, now_ms)
     }
 
+    /// Toggles all three telemetry trust bits (`0x02 | 0x04 | 0x08`) on a contact.
+    pub fn set_trusted(
+        &mut self,
+        public_key_hex: &str,
+        trusted: bool,
+        now_ms: i64,
+    ) -> Vec<SessionEffect> {
+        let key_hex = public_key_hex.to_ascii_lowercase();
+        let Some(mut rec) = self.contacts.get(&key_hex).cloned() else {
+            return Vec::new();
+        };
+        if trusted {
+            rec.flags |= TRUSTED_FLAGS;
+        } else {
+            rec.flags &= !TRUSTED_FLAGS;
+        }
+        rec.last_mod = (now_ms / 1000).max(0) as u32;
+        self.push_contact_record(rec, now_ms)
+    }
+
+    /// Toggles MeshCore 1.18 remote console CLI access (`CONTACT_FLAG_REMOTE_CLI = 0x10`) on a contact.
+    pub fn set_remote_control(
+        &mut self,
+        public_key_hex: &str,
+        allowed: bool,
+        now_ms: i64,
+    ) -> Vec<SessionEffect> {
+        let key_hex = public_key_hex.to_ascii_lowercase();
+        let Some(mut rec) = self.contacts.get(&key_hex).cloned() else {
+            return Vec::new();
+        };
+        if allowed {
+            rec.flags |= CONTACT_FLAG_REMOTE_CLI;
+        } else {
+            rec.flags &= !CONTACT_FLAG_REMOTE_CLI;
+        }
+        rec.last_mod = (now_ms / 1000).max(0) as u32;
+        let label = if rec.name.is_empty() {
+            key_hex[..key_hex.len().min(12)].to_string()
+        } else {
+            rec.name.clone()
+        };
+        let mut out = self.push_contact_record(rec, now_ms);
+        out.push(SessionEffect::Log {
+            line: format!(
+                "{label} {} run commands on this radio",
+                if allowed { "may" } else { "may no longer" }
+            ),
+        });
+        out
+    }
+
+    /// Writes a contact from the 90-day removed archive back to the radio.
+    pub fn restore_contact(
+        &mut self,
+        public_key_hex: &str,
+        now_ms: i64,
+    ) -> Vec<SessionEffect> {
+        let key_hex = public_key_hex.to_ascii_lowercase();
+        let rec = self
+            .removed_contacts
+            .remove(&key_hex)
+            .map(|r| r.contact)
+            .or_else(|| self.contacts.get(&key_hex).cloned());
+        let Some(mut rec) = rec else {
+            return Vec::new();
+        };
+        rec.last_mod = (now_ms / 1000).max(0) as u32;
+        self.push_contact_record(rec, now_ms)
+    }
+
+    /// Drops a contact from the 90-day removed archive permanently.
+    pub fn forget_removed(&mut self, public_key_hex: &str) -> Vec<SessionEffect> {
+        let key_hex = public_key_hex.to_ascii_lowercase();
+        if self.removed_contacts.remove(&key_hex).is_some() {
+            vec![
+                SessionEffect::PersistRequired,
+                SessionEffect::MetaChanged,
+                SessionEffect::StateChanged,
+            ]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn archive_removed_contact(&mut self, contact: ContactRecord, by: &str, now_ms: i64) {
+        if now_ms > 0 {
+            self.removed_contacts
+                .retain(|_, r| now_ms - r.at_ms <= REMOVED_KEEP_MS);
+        }
+        let key = contact.public_key.to_ascii_lowercase();
+        self.removed_contacts.insert(
+            key,
+            RemovedContactRecord {
+                contact,
+                at_ms: now_ms,
+                by: by.to_string(),
+            },
+        );
+    }
+
     pub fn rename_contact(
         &mut self,
         public_key_hex: &str,
@@ -2177,6 +4720,26 @@ impl MeshSession {
             return Vec::new();
         };
         rec.name = trimmed.to_string();
+        rec.last_mod = (now_ms / 1000).max(0) as u32;
+        self.push_contact_record(rec, now_ms)
+    }
+
+    pub fn place_contact(
+        &mut self,
+        public_key_hex: &str,
+        lat: f64,
+        lon: f64,
+        now_ms: i64,
+    ) -> Vec<SessionEffect> {
+        if !lat.is_finite() || !lon.is_finite() {
+            return Vec::new();
+        }
+        let key_hex = public_key_hex.to_ascii_lowercase();
+        let Some(mut rec) = self.contacts.get(&key_hex).cloned() else {
+            return Vec::new();
+        };
+        rec.lat = lat;
+        rec.lon = lon;
         rec.last_mod = (now_ms / 1000).max(0) as u32;
         self.push_contact_record(rec, now_ms)
     }
@@ -2551,28 +5114,602 @@ impl MeshSession {
     }
 
     pub fn refresh_contacts(&mut self, now_ms: i64) -> Vec<SessionEffect> {
+        self.refresh_contacts_ext(true, now_ms)
+    }
+
+    /// Fetches contacts from the radio. When `force` is false and a `contacts_cursor` exists,
+    /// performs an incremental sync since `contacts_cursor`; when `force` is true, fetches
+    /// the full list and reconciles removed contacts into the 90-day archive.
+    pub fn refresh_contacts_ext(&mut self, force: bool, now_ms: i64) -> Vec<SessionEffect> {
         let mut out = Vec::new();
         let Some(client) = self.client.as_mut() else {
             return out;
         };
-        let (id, effs) = client.enqueue_get_contacts(None);
-        self.pending.insert(id, PendingOp::GetContacts);
+        let full = force || self.contacts_cursor == 0;
+        let since = if full { None } else { Some(self.contacts_cursor) };
+        let (id, effs) = client.enqueue_get_contacts(since);
+        self.pending.insert(id, PendingOp::GetContacts { full });
         self.translate_client_effects(effs, now_ms, &mut out);
         out
     }
 
+    /// 8-step sequential resync matching `packages/meshcore/src/session.ts#resync`:
+    /// `device` -> `self` -> `clock` -> `contacts` -> `channels` -> `autoAdd` -> `messages` -> `battery`.
     pub fn resync(&mut self, now_ms: i64) -> Vec<SessionEffect> {
         let mut out = Vec::new();
-        out.extend(self.refresh_contacts(now_ms));
-        out.extend(self.refresh_battery(now_ms));
-        out.extend(self.request_own_stats(now_ms));
-        out.extend(self.send_telemetry_req(None, now_ms));
-        let max_ch = self
-            .device_info
+        if self.client.is_none() {
+            return out;
+        }
+        let contacts_before: HashSet<String> = self.contacts.keys().cloned().collect();
+        let in_messages_before: HashSet<String> = self
+            .messages
+            .values()
+            .flat_map(|list| list.iter())
+            .filter(|m| m.direction == MessageDirection::In)
+            .map(|m| m.id.clone())
+            .collect();
+        self.active_resync = Some(ActiveResync {
+            stage: ResyncStage::Device,
+            contacts_before,
+            in_messages_before,
+            channels_remaining: 0,
+        });
+        self.resync_progress = Some(ResyncProgressRecord {
+            step: ResyncStage::Device.name().to_string(),
+            done: 0,
+            total: 8,
+            running: true,
+            new_contacts: 0,
+            new_messages: 0,
+            error: None,
+        });
+        if let Some(client) = self.client.as_mut() {
+            let (id, effs) = client.enqueue_device_query();
+            self.pending.insert(id, PendingOp::ResyncDevice);
+            self.translate_client_effects(effs, now_ms, &mut out);
+        }
+        out.push(SessionEffect::MetaChanged);
+        out.push(SessionEffect::StateChanged);
+        out
+    }
+
+    fn advance_resync(&mut self, next: ResyncStage, now_ms: i64, out: &mut Vec<SessionEffect>) {
+        if let Some(active) = self.active_resync.as_mut() {
+            active.stage = next;
+        } else {
+            return;
+        }
+        self.resync_progress = Some(ResyncProgressRecord {
+            step: next.name().to_string(),
+            done: next.index(),
+            total: 8,
+            running: true,
+            new_contacts: 0,
+            new_messages: 0,
+            error: None,
+        });
+        let Some(client) = self.client.as_mut() else {
+            self.fail_resync(next.name(), "Radio disconnected".into(), out);
+            return;
+        };
+        match next {
+            ResyncStage::Device => {
+                let (id, effs) = client.enqueue_device_query();
+                self.pending.insert(id, PendingOp::ResyncDevice);
+                self.translate_client_effects(effs, now_ms, out);
+            }
+            ResyncStage::SelfInfo => {
+                let app_name = if self.app_name.is_empty() {
+                    DEFAULT_APP_NAME.to_string()
+                } else {
+                    self.app_name.clone()
+                };
+                let (id, effs) = client.enqueue_app_start(&app_name);
+                self.pending.insert(id, PendingOp::ResyncSelf);
+                self.translate_client_effects(effs, now_ms, out);
+            }
+            ResyncStage::Clock => {
+                let (id, effs) = client.enqueue(RequestSpec::one(
+                    "getDeviceTime",
+                    commands::get_device_time(),
+                    FrameKind::CurrTime,
+                ));
+                self.pending.insert(id, PendingOp::ResyncClock);
+                self.translate_client_effects(effs, now_ms, out);
+            }
+            ResyncStage::Contacts => {
+                let (id, effs) = client.enqueue_get_contacts(None);
+                self.pending.insert(id, PendingOp::ResyncContacts);
+                self.translate_client_effects(effs, now_ms, out);
+            }
+            ResyncStage::Channels => {
+                self.probed_empty_channels.clear();
+                let max_ch = self
+                    .device_info
+                    .as_ref()
+                    .map(|d| d.max_channels.clamp(1, 64))
+                    .unwrap_or(DEFAULT_MAX_CHANNELS);
+                if let Some(active) = self.active_resync.as_mut() {
+                    active.channels_remaining = max_ch;
+                }
+                let mut all = Vec::new();
+                for idx in 0..max_ch {
+                    let (id, effs) = client.enqueue_get_channel(idx);
+                    self.pending.insert(id, PendingOp::ResyncChannel(idx));
+                    all.extend(effs);
+                }
+                self.translate_client_effects(all, now_ms, out);
+            }
+            ResyncStage::AutoAdd => {
+                let (id, effs) = client.enqueue(RequestSpec::one(
+                    "getAutoAddConfig",
+                    commands::get_auto_add_config(),
+                    FrameKind::AutoAddConfig,
+                ));
+                self.pending.insert(id, PendingOp::ResyncAutoAdd);
+                self.translate_client_effects(effs, now_ms, out);
+            }
+            ResyncStage::Messages => {
+                let (id, effs) = client.enqueue_sync_next_message();
+                self.pending.insert(id, PendingOp::ResyncMessage);
+                self.translate_client_effects(effs, now_ms, out);
+            }
+            ResyncStage::Battery => {
+                let (id, effs) = client.enqueue(RequestSpec::one(
+                    "getBattAndStorage",
+                    commands::get_batt_and_storage(),
+                    FrameKind::BattAndStorage,
+                ));
+                self.pending.insert(id, PendingOp::ResyncBattery);
+                self.translate_client_effects(effs, now_ms, out);
+            }
+        }
+    }
+
+    fn finish_resync(&mut self, out: &mut Vec<SessionEffect>) {
+        let Some(active) = self.active_resync.take() else {
+            return;
+        };
+        let new_contacts = self
+            .contacts
+            .keys()
+            .filter(|k| !active.contacts_before.contains(*k))
+            .count() as u32;
+        let new_messages = self
+            .messages
+            .values()
+            .flat_map(|list| list.iter())
+            .filter(|m| m.direction == MessageDirection::In && !active.in_messages_before.contains(&m.id))
+            .count() as u32;
+        self.resync_progress = Some(ResyncProgressRecord {
+            step: "done".to_string(),
+            done: 8,
+            total: 8,
+            running: false,
+            new_contacts,
+            new_messages,
+            error: None,
+        });
+        out.push(SessionEffect::Log {
+            line: format!(
+                "refreshed from the radio: {new_contacts} new contacts, {new_messages} new messages"
+            ),
+        });
+    }
+
+    fn fail_resync(&mut self, step: &str, error: String, out: &mut Vec<SessionEffect>) {
+        let done = self
+            .active_resync
+            .take()
+            .map(|a| a.stage.index())
+            .unwrap_or(0);
+        self.resync_progress = Some(ResyncProgressRecord {
+            step: step.to_string(),
+            done,
+            total: 8,
+            running: false,
+            new_contacts: 0,
+            new_messages: 0,
+            error: Some(error.clone()),
+        });
+        out.push(SessionEffect::Log {
+            line: format!("refresh stopped at {step}: {error}"),
+        });
+    }
+
+    /// Reads the radio's clock and sets it to ours if it lags behind by more than `slack_secs`
+    /// (`0` for manual sync matching `session.ts#syncClock(0)`).
+    pub fn sync_own_clock(&mut self, slack_secs: u32, now_ms: i64) -> Vec<SessionEffect> {
+        let mut out = Vec::new();
+        let Some(client) = self.client.as_mut() else {
+            return out;
+        };
+        let (id, effs) = client.enqueue(RequestSpec::one(
+            "getDeviceTime",
+            commands::get_device_time(),
+            FrameKind::CurrTime,
+        ));
+        self.pending
+            .insert(id, PendingOp::SyncOwnClock { slack_secs });
+        self.translate_client_effects(effs, now_ms, &mut out);
+        out
+    }
+
+    /// Syncs the radio's screen timezone offset (`tz.offset`, whole hours -12..=+14, MeshCore 1.18)
+    /// when it differs from `tz_offset_min` (e.g. +360 for UTC+6).
+    pub fn sync_time_zone(&mut self, tz_offset_min: i32, now_ms: i64) -> Vec<SessionEffect> {
+        let mut out = Vec::new();
+        if !self.has_own_cli() {
+            return out;
+        }
+        let target_hours = ((tz_offset_min as f64 / 60.0).round() as i32).clamp(-12, 14);
+        self.enqueue_quiet_cli("get tz.offset", QuietCliKind::TzGet { target_hours }, now_ms, &mut out);
+        out
+    }
+
+    pub fn set_auto_add_config(
+        &mut self,
+        config: u8,
+        max_hops: u8,
+        now_ms: i64,
+    ) -> Vec<SessionEffect> {
+        let mut out = Vec::new();
+        let Some(client) = self.client.as_mut() else {
+            return out;
+        };
+        let (id, effs) = client.enqueue(RequestSpec::ok(
+            "setAutoAddConfig",
+            commands::set_auto_add_config(config, Some(max_hops)),
+        ));
+        self.pending
+            .insert(id, PendingOp::SetAutoAddConfig { config, max_hops });
+        self.translate_client_effects(effs, now_ms, &mut out);
+        out
+    }
+
+    pub fn get_auto_add_config(&mut self, now_ms: i64) -> Vec<SessionEffect> {
+        let mut out = Vec::new();
+        let Some(client) = self.client.as_mut() else {
+            return out;
+        };
+        let (id, effs) = client.enqueue(RequestSpec::one(
+            "getAutoAddConfig",
+            commands::get_auto_add_config(),
+            FrameKind::AutoAddConfig,
+        ));
+        self.pending.insert(id, PendingOp::GetAutoAddConfig);
+        self.translate_client_effects(effs, now_ms, &mut out);
+        out
+    }
+
+    pub fn get_allowed_repeat_freq(&mut self, now_ms: i64) -> Vec<SessionEffect> {
+        let mut out = Vec::new();
+        let Some(client) = self.client.as_mut() else {
+            return out;
+        };
+        let (id, effs) = client.enqueue(RequestSpec::one(
+            "getAllowedRepeatFreq",
+            commands::get_allowed_repeat_freq(),
+            FrameKind::AllowedRepeatFreq,
+        ));
+        self.pending.insert(id, PendingOp::GetAllowedRepeatFreq);
+        self.translate_client_effects(effs, now_ms, &mut out);
+        out
+    }
+
+    pub fn refresh_tuning(&mut self, now_ms: i64) -> Vec<SessionEffect> {
+        let mut out = Vec::new();
+        let Some(client) = self.client.as_mut() else {
+            return out;
+        };
+        let (id, effs) = client.enqueue(RequestSpec::one(
+            "getTuningParams",
+            commands::get_tuning_params(),
+            FrameKind::TuningParams,
+        ));
+        self.pending.insert(id, PendingOp::GetTuningParams);
+        self.translate_client_effects(effs, now_ms, &mut out);
+        out
+    }
+
+    pub fn set_tuning(
+        &mut self,
+        rx_delay_base: f64,
+        airtime_factor: f64,
+        now_ms: i64,
+    ) -> Vec<SessionEffect> {
+        let mut out = Vec::new();
+        let Some(client) = self.client.as_mut() else {
+            return out;
+        };
+        let (id, effs) = client.enqueue(RequestSpec::ok(
+            "setTuningParams",
+            commands::set_tuning_params(rx_delay_base, airtime_factor),
+        ));
+        self.pending.insert(
+            id,
+            PendingOp::SetTuningParams {
+                rx_delay_base,
+                airtime_factor,
+            },
+        );
+        self.translate_client_effects(effs, now_ms, &mut out);
+        out
+    }
+
+    pub fn refresh_custom_vars(&mut self, now_ms: i64) -> Vec<SessionEffect> {
+        let mut out = Vec::new();
+        let Some(client) = self.client.as_mut() else {
+            return out;
+        };
+        let (id, effs) = client.enqueue(RequestSpec::one(
+            "getCustomVars",
+            commands::get_custom_vars(),
+            FrameKind::CustomVars,
+        ));
+        self.pending.insert(id, PendingOp::GetCustomVars);
+        self.translate_client_effects(effs, now_ms, &mut out);
+        out
+    }
+
+    pub fn set_custom_var(&mut self, name: &str, value: &str, now_ms: i64) -> Vec<SessionEffect> {
+        let mut out = Vec::new();
+        let Some(client) = self.client.as_mut() else {
+            return out;
+        };
+        let (id, effs) = client.enqueue(RequestSpec::ok(
+            "setCustomVar",
+            commands::set_custom_var(name, value),
+        ));
+        self.pending.insert(
+            id,
+            PendingOp::SetCustomVar {
+                name: name.to_string(),
+                value: value.to_string(),
+            },
+        );
+        self.translate_client_effects(effs, now_ms, &mut out);
+        out
+    }
+
+    fn has_own_cli(&self) -> bool {
+        self.device_info
             .as_ref()
-            .map(|d| d.max_channels.clamp(1, 32))
-            .unwrap_or(DEFAULT_MAX_CHANNELS);
-        self.enqueue_channels_and_sync(max_ch, now_ms, &mut out);
+            .is_some_and(|d| d.firmware_ver_code >= 14)
+    }
+
+    fn enqueue_quiet_cli(
+        &mut self,
+        cmd: &str,
+        kind: QuietCliKind,
+        now_ms: i64,
+        out: &mut Vec<SessionEffect>,
+    ) {
+        let tag = self.alloc_cli_tag();
+        let wire_cmd = format!("{tag}|{cmd}");
+        let Some(client) = self.client.as_mut() else {
+            return;
+        };
+        let (id, effs) = client.enqueue(RequestSpec::one(
+            "runCliCommand",
+            commands::run_cli_command(&wire_cmd),
+            FrameKind::CliReply,
+        ));
+        self.pending.insert(id, PendingOp::QuietCli { kind, tag });
+        self.translate_client_effects(effs, now_ms, out);
+    }
+
+    /// Reads the radio's Wi-Fi configuration (`get wifi.ssid`, `wifi.enabled`, `wifi.status`, `wifi.ip`)
+    /// into `wifi_state` without polluting `own_console`.
+    pub fn read_wifi(&mut self, now_ms: i64) -> Vec<SessionEffect> {
+        let mut out = Vec::new();
+        if !self.has_own_cli() {
+            if self.wifi_state.take().is_some() {
+                out.push(SessionEffect::MetaChanged);
+                out.push(SessionEffect::StateChanged);
+            }
+            return out;
+        }
+        self.enqueue_quiet_cli("get wifi.ssid", QuietCliKind::WifiSsid, now_ms, &mut out);
+        out
+    }
+
+    /// Reads the radio's Wi-Fi password (`get wifi.pwd`, MeshCore 1.18) into `wifi_state.password`.
+    pub fn read_wifi_password(&mut self, now_ms: i64) -> Vec<SessionEffect> {
+        let mut out = Vec::new();
+        if !self.has_own_cli() {
+            return out;
+        }
+        self.enqueue_quiet_cli("get wifi.pwd", QuietCliKind::WifiPassword, now_ms, &mut out);
+        out
+    }
+
+    /// Enables or disables the radio's Wi-Fi (`set wifi.enabled 1|0`), taking effect on reboot.
+    pub fn set_wifi_enabled(&mut self, on: bool, now_ms: i64) -> Vec<SessionEffect> {
+        let mut out = Vec::new();
+        if !self.has_own_cli() {
+            return out;
+        }
+        let cmd = if on {
+            "set wifi.enabled 1"
+        } else {
+            "set wifi.enabled 0"
+        };
+        self.enqueue_quiet_cli(cmd, QuietCliKind::WifiSetEnabled { on }, now_ms, &mut out);
+        out
+    }
+
+    /// Writes the radio's Wi-Fi SSID and password (`set wifi.ssid`, `set wifi.pwd`), taking effect on reboot.
+    pub fn set_wifi_network(
+        &mut self,
+        ssid: &str,
+        password: &str,
+        now_ms: i64,
+    ) -> Vec<SessionEffect> {
+        let mut out = Vec::new();
+        if !self.has_own_cli() {
+            return out;
+        }
+        let ssid_trim = ssid.trim();
+        if ssid_trim.is_empty() || ssid_trim.len() > WIFI_SSID_MAX {
+            out.push(SessionEffect::Log {
+                line: format!("a network name is 1 to {WIFI_SSID_MAX} characters"),
+            });
+            return out;
+        }
+        if password.len() > WIFI_PASSWORD_MAX {
+            out.push(SessionEffect::Log {
+                line: format!("a Wi-Fi password is at most {WIFI_PASSWORD_MAX} characters"),
+            });
+            return out;
+        }
+        let cmd = format!("set wifi.ssid {ssid_trim}");
+        self.enqueue_quiet_cli(
+            &cmd,
+            QuietCliKind::WifiSetSsid {
+                ssid: ssid_trim.to_string(),
+                password: password.to_string(),
+            },
+            now_ms,
+            &mut out,
+        );
+        out
+    }
+
+    /// Turns the radio off via unanswered `poweroff` CLI command (MeshCore 1.18).
+    pub fn power_off(&mut self, now_ms: i64) -> Vec<SessionEffect> {
+        let mut out = Vec::new();
+        let Some(client) = self.client.as_mut() else {
+            return out;
+        };
+        let (id, effs) = client.enqueue(RequestSpec::answerless(
+            "poweroff",
+            commands::run_cli_command("poweroff"),
+        ));
+        self.pending.insert(id, PendingOp::PowerOff);
+        self.translate_client_effects(effs, now_ms, &mut out);
+        out
+    }
+
+    /// Queries a sensor's min/max/avg series over the last `window_secs`.
+    pub fn request_sensor_series(
+        &mut self,
+        public_key_hex: &str,
+        window_secs: u32,
+        now_ms: i64,
+    ) -> Vec<SessionEffect> {
+        let mut out = Vec::new();
+        let key_hex = public_key_hex.to_ascii_lowercase();
+        let Ok(pk) = from_hex(&key_hex) else {
+            return out;
+        };
+        let body = commands::avg_min_max_request(window_secs, 0);
+        let Ok(cmd) = commands::send_binary_req(&pk, &body) else {
+            return out;
+        };
+        let Some(client) = self.client.as_mut() else {
+            return out;
+        };
+        let (id, effs) =
+            client.enqueue(RequestSpec::one("sendBinaryAvgMinMax", cmd, FrameKind::Sent));
+        self.pending.insert(
+            id,
+            PendingOp::SendBinaryAvgMinMax {
+                key: key_hex.clone(),
+                window_secs,
+            },
+        );
+        self.translate_client_effects(effs, now_ms, &mut out);
+        self.start_remote_activity(&key_hex, "min/max/avg", now_ms, &mut out);
+        out
+    }
+
+    /// Subscribes to threshold-triggered sensor push readings (MeshCore 1.18).
+    pub fn watch_sensor(
+        &mut self,
+        public_key_hex: &str,
+        thresholds: Vec<PushThreshold>,
+        now_ms: i64,
+    ) -> Vec<SessionEffect> {
+        let mut out = Vec::new();
+        let key_hex = public_key_hex.to_ascii_lowercase();
+        let Ok(pk) = from_hex(&key_hex) else {
+            return out;
+        };
+        let kept = self.sensor_watches.get(&key_hex).cloned();
+        let tag = kept
+            .as_ref()
+            .map(|w| w.tag)
+            .filter(|&t| t != 0)
+            .unwrap_or_else(|| self.alloc_tag(now_ms));
+        let Ok(body) = subscribe_request(tag, f64::from(PUSH_MAX_SECS), &thresholds) else {
+            return out;
+        };
+        let Ok(cmd) = commands::send_binary_req(&pk, &body) else {
+            return out;
+        };
+        let state = if kept.as_ref().is_some_and(|w| w.state == "on") {
+            "on".to_string()
+        } else {
+            "asking".to_string()
+        };
+        self.sensor_watches.insert(
+            key_hex.clone(),
+            SensorWatchRecord {
+                tag,
+                thresholds,
+                state,
+                until_ms: kept.as_ref().and_then(|w| w.until_ms),
+                region: kept.as_ref().and_then(|w| w.region.clone()),
+                asked_at_ms: now_ms,
+            },
+        );
+        if let Some(client) = self.client.as_mut() {
+            let (id, effs) =
+                client.enqueue(RequestSpec::one("sendBinarySubscribe", cmd, FrameKind::Sent));
+            self.pending.insert(
+                id,
+                PendingOp::SendBinarySubscribe {
+                    key: key_hex.clone(),
+                    tag,
+                },
+            );
+            self.translate_client_effects(effs, now_ms, &mut out);
+            self.start_remote_activity(&key_hex, "sensor push", now_ms, &mut out);
+        }
+        out.push(SessionEffect::PersistRequired);
+        out.push(SessionEffect::MetaChanged);
+        out.push(SessionEffect::StateChanged);
+        out
+    }
+
+    /// Cancels threshold-triggered sensor push readings (MeshCore 1.18).
+    pub fn unwatch_sensor(&mut self, public_key_hex: &str, now_ms: i64) -> Vec<SessionEffect> {
+        let mut out = Vec::new();
+        let key_hex = public_key_hex.to_ascii_lowercase();
+        self.sensor_watches.remove(&key_hex);
+        if let Ok(pk) = from_hex(&key_hex) {
+            let body = unsubscribe_request();
+            if let Ok(cmd) = commands::send_binary_req(&pk, &body) {
+                if let Some(client) = self.client.as_mut() {
+                    let (id, effs) = client.enqueue(RequestSpec::one(
+                        "sendBinaryUnsubscribe",
+                        cmd,
+                        FrameKind::Sent,
+                    ));
+                    self.pending.insert(
+                        id,
+                        PendingOp::SendBinaryUnsubscribe {
+                            key: key_hex.clone(),
+                        },
+                    );
+                    self.translate_client_effects(effs, now_ms, &mut out);
+                }
+            }
+        }
+        out.push(SessionEffect::PersistRequired);
+        out.push(SessionEffect::MetaChanged);
+        out.push(SessionEffect::StateChanged);
         out
     }
 
@@ -2628,7 +5765,22 @@ impl MeshSession {
         now_ms: i64,
     ) -> Vec<SessionEffect> {
         let mut out = Vec::new();
-        let normalized = region.and_then(region_name);
+        let normalized = match region.map(str::trim).filter(|s| !s.is_empty()) {
+            None => None,
+            Some(raw) => {
+                let name = raw.strip_prefix('#').unwrap_or(raw);
+                if name.is_empty()
+                    || name.len() > REGION_NAME_MAX
+                    || name.chars().any(|c| c.is_whitespace() || c == ',' || c == '\0')
+                {
+                    out.push(SessionEffect::Log {
+                        line: format!("invalid region name: {raw}"),
+                    });
+                    return out;
+                }
+                Some(name.to_string())
+            }
+        };
         let cmd = match normalized.as_deref() {
             Some(name) => {
                 let key = region_key(name);
@@ -2652,6 +5804,465 @@ impl MeshSession {
         out
     }
 
+    /// A channel's own region (`"*"` for unscoped, or a region name without `#`);
+    /// `None` when the channel follows the radio's default region.
+    pub fn channel_region(&self, channel_index: u8) -> Option<String> {
+        let ch = self.channels.get(&channel_index)?;
+        self.channel_regions
+            .get(&ch.secret.to_ascii_lowercase())
+            .cloned()
+    }
+
+    /// Gives a channel a region of its own (`"*"` for unscoped, `None` to follow the radio's).
+    /// Keyed by the channel's 16-byte secret hex so it survives slot moves and backups.
+    pub fn set_channel_region(
+        &mut self,
+        channel_index: u8,
+        region: Option<&str>,
+    ) -> Vec<SessionEffect> {
+        let mut out = Vec::new();
+        let Some(secret) = self
+            .channels
+            .get(&channel_index)
+            .map(|c| c.secret.to_ascii_lowercase())
+        else {
+            return out;
+        };
+        match region.map(str::trim).filter(|s| !s.is_empty()) {
+            None => {
+                self.channel_regions.remove(&secret);
+            }
+            Some(UNSCOPED) => {
+                self.channel_regions.insert(secret, UNSCOPED.to_string());
+            }
+            Some(raw) => {
+                let name = raw.strip_prefix('#').unwrap_or(raw);
+                if name.is_empty()
+                    || name.len() > REGION_NAME_MAX
+                    || name.chars().any(|c| c.is_whitespace() || c == ',' || c == '\0')
+                {
+                    return out;
+                }
+                self.channel_regions.insert(secret, name.to_string());
+            }
+        }
+        out.push(SessionEffect::PersistRequired);
+        out.push(SessionEffect::MetaChanged);
+        out.push(SessionEffect::StateChanged);
+        out
+    }
+
+    fn channel_flood_override(&self, channel_index: u8) -> ChannelFloodOverride {
+        let code = self
+            .device_info
+            .as_ref()
+            .map(|d| d.firmware_ver_code)
+            .unwrap_or(0);
+        let support_channel = code >= 8;
+        let support_unscoped = code >= 12;
+        let own = self
+            .channels
+            .get(&channel_index)
+            .and_then(|c| self.channel_regions.get(&c.secret.to_ascii_lowercase()))
+            .map(String::as_str);
+        let radio = self.flood_region.as_deref();
+        if own == Some(UNSCOPED) && support_unscoped && radio.is_some() {
+            ChannelFloodOverride::Unscoped
+        } else if let Some(name) = own {
+            if name != UNSCOPED && Some(name) != radio && support_channel {
+                ChannelFloodOverride::Scoped(region_key(name))
+            } else {
+                ChannelFloodOverride::None
+            }
+        } else {
+            ChannelFloodOverride::None
+        }
+    }
+
+    fn enqueue_channel_scoped_request(
+        &mut self,
+        channel_index: u8,
+        req: RequestSpec,
+        op: PendingOp,
+        now_ms: i64,
+        out: &mut Vec<SessionEffect>,
+    ) {
+        let mode = self.channel_flood_override(channel_index);
+        let Some(client) = self.client.as_mut() else {
+            return;
+        };
+        let mut all = Vec::new();
+        match mode {
+            ChannelFloodOverride::Scoped(key) => {
+                if let Ok(cmd) = commands::set_flood_scope(Some(&key)) {
+                    let (id, effs) = client.enqueue(RequestSpec::ok("setFloodScope", cmd));
+                    self.pending.insert(id, PendingOp::SetTempFloodScope);
+                    all.extend(effs);
+                }
+            }
+            ChannelFloodOverride::Unscoped => {
+                let cmd = commands::set_flood_unscoped();
+                let (id, effs) = client.enqueue(RequestSpec::ok("setFloodUnscoped", cmd));
+                self.pending.insert(id, PendingOp::SetTempFloodScope);
+                all.extend(effs);
+            }
+            ChannelFloodOverride::None => {}
+        }
+
+        let (id, effs) = client.enqueue(req);
+        self.pending.insert(id, op);
+        all.extend(effs);
+
+        if mode != ChannelFloodOverride::None {
+            if let Ok(cmd) = commands::set_flood_scope(None) {
+                let (id, effs) = client.enqueue(RequestSpec::ok("setFloodScope", cmd));
+                self.pending.insert(id, PendingOp::ClearTempFloodScope);
+                all.extend(effs);
+            }
+        }
+        self.translate_client_effects(all, now_ms, out);
+    }
+
+    /// Surveys repeaters in direct range for the regions they carry, mirroring
+    /// `MeshSession.askRegions` in `packages/meshcore/src/session.ts`.
+    pub fn start_region_survey(
+        &mut self,
+        listen_ms: Option<u64>,
+        now_ms: i64,
+    ) -> Vec<SessionEffect> {
+        let mut out = Vec::new();
+        if let Some(prev) = self.active_region_survey.take() {
+            if let Some(tid) = prev.timer_id {
+                self.cancel_timer_id(tid, &mut out);
+            }
+        }
+        if self.client.is_none() || self.status != SessionStatus::Ready {
+            self.region_survey = Some(RegionSurveySnapshot {
+                phase: "error".into(),
+                done: 0,
+                total: 0,
+                asked: 0,
+                answered: 0,
+                regions: Vec::new(),
+                error: Some("Radio disconnected".into()),
+            });
+            out.push(SessionEffect::MetaChanged);
+            out.push(SessionEffect::StateChanged);
+            return out;
+        }
+        let listen = listen_ms.unwrap_or(REGION_LISTEN_MS).max(1);
+        let tag = self.alloc_tag(now_ms);
+        let payload = commands::node_discover_request(tag, 1 << ADV_TYPE_REPEATER, false, 0);
+        let cmd = commands::send_control_data(&payload);
+
+        self.active_region_survey = Some(ActiveRegionSurvey {
+            discover_tag: Some(tag),
+            heard: HashMap::new(),
+            queue: Vec::new(),
+            cursor: 0,
+            answered: 0,
+            counts: BTreeMap::new(),
+            awaiting_tag: None,
+            reset_path_key: None,
+            timer_id: None,
+        });
+        self.region_survey = Some(RegionSurveySnapshot {
+            phase: "listening".into(),
+            done: 0,
+            total: 0,
+            asked: 0,
+            answered: 0,
+            regions: Vec::new(),
+            error: None,
+        });
+
+        if let Some(client) = self.client.as_mut() {
+            let (id, effs) = client.enqueue(RequestSpec::ok("sendNodeDiscover", cmd));
+            self.pending.insert(
+                id,
+                PendingOp::RegionSurveyDiscover {
+                    tag,
+                    listen_ms: listen,
+                },
+            );
+            self.translate_client_effects(effs, now_ms, &mut out);
+        }
+        out.push(SessionEffect::MetaChanged);
+        out.push(SessionEffect::StateChanged);
+        out
+    }
+
+    pub fn clear_region_survey(&mut self) -> Vec<SessionEffect> {
+        let mut out = Vec::new();
+        if let Some(prev) = self.active_region_survey.take() {
+            if let Some(tid) = prev.timer_id {
+                self.cancel_timer_id(tid, &mut out);
+            }
+        }
+        if self.region_survey.take().is_some() {
+            out.push(SessionEffect::MetaChanged);
+            out.push(SessionEffect::StateChanged);
+        }
+        out
+    }
+
+    fn on_region_survey_listen_done(
+        &mut self,
+        timer_id: u64,
+        now_ms: i64,
+        out: &mut Vec<SessionEffect>,
+    ) {
+        let Some(mut survey) = self.active_region_survey.take() else {
+            return;
+        };
+        if survey.timer_id != Some(timer_id) {
+            self.active_region_survey = Some(survey);
+            return;
+        }
+        survey.timer_id = None;
+        survey.discover_tag = None;
+
+        let strangers = self
+            .device_info
+            .as_ref()
+            .is_some_and(|d| d.firmware_ver_code >= 13);
+        let mut candidates: Vec<(String, f64)> = survey
+            .heard
+            .iter()
+            .filter(|(key, (kind, known, _))| {
+                *kind == ADV_TYPE_REPEATER && (*known || (strangers && key.len() == 64))
+            })
+            .map(|(key, (_, _, snr))| (key.clone(), *snr))
+            .collect();
+        candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        candidates.truncate(REGION_ASK_MAX);
+
+        survey.queue = candidates.into_iter().map(|(k, _)| k).collect();
+        survey.cursor = 0;
+        self.active_region_survey = Some(survey);
+        self.ask_next_region_repeater(now_ms, out);
+    }
+
+    fn on_region_survey_wait_timeout(
+        &mut self,
+        timer_id: u64,
+        tag: u32,
+        now_ms: i64,
+        out: &mut Vec<SessionEffect>,
+    ) {
+        let Some(survey) = self.active_region_survey.as_mut() else {
+            return;
+        };
+        if survey.timer_id != Some(timer_id) || survey.awaiting_tag != Some(tag) {
+            return;
+        }
+        survey.timer_id = None;
+        survey.awaiting_tag = None;
+        if let Some(key) = survey.queue.get(survey.cursor) {
+            let label = self
+                .contacts
+                .get(key)
+                .map(|c| c.name.as_str())
+                .filter(|n| !n.is_empty())
+                .unwrap_or(&key[..key.len().min(12)]);
+            out.push(SessionEffect::Log {
+                line: format!("region: {label}: timed out"),
+            });
+        }
+        survey.cursor += 1;
+        self.ask_next_region_repeater(now_ms, out);
+    }
+
+    fn ask_next_region_repeater(&mut self, now_ms: i64, out: &mut Vec<SessionEffect>) {
+        loop {
+            let Some(survey) = self.active_region_survey.as_mut() else {
+                return;
+            };
+            if survey.cursor >= survey.queue.len() {
+                let survey = self.active_region_survey.take().unwrap();
+                let mut regions: Vec<RegionSurveyEntry> = survey
+                    .counts
+                    .into_iter()
+                    .map(|(name, repeaters)| RegionSurveyEntry { name, repeaters })
+                    .collect();
+                regions.sort_by(|a, b| b.repeaters.cmp(&a.repeaters).then_with(|| a.name.cmp(&b.name)));
+                let summary = if regions.is_empty() {
+                    "nothing".to_string()
+                } else {
+                    regions
+                        .iter()
+                        .map(|r| format!("{} {}", r.name, r.repeaters))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                out.push(SessionEffect::Log {
+                    line: format!(
+                        "region: {} of {} repeater(s) said what they carry: {summary}",
+                        survey.answered,
+                        survey.queue.len()
+                    ),
+                });
+                let total = survey.queue.len() as u32;
+                self.region_survey = Some(RegionSurveySnapshot {
+                    phase: "done".into(),
+                    done: total,
+                    total,
+                    asked: total,
+                    answered: survey.answered,
+                    regions,
+                    error: None,
+                });
+                out.push(SessionEffect::MetaChanged);
+                out.push(SessionEffect::StateChanged);
+                return;
+            }
+
+            let key = survey.queue[survey.cursor].clone();
+            let done = survey.cursor as u32;
+            let total = survey.queue.len() as u32;
+            let answered = survey.answered;
+            let Ok(pk_bytes) = from_hex(&key) else {
+                survey.cursor += 1;
+                continue;
+            };
+            let body = regions_request();
+            let Ok(anon_cmd) = commands::send_anon_req(&pk_bytes, &body) else {
+                survey.cursor += 1;
+                continue;
+            };
+
+            let temp_route_cmd = self.contacts.get(&key).and_then(|c| {
+                if c.out_path_len != OUT_PATH_UNKNOWN {
+                    return None;
+                }
+                let input = commands::ContactRecordInput {
+                    public_key: pk_bytes.clone(),
+                    kind: c.kind,
+                    flags: c.flags,
+                    out_path_len: 0,
+                    out_path: Vec::new(),
+                    name: c.name.clone(),
+                    last_advert: c.last_advert,
+                    lat: c.lat,
+                    lon: c.lon,
+                    last_mod: Some(c.last_mod),
+                };
+                commands::add_update_contact(&input).ok()
+            });
+
+            survey.reset_path_key = if temp_route_cmd.is_some() {
+                Some(key.clone())
+            } else {
+                None
+            };
+            survey.awaiting_tag = None;
+
+            self.region_survey = Some(RegionSurveySnapshot {
+                phase: "asking".into(),
+                done,
+                total,
+                asked: total,
+                answered,
+                regions: Vec::new(),
+                error: None,
+            });
+
+            let Some(client) = self.client.as_mut() else {
+                self.active_region_survey = None;
+                self.region_survey = Some(RegionSurveySnapshot {
+                    phase: "error".into(),
+                    done,
+                    total,
+                    asked: total,
+                    answered,
+                    regions: Vec::new(),
+                    error: Some("Radio disconnected".into()),
+                });
+                out.push(SessionEffect::MetaChanged);
+                out.push(SessionEffect::StateChanged);
+                return;
+            };
+
+            let mut all = Vec::new();
+            if let Some(route_cmd) = temp_route_cmd {
+                let (id, effs) = client.enqueue_saving_ok("addUpdateContact", route_cmd);
+                self.pending.insert(id, PendingOp::RegionSurveyTempRoute);
+                all.extend(effs);
+            }
+            let (id, effs) =
+                client.enqueue(RequestSpec::one("sendAnonReq", anon_cmd, FrameKind::Sent));
+            self.pending.insert(id, PendingOp::RegionSurveyAnonReq { key });
+            all.extend(effs);
+            self.translate_client_effects(all, now_ms, out);
+            out.push(SessionEffect::MetaChanged);
+            out.push(SessionEffect::StateChanged);
+            return;
+        }
+    }
+
+    fn region_reply_wait_ms(&self, key: &str, est_timeout_ms: u32, flood: bool) -> u64 {
+        let body_len = regions_request().len();
+        let size = ReplySize {
+            ask_bytes: 1 + 32 + sealed_bytes(4 + body_len),
+            answer_bytes: REGION_ANSWER_BYTES,
+            hold_ms: REGION_ANSWER_HOLD_MS,
+        };
+        let budget = if let Some(self_info) = self.self_info.as_ref().filter(|s| s.bandwidth_hz > 0)
+        {
+            let radio = AirtimeRadio {
+                bandwidth_hz: self_info.bandwidth_hz as f64,
+                spreading_factor: self_info.spreading_factor,
+                coding_rate: self_info.coding_rate,
+            };
+            let held = self.contacts.get(key);
+            let nearby = held
+                .map(|c| c.out_path_len == OUT_PATH_UNKNOWN || (c.out_path_len & 63) == 0)
+                .unwrap_or(true);
+            let way = if nearby {
+                ReplyWay {
+                    hops: 0,
+                    hash_size: 1,
+                    flood: false,
+                }
+            } else {
+                let c = held.unwrap();
+                ReplyWay {
+                    hops: (c.out_path_len & 63) as usize,
+                    hash_size: 1usize << ((c.out_path_len >> 6) & 3),
+                    flood,
+                }
+            };
+            reply_budget_ms(way, size, radio)
+        } else {
+            0.0
+        };
+        ((est_timeout_ms as f64) * 1.25 + 1_500.0 + REGION_ANSWER_HOLD_MS)
+            .max(budget)
+            .max(6_000.0)
+            .min(60_000.0) as u64
+    }
+
+    fn restore_region_survey_temp_route(&mut self, now_ms: i64, out: &mut Vec<SessionEffect>) {
+        let Some(reset_key) = self
+            .active_region_survey
+            .as_mut()
+            .and_then(|s| s.reset_path_key.take())
+        else {
+            return;
+        };
+        let Ok(pk) = from_hex(&reset_key) else {
+            return;
+        };
+        let Ok(cmd) = commands::reset_path(&pk) else {
+            return;
+        };
+        if let Some(client) = self.client.as_mut() {
+            let (id, effs) = client.enqueue(RequestSpec::ok("resetPath", cmd));
+            self.pending.insert(id, PendingOp::RegionSurveyRestoreRoute);
+            self.translate_client_effects(effs, now_ms, out);
+        }
+    }
+
     pub fn set_device_pin(&mut self, pin: u32, now_ms: i64) -> Vec<SessionEffect> {
         let mut out = Vec::new();
         let Some(client) = self.client.as_mut() else {
@@ -2661,7 +6272,27 @@ impl MeshSession {
             "setDevicePin",
             commands::set_device_pin(pin),
         ));
-        self.pending.insert(id, PendingOp::SetDevicePin(pin));
+        self.pending.insert(
+            id,
+            PendingOp::SetDevicePin { pin, reboot: false },
+        );
+        self.translate_client_effects(effs, now_ms, &mut out);
+        out
+    }
+
+    /// Sets the BLE PIN and automatically reboots the radio on `RESP_OK`
+    /// (matching `packages/meshcore/src/session.ts#setBlePin`).
+    pub fn set_device_pin_and_reboot(&mut self, pin: u32, now_ms: i64) -> Vec<SessionEffect> {
+        let mut out = Vec::new();
+        let Some(client) = self.client.as_mut() else {
+            return out;
+        };
+        let (id, effs) = client.enqueue(RequestSpec::ok(
+            "setDevicePin",
+            commands::set_device_pin(pin),
+        ));
+        self.pending
+            .insert(id, PendingOp::SetDevicePin { pin, reboot: true });
         self.translate_client_effects(effs, now_ms, &mut out);
         out
     }
@@ -2682,6 +6313,18 @@ impl MeshSession {
     }
 
     pub fn import_private_key(&mut self, key_hex: &str, now_ms: i64) -> Vec<SessionEffect> {
+        self.import_private_key_ext(key_hex, None, false, now_ms)
+    }
+
+    /// Imports a 64-byte (128-hex) private key, optionally renaming and rebooting the radio
+    /// upon `RESP_OK` (matching `packages/meshcore/src/session.ts#importKey`).
+    pub fn import_private_key_ext(
+        &mut self,
+        key_hex: &str,
+        name: Option<&str>,
+        reboot: bool,
+        now_ms: i64,
+    ) -> Vec<SessionEffect> {
         let mut out = Vec::new();
         let Ok(bytes) = from_hex(key_hex.trim()) else {
             return out;
@@ -2693,7 +6336,13 @@ impl MeshSession {
             return out;
         };
         let (id, effs) = client.enqueue(RequestSpec::ok("importPrivateKey", cmd));
-        self.pending.insert(id, PendingOp::ImportPrivateKey);
+        self.pending.insert(
+            id,
+            PendingOp::ImportPrivateKey {
+                name: name.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+                reboot,
+            },
+        );
         self.translate_client_effects(effs, now_ms, &mut out);
         out
     }
@@ -2844,18 +6493,22 @@ impl MeshSession {
         let Ok(cmd) = commands::send_telemetry_req(pk_vec.as_deref()) else {
             return out;
         };
+        let is_remote = pk_vec.is_some();
         let Some(client) = self.client.as_mut() else {
             return out;
         };
-        let expect = if pk_vec.is_some() {
+        let expect = if is_remote {
             FrameKind::Sent
         } else {
             FrameKind::Ok
         };
         let (id, effs) = client.enqueue(RequestSpec::one("sendTelemetryReq", cmd, expect));
         self.pending
-            .insert(id, PendingOp::SendTelemetryReq { target });
+            .insert(id, PendingOp::SendTelemetryReq { target: target.clone() });
         self.translate_client_effects(effs, now_ms, &mut out);
+        if is_remote {
+            self.start_remote_activity(&target, "telemetry", now_ms, &mut out);
+        }
         out
     }
 
@@ -2872,8 +6525,9 @@ impl MeshSession {
             return out;
         };
         let (id, effs) = client.enqueue(RequestSpec::one("sendStatusReq", cmd, FrameKind::Sent));
-        self.pending.insert(id, PendingOp::SendStatusReq { key: key_hex });
+        self.pending.insert(id, PendingOp::SendStatusReq { key: key_hex.clone() });
         self.translate_client_effects(effs, now_ms, &mut out);
+        self.start_remote_activity(&key_hex, "status", now_ms, &mut out);
         out
     }
 
@@ -2884,6 +6538,17 @@ impl MeshSession {
         offset: u16,
         now_ms: i64,
     ) -> Vec<SessionEffect> {
+        self.send_neighbours_req_ordered(public_key_hex, count, offset, 0, now_ms)
+    }
+
+    pub fn send_neighbours_req_ordered(
+        &mut self,
+        public_key_hex: &str,
+        count: u8,
+        offset: u16,
+        order: u8,
+        now_ms: i64,
+    ) -> Vec<SessionEffect> {
         let mut out = Vec::new();
         let key_hex = public_key_hex.to_ascii_lowercase();
         let Ok(pk) = from_hex(&key_hex) else {
@@ -2892,7 +6557,8 @@ impl MeshSession {
         out.extend(self.ensure_fresh_route_for(&key_hex, now_ms));
         let tag = self.alloc_tag(now_ms);
         let prefix_len = 4usize;
-        let body = commands::neighbours_request(count, offset, 0, prefix_len as u8, tag.to_le_bytes());
+        let body =
+            commands::neighbours_request(count, offset, order, prefix_len as u8, tag.to_le_bytes());
         let Ok(cmd) = commands::send_binary_req(&pk, &body) else {
             return out;
         };
@@ -2903,13 +6569,297 @@ impl MeshSession {
         self.pending.insert(
             id,
             PendingOp::SendNeighboursReq {
-                key: key_hex,
+                key: key_hex.clone(),
                 prefix_len,
                 offset,
+                order,
             },
         );
         self.translate_client_effects(effs, now_ms, &mut out);
+        let label = if offset > 0 { "more neighbours" } else { "neighbours" };
+        self.start_remote_activity(&key_hex, label, now_ms, &mut out);
         out
+    }
+
+    pub fn request_access_list(&mut self, public_key_hex: &str, now_ms: i64) -> Vec<SessionEffect> {
+        let mut out = Vec::new();
+        let key_hex = public_key_hex.to_ascii_lowercase();
+        let Ok(pk) = from_hex(&key_hex) else {
+            return out;
+        };
+        out.extend(self.ensure_fresh_route_for(&key_hex, now_ms));
+        let body = commands::access_list_request();
+        let Ok(cmd) = commands::send_binary_req(&pk, &body) else {
+            return out;
+        };
+        let Some(client) = self.client.as_mut() else {
+            return out;
+        };
+        let (id, effs) = client.enqueue(RequestSpec::one("requestAccessList", cmd, FrameKind::Sent));
+        self.pending
+            .insert(id, PendingOp::SendBinaryAccessList { key: key_hex.clone() });
+        self.translate_client_effects(effs, now_ms, &mut out);
+        self.start_remote_activity(&key_hex, "access list", now_ms, &mut out);
+        out
+    }
+
+    pub fn request_owner_info(&mut self, public_key_hex: &str, now_ms: i64) -> Vec<SessionEffect> {
+        let mut out = Vec::new();
+        let key_hex = public_key_hex.to_ascii_lowercase();
+        let Ok(pk) = from_hex(&key_hex) else {
+            return out;
+        };
+        out.extend(self.ensure_fresh_route_for(&key_hex, now_ms));
+        let body = commands::owner_info_request();
+        let Ok(cmd) = commands::send_binary_req(&pk, &body) else {
+            return out;
+        };
+        let Some(client) = self.client.as_mut() else {
+            return out;
+        };
+        let (id, effs) = client.enqueue(RequestSpec::one("requestOwnerInfo", cmd, FrameKind::Sent));
+        self.pending
+            .insert(id, PendingOp::SendBinaryOwnerInfo { key: key_hex.clone() });
+        self.translate_client_effects(effs, now_ms, &mut out);
+        self.start_remote_activity(&key_hex, "owner info", now_ms, &mut out);
+        out
+    }
+
+    pub fn request_node_mcrs(&mut self, public_key_hex: &str, now_ms: i64) -> Vec<SessionEffect> {
+        let mut out = Vec::new();
+        let key_hex = public_key_hex.to_ascii_lowercase();
+        let Ok(pk) = from_hex(&key_hex) else {
+            return out;
+        };
+        out.extend(self.ensure_fresh_route_for(&key_hex, now_ms));
+        let body = commands::mcrs_node_info_request();
+        let Ok(cmd) = commands::send_binary_req(&pk, &body) else {
+            return out;
+        };
+        let Some(client) = self.client.as_mut() else {
+            return out;
+        };
+        let (id, effs) = client.enqueue(RequestSpec::one("requestNodeMcrs", cmd, FrameKind::Sent));
+        self.pending
+            .insert(id, PendingOp::SendBinaryNodeMcrs { key: key_hex.clone() });
+        self.translate_client_effects(effs, now_ms, &mut out);
+        self.start_remote_activity(&key_hex, "meshcore-rs info", now_ms, &mut out);
+        out
+    }
+
+    /// Drops everything remembered locally about a managed remote node (role, stats, histories,
+    /// neighbours, ACL, owner info, MCRS info, settings, console), matching `session.ts:forgetNode`.
+    pub fn forget_node(&mut self, public_key_hex: &str) -> Vec<SessionEffect> {
+        let key_hex = public_key_hex.to_ascii_lowercase();
+        let mut changed = false;
+        changed |= self.logins.remove(&key_hex).is_some();
+        changed |= self.status_history.remove(&key_hex).is_some();
+        changed |= self.battery_history.remove(&key_hex).is_some();
+        changed |= self.reading_history.remove(&key_hex).is_some();
+        changed |= self.node_stats.remove(&key_hex).is_some();
+        changed |= self.node_stats_raw.remove(&key_hex).is_some();
+        changed |= self.telemetry.remove(&key_hex).is_some();
+        changed |= self.node_neighbours.remove(&key_hex).is_some();
+        changed |= self.node_neighbours_meta.remove(&key_hex).is_some();
+        changed |= self.access_lists.remove(&key_hex).is_some();
+        changed |= self.owner_info.remove(&key_hex).is_some();
+        changed |= self.node_mcrs.remove(&key_hex).is_some();
+        changed |= self.node_settings.remove(&key_hex).is_some();
+        changed |= self.consoles.remove(&key_hex).is_some();
+        if changed {
+            vec![
+                SessionEffect::PersistRequired,
+                SessionEffect::MetaChanged,
+                SessionEffect::StateChanged,
+            ]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Starts one of a node's reading lines (`"battery"`, `"noise"`, or `"{ch}:{type}"`) again from
+    /// its latest sample, returning a backup for Undo (`restore_node_readings`).
+    pub fn restart_reading_line(
+        &mut self,
+        public_key_hex: &str,
+        line: &str,
+    ) -> (Option<KeptReadingsBackup>, Vec<SessionEffect>) {
+        let key_hex = public_key_hex.to_ascii_lowercase();
+        let mut kept = KeptReadingsBackup {
+            key: key_hex.clone(),
+            battery: None,
+            status: None,
+            readings: None,
+        };
+        if line == "battery" {
+            if let Some(list) = self.battery_history.get(&key_hex) {
+                if list.len() > 1 {
+                    kept.battery = Some(list.clone());
+                    let last = list.last().cloned().into_iter().collect();
+                    self.battery_history.insert(key_hex.clone(), last);
+                }
+            }
+        }
+        if line == "battery" || line == "noise" {
+            if let Some(status) = self.status_history.get(&key_hex) {
+                let is_batt = line == "battery";
+                let has_val = |s: &StatusSampleRecord| {
+                    if is_batt {
+                        s.battery_mv.is_some()
+                    } else {
+                        s.noise_floor.is_some()
+                    }
+                };
+                if let Some(last_idx) = status.iter().rposition(has_val) {
+                    if status.iter().enumerate().any(|(i, s)| i != last_idx && has_val(s)) {
+                        kept.status = Some(status.clone());
+                        let next: Vec<StatusSampleRecord> = status
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, s)| {
+                                if i == last_idx || !has_val(s) {
+                                    Some(s.clone())
+                                } else {
+                                    let mut stripped = s.clone();
+                                    if is_batt {
+                                        stripped.battery_mv = None;
+                                    } else {
+                                        stripped.noise_floor = None;
+                                    }
+                                    if stripped.battery_mv.is_some() || stripped.noise_floor.is_some() {
+                                        Some(stripped)
+                                    } else {
+                                        None
+                                    }
+                                }
+                            })
+                            .collect();
+                        self.status_history.insert(key_hex.clone(), next);
+                    }
+                }
+            }
+        } else if let Some(record) = self.reading_history.get_mut(&key_hex) {
+            if let Some(series) = record.get(line) {
+                if series.len() > 1 {
+                    let mut map = BTreeMap::new();
+                    map.insert(line.to_string(), series.clone());
+                    kept.readings = Some(map);
+                    let last = series.last().cloned().into_iter().collect();
+                    record.insert(line.to_string(), last);
+                }
+            }
+        }
+        if kept.battery.is_none() && kept.status.is_none() && kept.readings.is_none() {
+            return (None, Vec::new());
+        }
+        (
+            Some(kept),
+            vec![
+                SessionEffect::PersistRequired,
+                SessionEffect::MetaChanged,
+                SessionEffect::StateChanged,
+            ],
+        )
+    }
+
+    /// Starts every history line of a node again from its latest sample, returning a backup
+    /// for Undo (`restore_node_readings`).
+    pub fn clear_node_readings(
+        &mut self,
+        public_key_hex: &str,
+    ) -> (Option<KeptReadingsBackup>, Vec<SessionEffect>) {
+        let key_hex = public_key_hex.to_ascii_lowercase();
+        let mut kept = KeptReadingsBackup {
+            key: key_hex.clone(),
+            battery: None,
+            status: None,
+            readings: None,
+        };
+        if let Some(list) = self.battery_history.get(&key_hex) {
+            if list.len() > 1 {
+                kept.battery = Some(list.clone());
+                let last = list.last().cloned().into_iter().collect();
+                self.battery_history.insert(key_hex.clone(), last);
+            }
+        }
+        if let Some(list) = self.status_history.get(&key_hex) {
+            if list.len() > 1 {
+                kept.status = Some(list.clone());
+                let last = list.last().cloned().into_iter().collect();
+                self.status_history.insert(key_hex.clone(), last);
+            }
+        }
+        if let Some(record) = self.reading_history.get_mut(&key_hex) {
+            let mut saved = BTreeMap::new();
+            for (id, series) in record.iter_mut() {
+                if series.len() > 1 {
+                    saved.insert(id.clone(), series.clone());
+                    if let Some(last) = series.last().cloned() {
+                        *series = vec![last];
+                    }
+                }
+            }
+            if !saved.is_empty() {
+                kept.readings = Some(saved);
+            }
+        }
+        if kept.battery.is_none() && kept.status.is_none() && kept.readings.is_none() {
+            return (None, Vec::new());
+        }
+        (
+            Some(kept),
+            vec![
+                SessionEffect::PersistRequired,
+                SessionEffect::MetaChanged,
+                SessionEffect::StateChanged,
+            ],
+        )
+    }
+
+    /// Restores reading histories cleared by `restart_reading_line` or `clear_node_readings`,
+    /// keeping any newer readings that arrived since.
+    pub fn restore_node_readings(&mut self, kept: KeptReadingsBackup) -> Vec<SessionEffect> {
+        let key = kept.key.to_ascii_lowercase();
+        let mut changed = false;
+        if let Some(was) = kept.battery {
+            let end = was.last().map(|s| s.at_ms).unwrap_or(i64::MIN);
+            let mut merged = was;
+            if let Some(now) = self.battery_history.get(&key) {
+                merged.extend(now.iter().filter(|s| s.at_ms > end).cloned());
+            }
+            self.battery_history.insert(key.clone(), merged);
+            changed = true;
+        }
+        if let Some(was) = kept.status {
+            let end = was.last().map(|s| s.at_ms).unwrap_or(i64::MIN);
+            let mut merged = was;
+            if let Some(now) = self.status_history.get(&key) {
+                merged.extend(now.iter().filter(|s| s.at_ms > end).cloned());
+            }
+            self.status_history.insert(key.clone(), merged);
+            changed = true;
+        }
+        if let Some(was_map) = kept.readings {
+            let dst = self.reading_history.entry(key).or_default();
+            for (id, was) in was_map {
+                let end = was.last().map(|s| s.at_ms).unwrap_or(i64::MIN);
+                let mut merged = was;
+                if let Some(now) = dst.get(&id) {
+                    merged.extend(now.iter().filter(|s| s.at_ms > end).cloned());
+                }
+                dst.insert(id, merged);
+            }
+            changed = true;
+        }
+        if changed {
+            vec![
+                SessionEffect::PersistRequired,
+                SessionEffect::MetaChanged,
+                SessionEffect::StateChanged,
+            ]
+        } else {
+            Vec::new()
+        }
     }
 
     pub fn send_trace_path(
@@ -2992,24 +6942,203 @@ impl MeshSession {
     }
 
     pub fn send_node_discover(&mut self, filter: u8, now_ms: i64) -> Vec<SessionEffect> {
+        self.send_node_discover_ext(filter, false, false, now_ms)
+    }
+
+    /// Sends a zero-hop prefix-only repeater discover for an active coverage survey,
+    /// sharing the same 4-asks-per-2-minutes repeater budget as "Who hears me".
+    pub fn send_survey_ask(&mut self, now_ms: i64) -> Vec<SessionEffect> {
+        self.send_node_discover_ext(1 << ADV_TYPE_REPEATER, true, true, now_ms)
+    }
+
+    fn send_node_discover_ext(
+        &mut self,
+        filter: u8,
+        prefix_only: bool,
+        for_survey: bool,
+        now_ms: i64,
+    ) -> Vec<SessionEffect> {
         let mut out = Vec::new();
+        self.who_hears
+            .asks
+            .retain(|&t| now_ms - t < WHO_HEARS_WINDOW_MS);
+        if self.who_hears.listening || self.who_hears.asks.len() >= WHO_HEARS_LIMIT {
+            if for_survey {
+                out.push(SessionEffect::SurveyAskResult {
+                    ok: false,
+                    replies: Vec::new(),
+                });
+            }
+            return out;
+        }
+        if self.status != SessionStatus::Ready || self.client.is_none() {
+            if for_survey {
+                out.push(SessionEffect::SurveyAskResult {
+                    ok: false,
+                    replies: Vec::new(),
+                });
+            } else {
+                self.who_hears.error = Some("Radio disconnected".into());
+                out.push(SessionEffect::MetaChanged);
+                out.push(SessionEffect::StateChanged);
+            }
+            return out;
+        }
+        if let Some(tid) = self.active_discover_timer_id.take() {
+            self.cancel_timer_id(tid, &mut out);
+        }
         let tag = self.alloc_tag(now_ms);
         self.discovered_nodes.clear();
         self.active_discover_tag = Some(tag);
-        let payload = commands::node_discover_request(tag, filter, false, 0);
+        self.active_discover_is_survey = for_survey;
+        self.who_hears.listening = true;
+        self.who_hears.started_at_ms = Some(now_ms);
+        self.who_hears.at_ms = Some(now_ms);
+        self.who_hears.asks.push(now_ms);
+        self.who_hears.error = None;
+        let payload = commands::node_discover_request(tag, filter, prefix_only, 0);
         let cmd = commands::send_control_data(&payload);
         if let Some(client) = self.client.as_mut() {
             let (id, effs) = client.enqueue(RequestSpec::ok("sendNodeDiscover", cmd));
             self.pending.insert(id, PendingOp::SendNodeDiscover { tag });
             self.translate_client_effects(effs, now_ms, &mut out);
         }
+        out.push(SessionEffect::MetaChanged);
         out.push(SessionEffect::StateChanged);
         out
     }
 
     pub fn stop_node_discover(&mut self) -> Vec<SessionEffect> {
+        let mut out = Vec::new();
+        if let Some(tid) = self.active_discover_timer_id.take() {
+            self.cancel_timer_id(tid, &mut out);
+        }
         self.active_discover_tag = None;
-        Vec::new()
+        if std::mem::take(&mut self.active_discover_is_survey) {
+            out.push(SessionEffect::SurveyAskResult {
+                ok: false,
+                replies: Vec::new(),
+            });
+        }
+        if self.who_hears.listening {
+            self.who_hears.listening = false;
+            out.push(SessionEffect::MetaChanged);
+            out.push(SessionEffect::StateChanged);
+        }
+        out
+    }
+
+    /// Sends a one-hop trace check to a single repeater during a coverage survey.
+    /// Trace hash widths are powers of two (`1`, `2`, `4`), matching `traceRoute` on Web.
+    pub fn send_survey_check(
+        &mut self,
+        key_hex: &str,
+        hash_bytes: u8,
+        now_ms: i64,
+    ) -> Vec<SessionEffect> {
+        let mut out = Vec::new();
+        let key = key_hex.to_ascii_lowercase();
+        let (size, flags): (usize, u8) = if hash_bytes >= 4 {
+            (4, 2)
+        } else if hash_bytes >= 2 {
+            (2, 1)
+        } else {
+            (1, 0)
+        };
+        if self.status != SessionStatus::Ready
+            || self.client.is_none()
+            || self.active_survey_check.is_some()
+        {
+            out.push(SessionEffect::SurveyCheckResult {
+                key,
+                ok: false,
+                refused: true,
+                snrs: Vec::new(),
+            });
+            return out;
+        }
+        let Some(prefix_hex) = key.get(..size * 2) else {
+            out.push(SessionEffect::SurveyCheckResult {
+                key,
+                ok: false,
+                refused: true,
+                snrs: Vec::new(),
+            });
+            return out;
+        };
+        let Ok(path_bytes) = from_hex(prefix_hex) else {
+            out.push(SessionEffect::SurveyCheckResult {
+                key,
+                ok: false,
+                refused: true,
+                snrs: Vec::new(),
+            });
+            return out;
+        };
+        let tag = self.alloc_tag(now_ms);
+        let cmd = commands::send_trace_path(tag, 0, flags, &path_bytes);
+        self.active_survey_check = Some(ActiveSurveyCheck {
+            tag,
+            key: key.clone(),
+            timer_id: None,
+        });
+        if let Some(client) = self.client.as_mut() {
+            let (id, effs) =
+                client.enqueue(RequestSpec::one("sendSurveyCheck", cmd, FrameKind::Sent));
+            self.pending.insert(id, PendingOp::SurveyCheck { tag, key });
+            self.translate_client_effects(effs, now_ms, &mut out);
+        }
+        out
+    }
+
+    /// Signs arbitrary bytes using the radio's own Ed25519 key via the chunked
+    /// `CMD_SIGN_START` / `CMD_SIGN_DATA` / `CMD_SIGN_FINISH` handshake.
+    pub fn sign_data(
+        &mut self,
+        request_id: u64,
+        data: Vec<u8>,
+        now_ms: i64,
+    ) -> Vec<SessionEffect> {
+        let mut out = Vec::new();
+        if data.is_empty() {
+            out.push(SessionEffect::SignResult {
+                request_id,
+                signature: None,
+                error: Some("nothing to sign".into()),
+            });
+            return out;
+        }
+        if self.status != SessionStatus::Ready || self.client.is_none() {
+            out.push(SessionEffect::SignResult {
+                request_id,
+                signature: None,
+                error: Some("radio disconnected".into()),
+            });
+            return out;
+        }
+        if self.active_sign.is_some() {
+            out.push(SessionEffect::SignResult {
+                request_id,
+                signature: None,
+                error: Some("signing already in progress".into()),
+            });
+            return out;
+        }
+        self.active_sign = Some(ActiveSign {
+            request_id,
+            data,
+            offset: 0,
+        });
+        if let Some(client) = self.client.as_mut() {
+            let (id, effs) = client.enqueue(RequestSpec::one(
+                "signStart",
+                commands::sign_start(),
+                FrameKind::SignStart,
+            ));
+            self.pending.insert(id, PendingOp::SignStart { request_id });
+            self.translate_client_effects(effs, now_ms, &mut out);
+        }
+        out
     }
 
     pub fn request_own_stats(&mut self, now_ms: i64) -> Vec<SessionEffect> {
@@ -3088,6 +7217,10 @@ impl MeshSession {
         self.timer_by_req_gen.clear();
         self.peer_data_pump_timers.clear();
         self.routing_timers.clear();
+        self.msg_ack_timers.clear();
+        self.msg_retry_timers.clear();
+        self.msg_silence_timers.clear();
+        self.reaction_silence_timers.clear();
         for timer_id in ids {
             out.push(SessionEffect::CancelTimer { timer_id });
         }
@@ -3104,6 +7237,7 @@ impl MeshSession {
         for effect in effects {
             match effect {
                 ClientEffect::SendFrame { id, bytes } => {
+                    self.record_frame_entry("out", &bytes, now_ms);
                     out.push(SessionEffect::SendFrame {
                         write_id: id.0,
                         bytes,
@@ -3137,7 +7271,119 @@ impl MeshSession {
                     dirty |= d;
                     persist |= p;
                 }
-                ClientEffect::Stray { .. } => {}
+                ClientEffect::Stray { frame, late } => {
+                    match frame {
+                        Frame::ContactMessage {
+                            txt_type,
+                            snr,
+                            sender_prefix,
+                            path_len,
+                            timestamp,
+                            text,
+                            ..
+                        } => {
+                            if txt_type == TXT_TYPE_CLI_DATA {
+                                let prefix_hex = to_hex(&sender_prefix);
+                                let matched_chat = self
+                                    .contacts
+                                    .values()
+                                    .find(|c| c.public_key.starts_with(&prefix_hex))
+                                    .filter(|c| c.kind == ADV_TYPE_CHAT)
+                                    .cloned();
+                                if let (Some(contact), Some(dr)) =
+                                    (matched_chat, parse_direct_reaction(&text))
+                                {
+                                    let conv = contact_conversation(&contact.public_key);
+                                    let mc = self.apply_reaction(
+                                        &conv,
+                                        &dr.target,
+                                        &dr.emoji,
+                                        &contact.name,
+                                        None,
+                                        timestamp,
+                                        true,
+                                        now_ms,
+                                        out,
+                                    );
+                                    dirty |= mc;
+                                    persist |= mc;
+                                } else {
+                                    self.ingest_cli_reply(sender_prefix, text, timestamp, now_ms, out);
+                                    dirty = true;
+                                    persist = true;
+                                }
+                            } else {
+                                let mc = self.ingest_contact_message(
+                                    sender_prefix,
+                                    text,
+                                    timestamp,
+                                    snr,
+                                    path_len,
+                                    now_ms,
+                                    out,
+                                );
+                                dirty |= mc;
+                                persist |= mc;
+                            }
+                        }
+                        Frame::ChannelMessage {
+                            snr,
+                            channel_index,
+                            path_len,
+                            timestamp,
+                            text,
+                            ..
+                        } => {
+                            let mc = self.ingest_channel_message(
+                                channel_index,
+                                text,
+                                timestamp,
+                                snr,
+                                path_len,
+                                now_ms,
+                                out,
+                            );
+                            dirty |= mc;
+                            persist |= mc;
+                        }
+                        Frame::ChannelData {
+                            channel_index,
+                            data_type,
+                            data,
+                            ..
+                        } => {
+                            self.ensure_channel_fetched(channel_index, now_ms, out);
+                            if data_type == REACTION_DATA_TYPE {
+                                if let Some(r) = decode_reaction(&data) {
+                                    let conv = channel_conversation(channel_index);
+                                    let mc = self.apply_reaction(
+                                        &conv,
+                                        &r.target,
+                                        &r.emoji,
+                                        &r.by,
+                                        None,
+                                        r.stamp,
+                                        true,
+                                        now_ms,
+                                        out,
+                                    );
+                                    dirty |= mc;
+                                    persist |= mc;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    if !late {
+                        if self.shared_at.is_none() {
+                            out.push(SessionEffect::Log {
+                                line: "the radio answered something this app did not ask: another app is on it".into(),
+                            });
+                        }
+                        self.shared_at = Some(now_ms);
+                        dirty = true;
+                    }
+                }
                 ClientEffect::Refused { command, code } => {
                     out.push(SessionEffect::Log {
                         line: format!("radio refused {command} (code {code})"),
@@ -3201,7 +7447,7 @@ impl MeshSession {
             }
             PendingOp::DeviceQuery => {
                 if let Some(Frame::DeviceInfo { info }) = frames.into_iter().next() {
-                    let max_channels = info.max_channels.clamp(1, 32);
+                    let max_channels = info.max_channels.clamp(1, 64);
                     let is_mcrs = is_meshcore_rs_version(Some(&info.firmware_version));
                     self.device_info = Some(info);
                     if is_mcrs {
@@ -3212,46 +7458,51 @@ impl MeshSession {
                         }
                     }
                     self.enqueue_channels_and_sync(max_channels, now_ms, out);
+                    if self.status == SessionStatus::Syncing
+                        && !self.pending.values().any(|p| matches!(p, PendingOp::SetTime))
+                    {
+                        self.status = SessionStatus::Ready;
+                        self.on_became_ready(now_ms, out);
+                    }
                     return (true, true);
                 }
                 (false, false)
             }
-            PendingOp::SetTime => (false, false),
-            PendingOp::GetContacts => {
-                let mut changed = false;
-                let mut reset_flood_keys = Vec::new();
-                let mut restore_manual = Vec::new();
-                for frame in frames {
-                    if let Frame::Contact { contact } = frame {
-                        let rec = ContactRecord::from(&contact);
-                        let key = rec.public_key.to_ascii_lowercase();
-                        let should_drop = rec.out_path_len != 0xFF && self.is_flood_pinned(&key);
-                        self.upsert_contact_at(rec, now_ms, out);
-                        if should_drop {
-                            reset_flood_keys.push(key);
-                        } else if let Some((m_len, m_path)) = self.manual_route(&key) {
-                            if let Some(current) = self.contacts.get(&key) {
-                                if route_signature(current.out_path_len, &current.out_path)
-                                    != route_signature(m_len, &m_path)
-                                {
-                                    let mut restored = current.clone();
-                                    restored.out_path_len = m_len;
-                                    restored.out_path = m_path;
-                                    restored.path_since = Some(now_ms);
-                                    restored.last_mod = (now_ms / 1000).max(0) as u32;
-                                    restore_manual.push(restored);
-                                }
-                            }
+            PendingOp::SetTime => {
+                // Ready once the radio has answered and its clock is synced (matching
+                // packages/meshcore/src/session.ts): contacts and channel slots catch up
+                // in the background over BLE while the link is already usable and online.
+                if self.status == SessionStatus::Syncing {
+                    self.status = SessionStatus::Ready;
+                    self.on_became_ready(now_ms, out);
+                    return (true, false);
+                }
+                (false, false)
+            }
+            PendingOp::SyncOwnClock { slack_secs } => {
+                if let Some(Frame::CurrTime { time: radio_secs }) = frames.into_iter().next() {
+                    let ours = (now_ms / 1000).max(0) as u32;
+                    if radio_secs < ours.saturating_sub(slack_secs) {
+                        if let Some(client) = self.client.as_mut() {
+                            let (id, effs) = client.enqueue(RequestSpec::ok(
+                                "setDeviceTime",
+                                commands::set_device_time(ours),
+                            ));
+                            self.pending.insert(id, PendingOp::SetTime);
+                            self.translate_client_effects(effs, now_ms, out);
                         }
-                        changed = true;
+                        out.push(SessionEffect::Log {
+                            line: format!(
+                                "radio clock was {} s behind; set",
+                                ours.saturating_sub(radio_secs)
+                            ),
+                        });
                     }
                 }
-                for key in reset_flood_keys {
-                    out.extend(self.reset_contact_path(&key, now_ms));
-                }
-                for restored in restore_manual {
-                    out.extend(self.push_contact_record(restored, now_ms));
-                }
+                (false, false)
+            }
+            PendingOp::GetContacts { full } => {
+                let changed = self.ingest_contacts_batch(frames, full, now_ms, out);
                 (changed, changed)
             }
             PendingOp::GetChannel(idx) => {
@@ -3262,6 +7513,7 @@ impl MeshSession {
                             changed = true;
                         }
                     } else {
+                        self.probed_empty_channels.remove(&index);
                         self.channels.insert(
                             index,
                             ChannelRecord {
@@ -3279,8 +7531,34 @@ impl MeshSession {
                     self.sync_channels_remaining -= 1;
                     if self.sync_channels_remaining == 0 && self.status == SessionStatus::Syncing {
                         self.status = SessionStatus::Ready;
+                        self.on_became_ready(now_ms, out);
                         changed = true;
                     }
+                }
+                (changed, changed)
+            }
+            PendingOp::FetchChannel(idx) => {
+                let mut changed = false;
+                if let Some(Frame::ChannelInfo { index, name, secret }) = frames.into_iter().next() {
+                    if is_empty_channel(&name, &secret) {
+                        self.probed_empty_channels.insert(index);
+                        if self.channels.remove(&index).is_some() {
+                            changed = true;
+                        }
+                    } else {
+                        self.probed_empty_channels.remove(&index);
+                        self.channels.insert(
+                            index,
+                            ChannelRecord {
+                                index,
+                                name,
+                                secret: to_hex(&secret),
+                            },
+                        );
+                        changed = true;
+                    }
+                } else {
+                    self.probed_empty_channels.insert(idx);
                 }
                 (changed, changed)
             }
@@ -3292,9 +7570,30 @@ impl MeshSession {
                 match frame {
                     Frame::NoMoreMessages => {
                         self.draining_messages = false;
+                        // Clear any temporary per-channel flood scope left behind by a dropped link.
+                        if !self.cleared_temp_flood_scope
+                            && self
+                                .device_info
+                                .as_ref()
+                                .is_some_and(|d| d.firmware_ver_code >= 11)
+                        {
+                            self.cleared_temp_flood_scope = true;
+                            if let Ok(cmd) = commands::set_flood_scope(None) {
+                                if let Some(client) = self.client.as_mut() {
+                                    let (id, effs) =
+                                        client.enqueue(RequestSpec::ok("setFloodScope", cmd));
+                                    self.pending.insert(id, PendingOp::ClearTempFloodScope);
+                                    self.translate_client_effects(effs, now_ms, out);
+                                }
+                            }
+                        }
                         if self.status == SessionStatus::Syncing && self.sync_channels_remaining == 0 {
                             self.status = SessionStatus::Ready;
+                            self.on_became_ready(now_ms, out);
                             return (true, false);
+                        }
+                        if self.status == SessionStatus::Ready {
+                            self.maybe_emit_peer_ready(now_ms, out);
                         }
                         (false, false)
                     }
@@ -3307,6 +7606,7 @@ impl MeshSession {
                         text,
                         ..
                     } => {
+                        self.note_peer_taken();
                         if txt_type == TXT_TYPE_CLI_DATA {
                             // A chat person sends no console replies: console data from one is a direct reaction.
                             let prefix_hex = to_hex(&sender_prefix);
@@ -3339,7 +7639,7 @@ impl MeshSession {
                                     (false, false)
                                 }
                             } else {
-                                self.ingest_cli_reply(sender_prefix, text, now_ms);
+                                self.ingest_cli_reply(sender_prefix, text, timestamp, now_ms, out);
                                 self.enqueue_sync_next(now_ms, out);
                                 (true, true)
                             }
@@ -3370,6 +7670,7 @@ impl MeshSession {
                         text,
                         ..
                     } => {
+                        self.note_peer_taken();
                         let meta_changed = self.ingest_channel_message(
                             channel_index,
                             text,
@@ -3393,6 +7694,8 @@ impl MeshSession {
                         data,
                         ..
                     } => {
+                        self.note_peer_taken();
+                        self.ensure_channel_fetched(channel_index, now_ms, out);
                         let mut meta_changed = false;
                         if data_type == REACTION_DATA_TYPE {
                             if let Some(r) = decode_reaction(&data) {
@@ -3436,6 +7739,9 @@ impl MeshSession {
                         storage_used_kb,
                         storage_total_kb,
                     });
+                    if battery_mv > 0 {
+                        self.record_battery_sample("self", battery_mv, now_ms);
+                    }
                     return (true, true);
                 }
                 (false, false)
@@ -3443,18 +7749,51 @@ impl MeshSession {
             PendingOp::SendDirect {
                 message_id,
                 conversation,
+                route_hex,
             } => {
-                if let Some(Frame::Sent { ack_tag, .. }) = frames.into_iter().next() {
+                if let Some(Frame::Sent {
+                    flood,
+                    ack_tag,
+                    est_timeout_ms,
+                }) = frames.into_iter().next()
+                {
+                    let mut armed_wait: Option<u64> = None;
                     if let Some(list) = self.messages.get_mut(&conversation) {
                         if let Some(msg) = list.iter_mut().rev().find(|m| m.id == message_id) {
+                            // An earlier attempt's ACK may have arrived while this attempt was going out.
+                            if msg.status == MessageStatus::Delivered {
+                                return (false, false);
+                            }
                             msg.status = MessageStatus::Sent;
-                            msg.ack_tag = Some(ack_tag);
+                            msg.flood = flood;
+                            msg.route_hex = if flood { None } else { route_hex };
+                            if ack_tag != 0 {
+                                msg.ack_tag = Some(ack_tag);
+                                self.pending_acks
+                                    .insert(ack_tag, (conversation.clone(), message_id.clone()));
+                                armed_wait =
+                                    Some(((est_timeout_ms.max(4_000) as f64) * 1.5).round() as u64);
+                            } else {
+                                msg.ack_tag = None;
+                            }
                             let updated = msg.clone();
-                            self.pending_acks.insert(ack_tag, (conversation, message_id));
                             out.push(SessionEffect::MessageUpdated { message: updated });
                             out.push(SessionEffect::StateChanged);
-                            return (false, false);
                         }
+                    }
+                    if let Some(wait_ms) = armed_wait {
+                        if let Some(prev) = self.msg_ack_timers.remove(&message_id) {
+                            self.cancel_timer_id(prev, out);
+                        }
+                        let tid = self.alloc_timer(
+                            TimerTarget::MessageAck {
+                                conversation,
+                                message_id: message_id.clone(),
+                            },
+                            wait_ms,
+                            out,
+                        );
+                        self.msg_ack_timers.insert(message_id, tid);
                     }
                 }
                 (false, false)
@@ -3463,18 +7802,64 @@ impl MeshSession {
                 message_id,
                 conversation,
             } => {
+                let mut arm_silence = false;
+                let sender_name = self.self_info.as_ref().map(|s| s.name.clone()).unwrap_or_default();
                 if let Some(list) = self.messages.get_mut(&conversation) {
                     if let Some(msg) = list.iter_mut().rev().find(|m| m.id == message_id) {
                         msg.status = MessageStatus::Sent;
+                        if msg.echoes.is_empty() && !sender_name.is_empty() && relays_audible(&sender_name, &msg.text) {
+                            arm_silence = true;
+                        }
                         let updated = msg.clone();
                         out.push(SessionEffect::MessageUpdated { message: updated });
                         out.push(SessionEffect::StateChanged);
-                        return (false, false);
                     }
+                }
+                if arm_silence {
+                    if let Some(prev) = self.msg_silence_timers.remove(&message_id) {
+                        self.cancel_timer_id(prev, out);
+                    }
+                    let tid = self.alloc_timer(
+                        TimerTarget::ChannelSilence {
+                            conversation,
+                            message_id: message_id.clone(),
+                        },
+                        SILENCE_MS,
+                        out,
+                    );
+                    self.msg_silence_timers.insert(message_id, tid);
                 }
                 (false, false)
             }
-            PendingOp::SendReaction { .. } => {
+            PendingOp::SendReaction {
+                conversation,
+                message_id,
+                watch_channel,
+                ..
+            } => {
+                if let Some((_, emoji, _)) = watch_channel {
+                    let already_heard = self
+                        .messages
+                        .get(&conversation)
+                        .and_then(|list| list.iter().rev().find(|m| m.id == message_id))
+                        .and_then(|m| m.reactions.iter().find(|r| r.mine && r.emoji == emoji))
+                        .is_some_and(|r| r.relays > 0);
+                    if !already_heard {
+                        if let Some(prev) = self.reaction_silence_timers.remove(&message_id) {
+                            self.cancel_timer_id(prev, out);
+                        }
+                        let tid = self.alloc_timer(
+                            TimerTarget::ReactionSilence {
+                                conversation,
+                                message_id: message_id.clone(),
+                                emoji,
+                            },
+                            SILENCE_MS,
+                            out,
+                        );
+                        self.reaction_silence_timers.insert(message_id, tid);
+                    }
+                }
                 out.push(SessionEffect::Log {
                     line: "reaction sent".into(),
                 });
@@ -3558,30 +7943,160 @@ impl MeshSession {
                 });
                 (true, true)
             }
-            PendingOp::SetDefaultFloodScope(region) => {
-                self.flood_region = region.clone();
+            PendingOp::SetAutoAddConfig { config, max_hops } => {
+                self.auto_add_config = Some(AutoAddConfigRecord { config, max_hops });
                 out.push(SessionEffect::Log {
-                    line: match region {
-                        Some(r) => format!("default region set: #{r}"),
-                        None => "default region cleared (all mesh)".into(),
-                    },
+                    line: format!("auto-add config updated: 0x{config:02x} max_hops={max_hops}"),
                 });
                 (true, true)
             }
-            PendingOp::GetDefaultFloodScope => {
-                if let Some(Frame::DefaultFloodScope { name, .. }) = frames.into_iter().next() {
-                    self.flood_region = name.filter(|n| !n.is_empty());
+            PendingOp::GetAutoAddConfig => {
+                if let Some(Frame::AutoAddConfig { config, max_hops }) = frames.into_iter().next() {
+                    self.auto_add_config = Some(AutoAddConfigRecord { config, max_hops });
                     return (true, true);
                 }
                 (false, false)
             }
-            PendingOp::SetDevicePin(pin) => {
+            PendingOp::GetAllowedRepeatFreq => {
+                if let Some(Frame::AllowedRepeatFreq { ranges }) = frames.into_iter().next() {
+                    self.allowed_repeat_freqs = Some(ranges);
+                    return (true, true);
+                }
+                (false, false)
+            }
+            PendingOp::GetTuningParams => {
+                if let Some(Frame::TuningParams {
+                    rx_delay_base,
+                    airtime_factor,
+                }) = frames.into_iter().next()
+                {
+                    self.tuning = Some(TuningParamsRecord {
+                        rx_delay_base,
+                        airtime_factor,
+                    });
+                    return (true, true);
+                }
+                (false, false)
+            }
+            PendingOp::SetTuningParams {
+                rx_delay_base,
+                airtime_factor,
+            } => {
+                self.tuning = Some(TuningParamsRecord {
+                    rx_delay_base,
+                    airtime_factor,
+                });
+                (true, true)
+            }
+            PendingOp::GetCustomVars => {
+                if let Some(Frame::CustomVars { vars }) = frames.into_iter().next() {
+                    self.custom_vars = vars.into_iter().collect();
+                    return (true, true);
+                }
+                (false, false)
+            }
+            PendingOp::SetCustomVar { name, value } => {
+                if value.is_empty() {
+                    self.custom_vars.remove(&name);
+                } else {
+                    self.custom_vars.insert(name, value);
+                }
+                (true, true)
+            }
+            PendingOp::SetDefaultFloodScope(region) => {
+                self.flood_region = region.clone();
+                self.flood_region_loaded = true;
+                out.push(SessionEffect::Log {
+                    line: match region {
+                        Some(r) => format!("the radio floods under {r}"),
+                        None => "the radio floods without a region".into(),
+                    },
+                });
+                // Read back what the radio actually kept, matching `MeshSession.setRadioRegion`.
+                if let Some(client) = self.client.as_mut() {
+                    let (id, effs) = client.enqueue(RequestSpec::one(
+                        "getDefaultFloodScope",
+                        commands::get_default_flood_scope(),
+                        FrameKind::DefaultFloodScope,
+                    ));
+                    self.pending.insert(id, PendingOp::GetDefaultFloodScope);
+                    self.translate_client_effects(effs, now_ms, out);
+                }
+                (true, true)
+            }
+            PendingOp::GetDefaultFloodScope => {
+                if let Some(Frame::DefaultFloodScope { name, .. }) = frames.into_iter().next() {
+                    self.flood_region = name
+                        .map(|n| n.trim_start_matches('#').to_string())
+                        .filter(|n| !n.is_empty());
+                    self.flood_region_loaded = true;
+                    return (true, true);
+                }
+                (false, false)
+            }
+            PendingOp::SetTempFloodScope
+            | PendingOp::ClearTempFloodScope
+            | PendingOp::RegionSurveyTempRoute
+            | PendingOp::RegionSurveyRestoreRoute => (false, false),
+            PendingOp::RegionSurveyDiscover { tag, listen_ms } => {
+                let matches = self
+                    .active_region_survey
+                    .as_ref()
+                    .is_some_and(|s| s.discover_tag == Some(tag));
+                if matches {
+                    let tid = self.alloc_timer(TimerTarget::RegionSurveyListen, listen_ms, out);
+                    if let Some(s) = self.active_region_survey.as_mut() {
+                        s.timer_id = Some(tid);
+                    }
+                }
+                (false, false)
+            }
+            PendingOp::RegionSurveyAnonReq { key } => {
+                self.restore_region_survey_temp_route(now_ms, out);
+                let is_current = self
+                    .active_region_survey
+                    .as_ref()
+                    .and_then(|s| s.queue.get(s.cursor))
+                    .is_some_and(|cur| cur == &key);
+                if !is_current {
+                    return (false, false);
+                }
+                if let Some(Frame::Sent {
+                    ack_tag,
+                    est_timeout_ms,
+                    flood,
+                }) = frames.into_iter().next()
+                {
+                    let wait_ms = self.region_reply_wait_ms(&key, est_timeout_ms, flood);
+                    let tid = self.alloc_timer(
+                        TimerTarget::RegionSurveyWait { tag: ack_tag },
+                        wait_ms,
+                        out,
+                    );
+                    if let Some(s) = self.active_region_survey.as_mut() {
+                        s.awaiting_tag = Some(ack_tag);
+                        s.timer_id = Some(tid);
+                    }
+                } else if let Some(s) = self.active_region_survey.as_mut() {
+                    s.cursor += 1;
+                    self.ask_next_region_repeater(now_ms, out);
+                }
+                (false, false)
+            }
+            PendingOp::SetDevicePin { pin, reboot } => {
                 if let Some(dev) = self.device_info.as_mut() {
                     dev.ble_pin = pin;
                 }
                 out.push(SessionEffect::Log {
-                    line: format!("BLE PIN updated: {pin}"),
+                    line: if reboot {
+                        format!("BLE PIN updated ({pin}); rebooting radio")
+                    } else {
+                        format!("BLE PIN updated: {pin}")
+                    },
                 });
+                if reboot {
+                    out.extend(self.reboot_radio(now_ms));
+                }
                 (true, true)
             }
             PendingOp::ExportPrivateKey => {
@@ -3591,10 +8106,18 @@ impl MeshSession {
                 }
                 (false, false)
             }
-            PendingOp::ImportPrivateKey => {
+            PendingOp::ImportPrivateKey { name, reboot } => {
                 out.push(SessionEffect::Log {
                     line: "private key imported".into(),
                 });
+                if let Some(new_name) = name {
+                    if self.self_info.as_ref().map(|s| s.name.as_str()) != Some(new_name.as_str()) {
+                        out.extend(self.set_advert_name(&new_name, now_ms));
+                    }
+                }
+                if reboot {
+                    out.extend(self.reboot_radio(now_ms));
+                }
                 (false, false)
             }
             PendingOp::FactoryReset => {
@@ -3602,6 +8125,25 @@ impl MeshSession {
                     line: "factory reset sent".into(),
                 });
                 (false, false)
+            }
+            PendingOp::PowerOff => {
+                out.push(SessionEffect::Log {
+                    line: "poweroff sent to radio".into(),
+                });
+                let disc = self.disconnect(None, now_ms);
+                out.extend(disc);
+                (false, false)
+            }
+            PendingOp::QuietCli { kind, tag } => {
+                let reply_text = frames.into_iter().find_map(|f| match f {
+                    Frame::CliReply { text } => Some(text),
+                    _ => None,
+                });
+                let prefix = format!("{tag}|");
+                let clean = reply_text
+                    .map(|t| t.strip_prefix(&prefix).unwrap_or(&t).trim().to_string())
+                    .filter(|s| !is_cli_error_reply(s));
+                self.handle_quiet_cli(kind, clean, now_ms, out)
             }
             PendingOp::AddUpdateContact(rec) => {
                 self.upsert_contact(rec, out);
@@ -3625,7 +8167,9 @@ impl MeshSession {
                 (true, true)
             }
             PendingOp::RemoveContact(key) => {
-                self.contacts.remove(&key);
+                if let Some(removed) = self.contacts.remove(&key) {
+                    self.archive_removed_contact(removed, "you", now_ms);
+                }
                 out.push(SessionEffect::Log {
                     line: format!("contact removed: {}", &key[..key.len().min(8)]),
                 });
@@ -3636,6 +8180,7 @@ impl MeshSession {
                 name,
                 secret_hex,
             } => {
+                self.probed_empty_channels.remove(&index);
                 if name.is_empty() && secret_hex.chars().all(|c| c == '0') {
                     self.channels.remove(&index);
                     out.push(SessionEffect::Log {
@@ -3668,6 +8213,7 @@ impl MeshSession {
                 });
                 (false, false)
             }
+            PendingOp::RelearnTempRoute | PendingOp::RelearnRestoreRoute => (false, false),
             PendingOp::Logout { key } => {
                 out.push(SessionEffect::Log {
                     line: format!("logged out from {}", &key[..key.len().min(8)]),
@@ -3726,9 +8272,66 @@ impl MeshSession {
                 });
                 (false, false)
             }
-            PendingOp::SendNeighboursReq { key, prefix_len, offset } => {
+            PendingOp::SendNeighboursReq {
+                key,
+                prefix_len,
+                offset,
+                order,
+            } => {
                 if let Some(Frame::Sent { ack_tag, .. }) = frames.into_iter().next() {
-                    self.pending_binary.insert(ack_tag, (key, prefix_len, offset));
+                    self.pending_binary.insert(
+                        ack_tag,
+                        PendingBinaryOp::Neighbours {
+                            key,
+                            prefix_len,
+                            offset,
+                            order,
+                        },
+                    );
+                }
+                (false, false)
+            }
+            PendingOp::SendBinaryAccessList { key } => {
+                if let Some(Frame::Sent { ack_tag, .. }) = frames.into_iter().next() {
+                    self.pending_binary
+                        .insert(ack_tag, PendingBinaryOp::AccessList { key });
+                }
+                (false, false)
+            }
+            PendingOp::SendBinaryOwnerInfo { key } => {
+                if let Some(Frame::Sent { ack_tag, .. }) = frames.into_iter().next() {
+                    self.pending_binary
+                        .insert(ack_tag, PendingBinaryOp::OwnerInfo { key });
+                }
+                (false, false)
+            }
+            PendingOp::SendBinaryNodeMcrs { key } => {
+                if let Some(Frame::Sent { ack_tag, .. }) = frames.into_iter().next() {
+                    self.pending_binary
+                        .insert(ack_tag, PendingBinaryOp::NodeMcrs { key });
+                }
+                (false, false)
+            }
+            PendingOp::SendBinaryAvgMinMax { key, window_secs } => {
+                if let Some(Frame::Sent { ack_tag, .. }) = frames.into_iter().next() {
+                    self.pending_binary.insert(
+                        ack_tag,
+                        PendingBinaryOp::AvgMinMax { key, window_secs },
+                    );
+                }
+                (false, false)
+            }
+            PendingOp::SendBinarySubscribe { key, tag } => {
+                if let Some(Frame::Sent { ack_tag, .. }) = frames.into_iter().next() {
+                    self.pending_binary
+                        .insert(ack_tag, PendingBinaryOp::Subscribe { key, tag });
+                }
+                (false, false)
+            }
+            PendingOp::SendBinaryUnsubscribe { key } => {
+                if let Some(Frame::Sent { ack_tag, .. }) = frames.into_iter().next() {
+                    self.pending_binary
+                        .insert(ack_tag, PendingBinaryOp::Unsubscribe { key });
                 }
                 (false, false)
             }
@@ -3736,6 +8339,154 @@ impl MeshSession {
                 out.push(SessionEffect::Log {
                     line: format!("trace #{tag} sent ({path_hex})"),
                 });
+                (false, false)
+            }
+            PendingOp::SurveyCheck { tag, .. } => {
+                if self
+                    .active_survey_check
+                    .as_ref()
+                    .is_some_and(|c| c.tag == tag)
+                {
+                    let est = match frames.into_iter().next() {
+                        Some(Frame::Sent { est_timeout_ms, .. }) if est_timeout_ms > 0 => {
+                            est_timeout_ms as u64
+                        }
+                        _ => 8_000,
+                    };
+                    let wait_ms = est.clamp(1_500, 8_000);
+                    let tid = self.alloc_timer(TimerTarget::SurveyCheck { tag }, wait_ms, out);
+                    if let Some(check) = self.active_survey_check.as_mut() {
+                        if check.tag == tag {
+                            check.timer_id = Some(tid);
+                        }
+                    }
+                }
+                (false, false)
+            }
+            PendingOp::SignStart { request_id } => {
+                let max_len = match frames.into_iter().next() {
+                    Some(Frame::SignStart { max_length }) => max_length as usize,
+                    _ => 0,
+                };
+                let data_len = self
+                    .active_sign
+                    .as_ref()
+                    .filter(|s| s.request_id == request_id)
+                    .map(|s| s.data.len());
+                let Some(total) = data_len else {
+                    return (false, false);
+                };
+                if total > max_len {
+                    self.active_sign = None;
+                    out.push(SessionEffect::SignResult {
+                        request_id,
+                        signature: None,
+                        error: Some(format!(
+                            "data ({total} bytes) exceeds radio sign limit ({max_len} bytes)"
+                        )),
+                    });
+                    return (false, false);
+                }
+                let end = total.min(commands::SIGN_CHUNK);
+                let chunk = self
+                    .active_sign
+                    .as_mut()
+                    .map(|s| {
+                        s.offset = end;
+                        s.data[..end].to_vec()
+                    })
+                    .unwrap_or_default();
+                match commands::sign_data(&chunk) {
+                    Ok(cmd) => {
+                        if let Some(client) = self.client.as_mut() {
+                            let (id, effs) = client.enqueue(RequestSpec::ok("signData", cmd));
+                            self.pending.insert(id, PendingOp::SignData { request_id });
+                            self.translate_client_effects(effs, now_ms, out);
+                        }
+                    }
+                    Err(err) => {
+                        self.active_sign = None;
+                        out.push(SessionEffect::SignResult {
+                            request_id,
+                            signature: None,
+                            error: Some(err.to_string()),
+                        });
+                    }
+                }
+                (false, false)
+            }
+            PendingOp::SignData { request_id } => {
+                let next_chunk = self
+                    .active_sign
+                    .as_mut()
+                    .filter(|s| s.request_id == request_id)
+                    .map(|s| {
+                        if s.offset < s.data.len() {
+                            let start = s.offset;
+                            let end = (start + commands::SIGN_CHUNK).min(s.data.len());
+                            s.offset = end;
+                            Some(s.data[start..end].to_vec())
+                        } else {
+                            None
+                        }
+                    });
+                let Some(chunk_opt) = next_chunk else {
+                    return (false, false);
+                };
+                if let Some(chunk) = chunk_opt {
+                    match commands::sign_data(&chunk) {
+                        Ok(cmd) => {
+                            if let Some(client) = self.client.as_mut() {
+                                let (id, effs) = client.enqueue(RequestSpec::ok("signData", cmd));
+                                self.pending.insert(id, PendingOp::SignData { request_id });
+                                self.translate_client_effects(effs, now_ms, out);
+                            }
+                        }
+                        Err(err) => {
+                            self.active_sign = None;
+                            out.push(SessionEffect::SignResult {
+                                request_id,
+                                signature: None,
+                                error: Some(err.to_string()),
+                            });
+                        }
+                    }
+                } else if let Some(client) = self.client.as_mut() {
+                    let (id, effs) = client.enqueue(RequestSpec::one(
+                        "signFinish",
+                        commands::sign_finish(),
+                        FrameKind::Signature,
+                    ));
+                    self.pending
+                        .insert(id, PendingOp::SignFinish { request_id });
+                    self.translate_client_effects(effs, now_ms, out);
+                }
+                (false, false)
+            }
+            PendingOp::SignFinish { request_id } => {
+                if self
+                    .active_sign
+                    .as_ref()
+                    .is_some_and(|s| s.request_id == request_id)
+                {
+                    self.active_sign = None;
+                    match frames.into_iter().next() {
+                        Some(Frame::Signature { signature }) => {
+                            out.push(SessionEffect::SignResult {
+                                request_id,
+                                signature: Some(signature),
+                                error: None,
+                            });
+                        }
+                        _ => {
+                            out.push(SessionEffect::SignResult {
+                                request_id,
+                                signature: None,
+                                error: Some("radio returned no signature".into()),
+                            });
+                        }
+                    }
+                }
                 (false, false)
             }
             PendingOp::SendPathDiscovery { key } => {
@@ -3771,6 +8522,19 @@ impl MeshSession {
                 out.push(SessionEffect::Log {
                     line: format!("who-hears discover #{tag} sent"),
                 });
+                if self.active_discover_tag == Some(tag) {
+                    if let Some(prev) = self.active_discover_timer_id.take() {
+                        self.cancel_timer_id(prev, out);
+                    }
+                    let tid = self.alloc_timer(
+                        TimerTarget::NodeDiscover { tag },
+                        WHO_HEARS_LISTEN_MS,
+                        out,
+                    );
+                    self.active_discover_timer_id = Some(tid);
+                    self.who_hears.started_at_ms = Some(now_ms);
+                    return (true, false);
+                }
                 (false, false)
             }
             PendingOp::GetStatsCore => {
@@ -3906,6 +8670,241 @@ impl MeshSession {
                 );
                 (false, false)
             }
+            PendingOp::ResyncDevice => {
+                if let Some(Frame::DeviceInfo { info }) = frames.into_iter().next() {
+                    let is_mcrs = is_meshcore_rs_version(Some(&info.firmware_version));
+                    let has_repeat = info.repeat_enabled.is_some();
+                    let fw = info.firmware_ver_code;
+                    self.device_info = Some(info);
+                    if is_mcrs {
+                        if let Some(client) = self.client.as_mut() {
+                            let (id, eff) = client.enqueue_mcrs(SUB_INFO, None);
+                            self.pending.insert(id, PendingOp::GetMcrsInfo);
+                            self.translate_client_effects(eff, now_ms, out);
+                        }
+                    }
+                    if has_repeat {
+                        out.extend(self.get_allowed_repeat_freq(now_ms));
+                    }
+                    if fw >= 11 {
+                        self.cleared_temp_flood_scope = false;
+                        if let Some(client) = self.client.as_mut() {
+                            let (fs_id, effs) = client.enqueue(RequestSpec::one(
+                                "getDefaultFloodScope",
+                                commands::get_default_flood_scope(),
+                                FrameKind::DefaultFloodScope,
+                            ));
+                            self.pending.insert(fs_id, PendingOp::GetDefaultFloodScope);
+                            self.translate_client_effects(effs, now_ms, out);
+                        }
+                    }
+                }
+                self.advance_resync(ResyncStage::SelfInfo, now_ms, out);
+                (true, true)
+            }
+            PendingOp::ResyncSelf => {
+                if let Some(Frame::SelfInfo { info }) = frames.into_iter().next() {
+                    self.self_info = Some(SelfInfoRecord::from(&info));
+                }
+                self.advance_resync(ResyncStage::Clock, now_ms, out);
+                (true, true)
+            }
+            PendingOp::ResyncClock => {
+                let needs_set = match frames.into_iter().next() {
+                    Some(Frame::CurrTime { time: radio_secs }) => {
+                        let ours = (now_ms / 1000).max(0) as u32;
+                        if radio_secs < ours.saturating_sub(30) {
+                            Some(ours)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(ours) = needs_set {
+                    if let Some(client) = self.client.as_mut() {
+                        let (id, effs) = client.enqueue(RequestSpec::ok(
+                            "setDeviceTime",
+                            commands::set_device_time(ours),
+                        ));
+                        self.pending.insert(id, PendingOp::ResyncClockSet);
+                        self.translate_client_effects(effs, now_ms, out);
+                    }
+                } else {
+                    self.advance_resync(ResyncStage::Contacts, now_ms, out);
+                }
+                (true, false)
+            }
+            PendingOp::ResyncClockSet => {
+                self.advance_resync(ResyncStage::Contacts, now_ms, out);
+                (true, false)
+            }
+            PendingOp::ResyncContacts => {
+                let changed = self.ingest_contacts_batch(frames, true, now_ms, out);
+                self.advance_resync(ResyncStage::Channels, now_ms, out);
+                (true, changed)
+            }
+            PendingOp::ResyncChannel(idx) => {
+                let mut changed = false;
+                if let Some(Frame::ChannelInfo { index, name, secret }) = frames.into_iter().next() {
+                    if is_empty_channel(&name, &secret) {
+                        if self.channels.remove(&index).is_some() {
+                            changed = true;
+                        }
+                    } else {
+                        self.channels.insert(
+                            index,
+                            ChannelRecord {
+                                index,
+                                name,
+                                secret: to_hex(&secret),
+                            },
+                        );
+                        changed = true;
+                    }
+                } else if self.channels.remove(&idx).is_some() {
+                    changed = true;
+                }
+                let done_channels = if let Some(active) = self.active_resync.as_mut() {
+                    active.channels_remaining = active.channels_remaining.saturating_sub(1);
+                    active.channels_remaining == 0
+                } else {
+                    false
+                };
+                if done_channels {
+                    self.advance_resync(ResyncStage::AutoAdd, now_ms, out);
+                }
+                (true, changed)
+            }
+            PendingOp::ResyncAutoAdd => {
+                if let Some(Frame::AutoAddConfig { config, max_hops }) = frames.into_iter().next() {
+                    self.auto_add_config = Some(AutoAddConfigRecord { config, max_hops });
+                }
+                self.advance_resync(ResyncStage::Messages, now_ms, out);
+                (true, true)
+            }
+            PendingOp::ResyncMessage => {
+                let Some(frame) = frames.into_iter().next() else {
+                    self.advance_resync(ResyncStage::Battery, now_ms, out);
+                    return (true, false);
+                };
+                match frame {
+                    Frame::NoMoreMessages => {
+                        self.advance_resync(ResyncStage::Battery, now_ms, out);
+                        (true, false)
+                    }
+                    Frame::ContactMessage {
+                        txt_type,
+                        snr,
+                        sender_prefix,
+                        path_len,
+                        timestamp,
+                        text,
+                        ..
+                    } => {
+                        if txt_type == TXT_TYPE_CLI_DATA {
+                            self.ingest_cli_reply(sender_prefix, text, timestamp, now_ms, out);
+                        } else {
+                            self.ingest_contact_message(
+                                sender_prefix,
+                                text,
+                                timestamp,
+                                snr,
+                                path_len,
+                                now_ms,
+                                out,
+                            );
+                        }
+                        if let Some(client) = self.client.as_mut() {
+                            let (id, effs) = client.enqueue_sync_next_message();
+                            self.pending.insert(id, PendingOp::ResyncMessage);
+                            self.translate_client_effects(effs, now_ms, out);
+                        }
+                        (true, true)
+                    }
+                    Frame::ChannelMessage {
+                        snr,
+                        channel_index,
+                        path_len,
+                        timestamp,
+                        text,
+                        ..
+                    } => {
+                        self.ingest_channel_message(
+                            channel_index,
+                            text,
+                            timestamp,
+                            snr,
+                            path_len,
+                            now_ms,
+                            out,
+                        );
+                        if let Some(client) = self.client.as_mut() {
+                            let (id, effs) = client.enqueue_sync_next_message();
+                            self.pending.insert(id, PendingOp::ResyncMessage);
+                            self.translate_client_effects(effs, now_ms, out);
+                        }
+                        (true, true)
+                    }
+                    Frame::ChannelData {
+                        channel_index,
+                        data_type,
+                        data,
+                        ..
+                    } => {
+                        self.ensure_channel_fetched(channel_index, now_ms, out);
+                        if data_type == REACTION_DATA_TYPE {
+                            if let Some(r) = decode_reaction(&data) {
+                                let conv = channel_conversation(channel_index);
+                                self.apply_reaction(
+                                    &conv,
+                                    &r.target,
+                                    &r.emoji,
+                                    &r.by,
+                                    None,
+                                    r.stamp,
+                                    true,
+                                    now_ms,
+                                    out,
+                                );
+                            }
+                        }
+                        if let Some(client) = self.client.as_mut() {
+                            let (id, effs) = client.enqueue_sync_next_message();
+                            self.pending.insert(id, PendingOp::ResyncMessage);
+                            self.translate_client_effects(effs, now_ms, out);
+                        }
+                        (true, true)
+                    }
+                    _ => {
+                        if let Some(client) = self.client.as_mut() {
+                            let (id, effs) = client.enqueue_sync_next_message();
+                            self.pending.insert(id, PendingOp::ResyncMessage);
+                            self.translate_client_effects(effs, now_ms, out);
+                        }
+                        (false, false)
+                    }
+                }
+            }
+            PendingOp::ResyncBattery => {
+                if let Some(Frame::BattAndStorage {
+                    battery_mv,
+                    storage_used_kb,
+                    storage_total_kb,
+                }) = frames.into_iter().next()
+                {
+                    self.battery = Some(BatteryInfo {
+                        battery_mv,
+                        storage_used_kb,
+                        storage_total_kb,
+                    });
+                    if battery_mv > 0 {
+                        self.record_battery_sample("self", battery_mv, now_ms);
+                    }
+                }
+                self.finish_resync(out);
+                (true, true)
+            }
         }
     }
 
@@ -3927,6 +8926,21 @@ impl MeshSession {
             PendingOp::DeviceQuery => {
                 // Older firmware may not answer deviceQuery; continue syncing with default channels.
                 self.enqueue_channels_and_sync(DEFAULT_MAX_CHANNELS, now_ms, out);
+                if self.status == SessionStatus::Syncing
+                    && !self.pending.values().any(|p| matches!(p, PendingOp::SetTime))
+                {
+                    self.status = SessionStatus::Ready;
+                    self.on_became_ready(now_ms, out);
+                    return (true, false);
+                }
+                (false, false)
+            }
+            PendingOp::SetTime => {
+                if self.status == SessionStatus::Syncing {
+                    self.status = SessionStatus::Ready;
+                    self.on_became_ready(now_ms, out);
+                    return (true, false);
+                }
                 (false, false)
             }
             PendingOp::GetChannel(_) => {
@@ -3934,9 +8948,16 @@ impl MeshSession {
                     self.sync_channels_remaining -= 1;
                     if self.sync_channels_remaining == 0 && self.status == SessionStatus::Syncing {
                         self.status = SessionStatus::Ready;
+                        self.on_became_ready(now_ms, out);
                         return (true, false);
                     }
                 }
+                (false, false)
+            }
+            PendingOp::FetchChannel(idx) => {
+                out.push(SessionEffect::Log {
+                    line: format!("cannot read channel slot {idx}: {msg}"),
+                });
                 (false, false)
             }
             PendingOp::SyncNextMessage => {
@@ -3946,6 +8967,7 @@ impl MeshSession {
             PendingOp::SendDirect {
                 message_id,
                 conversation,
+                ..
             }
             | PendingOp::SendChannel {
                 message_id,
@@ -3959,6 +8981,7 @@ impl MeshSession {
                         &conversation,
                         &message_id,
                         MessageStatus::Failed,
+                        false,
                         now_ms,
                         &mut rcmds,
                     );
@@ -3970,6 +8993,7 @@ impl MeshSession {
                 conversation,
                 message_id,
                 prev_reactions,
+                ..
             } => {
                 if let Some(list) = self.messages.get_mut(&conversation) {
                     if let Some(m) = list.iter_mut().rev().find(|m| m.id == message_id) {
@@ -3982,6 +9006,64 @@ impl MeshSession {
                     line: format!("reaction failed: {msg}"),
                 });
                 (false, false)
+            }
+            PendingOp::SendBinarySubscribe { key, tag } => {
+                self.clear_remote_activity_for(&key, out);
+                if let Some(w) = self.sensor_watches.get_mut(&key) {
+                    if w.tag == tag && w.state == "asking" {
+                        w.state = "silent".to_string();
+                        return (true, true);
+                    }
+                }
+                (false, false)
+            }
+            PendingOp::QuietCli { kind, .. } => self.handle_quiet_cli(kind, None, now_ms, out),
+            PendingOp::PowerOff => {
+                let disc = self.disconnect(None, now_ms);
+                out.extend(disc);
+                (false, false)
+            }
+            PendingOp::ResyncDevice => {
+                self.fail_resync("device", msg, out);
+                (true, false)
+            }
+            PendingOp::ResyncSelf => {
+                self.fail_resync("self", msg, out);
+                (true, false)
+            }
+            PendingOp::ResyncClock | PendingOp::ResyncClockSet => {
+                self.fail_resync("clock", msg, out);
+                (true, false)
+            }
+            PendingOp::ResyncContacts => {
+                self.fail_resync("contacts", msg, out);
+                (true, false)
+            }
+            PendingOp::ResyncChannel(_) => {
+                let done_channels = if let Some(active) = self.active_resync.as_mut() {
+                    active.channels_remaining = active.channels_remaining.saturating_sub(1);
+                    active.channels_remaining == 0
+                } else {
+                    false
+                };
+                if done_channels {
+                    self.advance_resync(ResyncStage::AutoAdd, now_ms, out);
+                    return (true, false);
+                }
+                (false, false)
+            }
+            PendingOp::ResyncAutoAdd => {
+                // Older firmware may not support getAutoAddConfig; continue to messages.
+                self.advance_resync(ResyncStage::Messages, now_ms, out);
+                (true, false)
+            }
+            PendingOp::ResyncMessage => {
+                self.fail_resync("messages", msg, out);
+                (true, false)
+            }
+            PendingOp::ResyncBattery => {
+                self.fail_resync("battery", msg, out);
+                (true, false)
             }
             PendingOp::SendCli { key, entry_id } => {
                 if let Some(list) = self.consoles.get_mut(&key) {
@@ -4035,6 +9117,152 @@ impl MeshSession {
                 (false, false)
             }
             PendingOp::GetMcrsInfo => (false, false),
+            PendingOp::GetDefaultFloodScope => {
+                self.flood_region = None;
+                self.flood_region_loaded = false;
+                (true, false)
+            }
+            PendingOp::SetTempFloodScope => {
+                out.push(SessionEffect::Log {
+                    line: format!(
+                        "the channel's region was not set, so it went under the radio's: {msg}"
+                    ),
+                });
+                (false, false)
+            }
+            PendingOp::ClearTempFloodScope => {
+                out.push(SessionEffect::Log {
+                    line: format!("the channel's region was not taken off: {msg}"),
+                });
+                (false, false)
+            }
+            PendingOp::SendNodeDiscover { tag } => {
+                if self.active_discover_tag == Some(tag) {
+                    self.active_discover_tag = None;
+                    if let Some(tid) = self.active_discover_timer_id.take() {
+                        self.cancel_timer_id(tid, out);
+                    }
+                    self.who_hears.listening = false;
+                    if std::mem::take(&mut self.active_discover_is_survey) {
+                        out.push(SessionEffect::SurveyAskResult {
+                            ok: false,
+                            replies: Vec::new(),
+                        });
+                    } else {
+                        self.who_hears.error = Some(msg);
+                    }
+                    return (true, false);
+                }
+                (false, false)
+            }
+            PendingOp::SurveyCheck { tag, key } => {
+                if self
+                    .active_survey_check
+                    .as_ref()
+                    .is_some_and(|c| c.tag == tag)
+                {
+                    if let Some(check) = self.active_survey_check.take() {
+                        if let Some(tid) = check.timer_id {
+                            self.cancel_timer_id(tid, out);
+                        }
+                    }
+                    out.push(SessionEffect::SurveyCheckResult {
+                        key,
+                        ok: false,
+                        refused: true,
+                        snrs: Vec::new(),
+                    });
+                }
+                (false, false)
+            }
+            PendingOp::SignStart { request_id }
+            | PendingOp::SignData { request_id }
+            | PendingOp::SignFinish { request_id } => {
+                if self
+                    .active_sign
+                    .as_ref()
+                    .is_some_and(|s| s.request_id == request_id)
+                {
+                    self.active_sign = None;
+                    out.push(SessionEffect::SignResult {
+                        request_id,
+                        signature: None,
+                        error: Some(msg),
+                    });
+                }
+                (false, false)
+            }
+            PendingOp::RegionSurveyTempRoute | PendingOp::RegionSurveyRestoreRoute => {
+                out.push(SessionEffect::Log {
+                    line: format!("region survey temporary route step failed: {msg}"),
+                });
+                (false, false)
+            }
+            PendingOp::RegionSurveyDiscover { tag, .. } => {
+                let matches = self
+                    .active_region_survey
+                    .as_ref()
+                    .is_some_and(|s| s.discover_tag == Some(tag));
+                if matches {
+                    if let Some(prev) = self.active_region_survey.take() {
+                        if let Some(tid) = prev.timer_id {
+                            self.cancel_timer_id(tid, out);
+                        }
+                    }
+                    self.region_survey = Some(RegionSurveySnapshot {
+                        phase: "error".into(),
+                        done: 0,
+                        total: 0,
+                        asked: 0,
+                        answered: 0,
+                        regions: Vec::new(),
+                        error: Some(msg),
+                    });
+                    return (true, false);
+                }
+                (false, false)
+            }
+            PendingOp::RegionSurveyAnonReq { key } => {
+                self.restore_region_survey_temp_route(now_ms, out);
+                let is_current = self
+                    .active_region_survey
+                    .as_ref()
+                    .and_then(|s| s.queue.get(s.cursor))
+                    .is_some_and(|cur| cur == &key);
+                if !is_current {
+                    return (false, false);
+                }
+                if self.status != SessionStatus::Ready {
+                    let prev = self.active_region_survey.take();
+                    if let Some(tid) = prev.as_ref().and_then(|s| s.timer_id) {
+                        self.cancel_timer_id(tid, out);
+                    }
+                    self.region_survey = Some(RegionSurveySnapshot {
+                        phase: "error".into(),
+                        done: prev.as_ref().map(|s| s.cursor as u32).unwrap_or(0),
+                        total: prev.as_ref().map(|s| s.queue.len() as u32).unwrap_or(0),
+                        asked: prev.as_ref().map(|s| s.queue.len() as u32).unwrap_or(0),
+                        answered: prev.as_ref().map(|s| s.answered).unwrap_or(0),
+                        regions: Vec::new(),
+                        error: Some(msg),
+                    });
+                    return (true, false);
+                }
+                let label = self
+                    .contacts
+                    .get(&key)
+                    .map(|c| c.name.as_str())
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or(&key[..key.len().min(12)]);
+                out.push(SessionEffect::Log {
+                    line: format!("region: {label}: {msg}"),
+                });
+                if let Some(s) = self.active_region_survey.as_mut() {
+                    s.cursor += 1;
+                }
+                self.ask_next_region_repeater(now_ms, out);
+                (false, false)
+            }
             _ => {
                 out.push(SessionEffect::Log {
                     line: format!("command failed: {msg}"),
@@ -4060,6 +9288,46 @@ impl MeshSession {
                 }
                 (false, false)
             }
+            Frame::PeerHello { version, side } => {
+                self.start_keeping(version, now_ms, out);
+                let mut changed = false;
+                if self.peer != Some(side) {
+                    self.peer = Some(side);
+                    let side_name = match side {
+                        PeerSide::Phone => "phone",
+                        PeerSide::Computer => "computer",
+                    };
+                    out.push(SessionEffect::Log {
+                        line: format!(
+                            "the radio is shared through the phone, with this app as the {side_name}"
+                        ),
+                    });
+                    changed = true;
+                }
+                if self.status == SessionStatus::Ready && !self.draining_messages {
+                    self.maybe_emit_peer_ready(now_ms, out);
+                }
+                (changed, false)
+            }
+            Frame::PeerEntry { key, value } => {
+                if self.status == SessionStatus::Ready {
+                    self.take_peer_entry(&key, &value, now_ms, out);
+                } else {
+                    self.peer_backlog.push((key, value));
+                }
+                (false, false)
+            }
+            Frame::Mirror { command, answer } => {
+                let late = self.status != SessionStatus::Ready || self.draining_messages;
+                let meta_changed = self.handle_mirror(&command, &answer, late, now_ms, out);
+                self.note_peer_mirror();
+                if meta_changed {
+                    (true, true)
+                } else {
+                    out.push(SessionEffect::StateChanged);
+                    (false, false)
+                }
+            }
             Frame::SendConfirmed {
                 ack_tag,
                 round_trip_ms,
@@ -4067,50 +9335,67 @@ impl MeshSession {
                 if self.confirm_peer_data_ack(ack_tag, round_trip_ms, now_ms, out) {
                     return (false, false);
                 }
+                let mut delivered: Option<(String, String)> = None;
                 if let Some((conv, msg_id)) = self.pending_acks.remove(&ack_tag) {
                     if let Some(list) = self.messages.get_mut(&conv) {
                         if let Some(msg) = list.iter_mut().rev().find(|m| m.id == msg_id) {
                             msg.status = MessageStatus::Delivered;
                             msg.round_trip_ms = Some(round_trip_ms);
+                            msg.next_retry_at = None;
+                            let tags_to_drop: Vec<u32> = msg
+                                .ack_tag
+                                .into_iter()
+                                .chain(msg.past_ack_tags.iter().copied())
+                                .collect();
                             let updated = msg.clone();
+                            for t in tags_to_drop {
+                                self.pending_acks.remove(&t);
+                            }
                             out.push(SessionEffect::MessageUpdated { message: updated });
                             out.push(SessionEffect::StateChanged);
-                            let mut rcmds = Vec::new();
-                            self.routing_engine.on_message_status(
-                                &conv,
-                                &msg_id,
-                                MessageStatus::Delivered,
-                                now_ms,
-                                &mut rcmds,
-                            );
-                            self.apply_routing_cmds(rcmds, now_ms, out);
-                            return (false, false);
+                            delivered = Some((conv, msg_id));
                         }
                     }
                 }
-                let mut delivered_fallback: Option<(String, String)> = None;
-                for list in self.messages.values_mut() {
-                    if let Some(msg) = list
-                        .iter_mut()
-                        .rev()
-                        .take(64)
-                        .find(|m| m.direction == MessageDirection::Out && m.ack_tag == Some(ack_tag))
-                    {
-                        msg.status = MessageStatus::Delivered;
-                        msg.round_trip_ms = Some(round_trip_ms);
-                        let updated = msg.clone();
-                        delivered_fallback = Some((updated.conversation.clone(), updated.id.clone()));
-                        out.push(SessionEffect::MessageUpdated { message: updated });
-                        out.push(SessionEffect::StateChanged);
-                        break;
+                if delivered.is_none() {
+                    for list in self.messages.values_mut() {
+                        if let Some(msg) = list.iter_mut().rev().take(64).find(|m| {
+                            m.direction == MessageDirection::Out
+                                && (m.ack_tag == Some(ack_tag)
+                                    || m.past_ack_tags.contains(&ack_tag))
+                        }) {
+                            msg.status = MessageStatus::Delivered;
+                            msg.round_trip_ms = Some(round_trip_ms);
+                            msg.next_retry_at = None;
+                            let tags_to_drop: Vec<u32> = msg
+                                .ack_tag
+                                .into_iter()
+                                .chain(msg.past_ack_tags.iter().copied())
+                                .collect();
+                            let updated = msg.clone();
+                            for t in tags_to_drop {
+                                self.pending_acks.remove(&t);
+                            }
+                            delivered = Some((updated.conversation.clone(), updated.id.clone()));
+                            out.push(SessionEffect::MessageUpdated { message: updated });
+                            out.push(SessionEffect::StateChanged);
+                            break;
+                        }
                     }
                 }
-                if let Some((conv, msg_id)) = delivered_fallback {
+                if let Some((conv, msg_id)) = delivered {
+                    if let Some(tid) = self.msg_ack_timers.remove(&msg_id) {
+                        self.cancel_timer_id(tid, out);
+                    }
+                    if let Some(tid) = self.msg_retry_timers.remove(&msg_id) {
+                        self.cancel_timer_id(tid, out);
+                    }
                     let mut rcmds = Vec::new();
                     self.routing_engine.on_message_status(
                         &conv,
                         &msg_id,
                         MessageStatus::Delivered,
+                        false,
                         now_ms,
                         &mut rcmds,
                     );
@@ -4127,7 +9412,7 @@ impl MeshSession {
             Frame::Advert { public_key } | Frame::PathUpdated { public_key } => {
                 if let Some(client) = self.client.as_mut() {
                     let (id, effs) = client.enqueue_get_contact_by_key(public_key);
-                    self.pending.insert(id, PendingOp::GetContacts);
+                    self.pending.insert(id, PendingOp::GetContacts { full: false });
                     self.translate_client_effects(effs, now_ms, out);
                 }
                 (false, false)
@@ -4148,15 +9433,17 @@ impl MeshSession {
                     .unwrap_or(p_hex);
                 let role = permissions.or(Some(if admin_flag != 0 { 3 } else { 0 }));
                 self.logins.insert(
-                    target_key,
+                    target_key.clone(),
                     LoginRecord {
                         ok: true,
                         role,
                         firmware_level,
                         server_time,
+                        clock: None,
                         at_ms: now_ms,
                     },
                 );
+                self.clear_remote_activity_for(&target_key, out);
                 (true, true)
             }
             Frame::LoginFail { prefix } => {
@@ -4168,15 +9455,17 @@ impl MeshSession {
                     .cloned()
                     .unwrap_or(p_hex);
                 self.logins.insert(
-                    target_key,
+                    target_key.clone(),
                     LoginRecord {
                         ok: false,
                         role: None,
                         firmware_level: None,
                         server_time: None,
+                        clock: None,
                         at_ms: now_ms,
                     },
                 );
+                self.clear_remote_activity_for(&target_key, out);
                 (true, true)
             }
             Frame::TelemetryResponse {
@@ -4192,14 +9481,31 @@ impl MeshSession {
                         .cloned()
                         .unwrap_or(p_hex)
                 };
+                if let Some(mv) = readings.iter().find_map(|r| match r {
+                    LppReading::Voltage { channel, volts } if *channel == LPP_CHANNEL_SELF => {
+                        let mv = (volts * 1000.0).round() as i64;
+                        if mv > 0 && mv <= u16::MAX as i64 {
+                            Some(mv as u16)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                }) {
+                    self.record_battery_sample(&target, mv, now_ms);
+                }
+                self.record_reading_samples(&target, &readings, now_ms);
                 self.telemetry.insert(
-                    target,
+                    target.clone(),
                     TelemetryRecord {
                         readings,
                         at_ms: now_ms,
                     },
                 );
-                (true, false)
+                if target != "self" {
+                    self.clear_remote_activity_for(&target, out);
+                }
+                (true, true)
             }
             Frame::StatusResponse { prefix, raw } => {
                 let p_hex = to_hex(&prefix);
@@ -4213,7 +9519,15 @@ impl MeshSession {
                     .contacts
                     .get(&target_key)
                     .is_some_and(|c| c.kind == 3);
+                self.clear_remote_activity_for(&target_key, out);
                 if let Some(stats) = read_node_stats(&raw, is_room) {
+                    self.record_status_sample(
+                        &target_key,
+                        (stats.battery_mv > 0).then_some(stats.battery_mv),
+                        Some(stats.noise_floor),
+                        now_ms,
+                    );
+                    self.node_stats_raw.remove(&target_key);
                     self.node_stats.insert(
                         target_key,
                         NodeStatsRecord {
@@ -4221,65 +9535,226 @@ impl MeshSession {
                             at_ms: now_ms,
                         },
                     );
-                    return (true, false);
+                    return (true, true);
                 }
-                (false, false)
+                self.node_stats_raw.insert(
+                    target_key,
+                    NodeRawStatusRecord {
+                        raw_len: raw.len(),
+                        at_ms: now_ms,
+                    },
+                );
+                (true, false)
             }
             Frame::BinaryResponse { tag, data } => {
-                if let Some((key, prefix_len, offset)) = self.pending_binary.remove(&tag) {
-                    if let Ok(page) = read_neighbours(&data, prefix_len) {
-                        let rows: Vec<NeighbourRecord> = page
-                            .neighbours
-                            .into_iter()
-                            .map(|n| NeighbourRecord {
-                                prefix_hex: to_hex(&n.prefix),
-                                heard_secs_ago: n.heard_secs_ago,
-                                snr: n.snr,
-                            })
-                            .collect();
-                        if offset == 0 {
-                            self.node_neighbours.insert(key.clone(), rows);
-                        } else {
-                            let existing = self.node_neighbours.entry(key.clone()).or_default();
-                            for row in rows {
-                                if let Some(slot) = existing
-                                    .iter_mut()
-                                    .find(|e| e.prefix_hex == row.prefix_hex)
-                                {
-                                    *slot = row;
+                let survey_hit = self
+                    .active_region_survey
+                    .as_ref()
+                    .is_some_and(|s| s.awaiting_tag == Some(tag));
+                if survey_hit {
+                    let cancel_tid = self
+                        .active_region_survey
+                        .as_mut()
+                        .and_then(|s| s.timer_id.take());
+                    if let Some(tid) = cancel_tid {
+                        self.cancel_timer_id(tid, out);
+                    }
+                    let names = read_region_list(&data);
+                    if let Some(s) = self.active_region_survey.as_mut() {
+                        s.awaiting_tag = None;
+                        for name in names {
+                            *s.counts.entry(name).or_insert(0) += 1;
+                        }
+                        s.answered += 1;
+                        s.cursor += 1;
+                    }
+                    self.ask_next_region_repeater(now_ms, out);
+                    return (false, false);
+                }
+                if let Some(op) = self.pending_binary.remove(&tag) {
+                    match op {
+                        PendingBinaryOp::Neighbours {
+                            key,
+                            prefix_len,
+                            offset,
+                            order,
+                        } => {
+                            self.clear_remote_activity_for(&key, out);
+                            if let Ok(page) = read_neighbours(&data, prefix_len) {
+                                let rows: Vec<NeighbourRecord> = page
+                                    .neighbours
+                                    .into_iter()
+                                    .map(|n| NeighbourRecord {
+                                        prefix_hex: to_hex(&n.prefix),
+                                        heard_secs_ago: n.heard_secs_ago,
+                                        snr: n.snr,
+                                    })
+                                    .collect();
+                                if offset == 0 {
+                                    self.node_neighbours.insert(key.clone(), rows);
                                 } else {
-                                    existing.push(row);
+                                    let existing =
+                                        self.node_neighbours.entry(key.clone()).or_default();
+                                    for row in rows {
+                                        if let Some(slot) = existing
+                                            .iter_mut()
+                                            .find(|e| e.prefix_hex == row.prefix_hex)
+                                        {
+                                            *slot = row;
+                                        } else {
+                                            existing.push(row);
+                                        }
+                                    }
+                                }
+                                let count_now = self
+                                    .node_neighbours
+                                    .get(&key)
+                                    .map(|v| v.len())
+                                    .unwrap_or(0);
+                                self.node_neighbours_meta.insert(
+                                    key.clone(),
+                                    NodeNeighboursMeta {
+                                        total: page.total,
+                                        order,
+                                        at_ms: now_ms,
+                                    },
+                                );
+                                let mut rcmds = Vec::new();
+                                self.routing_engine.on_neighbours_page(
+                                    &key,
+                                    count_now,
+                                    page.total as usize,
+                                    &mut rcmds,
+                                );
+                                self.apply_routing_cmds(rcmds, now_ms, out);
+                                return (true, false);
+                            }
+                        }
+                        PendingBinaryOp::AccessList { key } => {
+                            self.clear_remote_activity_for(&key, out);
+                            let entries = read_access_list(&data)
+                                .into_iter()
+                                .map(|e| AccessEntryRecord {
+                                    prefix: to_hex(&e.prefix),
+                                    permissions: e.permissions,
+                                })
+                                .collect();
+                            self.access_lists.insert(
+                                key,
+                                AccessListRecord {
+                                    entries,
+                                    at_ms: now_ms,
+                                },
+                            );
+                            return (true, false);
+                        }
+                        PendingBinaryOp::OwnerInfo { key } => {
+                            self.clear_remote_activity_for(&key, out);
+                            let info = read_owner_info(&data);
+                            self.owner_info.insert(
+                                key,
+                                OwnerInfoRecord {
+                                    firmware: info.firmware,
+                                    name: info.name,
+                                    owner: info.owner,
+                                    at_ms: now_ms,
+                                },
+                            );
+                            return (true, false);
+                        }
+                        PendingBinaryOp::NodeMcrs { key } => {
+                            self.clear_remote_activity_for(&key, out);
+                            if let Some(info) = read_mcrs_info(&data) {
+                                self.node_mcrs.insert(
+                                    key,
+                                    NodeMcrsRecord {
+                                        version: info.version,
+                                        board: info.board,
+                                        role: info.role,
+                                        counter: info.counter,
+                                        caps: info.caps,
+                                        product_version: info.product_version,
+                                        at_ms: now_ms,
+                                    },
+                                );
+                                return (true, false);
+                            }
+                        }
+                        PendingBinaryOp::AvgMinMax { key, window_secs } => {
+                            self.clear_remote_activity_for(&key, out);
+                            if let Ok(avg) = read_avg_min_max(&data) {
+                                self.sensor_series.insert(
+                                    key,
+                                    SensorSeriesRecord {
+                                        window_secs,
+                                        time: avg.time,
+                                        series: avg.series,
+                                        at_ms: now_ms,
+                                    },
+                                );
+                                return (true, true);
+                            }
+                        }
+                        PendingBinaryOp::Subscribe { key, tag: watch_tag } => {
+                            self.clear_remote_activity_for(&key, out);
+                            let ans = read_subscribe_answer(&data);
+                            if let Some(w) = self.sensor_watches.get_mut(&key) {
+                                if w.tag == watch_tag {
+                                    if ans.secs == 0 {
+                                        w.state = "refused".to_string();
+                                        w.until_ms = None;
+                                    } else {
+                                        w.state = "on".to_string();
+                                        w.until_ms =
+                                            Some(now_ms + i64::from(ans.secs) * 1000);
+                                        w.region = ans.region;
+                                    }
+                                    return (true, true);
                                 }
                             }
                         }
-                        let count_now = self
-                            .node_neighbours
-                            .get(&key)
-                            .map(|v| v.len())
-                            .unwrap_or(0);
-                        self.node_neighbours_meta.insert(
-                            key.clone(),
-                            NodeNeighboursMeta {
-                                total: page.total,
-                                at_ms: now_ms,
-                            },
-                        );
-                        let mut rcmds = Vec::new();
-                        self.routing_engine.on_neighbours_page(
-                            &key,
-                            count_now,
-                            page.total as usize,
-                            &mut rcmds,
-                        );
-                        self.apply_routing_cmds(rcmds, now_ms, out);
-                        return (true, false);
+                        PendingBinaryOp::Unsubscribe { key } => {
+                            self.clear_remote_activity_for(&key, out);
+                            return (false, false);
+                        }
                     }
+                }
+                // Unsolicited threshold-triggered sensor push (MeshCore 1.18), matched by tag.
+                if self.handle_pushed_telemetry(tag, &data, now_ms, out) {
+                    return (true, true);
                 }
                 (false, false)
             }
             Frame::TraceData {
                 tag, hashes, snrs, ..
             } => {
+                if self
+                    .active_survey_check
+                    .as_ref()
+                    .is_some_and(|c| c.tag == tag)
+                {
+                    if let Some(check) = self.active_survey_check.take() {
+                        if let Some(tid) = check.timer_id {
+                            self.cancel_timer_id(tid, out);
+                        }
+                        let ok = snrs.len() >= 2;
+                        if ok {
+                            let us = snrs[0];
+                            let them = *snrs.last().unwrap();
+                            let mut rcmds = Vec::new();
+                            self.routing_engine
+                                .on_discover_hit(&check.key, us, them, now_ms, &mut rcmds);
+                            self.apply_routing_cmds(rcmds, now_ms, out);
+                        }
+                        out.push(SessionEffect::SurveyCheckResult {
+                            key: check.key,
+                            ok,
+                            refused: false,
+                            snrs,
+                        });
+                    }
+                    return (true, false);
+                }
                 let (path_hex, sent_at) = self
                     .pending_trace_path
                     .remove(&tag)
@@ -4379,6 +9854,23 @@ impl MeshSession {
                     let node_type = payload[0] & 0x0F;
                     let snr_in = (payload[1] as i8) as f64 / 4.0;
                     let tag = u32::from_le_bytes([payload[2], payload[3], payload[4], payload[5]]);
+                    if self
+                        .active_region_survey
+                        .as_ref()
+                        .is_some_and(|s| s.discover_tag == Some(tag))
+                    {
+                        let raw_hex = to_hex(&payload[6..]);
+                        let matched = self
+                            .contacts
+                            .keys()
+                            .find(|k| k.starts_with(&raw_hex))
+                            .cloned();
+                        let known = matched.is_some();
+                        let key_hex = matched.unwrap_or(raw_hex);
+                        if let Some(s) = self.active_region_survey.as_mut() {
+                            s.heard.insert(key_hex, (node_type, known, snr));
+                        }
+                    }
                     if self.active_discover_tag == Some(tag) {
                         let raw_hex = to_hex(&payload[6..]);
                         let key_hex = self
@@ -4421,8 +9913,9 @@ impl MeshSession {
             Frame::LogRxData { snr, rssi, raw } => {
                 let radio = self.peer_data_radio();
                 self.peer_data_guard.record_channel_rx(raw.len(), now_ms, radio);
+                let parsed = parse_raw_packet(&raw);
                 let (route_type, payload_type, hops, flood, path_hashes, origin_key) =
-                    match parse_raw_packet(&raw) {
+                    match &parsed {
                         Some(pkt) => {
                             let origin = if pkt.payload_type == PAYLOAD_TYPE_ADVERT
                                 && pkt.payload.len() >= 32
@@ -4436,12 +9929,50 @@ impl MeshSession {
                                 pkt.payload_type,
                                 pkt.path.len(),
                                 pkt.flood,
-                                pkt.path,
+                                pkt.path.clone(),
                                 origin,
                             )
                         }
                         None => (0, 0, 0, false, Vec::new(), None),
                     };
+                if let Some(pkt) = parsed {
+                    if pkt.flood && pkt.payload_type == PAYLOAD_TYPE_GROUP_DATA && !pkt.path.is_empty() {
+                        let phex = to_hex(&pkt.payload);
+                        self.on_reaction_heard(&phex, &pkt.path, out);
+                    }
+                    if pkt.flood
+                        && (pkt.payload_type == PAYLOAD_TYPE_GROUP_TEXT
+                            || pkt.payload_type == PAYLOAD_TYPE_TXT_MSG)
+                    {
+                        let phex = to_hex(&pkt.payload);
+                        self.heard_packets
+                            .retain(|h| now_ms - h.at_ms <= HEARD_WINDOW_MS);
+                        while self.heard_packets.len() >= HEARD_LIMIT {
+                            self.heard_packets.pop_front();
+                        }
+                        self.heard_packets.push_back(HeardPacket {
+                            at_ms: now_ms,
+                            snr,
+                            payload_type: pkt.payload_type,
+                            path: pkt.path.clone(),
+                            payload: pkt.payload,
+                            payload_hex: phex.clone(),
+                        });
+                        self.claimed_heard
+                            .retain(|c| self.heard_packets.iter().any(|h| &h.payload_hex == c));
+                        if let Some(watch) = self.echo_watch.get(&phex).cloned() {
+                            if watch.incoming || !pkt.path.is_empty() {
+                                self.add_message_echo(
+                                    &watch.conversation,
+                                    &watch.message_id,
+                                    &pkt.path,
+                                    snr,
+                                    out,
+                                );
+                            }
+                        }
+                    }
+                }
                 if self.air_packets.len() >= MAX_AIR_PACKETS {
                     self.air_packets.remove(0);
                 }
@@ -4468,7 +9999,8 @@ impl MeshSession {
             }
             Frame::ContactDeleted { public_key } => {
                 let key = to_hex(&public_key);
-                if self.contacts.remove(&key).is_some() {
+                if let Some(removed) = self.contacts.remove(&key) {
+                    self.archive_removed_contact(removed, "radio", now_ms);
                     return (true, true);
                 }
                 (false, false)
@@ -4504,7 +10036,7 @@ impl MeshSession {
         }
 
         let (c_id, eff) = client.enqueue_get_contacts(None);
-        self.pending.insert(c_id, PendingOp::GetContacts);
+        self.pending.insert(c_id, PendingOp::GetContacts { full: true });
         all.extend(eff);
 
         let (b_id, eff) = client.enqueue(RequestSpec::one(
@@ -4549,6 +10081,37 @@ impl MeshSession {
             all.extend(eff);
         }
         self.translate_client_effects(all, now_ms, out);
+    }
+
+    /// Reads a channel slot on demand when traffic arrives for a slot absent from `self.channels`
+    /// (for instance, a channel added by another client sharing the radio).
+    fn ensure_channel_fetched(
+        &mut self,
+        index: u8,
+        now_ms: i64,
+        out: &mut Vec<SessionEffect>,
+    ) {
+        if self.channels.contains_key(&index) || self.probed_empty_channels.contains(&index) {
+            return;
+        }
+        let already_pending = self.pending.values().any(|op| {
+            matches!(
+                op,
+                PendingOp::GetChannel(i)
+                    | PendingOp::ResyncChannel(i)
+                    | PendingOp::FetchChannel(i)
+                    if *i == index
+            )
+        });
+        if already_pending {
+            return;
+        }
+        let Some(client) = self.client.as_mut() else {
+            return;
+        };
+        let (id, eff) = client.enqueue_get_channel(index);
+        self.pending.insert(id, PendingOp::FetchChannel(index));
+        self.translate_client_effects(eff, now_ms, out);
     }
 
     fn enqueue_sync_next(&mut self, now_ms: i64, out: &mut Vec<SessionEffect>) {
@@ -5815,7 +11378,95 @@ impl MeshSession {
         self.peer_data_guard.reset_channel_state();
     }
 
-    fn ingest_cli_reply(&mut self, sender_prefix: Vec<u8>, text: String, now_ms: i64) {
+    fn record_battery_sample(&mut self, key: &str, mv: u16, now_ms: i64) {
+        if mv == 0 {
+            return;
+        }
+        let cutoff = now_ms - HISTORY_MS;
+        let list = self.battery_history.entry(key.to_string()).or_default();
+        list.retain(|s| s.at_ms >= cutoff && s.mv > 0);
+        // Coalesce readings within 60 seconds (like session.ts) so periodic own-battery polls stay compact.
+        if let Some(last) = list.last_mut() {
+            if now_ms - last.at_ms < 60_000 && last.n < 60 {
+                let n = last.n as u64;
+                last.mv = ((last.mv as u64 * n + mv as u64) / (n + 1)) as u16;
+                last.n += 1;
+                last.at_ms = now_ms;
+                return;
+            }
+        }
+        list.push(BatterySampleRecord {
+            at_ms: now_ms,
+            mv,
+            n: 1,
+        });
+        if list.len() > MAX_HISTORY_SAMPLES {
+            let drop_n = list.len() - MAX_HISTORY_SAMPLES;
+            list.drain(0..drop_n);
+        }
+    }
+
+    fn record_status_sample(
+        &mut self,
+        key: &str,
+        battery_mv: Option<u16>,
+        noise_floor: Option<i16>,
+        now_ms: i64,
+    ) {
+        if battery_mv.is_none() && noise_floor.is_none() {
+            return;
+        }
+        let cutoff = now_ms - HISTORY_MS;
+        let list = self.status_history.entry(key.to_string()).or_default();
+        list.retain(|s| s.at_ms >= cutoff);
+        list.push(StatusSampleRecord {
+            at_ms: now_ms,
+            battery_mv,
+            noise_floor,
+        });
+        if list.len() > MAX_HISTORY_SAMPLES {
+            let drop_n = list.len() - MAX_HISTORY_SAMPLES;
+            list.drain(0..drop_n);
+        }
+    }
+
+    fn record_reading_samples(&mut self, key: &str, readings: &[LppReading], now_ms: i64) {
+        let cutoff = now_ms - DAY_MS;
+        let mut seen = HashSet::new();
+        for r in readings {
+            let (ch, kind, val) = match r {
+                LppReading::Voltage { channel, volts } if *channel != LPP_CHANNEL_SELF => {
+                    (*channel, "voltage", *volts)
+                }
+                LppReading::Current { channel, amps } => (*channel, "current", *amps),
+                _ => continue,
+            };
+            let line_id = format!("{ch}:{kind}");
+            if !seen.insert(line_id.clone()) {
+                continue;
+            }
+            let record = self.reading_history.entry(key.to_string()).or_default();
+            let series = record.entry(line_id).or_default();
+            series.retain(|s| s.at_ms >= cutoff);
+            series.push(ReadingSampleRecord {
+                at_ms: now_ms,
+                value: val,
+            });
+            if series.len() > MAX_HISTORY_SAMPLES {
+                let drop_n = series.len() - MAX_HISTORY_SAMPLES;
+                series.drain(0..drop_n);
+            }
+        }
+    }
+
+    fn ingest_cli_reply(
+        &mut self,
+        sender_prefix: Vec<u8>,
+        text: String,
+        timestamp: u32,
+        now_ms: i64,
+        out: &mut Vec<SessionEffect>,
+    ) {
         let prefix_hex = to_hex(&sender_prefix);
         let key = self
             .contacts
@@ -5825,39 +11476,543 @@ impl MeshSession {
             .unwrap_or(prefix_hex);
         let (reply_tag, body) = split_cli_tag(&text);
         let next_id = self.alloc_msg_id(now_ms);
-        let list = self.consoles.entry(key).or_default();
-        let matched = if let Some(ref rt) = reply_tag {
-            list.iter_mut()
-                .rev()
-                .find(|e| e.tag.eq_ignore_ascii_case(rt) && e.status != "done")
-        } else {
-            list.iter_mut()
-                .rev()
-                .find(|e| e.status == "waiting" || e.status == "sent")
-        };
-        if let Some(entry) = matched {
-            let masked = entry.command.contains("••");
-            entry.reply = Some(if masked {
-                mask_cli_reply(body)
+        let mut matched_cmd: Option<String> = None;
+        let mut sent_at_ms = now_ms;
+        {
+            let list = self.consoles.entry(key.clone()).or_default();
+            let matched = if let Some(ref rt) = reply_tag {
+                list.iter_mut()
+                    .rev()
+                    .find(|e| e.tag.eq_ignore_ascii_case(rt) && e.status != "done")
             } else {
-                body.to_string()
-            });
-            entry.status = "done".into();
-            entry.error = None;
-        } else {
-            if list.len() >= CONSOLE_LIMIT {
-                let drop_n = list.len() - CONSOLE_LIMIT + 1;
-                list.drain(0..drop_n);
+                list.iter_mut()
+                    .rev()
+                    .find(|e| e.status == "waiting" || e.status == "sent")
+            };
+            if let Some(entry) = matched {
+                let masked = entry.command.contains("••");
+                sent_at_ms = entry.at_ms;
+                if !masked {
+                    matched_cmd = Some(entry.command.clone());
+                }
+                entry.reply = Some(if masked {
+                    mask_cli_reply(body)
+                } else {
+                    body.to_string()
+                });
+                entry.status = "done".into();
+                entry.error = None;
+            } else {
+                if list.len() >= CONSOLE_LIMIT {
+                    let drop_n = list.len() - CONSOLE_LIMIT + 1;
+                    list.drain(0..drop_n);
+                }
+                list.push(ConsoleEntryRecord {
+                    id: next_id,
+                    command: String::new(),
+                    tag: reply_tag.unwrap_or_default(),
+                    reply: Some(body.to_string()),
+                    status: "done".into(),
+                    error: None,
+                    at_ms: now_ms,
+                });
             }
-            list.push(ConsoleEntryRecord {
-                id: next_id,
-                command: String::new(),
-                tag: reply_tag.unwrap_or_default(),
-                reply: Some(body.to_string()),
-                status: "done".into(),
-                error: None,
+        }
+        // Record clock reading from the node's reply stamp when signed in (matches session.ts:noteClock).
+        if timestamp > 0 {
+            if let Some(login) = self.logins.get_mut(&key) {
+                if login.ok {
+                    let mid_sec = ((sent_at_ms + now_ms) as f64 / 2000.0).round() as i64;
+                    login.clock = Some(ClockReading {
+                        drift: mid_sec - timestamp as i64,
+                        at_ms: now_ms,
+                        reset: false,
+                    });
+                }
+            }
+        }
+        // Keep `node_settings` in sync with `get <k>`, `set <k> <v>`, and `powersaving` CLI answers.
+        if let Some(cmd) = matched_cmd {
+            if !is_cli_error_reply(body) {
+                let trimmed_cmd = cmd.trim();
+                let lower = trimmed_cmd.to_ascii_lowercase();
+                if let Some(rest) = lower.strip_prefix("get ") {
+                    let name = rest.trim();
+                    if !name.is_empty() && !name.contains(' ') {
+                        let val = extract_cli_value(body);
+                        self.node_settings
+                            .entry(key.clone())
+                            .or_default()
+                            .insert(name.to_string(), NodeSettingRecord { value: val, at_ms: now_ms });
+                    }
+                } else if lower == "powersaving" {
+                    let val = extract_cli_value(body);
+                    self.node_settings
+                        .entry(key.clone())
+                        .or_default()
+                        .insert("powersaving".into(), NodeSettingRecord { value: val, at_ms: now_ms });
+                } else if let Some(rest) = trimmed_cmd.strip_prefix("powersaving ").or_else(|| trimmed_cmd.strip_prefix("POWERSAVING ")) {
+                    let val = rest.trim().to_ascii_lowercase();
+                    if val == "on" || val == "off" {
+                        self.node_settings
+                            .entry(key.clone())
+                            .or_default()
+                            .insert("powersaving".into(), NodeSettingRecord { value: val, at_ms: now_ms });
+                    }
+                } else if lower.starts_with("set ") {
+                    let rest = trimmed_cmd[4..].trim_start();
+                    if let Some((name_raw, val_raw)) = rest.split_once(' ') {
+                        let name = name_raw.trim().to_ascii_lowercase();
+                        let val = val_raw.trim().to_string();
+                        if !name.is_empty() {
+                            self.node_settings
+                                .entry(key.clone())
+                                .or_default()
+                                .insert(name, NodeSettingRecord { value: val, at_ms: now_ms });
+                        }
+                    }
+                }
+            }
+        }
+        self.clear_remote_activity_for(&key, out);
+    }
+
+    fn ingest_contacts_batch(
+        &mut self,
+        frames: Vec<Frame>,
+        full: bool,
+        now_ms: i64,
+        out: &mut Vec<SessionEffect>,
+    ) -> bool {
+        let mut changed = false;
+        let mut reset_flood_keys = Vec::new();
+        let mut restore_manual = Vec::new();
+        let mut fresh_keys = HashSet::new();
+        let mut most_recent_last_mod = 0u32;
+        for frame in frames {
+            match frame {
+                Frame::Contact { contact } => {
+                    let rec = ContactRecord::from(&contact);
+                    let key = rec.public_key.to_ascii_lowercase();
+                    fresh_keys.insert(key.clone());
+                    if rec.last_mod > most_recent_last_mod {
+                        most_recent_last_mod = rec.last_mod;
+                    }
+                    let should_drop = rec.out_path_len != 0xFF && self.is_flood_pinned(&key);
+                    self.upsert_contact_at(rec, now_ms, out);
+                    if should_drop {
+                        reset_flood_keys.push(key);
+                    } else if let Some((m_len, m_path)) = self.manual_route(&key) {
+                        if let Some(current) = self.contacts.get(&key) {
+                            if route_signature(current.out_path_len, &current.out_path)
+                                != route_signature(m_len, &m_path)
+                            {
+                                let mut restored = current.clone();
+                                restored.out_path_len = m_len;
+                                restored.out_path = m_path;
+                                restored.path_since = Some(now_ms);
+                                restored.last_mod = (now_ms / 1000).max(0) as u32;
+                                restore_manual.push(restored);
+                            }
+                        }
+                    }
+                    changed = true;
+                }
+                Frame::EndOfContacts {
+                    most_recent_last_mod: lm,
+                } => {
+                    if lm > most_recent_last_mod {
+                        most_recent_last_mod = lm;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if most_recent_last_mod > self.contacts_cursor {
+            self.contacts_cursor = most_recent_last_mod;
+        }
+        if full && !self.contacts.is_empty() {
+            let gone_keys: Vec<String> = self
+                .contacts
+                .keys()
+                .filter(|k| !fresh_keys.contains(*k))
+                .cloned()
+                .collect();
+            for key in gone_keys {
+                if let Some(removed) = self.contacts.remove(&key) {
+                    self.archive_removed_contact(removed, "radio", now_ms);
+                    changed = true;
+                }
+            }
+        }
+        for key in reset_flood_keys {
+            out.extend(self.reset_contact_path(&key, now_ms));
+        }
+        for restored in restore_manual {
+            out.extend(self.push_contact_record(restored, now_ms));
+        }
+        changed
+    }
+
+    fn handle_quiet_cli(
+        &mut self,
+        kind: QuietCliKind,
+        reply: Option<String>,
+        now_ms: i64,
+        out: &mut Vec<SessionEffect>,
+    ) -> (bool, bool) {
+        match kind {
+            QuietCliKind::WifiSsid => {
+                let Some(raw) = reply else {
+                    if self.wifi_state.take().is_some() {
+                        return (true, false);
+                    }
+                    return (false, false);
+                };
+                let val = extract_cli_value(&raw);
+                let ssid = if val.is_empty() || val == "(not set)" {
+                    None
+                } else {
+                    Some(val)
+                };
+                self.enqueue_quiet_cli(
+                    "get wifi.enabled",
+                    QuietCliKind::WifiEnabled { ssid },
+                    now_ms,
+                    out,
+                );
+                (false, false)
+            }
+            QuietCliKind::WifiEnabled { ssid } => {
+                let enabled = reply
+                    .as_deref()
+                    .map(extract_cli_value)
+                    .map(|v| v != "0")
+                    .unwrap_or(true);
+                self.enqueue_quiet_cli(
+                    "get wifi.status",
+                    QuietCliKind::WifiStatus { ssid, enabled },
+                    now_ms,
+                    out,
+                );
+                (false, false)
+            }
+            QuietCliKind::WifiStatus { ssid, enabled } => {
+                let connected = reply
+                    .as_deref()
+                    .map(extract_cli_value)
+                    .is_some_and(|v| v.eq_ignore_ascii_case("connected"));
+                self.enqueue_quiet_cli(
+                    "get wifi.ip",
+                    QuietCliKind::WifiIp {
+                        ssid,
+                        enabled,
+                        connected,
+                    },
+                    now_ms,
+                    out,
+                );
+                (false, false)
+            }
+            QuietCliKind::WifiIp {
+                ssid,
+                enabled,
+                connected,
+            } => {
+                let ip = if connected {
+                    reply
+                        .as_deref()
+                        .map(extract_cli_value)
+                        .filter(|v| {
+                            !v.is_empty()
+                                && v.bytes()
+                                    .all(|b| b.is_ascii_hexdigit() || b == b'.' || b == b':')
+                        })
+                } else {
+                    None
+                };
+                let prev = self.wifi_state.as_ref();
+                self.wifi_state = Some(RadioWifiRecord {
+                    ssid,
+                    enabled,
+                    connected,
+                    ip,
+                    pending: prev.is_some_and(|w| w.pending),
+                    password: prev.and_then(|w| w.password.clone()),
+                });
+                (true, false)
+            }
+            QuietCliKind::WifiPassword => {
+                let pwd = reply.as_deref().map(extract_cli_value).unwrap_or_default();
+                if let Some(w) = self.wifi_state.as_mut() {
+                    w.password = Some(pwd);
+                } else {
+                    self.wifi_state = Some(RadioWifiRecord {
+                        ssid: None,
+                        enabled: true,
+                        connected: false,
+                        ip: None,
+                        pending: false,
+                        password: Some(pwd),
+                    });
+                }
+                (true, false)
+            }
+            QuietCliKind::WifiSetSsid { ssid, password } => {
+                if reply.is_some() {
+                    let cmd = format!("set wifi.pwd {password}");
+                    self.enqueue_quiet_cli(&cmd, QuietCliKind::WifiSetPwd { ssid }, now_ms, out);
+                }
+                (false, false)
+            }
+            QuietCliKind::WifiSetPwd { ssid } => {
+                if reply.is_some() {
+                    out.push(SessionEffect::Log {
+                        line: format!("network set to {ssid}; used from the radio's next start"),
+                    });
+                    if let Some(w) = self.wifi_state.as_mut() {
+                        w.ssid = Some(ssid);
+                        w.pending = true;
+                    } else {
+                        self.wifi_state = Some(RadioWifiRecord {
+                            ssid: Some(ssid),
+                            enabled: true,
+                            connected: false,
+                            ip: None,
+                            pending: true,
+                            password: None,
+                        });
+                    }
+                    return (true, false);
+                }
+                (false, false)
+            }
+            QuietCliKind::WifiSetEnabled { on } => {
+                if reply.is_some() {
+                    out.push(SessionEffect::Log {
+                        line: format!(
+                            "Wi-Fi {} from the radio's next start",
+                            if on { "on" } else { "off" }
+                        ),
+                    });
+                    if let Some(w) = self.wifi_state.as_mut() {
+                        w.enabled = on;
+                        w.pending = true;
+                    } else {
+                        self.wifi_state = Some(RadioWifiRecord {
+                            ssid: None,
+                            enabled: on,
+                            connected: false,
+                            ip: None,
+                            pending: true,
+                            password: None,
+                        });
+                    }
+                    return (true, false);
+                }
+                (false, false)
+            }
+            QuietCliKind::TzGet { target_hours } => {
+                if let Some(raw) = reply {
+                    let val = extract_cli_value(&raw);
+                    if let Ok(theirs) = val.parse::<i32>() {
+                        if theirs != target_hours {
+                            let cmd = format!("set tz.offset {target_hours}");
+                            self.enqueue_quiet_cli(
+                                &cmd,
+                                QuietCliKind::TzSet { target_hours },
+                                now_ms,
+                                out,
+                            );
+                        }
+                    }
+                }
+                (false, false)
+            }
+            QuietCliKind::TzSet { target_hours } => {
+                if reply.is_some() {
+                    out.push(SessionEffect::Log {
+                        line: format!("radio time zone set to {target_hours} h"),
+                    });
+                }
+                (false, false)
+            }
+        }
+    }
+
+    fn handle_pushed_telemetry(
+        &mut self,
+        tag: u32,
+        data: &[u8],
+        now_ms: i64,
+        out: &mut Vec<SessionEffect>,
+    ) -> bool {
+        let Some(key) = self
+            .sensor_watches
+            .iter()
+            .find(|(_, w)| w.tag == tag)
+            .map(|(k, _)| k.clone())
+        else {
+            return false;
+        };
+        let Ok(pushed) = read_pushed(data) else {
+            return false;
+        };
+        if let Some(mv) = pushed.readings.iter().find_map(|r| match r {
+            LppReading::Voltage { channel, volts } if *channel == LPP_CHANNEL_SELF => {
+                let mv = (volts * 1000.0).round() as i64;
+                if mv > 0 && mv <= u16::MAX as i64 {
+                    Some(mv as u16)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }) {
+            self.record_battery_sample(&key, mv, now_ms);
+        }
+        self.record_reading_samples(&key, &pushed.readings, now_ms);
+        let count = pushed.readings.len();
+        self.telemetry.insert(
+            key.clone(),
+            TelemetryRecord {
+                readings: pushed.readings,
                 at_ms: now_ms,
-            });
+            },
+        );
+        let label = self
+            .contacts
+            .get(&key)
+            .map(|c| c.name.as_str())
+            .filter(|n| !n.is_empty())
+            .unwrap_or(&key);
+        out.push(SessionEffect::Log {
+            line: format!("{label} sent {count} reading(s) by itself"),
+        });
+        true
+    }
+
+    fn add_message_echo(
+        &mut self,
+        conversation: &str,
+        message_id: &str,
+        path: &[String],
+        snr: f64,
+        out: &mut Vec<SessionEffect>,
+    ) {
+        let dedup_key = path.join(",");
+        let by_name = path.last().and_then(|hop| {
+            let hl = hop.to_ascii_lowercase();
+            let mut matches = self
+                .contacts
+                .values()
+                .filter(|c| c.public_key.starts_with(&hl) && !c.name.is_empty());
+            let first = matches.next()?;
+            if matches.next().is_none() {
+                Some(first.name.clone())
+            } else {
+                None
+            }
+        });
+        let mut cancel_silence = false;
+        if let Some(list) = self.messages.get_mut(conversation) {
+            if let Some(msg) = list.iter_mut().rev().find(|m| m.id == message_id) {
+                if msg.echoes.iter().any(|e| e.path.join(",") == dedup_key) {
+                    return;
+                }
+                msg.echoes.push(MessageEchoRecord {
+                    snr,
+                    hops: path.len(),
+                    path_hex: path.join(""),
+                    path: path.to_vec(),
+                    by_name,
+                });
+                if msg.direction == MessageDirection::Out {
+                    cancel_silence = true;
+                    if msg.status == MessageStatus::Unheard {
+                        msg.status = MessageStatus::Sent;
+                    }
+                }
+                out.push(SessionEffect::MessageUpdated {
+                    message: msg.clone(),
+                });
+                out.push(SessionEffect::StateChanged);
+            }
+        }
+        if cancel_silence {
+            if let Some(tid) = self.msg_silence_timers.remove(message_id) {
+                self.cancel_timer_id(tid, out);
+            }
+        }
+    }
+
+    fn adopt_heard_echoes(
+        &mut self,
+        conversation: &str,
+        message_id: &str,
+        payload_hex: &str,
+        now_ms: i64,
+        out: &mut Vec<SessionEffect>,
+    ) {
+        self.insert_echo_watch(
+            payload_hex.to_string(),
+            EchoWatchEntry {
+                conversation: conversation.to_string(),
+                message_id: message_id.to_string(),
+                at_ms: now_ms,
+                incoming: true,
+            },
+            now_ms,
+        );
+        if self.heard_packets.is_empty() {
+            return;
+        }
+        let hits: Vec<(Vec<String>, f64)> = self
+            .heard_packets
+            .iter()
+            .filter(|h| h.payload_hex == payload_hex)
+            .map(|h| (h.path.clone(), h.snr))
+            .collect();
+        for (path, snr) in hits {
+            self.add_message_echo(conversation, message_id, &path, snr, out);
+        }
+    }
+
+    fn on_reaction_heard(&mut self, payload_hex: &str, path: &[String], out: &mut Vec<SessionEffect>) {
+        let key = path.join(",");
+        let Some((conversation, message_id, emoji)) = self
+            .reaction_watch
+            .get_mut(payload_hex)
+            .and_then(|w| {
+                if w.paths.iter().any(|p| p == &key) {
+                    return None;
+                }
+                w.paths.push(key);
+                Some((w.conversation.clone(), w.message_id.clone(), w.emoji.clone()))
+            })
+        else {
+            return;
+        };
+        let mut updated_msg = None;
+        if let Some(list) = self.messages.get_mut(&conversation) {
+            if let Some(msg) = list.iter_mut().rev().find(|m| m.id == message_id) {
+                if let Some(r) = msg
+                    .reactions
+                    .iter_mut()
+                    .find(|r| r.mine && r.emoji == emoji)
+                {
+                    r.relays = r.relays.saturating_add(1);
+                    r.unheard = false;
+                    updated_msg = Some(msg.clone());
+                }
+            }
+        }
+        if let Some(msg) = updated_msg {
+            if let Some(tid) = self.reaction_silence_timers.remove(&message_id) {
+                self.cancel_timer_id(tid, out);
+            }
+            out.push(SessionEffect::MessageUpdated { message: msg });
+            out.push(SessionEffect::StateChanged);
         }
     }
 
@@ -5898,22 +12053,51 @@ impl MeshSession {
             error: None,
             reactions: Vec::new(),
             attempt: 0,
+            echoes: Vec::new(),
+            route_hex: None,
+            flood: false,
+            original: None,
+            sent_at: i64::from(timestamp),
+            max_attempts: 0,
+            next_retry_at: None,
+            past_ack_tags: Vec::new(),
+            past_stamps: Vec::new(),
         };
+        let msg_text = record.text.clone();
         self.messages
             .entry(conversation.clone())
             .or_default()
             .push(record.clone());
         out.push(SessionEffect::MessageAdded { message: record });
-        if self.focused.as_deref() != Some(conversation.as_str()) {
-            let count = {
-                let entry = self.unread.entry(conversation.clone()).or_insert(0);
-                *entry += 1;
-                *entry
-            };
-            out.push(SessionEffect::UnreadChanged {
-                conversation: conversation.clone(),
-                count,
-            });
+        self.record_incoming_unread(&conversation, out);
+        self.check_pending_read_mark(&conversation, timestamp, &msg_text, now_ms, out);
+        // Match recently heard flood TXT_MSG packets by first key bytes and hop count.
+        if let (Some(h_count), Some(self_key)) = (
+            hops,
+            self.self_info.as_ref().map(|s| s.public_key.as_str()),
+        ) {
+            if let (Ok(to_byte), Some(&from_byte)) = (
+                u8::from_str_radix(&self_key[..self_key.len().min(2)], 16),
+                sender_prefix.first(),
+            ) {
+                let found_hex = self
+                    .heard_packets
+                    .iter()
+                    .find(|h| {
+                        now_ms - h.at_ms <= DM_MATCH_MS
+                            && h.payload_type == PAYLOAD_TYPE_TXT_MSG
+                            && h.path.len() == h_count
+                            && h.payload.len() >= 2
+                            && h.payload[0] == to_byte
+                            && h.payload[1] == from_byte
+                            && !self.claimed_heard.contains(&h.payload_hex)
+                    })
+                    .map(|h| h.payload_hex.clone());
+                if let Some(phex) = found_hex {
+                    self.claimed_heard.insert(phex.clone());
+                    self.adopt_heard_echoes(&conversation, &id, &phex, now_ms, out);
+                }
+            }
         }
         self.adopt_pending_reactions(&conversation, &id, now_ms, out)
     }
@@ -5928,7 +12112,9 @@ impl MeshSession {
         now_ms: i64,
         out: &mut Vec<SessionEffect>,
     ) -> bool {
+        self.ensure_channel_fetched(channel_index, now_ms, out);
         let conversation = channel_conversation(channel_index);
+        let raw_for_echo = raw_text.clone();
         let (sender_name, text) = match raw_text.split_once(": ") {
             Some((name, body)) if !name.is_empty() && name.len() <= 40 => {
                 (Some(name.to_string()), body.to_string())
@@ -5965,22 +12151,38 @@ impl MeshSession {
             error: None,
             reactions: Vec::new(),
             attempt: 0,
+            echoes: Vec::new(),
+            route_hex: None,
+            flood: true,
+            original: None,
+            sent_at: i64::from(timestamp),
+            max_attempts: 0,
+            next_retry_at: None,
+            past_ack_tags: Vec::new(),
+            past_stamps: Vec::new(),
         };
+        let msg_text = record.text.clone();
         self.messages
             .entry(conversation.clone())
             .or_default()
             .push(record.clone());
         out.push(SessionEffect::MessageAdded { message: record });
-        if self.focused.as_deref() != Some(conversation.as_str()) {
-            let count = {
-                let entry = self.unread.entry(conversation.clone()).or_insert(0);
-                *entry += 1;
-                *entry
-            };
-            out.push(SessionEffect::UnreadChanged {
-                conversation: conversation.clone(),
-                count,
-            });
+        self.record_incoming_unread(&conversation, out);
+        self.check_pending_read_mark(&conversation, timestamp, &msg_text, now_ms, out);
+        if let Some(ch) = self.channels.get(&channel_index) {
+            if let Ok(sec) = from_hex(&ch.secret) {
+                if sec.len() == 16 {
+                    let mut secret = [0u8; 16];
+                    secret.copy_from_slice(&sec);
+                    let payload = heard_group_text_payload(
+                        &secret,
+                        timestamp,
+                        TXT_TYPE_PLAIN,
+                        &raw_for_echo,
+                    );
+                    self.adopt_heard_echoes(&conversation, &id, &to_hex(&payload), now_ms, out);
+                }
+            }
         }
         self.adopt_pending_reactions(&conversation, &id, now_ms, out)
     }
@@ -6026,7 +12228,12 @@ impl MeshSession {
                     return false;
                 }
             }
-            message_hash(&m.text, m.timestamp).as_slice() == target_hash
+            if message_hash(&m.text, m.timestamp).as_slice() == target_hash {
+                return true;
+            }
+            m.past_stamps
+                .iter()
+                .any(|&ps| message_hash(&m.text, ps).as_slice() == target_hash)
         }) else {
             self.push_pending_reaction(PendingReaction {
                 conversation: conversation.to_string(),
@@ -6050,14 +12257,19 @@ impl MeshSession {
         }
         let mut meta_changed = false;
         if !emoji.is_empty() {
+            let is_my_msg = msg.direction == MessageDirection::Out;
+            let unread = is_my_msg && !is_mine && self.focused.as_deref() != Some(conversation);
             msg.reactions.push(ReactionRecord {
                 emoji: emoji.to_string(),
                 by: by.to_string(),
                 stamp,
                 mine: is_mine,
+                relays: 0,
+                unheard: false,
+                unread,
+                at: now_ms,
             });
-            let is_my_msg = msg.direction == MessageDirection::Out;
-            if is_my_msg && !is_mine && self.focused.as_deref() != Some(conversation) {
+            if unread {
                 self.unread_reactions
                     .insert(conversation.to_string(), msg.id.clone());
                 meta_changed = true;
@@ -6182,6 +12394,7 @@ impl MeshSession {
             .unwrap_or(true);
         let now_direct = rec.out_path_len != 0xFF;
         self.contacts.insert(key.clone(), rec);
+        self.removed_contacts.remove(&key);
         self.reconcile_prefix_conversation(&key, &name, out);
         if prev_was_flood && now_direct && now_ms > 0 && key.len() >= PUB_KEY_PREFIX_SIZE * 2 {
             let prefix = key[..PUB_KEY_PREFIX_SIZE * 2].to_string();
@@ -6319,6 +12532,16 @@ impl MeshSession {
                         if let SessionEffect::MessageAdded { message } = e {
                             self.routing_engine
                                 .bind_message_ping_id(&key, message.id.clone());
+                            let mut prog = Vec::new();
+                            self.routing_engine.on_message_retry_progress(
+                                &message.conversation,
+                                &message.id,
+                                u32::from(message.attempt) + 1,
+                                message.max_attempts.max(1),
+                                &mut prog,
+                            );
+                            self.apply_routing_cmds(prog, now_ms, out);
+                            let more = u32::from(message.attempt) + 1 < message.max_attempts;
                             if matches!(
                                 message.status,
                                 MessageStatus::Delivered | MessageStatus::Failed
@@ -6328,6 +12551,7 @@ impl MeshSession {
                                     &message.conversation,
                                     &message.id,
                                     message.status,
+                                    more,
                                     now_ms,
                                     &mut follow,
                                 );
@@ -6739,6 +12963,708 @@ impl MeshSession {
         self.apply_routing_cmds(cmds, now_ms, &mut out);
         out
     }
+
+    // ---- shared-radio peer protocol (`PEER`, `PUSH_MIRROR`, read marks) ----
+
+    pub fn peer_side(&self) -> Option<PeerSide> {
+        self.peer
+    }
+
+    /// Sends a `PEER_ENTRY` frame (`s:<setting>` or `r:<conv>`) to the other app sharing the radio.
+    pub fn tell_peer(&mut self, key: &str, value: &[u8], now_ms: i64) -> Vec<SessionEffect> {
+        let mut out = Vec::new();
+        self.send_peer_entry(key, value, now_ms, &mut out);
+        out
+    }
+
+    /// Reports durably saved inbox messages and mirrors to the phone's relay (`PEER_SAVED`),
+    /// called right after SQLite commits pending writes.
+    pub fn ack_peer_saved(&mut self, now_ms: i64) -> Vec<SessionEffect> {
+        let mut out = Vec::new();
+        let Some(keeping) = self.peer_keeping.as_mut() else {
+            return out;
+        };
+        if keeping.taken <= keeping.told && keeping.mirrors <= keeping.mirrors_told {
+            return out;
+        }
+        let taken = keeping.taken;
+        let mirrors = keeping.mirrors;
+        keeping.told = taken;
+        keeping.mirrors_told = mirrors;
+        if let Some(client) = self.client.as_mut() {
+            let (_, effs) = client.enqueue_tell(peer_saved(taken, mirrors));
+            self.translate_client_effects(effs, now_ms, &mut out);
+        }
+        out
+    }
+
+    fn start_keeping(&mut self, version: u8, now_ms: i64, out: &mut Vec<SessionEffect>) {
+        if version < KEEP_VERSION || self.peer_keeping.is_some() {
+            return;
+        }
+        let Some(client) = self.client.as_mut() else {
+            return;
+        };
+        self.peer_keeping = Some(PeerKeeping::default());
+        let (_, effs) = client.enqueue_tell(peer_keep());
+        self.translate_client_effects(effs, now_ms, out);
+    }
+
+    fn note_peer_taken(&mut self) {
+        if let Some(keeping) = self.peer_keeping.as_mut() {
+            keeping.taken = keeping.taken.saturating_add(1);
+        }
+    }
+
+    fn note_peer_mirror(&mut self) {
+        if let Some(keeping) = self.peer_keeping.as_mut() {
+            keeping.mirrors = keeping.mirrors.saturating_add(1);
+        }
+    }
+
+    fn maybe_emit_peer_ready(&mut self, now_ms: i64, out: &mut Vec<SessionEffect>) {
+        if self.peer.is_none() || self.peer_ready_emitted || self.status != SessionStatus::Ready {
+            return;
+        }
+        self.peer_ready_emitted = true;
+        self.tell_marks(now_ms, out);
+        out.push(SessionEffect::PeerReady);
+    }
+
+    fn send_peer_entry(
+        &mut self,
+        key: &str,
+        value: &[u8],
+        now_ms: i64,
+        out: &mut Vec<SessionEffect>,
+    ) -> bool {
+        if self.peer.is_none() || self.client.is_none() {
+            return false;
+        }
+        let frame = match peer_entry(key, value) {
+            Ok(f) => f,
+            Err(err) => {
+                out.push(SessionEffect::Log {
+                    line: format!("peer entry \"{key}\": {err}"),
+                });
+                return false;
+            }
+        };
+        if frame.len() > MAX_FRAME_SIZE {
+            out.push(SessionEffect::Log {
+                line: format!(
+                    "\"{key}\" is {} bytes, too long to hand the other app",
+                    frame.len()
+                ),
+            });
+            return false;
+        }
+        if let Some(client) = self.client.as_mut() {
+            let (_, effs) = client.enqueue_tell(frame);
+            self.translate_client_effects(effs, now_ms, out);
+            return true;
+        }
+        false
+    }
+
+    fn read_through(&self, conversation: &str) -> Option<ReadMark> {
+        let list = self.messages.get(conversation)?;
+        let counted: Vec<&MessageRecord> = list
+            .iter()
+            .filter(|m| m.direction == MessageDirection::In)
+            .collect();
+        if counted.is_empty() {
+            return None;
+        }
+        let unread = *self.unread.get(conversation).unwrap_or(&0) as usize;
+        if unread >= counted.len() {
+            return None;
+        }
+        let read = counted[counted.len() - 1 - unread];
+        Some(ReadMark {
+            timestamp: read.timestamp,
+            hash: text_hash(&read.text),
+        })
+    }
+
+    fn mark_later(&mut self, conversation: &str, out: &mut Vec<SessionEffect>) {
+        if self.peer.is_none() {
+            return;
+        }
+        if let Some(prev) = self.mark_timers.remove(conversation) {
+            self.cancel_timer_id(prev, out);
+        }
+        let tid = self.alloc_timer(
+            TimerTarget::ReadMark {
+                conversation: conversation.to_string(),
+            },
+            MARK_DELAY_MS,
+            out,
+        );
+        self.mark_timers.insert(conversation.to_string(), tid);
+    }
+
+    fn tell_mark(&mut self, conversation: &str, now_ms: i64, out: &mut Vec<SessionEffect>) {
+        let Some(mark) = self.read_through(conversation) else {
+            return;
+        };
+        let said = format!("{}:{}", mark.timestamp, mark.hash);
+        if self.marks_told.get(conversation).map(String::as_str) == Some(said.as_str()) {
+            return;
+        }
+        let key = format!("{READ_MARK_PREFIX}{conversation}");
+        let val = read_mark_value(mark);
+        if self.send_peer_entry(&key, &val, now_ms, out) {
+            self.marks_told.insert(conversation.to_string(), said);
+        }
+    }
+
+    fn tell_marks(&mut self, now_ms: i64, out: &mut Vec<SessionEffect>) {
+        let convs: Vec<String> = self
+            .messages
+            .iter()
+            .filter(|(_, list)| list.iter().any(|m| m.direction == MessageDirection::In))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for conv in convs {
+            self.tell_mark(&conv, now_ms, out);
+        }
+    }
+
+    fn take_peer_entry(
+        &mut self,
+        key: &str,
+        value: &[u8],
+        now_ms: i64,
+        out: &mut Vec<SessionEffect>,
+    ) {
+        if let Some(conv) = key.strip_prefix(READ_MARK_PREFIX) {
+            if let Some(mark) = read_mark_of(value) {
+                self.take_read_mark(conv, mark, now_ms, out);
+            }
+            return;
+        }
+        out.push(SessionEffect::PeerEntry {
+            key: key.to_string(),
+            value: value.to_vec(),
+        });
+    }
+
+    fn take_read_mark(
+        &mut self,
+        conversation: &str,
+        mark: ReadMark,
+        now_ms: i64,
+        out: &mut Vec<SessionEffect>,
+    ) {
+        let counted_pos = self.messages.get(conversation).and_then(|list| {
+            let counted: Vec<&MessageRecord> = list
+                .iter()
+                .filter(|m| m.direction == MessageDirection::In)
+                .collect();
+            let at = counted
+                .iter()
+                .rposition(|m| m.timestamp == mark.timestamp && text_hash(&m.text) == mark.hash)?;
+            Some(counted.len() - 1 - at)
+        });
+        let Some(after) = counted_pos else {
+            self.pending_marks.insert(
+                conversation.to_string(),
+                PendingReadMark {
+                    mark,
+                    until_ms: now_ms + PENDING_MARK_MS,
+                },
+            );
+            return;
+        };
+        self.pending_marks.remove(conversation);
+        self.marks_told.insert(
+            conversation.to_string(),
+            format!("{}:{}", mark.timestamp, mark.hash),
+        );
+        let cur = *self.unread.get(conversation).unwrap_or(&0) as usize;
+        if after >= cur {
+            return;
+        }
+        let after_u32 = after as u32;
+        if after_u32 > 0 {
+            self.unread.insert(conversation.to_string(), after_u32);
+        } else {
+            self.unread.remove(conversation);
+        }
+        out.push(SessionEffect::UnreadChanged {
+            conversation: conversation.to_string(),
+            count: after_u32,
+        });
+        out.push(SessionEffect::MetaChanged);
+        out.push(SessionEffect::StateChanged);
+    }
+
+    fn check_pending_read_mark(
+        &mut self,
+        conversation: &str,
+        timestamp: u32,
+        text: &str,
+        now_ms: i64,
+        out: &mut Vec<SessionEffect>,
+    ) {
+        let Some(&pending) = self.pending_marks.get(conversation) else {
+            return;
+        };
+        if pending.until_ms < now_ms {
+            self.pending_marks.remove(conversation);
+            return;
+        }
+        if pending.mark.timestamp == timestamp && pending.mark.hash == text_hash(text) {
+            self.pending_marks.remove(conversation);
+            self.take_read_mark(conversation, pending.mark, now_ms, out);
+        }
+    }
+
+    fn handle_mirror(
+        &mut self,
+        command: &[u8],
+        answer: &[u8],
+        late: bool,
+        now_ms: i64,
+        out: &mut Vec<SessionEffect>,
+    ) -> bool {
+        let mut r = ByteReader::new(command);
+        let Ok(code) = r.u8() else {
+            return false;
+        };
+        if code == CMD_MCRS {
+            let Ok(sub) = r.u8() else {
+                return false;
+            };
+            if sub != SUB_SEND_PEER_DATA {
+                return false;
+            }
+            if r.skip(1).is_err() {
+                return false;
+            }
+            let Ok(timestamp) = r.u32() else {
+                return false;
+            };
+            let Ok(recipient_prefix) = r.take(PUB_KEY_PREFIX_SIZE) else {
+                return false;
+            };
+            let Ok(app_id) = r.u16() else {
+                return false;
+            };
+            if app_id == 0 {
+                return false;
+            }
+            let payload = r.rest();
+            let prefix_hex = to_hex(&recipient_prefix);
+            let dedup_key = format!("m:{prefix_hex}:{timestamp}:{app_id}:{}", to_hex(&payload));
+            if !self.seen_peer_data.iter().any(|k| k == &dedup_key) {
+                self.seen_peer_data.push_back(dedup_key);
+                while self.seen_peer_data.len() > MAX_SEEN_PEER_DATA {
+                    self.seen_peer_data.pop_front();
+                }
+                out.push(SessionEffect::PeerDataReceived {
+                    packet: PeerDataPacketRecord {
+                        sender_prefix: prefix_hex,
+                        app_id,
+                        payload,
+                        timestamp,
+                        snr: 0.0,
+                        hops: None,
+                    },
+                });
+            }
+            return false;
+        }
+        if code == CMD_SET_CHANNEL {
+            let Ok(index) = r.u8() else {
+                return false;
+            };
+            let Ok(name_raw) = r.take(32) else {
+                return false;
+            };
+            let Ok(secret) = r.take(16) else {
+                return false;
+            };
+            let name = from_utf8_nul(&name_raw);
+            self.probed_empty_channels.remove(&index);
+            if is_empty_channel(&name, &secret) {
+                return self.channels.remove(&index).is_some();
+            }
+            let secret_hex = to_hex(&secret);
+            let next = ChannelRecord {
+                index,
+                name,
+                secret: secret_hex,
+            };
+            let changed = self.channels.get(&index) != Some(&next);
+            self.channels.insert(index, next);
+            return changed;
+        }
+        if code == CMD_SEND_CHANNEL_DATA {
+            let Ok(index) = r.u8() else {
+                return false;
+            };
+            self.ensure_channel_fetched(index, now_ms, out);
+            let Ok(path_len) = r.u8() else {
+                return false;
+            };
+            if path_len != OUT_PATH_UNKNOWN && r.skip(path_byte_length(path_len)).is_err() {
+                return false;
+            }
+            let Ok(data_type) = r.u16() else {
+                return false;
+            };
+            if data_type != REACTION_DATA_TYPE {
+                return false;
+            }
+            let data = r.rest();
+            let Some(reaction) = decode_reaction(&data) else {
+                return false;
+            };
+            let conv = channel_conversation(index);
+            let me = self
+                .self_info
+                .as_ref()
+                .map(|s| s.name.clone())
+                .unwrap_or_else(|| reaction.by.clone());
+            let meta_changed = self.apply_reaction(
+                &conv,
+                &reaction.target,
+                &reaction.emoji,
+                &me,
+                None,
+                reaction.stamp,
+                true,
+                now_ms,
+                out,
+            );
+            if !late && !reaction.emoji.is_empty() {
+                if let Some(msg_id) = self.messages.get(&conv).and_then(|list| {
+                    list.iter()
+                        .rev()
+                        .take(REACTION_REACH)
+                        .find(|m| {
+                            message_hash(&m.text, m.timestamp).as_slice()
+                                == reaction.target.as_slice()
+                                || m.past_stamps.iter().any(|&ps| {
+                                    message_hash(&m.text, ps).as_slice()
+                                        == reaction.target.as_slice()
+                                })
+                        })
+                        .map(|m| m.id.clone())
+                }) {
+                    self.register_reaction_watch(
+                        index,
+                        &conv,
+                        &msg_id,
+                        &reaction.emoji,
+                        &data,
+                        now_ms,
+                    );
+                }
+            }
+            return meta_changed;
+        }
+        if code != CMD_SEND_TXT_MSG && code != CMD_SEND_CHANNEL_TXT_MSG {
+            return false;
+        }
+        let Ok(txt_type) = r.u8() else {
+            return false;
+        };
+        if code == CMD_SEND_TXT_MSG && txt_type == TXT_TYPE_CLI_DATA {
+            let Ok(_attempt) = r.u8() else {
+                return false;
+            };
+            let Ok(timestamp) = r.u32() else {
+                return false;
+            };
+            let Ok(prefix) = r.take(PUB_KEY_PREFIX_SIZE) else {
+                return false;
+            };
+            let prefix_hex = to_hex(&prefix);
+            let person = self
+                .contacts
+                .values()
+                .find(|c| c.public_key.starts_with(&prefix_hex) && c.kind == ADV_TYPE_CHAT)
+                .cloned();
+            let rest_str = from_utf8_nul(&r.rest());
+            if let (Some(contact), Some(dr)) = (person, parse_direct_reaction(&rest_str)) {
+                let conv = contact_conversation(&contact.public_key);
+                let me = self
+                    .self_info
+                    .as_ref()
+                    .map(|s| s.name.clone())
+                    .unwrap_or_default();
+                return self.apply_reaction(
+                    &conv,
+                    &dr.target,
+                    &dr.emoji,
+                    &me,
+                    None,
+                    timestamp,
+                    true,
+                    now_ms,
+                    out,
+                );
+            }
+            return false;
+        }
+        if txt_type != TXT_TYPE_PLAIN {
+            return false;
+        }
+        if code == CMD_SEND_TXT_MSG {
+            let Ok(attempt) = r.u8() else {
+                return false;
+            };
+            let Ok(timestamp) = r.u32() else {
+                return false;
+            };
+            let Ok(prefix) = r.take(PUB_KEY_PREFIX_SIZE) else {
+                return false;
+            };
+            let prefix_hex = to_hex(&prefix);
+            let Some(contact) = self
+                .contacts
+                .values()
+                .find(|c| c.public_key.starts_with(&prefix_hex))
+                .cloned()
+            else {
+                return false;
+            };
+            let conv = contact_conversation(&contact.public_key);
+            let text = from_utf8_nul(&r.rest());
+            let Some((msg_id, _fresh)) =
+                self.keep_mirrored(&conv, timestamp, text, attempt, late, now_ms, out)
+            else {
+                return false;
+            };
+            if !late {
+                let mut armed_wait: Option<u64> = None;
+                let route_hex = self.current_route_hex_for(&contact.public_key);
+                match decode_frame(answer) {
+                    Frame::Sent {
+                        flood,
+                        ack_tag,
+                        est_timeout_ms,
+                    } => {
+                        if let Some(list) = self.messages.get_mut(&conv) {
+                            if let Some(msg) = list.iter_mut().rev().find(|m| m.id == msg_id) {
+                                msg.status = MessageStatus::Sent;
+                                msg.flood = flood;
+                                msg.route_hex = if flood { None } else { route_hex };
+                                if ack_tag != 0 {
+                                    msg.ack_tag = Some(ack_tag);
+                                    self.pending_acks
+                                        .insert(ack_tag, (conv.clone(), msg_id.clone()));
+                                    armed_wait = Some(
+                                        ((est_timeout_ms.max(4_000) as f64) * 1.5).round() as u64,
+                                    );
+                                }
+                                out.push(SessionEffect::MessageUpdated {
+                                    message: msg.clone(),
+                                });
+                            }
+                        }
+                    }
+                    _ => {
+                        if let Some(list) = self.messages.get_mut(&conv) {
+                            if let Some(msg) = list.iter_mut().rev().find(|m| m.id == msg_id) {
+                                msg.status = MessageStatus::Sent;
+                                out.push(SessionEffect::MessageUpdated {
+                                    message: msg.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
+                if let Some(wait_ms) = armed_wait {
+                    if let Some(prev) = self.msg_ack_timers.remove(&msg_id) {
+                        self.cancel_timer_id(prev, out);
+                    }
+                    let tid = self.alloc_timer(
+                        TimerTarget::MessageAck {
+                            conversation: conv,
+                            message_id: msg_id.clone(),
+                        },
+                        wait_ms,
+                        out,
+                    );
+                    self.msg_ack_timers.insert(msg_id, tid);
+                }
+            }
+            false
+        } else {
+            let Ok(index) = r.u8() else {
+                return false;
+            };
+            self.ensure_channel_fetched(index, now_ms, out);
+            let Ok(timestamp) = r.u32() else {
+                return false;
+            };
+            let conv = channel_conversation(index);
+            let text = from_utf8_nul(&r.rest());
+            let Some((msg_id, fresh)) =
+                self.keep_mirrored(&conv, timestamp, text.clone(), 0, late, now_ms, out)
+            else {
+                return false;
+            };
+            if !late {
+                let mut arm_silence = false;
+                let sender_name = self
+                    .self_info
+                    .as_ref()
+                    .map(|s| s.name.clone())
+                    .unwrap_or_default();
+                if let Some(list) = self.messages.get_mut(&conv) {
+                    if let Some(msg) = list.iter_mut().rev().find(|m| m.id == msg_id) {
+                        msg.status = MessageStatus::Sent;
+                        if msg.echoes.is_empty()
+                            && !sender_name.is_empty()
+                            && relays_audible(&sender_name, &msg.text)
+                        {
+                            arm_silence = true;
+                        }
+                        out.push(SessionEffect::MessageUpdated {
+                            message: msg.clone(),
+                        });
+                    }
+                }
+                if fresh {
+                    self.register_channel_echo_watch(index, &conv, &msg_id, timestamp, &text, now_ms);
+                }
+                if arm_silence {
+                    if let Some(prev) = self.msg_silence_timers.remove(&msg_id) {
+                        self.cancel_timer_id(prev, out);
+                    }
+                    let tid = self.alloc_timer(
+                        TimerTarget::ChannelSilence {
+                            conversation: conv,
+                            message_id: msg_id.clone(),
+                        },
+                        SILENCE_MS,
+                        out,
+                    );
+                    self.msg_silence_timers.insert(msg_id, tid);
+                }
+            }
+            false
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn keep_mirrored(
+        &mut self,
+        conversation: &str,
+        timestamp: u32,
+        text: String,
+        attempt: u8,
+        late: bool,
+        now_ms: i64,
+        out: &mut Vec<SessionEffect>,
+    ) -> Option<(String, bool)> {
+        if let Some(list) = self.messages.get_mut(conversation) {
+            let existing_idx = list
+                .iter()
+                .position(|m| {
+                    m.direction == MessageDirection::Out
+                        && m.text == text
+                        && m.timestamp.abs_diff(timestamp) <= 2
+                })
+                .or_else(|| {
+                    list.iter().rposition(|m| {
+                        m.direction == MessageDirection::Out
+                            && m.text == text
+                            && m.timestamp < timestamp
+                            && timestamp - m.timestamp <= MIRRORED_RETRY_S
+                            && m.echoes.is_empty()
+                            && m.status != MessageStatus::Delivered
+                            && m.status != MessageStatus::Sending
+                    })
+                });
+            if let Some(idx) = existing_idx {
+                let msg = &mut list[idx];
+                let old_ts = msg.timestamp;
+                let again = old_ts != timestamp || attempt > msg.attempt;
+                if old_ts != timestamp && !msg.past_stamps.contains(&old_ts) {
+                    msg.past_stamps.push(old_ts);
+                }
+                if late {
+                    if again {
+                        msg.timestamp = timestamp;
+                        msg.attempt = msg.attempt.max(attempt);
+                        msg.error = None;
+                        if old_ts != timestamp {
+                            msg.sent_at = i64::from(timestamp);
+                        }
+                        if msg.status != MessageStatus::Delivered {
+                            msg.status = MessageStatus::Sent;
+                        }
+                        out.push(SessionEffect::MessageUpdated {
+                            message: msg.clone(),
+                        });
+                    }
+                    return None;
+                }
+                msg.timestamp = timestamp;
+                msg.attempt = msg.attempt.max(attempt);
+                msg.error = None;
+                msg.ack_tag = None;
+                msg.round_trip_ms = None;
+                if again {
+                    let now_sec = (now_ms / 1000).max(0);
+                    msg.sent_at = now_sec.max(i64::from(timestamp));
+                }
+                let msg_id = msg.id.clone();
+                out.push(SessionEffect::MessageUpdated {
+                    message: msg.clone(),
+                });
+                return Some((msg_id, old_ts != timestamp));
+            }
+        }
+        let id = self.alloc_msg_id(now_ms);
+        let sender_name = self.self_info.as_ref().map(|s| s.name.clone());
+        let record = MessageRecord {
+            id: id.clone(),
+            conversation: conversation.to_string(),
+            direction: MessageDirection::Out,
+            text,
+            sender_name,
+            timestamp,
+            received_at: now_ms,
+            snr: None,
+            hops: None,
+            status: if late {
+                MessageStatus::Sent
+            } else {
+                MessageStatus::Sending
+            },
+            ack_tag: None,
+            round_trip_ms: None,
+            error: None,
+            reactions: Vec::new(),
+            attempt,
+            echoes: Vec::new(),
+            route_hex: None,
+            flood: conversation.starts_with("ch:"),
+            original: None,
+            sent_at: i64::from(timestamp),
+            max_attempts: 0,
+            next_retry_at: None,
+            past_ack_tags: Vec::new(),
+            past_stamps: Vec::new(),
+        };
+        self.messages
+            .entry(conversation.to_string())
+            .or_default()
+            .push(record.clone());
+        out.push(SessionEffect::MessageAdded { message: record });
+        if late {
+            None
+        } else {
+            Some((id, true))
+        }
+    }
 }
 
 fn prepare_cli_command(draft: &str) -> String {
@@ -6797,5 +13723,26 @@ fn split_cli_tag(text: &str) -> (Option<String>, &str) {
         (Some(text[..2].to_ascii_lowercase()), &text[3..])
     } else {
         (None, text)
+    }
+}
+
+fn is_cli_error_reply(reply: &str) -> bool {
+    let trimmed = reply.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("err:")
+        || lower.starts_with("error:")
+        || lower.starts_with("unknown ")
+        || lower.starts_with("invalid ")
+        || lower.contains("cannot go backwards")
+}
+
+fn extract_cli_value(reply: &str) -> String {
+    let trimmed = reply.trim();
+    if let Some(rest) = trimmed.strip_prefix("> ") {
+        rest.trim().to_string()
+    } else if let Some(rest) = trimmed.strip_prefix('>') {
+        rest.trim().to_string()
+    } else {
+        trimmed.to_string()
     }
 }

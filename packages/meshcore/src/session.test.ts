@@ -4513,3 +4513,25 @@ test("requestNodeMcrs queries a remote repeater over LoRa and forgetNode clears 
   assert.equal(session.getState().nodeMcrs[bobKey], undefined);
   await session.disconnect();
 });
+
+test("a mirrored setChannel from the other app updates and clears channels immediately", async () => {
+  const radio = new ScriptedRadio();
+  const session = new MeshSession({ now: () => 1_700_000_000_000 });
+  await session.connect(radio);
+  assert.equal(session.getState().channels.find((c) => c.index === 12), undefined);
+
+  const secret = new Uint8Array(16).fill(0xab);
+  const addCmd = new ByteWriter().u8(Cmd.SetChannel).u8(12).fixedString("#test_test", 32).bytes(secret).toBytes();
+  radio.push(mirrorFrame(addCmd, new Uint8Array([Resp.Ok])));
+  await tick();
+  assert.deepEqual(
+    session.getState().channels.find((c) => c.index === 12),
+    { index: 12, name: "#test_test", secret: "ab".repeat(16) },
+  );
+
+  const clearCmd = new ByteWriter().u8(Cmd.SetChannel).u8(12).fixedString("", 32).zeros(16).toBytes();
+  radio.push(mirrorFrame(clearCmd, new Uint8Array([Resp.Ok])));
+  await tick();
+  assert.equal(session.getState().channels.find((c) => c.index === 12), undefined);
+  await session.disconnect();
+});

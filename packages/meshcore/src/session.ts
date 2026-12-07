@@ -5063,6 +5063,21 @@ export class MeshSession {
         );
         return;
       }
+      if (code === Cmd.SetChannel) {
+        const index = r.u8();
+        const name = r.fixedString(32);
+        const secret = toHex(r.take(16));
+        if (isEmptySlot(name, secret)) {
+          if (this.state.channels.some((c) => c.index === index)) {
+            this.set({ channels: this.state.channels.filter((c) => c.index !== index) });
+          }
+        } else {
+          const channels = this.state.channels.filter((c) => c.index !== index).concat({ index, name, secret });
+          channels.sort((a, b) => a.index - b.index);
+          this.takeChannels(channels);
+        }
+        return;
+      }
       if (code === Cmd.SendChannelData) {
         const index = r.u8();
         const pathLen = r.u8();

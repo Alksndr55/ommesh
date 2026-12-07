@@ -1,8 +1,7 @@
 # Every push to master is checked and built for every home the client has:
 # Windows installers for x64, 32-bit x86 and ARM64, a universal macOS app, Linux
-# AppImages and .deb packages for x64 and ARM64, a debug Android APK (Capacitor),
-# a separate experimental native Android APK (apps/android, never published to
-# Google Play), and the web bundle. Each push gets its own pre-release, and only
+# AppImages and .deb packages for x64 and ARM64, the native Android APK
+# (apps/android), and the web bundle. Each push gets its own pre-release, and only
 # the newest two are kept; `dev/latest.json` points to the newest one. A matching
 # `vX.Y.Z` tag makes a stable release. PRs get workflow artifacts. The web bundle
 # of every published push also goes to https://ommesh.cm4ker.ru. iOS is left out:
@@ -324,60 +323,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: pnpm
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: 21
-      - uses: gradle/actions/setup-gradle@v4
-      - name: Rust for the radio core
-        run: |
-          rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
-          cargo install cargo-ndk --version 4.1.2 --locked
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: crates
-      - run: pnpm install --frozen-lockfile
-      - uses: actions/download-artifact@v4
-        with:
-          name: meshcore-wasm-pkg
-          path: packages/meshcore-wasm/pkg
-      - run: node scripts/release.mjs prepare
-      # A fixed debug key lets each APK install over the previous one. PRs from forks
-      # have no secrets and fall back to a throwaway key. The run number grows with
-      # every build, so Android takes a newer APK as an update of the older one.
-      - name: Build APK
-        env:
-          MESHCORE_WASM_PREBUILT: "1"
-          ANDROID_DEBUG_KEYSTORE_BASE64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_BASE64 }}
-          ANDROID_VERSION_CODE: ${{ github.run_number }}
-        run: |
-          set -euo pipefail
-          if [ -n "$ANDROID_DEBUG_KEYSTORE_BASE64" ]; then
-            export ANDROID_DEBUG_KEYSTORE_PATH="$RUNNER_TEMP/debug.keystore"
-            echo "$ANDROID_DEBUG_KEYSTORE_BASE64" | base64 -d > "$ANDROID_DEBUG_KEYSTORE_PATH"
-          else
-            echo "::warning::No ANDROID_DEBUG_KEYSTORE_BASE64; this APK will not install over earlier ones."
-          fi
-          pnpm --filter @meshnet/mobile android:apk
-          apksigner=$(ls -d "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
-          "$apksigner" verify --print-certs apps/mobile/android/app/build/outputs/apk/debug/app-debug.apk | grep SHA-256
-      - uses: actions/upload-artifact@v4
-        with:
-          name: meshnet-android
-          path: apps/mobile/android/app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
-
-  android-native:
-    name: Android Native APK
-    needs: check
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -394,10 +339,11 @@ jobs:
         with:
           workspaces: crates
       - run: node scripts/release.mjs prepare
-      # Built separately from the Capacitor app (dev.cm4ker.meshnet.native) and never
-      # uploaded to Google Play; signed with the same persistent debug key so updates
-      # install in place alongside the main app.
-      - name: Test and build native APK
+      # A fixed debug key lets each APK install over the previous one (including
+      # existing Capacitor Dev installs of dev.cm4ker.meshnet). PRs from forks have
+      # no secrets and fall back to a throwaway key. The run number grows with every
+      # build, so Android takes a newer APK as an update of the older one.
+      - name: Test and build Android APK
         env:
           ANDROID_DEBUG_KEYSTORE_BASE64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_BASE64 }}
           ANDROID_VERSION_CODE: ${{ github.run_number }}
@@ -414,13 +360,13 @@ jobs:
           "$apksigner" verify --print-certs apps/android/app/build/outputs/apk/release/app-release.apk | grep SHA-256
       - uses: actions/upload-artifact@v4
         with:
-          name: meshnet-android-native
+          name: meshnet-android
           path: apps/android/app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
 
   release:
     name: Publish
-    needs: [check, desktop-windows, desktop-macos, desktop-linux, android, android-native]
+    needs: [check, desktop-windows, desktop-macos, desktop-linux, android]
     if: needs.check.outputs.publish == 'true'
     runs-on: ubuntu-latest
     concurrency:
@@ -451,8 +397,9 @@ jobs:
           cp out/Ommesh_*_amd64.deb out/Ommesh-linux-x64.deb
           cp out/Ommesh_*_aarch64.AppImage out/Ommesh-linux-arm64.AppImage
           cp out/Ommesh_*_arm64.deb out/Ommesh-linux-arm64.deb
-          cp artifacts/meshnet-android/app-debug.apk out/Ommesh_android-debug.apk
-          cp artifacts/meshnet-android-native/app-release.apk out/Ommesh_android-native.apk
+          cp artifacts/meshnet-android/app-release.apk out/Ommesh_android.apk
+          # Transitional copy under the legacy filename so existing Capacitor Dev installs and old links upgrade seamlessly.
+          cp artifacts/meshnet-android/app-release.apk out/Ommesh_android-debug.apk
           (cd artifacts/meshnet-web && zip -qr ../../out/Ommesh_web.zip .)
           ls -l out
       - name: Create the complete update feed

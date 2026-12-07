@@ -29,9 +29,11 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.asinh
 import kotlin.math.cos
 import kotlin.math.floor
+import kotlin.math.hypot
 import kotlin.math.ln
 import kotlin.math.pow
 import kotlin.math.tan
@@ -402,8 +404,12 @@ object OsmTileCache {
         density: Float,
         isDark: Boolean,
         dst: RectF,
-        src: Rect
+        src: Rect,
+        bearingDeg: Double = 0.0,
+        visibleBottomPx: Float = h
     ) {
+        val effBottom = visibleBottomPx.coerceIn(0f, h)
+        if (effBottom <= 1f) return
         val mapZoom = camZoom.coerceIn(3.0, 18.5)
         val tileZ = floor(mapZoom).toInt().coerceIn(3, 18)
         val scaleFactor = 2.0.pow(mapZoom - tileZ).toFloat()
@@ -419,68 +425,80 @@ object OsmTileCache {
 
         val cx = w / 2f
         val cy = h / 2f
-        val minTx = tileIndex(cTxDraw - cx / drawTileSize)
-        val maxTx = tileIndex(cTxDraw + (w - cx) / drawTileSize)
-        val minTy = tileIndex(cTyDraw - cy / drawTileSize)
-        val maxTy = tileIndex(cTyDraw + (h - cy) / drawTileSize)
+        val rotated = abs(bearingDeg) >= 0.05
+        val spanX = if (rotated) hypot(w, h) / 2f else cx
+        val minTx = tileIndex(cTxDraw - spanX / drawTileSize)
+        val maxTx = tileIndex(cTxDraw + spanX / drawTileSize)
+        val minTy = if (rotated) tileIndex(cTyDraw - hypot(w, h) / 2f / drawTileSize)
+            else tileIndex(cTyDraw - cy / drawTileSize)
+        val maxTy = if (rotated) tileIndex(cTyDraw + hypot(w, h) / 2f / drawTileSize)
+            else tileIndex(cTyDraw + (effBottom - cy) / drawTileSize)
 
         val blitPaint = lightPaintCached
         val maxIdx = 1 shl drawTileZ
 
-        for (ty in minTy..maxTy) {
-            if (ty < 0 || ty >= maxIdx) continue
-            for (tx in minTx..maxTx) {
-                val left = cx + ((tx - cTxDraw) * drawTileSize).toFloat()
-                val top = cy + ((ty - cTyDraw) * drawTileSize).toFloat()
-                dst.set(left, top, left + drawTileSize + 0.75f, top + drawTileSize + 0.75f)
-                val exact = peekRendered(drawTileZ, tx, ty, isDark)
-                if (exact != null) {
-                    nativeCanvas.drawBitmap(exact, null, dst, blitPaint)
-                } else {
-                    requestRenderedTile(context, drawTileZ, tx, ty, isDark)
-                    var drewFallback = false
-                    // 1) Zooming OUT: try 4 child quadrants at (drawTileZ + 1) for crisp instant coverage
-                    if (drawTileZ < 19) {
-                        val halfSize = drawTileSize / 2f
-                        var childHits = 0
-                        for (cyOff in 0..1) {
-                            for (cxOff in 0..1) {
-                                val child = peekRendered(drawTileZ + 1, (tx shl 1) + cxOff, (ty shl 1) + cyOff, isDark)
-                                if (child != null) {
-                                    val cl = left + cxOff * halfSize
-                                    val ct = top + cyOff * halfSize
-                                    dst.set(cl, ct, cl + halfSize + 0.75f, ct + halfSize + 0.75f)
-                                    nativeCanvas.drawBitmap(child, null, dst, blitPaint)
-                                    childHits++
+        if (rotated) {
+            nativeCanvas.save()
+            nativeCanvas.rotate((-bearingDeg).toFloat(), cx, cy)
+        }
+        try {
+            for (ty in minTy..maxTy) {
+                if (ty < 0 || ty >= maxIdx) continue
+                for (tx in minTx..maxTx) {
+                    val left = cx + ((tx - cTxDraw) * drawTileSize).toFloat()
+                    val top = cy + ((ty - cTyDraw) * drawTileSize).toFloat()
+                    dst.set(left, top, left + drawTileSize + 0.75f, top + drawTileSize + 0.75f)
+                    val exact = peekRendered(drawTileZ, tx, ty, isDark)
+                    if (exact != null) {
+                        nativeCanvas.drawBitmap(exact, null, dst, blitPaint)
+                    } else {
+                        requestRenderedTile(context, drawTileZ, tx, ty, isDark)
+                        var drewFallback = false
+                        // 1) Zooming OUT: try 4 child quadrants at (drawTileZ + 1) for crisp instant coverage
+                        if (drawTileZ < 19) {
+                            val halfSize = drawTileSize / 2f
+                            var childHits = 0
+                            for (cyOff in 0..1) {
+                                for (cxOff in 0..1) {
+                                    val child = peekRendered(drawTileZ + 1, (tx shl 1) + cxOff, (ty shl 1) + cyOff, isDark)
+                                    if (child != null) {
+                                        val cl = left + cxOff * halfSize
+                                        val ct = top + cyOff * halfSize
+                                        dst.set(cl, ct, cl + halfSize + 0.75f, ct + halfSize + 0.75f)
+                                        nativeCanvas.drawBitmap(child, null, dst, blitPaint)
+                                        childHits++
+                                    }
                                 }
                             }
+                            if (childHits == 4) drewFallback = true
+                            dst.set(left, top, left + drawTileSize + 0.75f, top + drawTileSize + 0.75f)
                         }
-                        if (childHits == 4) drewFallback = true
-                        dst.set(left, top, left + drawTileSize + 0.75f, top + drawTileSize + 0.75f)
-                    }
-                    // 2) Zooming IN (or partial children): walk ancestors (z-1..z-5) cropping exact sub-rect
-                    if (!drewFallback) {
-                        for (delta in 1..5) {
-                            val az = drawTileZ - delta
-                            if (az < 2) break
-                            val shift = 1 shl delta
-                            val ancX = floor(tx.toDouble() / shift.toDouble()).toInt()
-                            val ancY = ty shr delta
-                            val anc = peekRendered(az, ancX, ancY, isDark)
-                            if (anc != null) {
-                                val subW = anc.width / shift
-                                val subH = anc.height / shift
-                                val mask = shift - 1
-                                val qx = (tx and mask) * subW
-                                val qy = (ty and mask) * subH
-                                src.set(qx, qy, (qx + subW).coerceAtLeast(qx + 1), (qy + subH).coerceAtLeast(qy + 1))
-                                nativeCanvas.drawBitmap(anc, src, dst, blitPaint)
-                                break
+                        // 2) Zooming IN (or partial children): walk ancestors (z-1..z-5) cropping exact sub-rect
+                        if (!drewFallback) {
+                            for (delta in 1..5) {
+                                val az = drawTileZ - delta
+                                if (az < 2) break
+                                val shift = 1 shl delta
+                                val ancX = floor(tx.toDouble() / shift.toDouble()).toInt()
+                                val ancY = ty shr delta
+                                val anc = peekRendered(az, ancX, ancY, isDark)
+                                if (anc != null) {
+                                    val subW = anc.width / shift
+                                    val subH = anc.height / shift
+                                    val mask = shift - 1
+                                    val qx = (tx and mask) * subW
+                                    val qy = (ty and mask) * subH
+                                    src.set(qx, qy, (qx + subW).coerceAtLeast(qx + 1), (qy + subH).coerceAtLeast(qy + 1))
+                                    nativeCanvas.drawBitmap(anc, src, dst, blitPaint)
+                                    break
+                                }
                             }
                         }
                     }
                 }
             }
+        } finally {
+            if (rotated) nativeCanvas.restore()
         }
 
         // 1-tile prefetch ring around the visible viewport so panning glides into already-decoded tiles!

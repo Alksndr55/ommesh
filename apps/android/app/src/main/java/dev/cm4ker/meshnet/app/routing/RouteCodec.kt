@@ -2,6 +2,7 @@ package dev.cm4ker.meshnet.app.routing
 
 import dev.cm4ker.meshnet.app.model.ContactRecord
 import dev.cm4ker.meshnet.app.model.RoutingConfigRecord
+import dev.cm4ker.meshnet.app.text.OmmeshI18n
 import dev.cm4ker.meshnet.app.ui.components.pluralRu
 import dev.cm4ker.meshnet.core.domainDecodeRouteJson
 import dev.cm4ker.meshnet.core.domainEncodeRouteJson
@@ -27,9 +28,9 @@ fun snrQuality(snr: Double): SignalQuality = when {
 }
 
 fun qualityWordRu(q: SignalQuality): String = when (q) {
-    SignalQuality.GOOD -> "Хорошо"
-    SignalQuality.FAIR -> "Средне"
-    SignalQuality.WEAK -> "Слабо"
+    SignalQuality.GOOD -> OmmeshI18n.t("tools.quality.good")
+    SignalQuality.FAIR -> OmmeshI18n.t("tools.quality.fair")
+    SignalQuality.WEAK -> OmmeshI18n.t("tools.quality.weak")
 }
 
 fun formatSnrRu(snr: Double): String {
@@ -93,9 +94,9 @@ data class RouteSubtitle(
 val ROUTE_LIMIT_OPTIONS: List<Int?> = listOf(null, 5, 15, 30, 60)
 
 fun limitLabelRu(minutes: Int?): String = when (minutes) {
-    null -> "Никогда"
-    60 -> "1 час"
-    else -> pluralRu(minutes, "минута", "минуты", "минут")
+    null -> OmmeshI18n.t("tools.limit.never")
+    60 -> OmmeshI18n.t("tools.limit.hour")
+    else -> OmmeshI18n.t("common.minutes", count = minutes)
 }
 
 fun isConversationType(type: Int): Boolean = type == 1 || type == 3
@@ -246,20 +247,28 @@ fun currentRouteMode(contact: ContactRecord, routing: RoutingConfigRecord): Rout
 
 fun inMinutesRu(ms: Long): String {
     val minutes = max(1, ceil(ms / 60_000.0).toInt())
-    if (minutes < 60) return "через $minutes мин"
+    if (minutes < 60) return OmmeshI18n.t("tools.in.minutes", "minutes" to minutes)
     val h = minutes / 60
     val m = minutes % 60
-    return if (m > 0) "через $h ч $m мин" else "через $h ч"
+    return if (m > 0) {
+        OmmeshI18n.t("tools.in.hoursMinutes", "hours" to h, "minutes" to m)
+    } else {
+        OmmeshI18n.t("tools.in.hours", "hours" to h)
+    }
 }
 
 fun tookTextRu(ms: Long): String =
-    if (ms < 1000) "$ms мс" else String.format(Locale.US, "%.1f с", ms / 1000.0)
+    if (ms < 1000) {
+        OmmeshI18n.t("tools.unit.ms", "value" to ms)
+    } else {
+        OmmeshI18n.t("tools.unit.s", "value" to String.format(OmmeshI18n.currentLocale, "%.1f", ms / 1000.0))
+    }
 
 /** Short label for the RouteRow right-hand value (`pingWays.ts#routeShort`). */
 fun routeShortRu(hops: Int?, flood: Boolean): String = when {
-    flood || hops == null -> "По всей сети"
-    hops == 0 -> "Напрямую"
-    else -> pluralRu(hops, "ретранслятор", "ретранслятора", "ретрансляторов")
+    flood || hops == null -> OmmeshI18n.t("tools.quick.short.flood")
+    hops == 0 -> OmmeshI18n.t("tools.quick.short.direct")
+    else -> OmmeshI18n.t("tools.quick.short.relays", count = hops)
 }
 
 /** Chat header route subtitle (`routes.ts#routeSubtitle`). */
@@ -269,24 +278,24 @@ fun routeSubtitleRu(
     nowMs: Long
 ): RouteSubtitle {
     if (isFloodPinned(contact.publicKey, routing)) {
-        return RouteSubtitle("По всей сети · закреплено", RouteSubtitleTone.PINNED)
+        return RouteSubtitle(OmmeshI18n.t("tools.routeSub.pinned"), RouteSubtitleTone.PINNED)
     }
     val hops = contactHops(contact.outPathLen)
-        ?: return RouteSubtitle("Маршрут неизвестен: сообщения идут по всей сети", RouteSubtitleTone.NORMAL)
-    val lead = if (hops == 0) "Напрямую" else pluralRu(hops, "хоп", "хопа", "хопов")
+        ?: return RouteSubtitle(OmmeshI18n.t("tools.routeSub.none"), RouteSubtitleTone.NORMAL)
+    val lead = if (hops == 0) OmmeshI18n.t("tools.routeSub.direct") else OmmeshI18n.t("tools.hops", count = hops)
     val expires = routeExpiresAtMs(contact, routing)
         ?: return RouteSubtitle(lead, RouteSubtitleTone.NORMAL)
     val left = expires - nowMs
     val tone = if (left <= 3 * 60_000L) RouteSubtitleTone.SOON else RouteSubtitleTone.NORMAL
-    return RouteSubtitle("$lead · сбросится ${inMinutesRu(left)}", tone)
+    return RouteSubtitle(OmmeshI18n.t("tools.routeSub.drops", "route" to lead, "when" to inMinutesRu(left)), tone)
 }
 
 /** Compact words under a node name (`routes.ts#routeWords`). */
 fun routeWordsRu(contact: ContactRecord, routing: RoutingConfigRecord): String {
-    if (isFloodPinned(contact.publicKey, routing)) return "всегда по всей сети"
-    val hops = contactHops(contact.outPathLen) ?: return "нет маршрута · по всей сети"
-    if (hops == 0) return "напрямую"
-    return "через ${pluralRu(hops, "ретранслятор", "ретранслятора", "ретрансляторов")}"
+    if (isFloodPinned(contact.publicKey, routing)) return OmmeshI18n.t("tools.routeWords.pinned")
+    val hops = contactHops(contact.outPathLen) ?: return OmmeshI18n.t("tools.routeWords.none")
+    if (hops == 0) return OmmeshI18n.t("tools.routeWords.direct")
+    return OmmeshI18n.t("tools.viaRelays", count = hops)
 }
 
 /** Four ping ways for a contact (`pingWays.ts#wayChoices`). */
@@ -301,25 +310,25 @@ fun wayChoices(
 
     val last = relayNames?.lastOrNull()
     val (routeHint, routeDisabled) = when {
-        relayNames == null -> "Пока неизвестен" to false
+        relayNames == null -> OmmeshI18n.t("tools.quick.hint.routeUnknown") to false
         relayNames.isEmpty() -> if (repeater) {
-            "Между вами нет ретрансляторов" to false
+            OmmeshI18n.t("tools.quick.hint.routeDirect") to false
         } else {
-            "Между вами нет ретрансляторов: пингом не проверить" to true
+            OmmeshI18n.t("tools.quick.nothingBetween") to true
         }
-        repeater || last == null -> "Через ${pluralRu(relayNames.size, "ретранслятор", "ретранслятора", "ретрансляторов")}" to false
-        else -> "До $last: дальше радио человека пинг не передаёт" to false
+        repeater || last == null -> OmmeshI18n.t("tools.quick.hint.routeVia", count = relayNames.size) to false
+        else -> OmmeshI18n.t("tools.quick.hint.routeUpTo", "name" to last) to false
     }
-    choices.add(WayChoice(PingWay.ROUTE, "По маршруту", routeHint, routeDisabled))
+    choices.add(WayChoice(PingWay.ROUTE, OmmeshI18n.t("tools.quick.way.route"), routeHint, routeDisabled))
 
     choices.add(
         WayChoice(
             way = PingWay.DIRECT,
-            label = "Напрямую",
+            label = OmmeshI18n.t("tools.quick.way.direct"),
             hint = when {
-                repeater -> "Без ретрансляторов: слышит ли он вас отсюда"
-                person -> "Радио человека на пинг не отвечает"
-                else -> "На него отвечают только репитеры"
+                repeater -> OmmeshI18n.t("tools.quick.hint.direct")
+                person -> OmmeshI18n.t("tools.quick.hint.directPerson")
+                else -> OmmeshI18n.t("tools.quick.hint.directOnlyRepeaters")
             },
             disabled = !repeater
         )
@@ -329,11 +338,11 @@ fun wayChoices(
     choices.add(
         WayChoice(
             way = PingWay.FLOOD,
-            label = "По всей сети",
+            label = OmmeshI18n.t("tools.quick.way.flood"),
             hint = when {
-                needsSignIn -> "Отвечает только радио, которое в него вошло"
-                person -> "Ответит, если он разрешил вам запрашивать показания"
-                else -> "Запрос уходит всем, путь найдётся заново"
+                needsSignIn -> OmmeshI18n.t("tools.quick.hint.floodSignIn")
+                person -> OmmeshI18n.t("tools.quick.hint.floodPerson")
+                else -> OmmeshI18n.t("tools.quick.hint.flood")
             },
             disabled = needsSignIn
         )
@@ -343,8 +352,8 @@ fun wayChoices(
         choices.add(
             WayChoice(
                 way = PingWay.MESSAGE,
-                label = "Сообщением",
-                hint = "Он увидит «Проверка связи», доставка проверит весь путь",
+                label = OmmeshI18n.t("tools.quick.way.message"),
+                hint = OmmeshI18n.t("tools.quick.hint.message"),
                 disabled = false
             )
         )

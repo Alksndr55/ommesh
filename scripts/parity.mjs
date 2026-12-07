@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Automated Visual Parity Harness: compares apps/web (?demo) against
- * apps/android (dev.cm4ker.meshnet.native on connected ADB device).
+ * apps/android (dev.cm4ker.meshnet on connected ADB device).
  *
  * Usage:
  *   node scripts/parity.mjs [--theme catppuccin-mocha] [--screens connect,chats,chat_public,chat_alice,mesh,settings,settings_appearance] [--skip-web] [--skip-android]
@@ -31,6 +31,8 @@ const flag = (name, fallback) => {
 const hasFlag = (name) => args.includes(name);
 
 const THEME = flag("--theme", "catppuccin-mocha");
+const LANG = flag("--lang", "ru").toLowerCase() === "en" ? "en" : "ru";
+const IS_EN = LANG === "en";
 const SCREENS = flag(
   "--screens",
   "connect,chats,chat_public,chat_alice,mesh,settings,settings_appearance",
@@ -50,7 +52,7 @@ const DPR = 3;
 const CSS_W = Math.round(WIDTH / DPR); // 360
 const CSS_H = Math.round(HEIGHT / DPR); // 754
 
-const OUT_DIR = path.join(ROOT, ".tmp", "parity", THEME);
+const OUT_DIR = path.join(ROOT, ".tmp", "parity", LANG === "ru" ? THEME : `${THEME}-${LANG}`);
 fs.mkdirSync(OUT_DIR, { recursive: true });
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -142,7 +144,7 @@ async function captureWeb() {
       "--headless=new",
       `--remote-debugging-port=${CDP_PORT}`,
       `--user-data-dir=${userDataDir}`,
-      "--lang=ru-RU",
+      IS_EN ? "--lang=en-US" : "--lang=ru-RU",
       "--disable-gpu-sandbox",
       "--no-first-run",
       "--no-default-browser-check",
@@ -186,11 +188,34 @@ async function captureWeb() {
     await waitForText("Ommesh");
     await cdp.eval(`(() => {
       localStorage.setItem("meshnet.theme", ${JSON.stringify(THEME)});
-      localStorage.setItem("meshnet.language", "ru");
+      localStorage.setItem("meshnet.language", ${JSON.stringify(LANG)});
     })()`);
     await cdp.send("Page.reload", { ignoreCache: true });
     await sleep(600);
-    await waitForText("Демо", 12_000);
+    const L = IS_EN
+      ? {
+          demo: "Demo",
+          chats: "Chats",
+          mesh: "Mesh",
+          settings: "Settings",
+          appearance: "Appearance",
+          consoleRe: "Console",
+          signIn: "Sign in",
+          neighbours: "Neighbours",
+          askRepeater: "Ask the repeater",
+        }
+      : {
+          demo: "Демо",
+          chats: "Чаты",
+          mesh: "Сеть",
+          settings: "Настройки",
+          appearance: "Оформление",
+          consoleRe: "Консоль",
+          signIn: "Войти",
+          neighbours: "Соседи",
+          askRepeater: "Запросить у репитера",
+        };
+    await waitForText(L.demo, 12_000);
     await sleep(300);
 
     const clickText = async (selector, textSubstr) => {
@@ -206,7 +231,7 @@ async function captureWeb() {
     };
 
     if (SCREENS.includes("connect")) {
-      await clickText("button", "Демо");
+      await clickText("button", L.demo);
       await sleep(300);
       await cdp.screenshot(path.join(OUT_DIR, "ref_connect.png"));
       console.log("[web] Captured ref_connect.png");
@@ -215,10 +240,10 @@ async function captureWeb() {
     // Enter Demo radio
     const needsConnected = SCREENS.some((s) => s !== "connect");
     if (needsConnected) {
-      await clickText("button", "Демо");
+      await clickText("button", L.demo);
       await sleep(400);
       await clickText("button", "MeshCore-demo");
-      await waitForText("Чаты", 8000);
+      await waitForText(L.chats, 8000);
       await sleep(900);
     }
 
@@ -238,13 +263,13 @@ async function captureWeb() {
     };
 
     if (SCREENS.includes("chats")) {
-      await goTab("Чаты");
+      await goTab(L.chats);
       await cdp.screenshot(path.join(OUT_DIR, "ref_chats.png"));
       console.log("[web] Captured ref_chats.png");
     }
 
     if (SCREENS.includes("chat_public")) {
-      await goTab("Чаты");
+      await goTab(L.chats);
       await clickText("button", "Public");
       await sleep(600);
       await cdp.screenshot(path.join(OUT_DIR, "ref_chat_public.png"));
@@ -252,7 +277,7 @@ async function captureWeb() {
     }
 
     if (SCREENS.includes("chat_alice")) {
-      await goTab("Чаты");
+      await goTab(L.chats);
       await clickText("button", "Alice");
       await sleep(600);
       await cdp.screenshot(path.join(OUT_DIR, "ref_chat_alice.png"));
@@ -260,33 +285,33 @@ async function captureWeb() {
     }
 
     if (SCREENS.includes("mesh")) {
-      await goTab("Сеть");
+      await goTab(L.mesh);
       await sleep(1200);
       await cdp.screenshot(path.join(OUT_DIR, "ref_mesh.png"));
       console.log("[web] Captured ref_mesh.png");
     }
 
     if (SCREENS.includes("settings")) {
-      await goTab("Настройки");
+      await goTab(L.settings);
       await sleep(500);
       await cdp.screenshot(path.join(OUT_DIR, "ref_settings.png"));
       console.log("[web] Captured ref_settings.png");
     }
 
     if (SCREENS.includes("settings_appearance")) {
-      await goTab("Настройки");
+      await goTab(L.settings);
       await sleep(300);
-      await clickText("button, .line, .row", "Оформление");
+      await clickText("button, .line, .row", L.appearance);
       await sleep(500);
       await cdp.screenshot(path.join(OUT_DIR, "ref_settings_appearance.png"));
       console.log("[web] Captured ref_settings_appearance.png");
     }
 
     if (SCREENS.includes("console_radio")) {
-      await goTab("Настройки");
+      await goTab(L.settings);
       await sleep(300);
       await cdp.eval(`(() => {
-        const btn = document.querySelector('header.list-head button[aria-label*="Консоль"], header.list-head button[title*="Консоль"]');
+        const btn = document.querySelector('header.list-head button[aria-label*="' + ${JSON.stringify(L.consoleRe)} + '"], header.list-head button[title*="' + ${JSON.stringify(L.consoleRe)} + '"]');
         if (btn) btn.click();
       })()`);
       await sleep(500);
@@ -295,10 +320,10 @@ async function captureWeb() {
     }
 
     if (SCREENS.includes("console_radio_filled")) {
-      await goTab("Настройки");
+      await goTab(L.settings);
       await sleep(300);
       await cdp.eval(`(() => {
-        const btn = document.querySelector('header.list-head button[aria-label*="Консоль"], header.list-head button[title*="Консоль"]');
+        const btn = document.querySelector('header.list-head button[aria-label*="' + ${JSON.stringify(L.consoleRe)} + '"], header.list-head button[title*="' + ${JSON.stringify(L.consoleRe)} + '"]');
         if (btn) btn.click();
       })()`);
       await sleep(400);
@@ -319,6 +344,56 @@ async function captureWeb() {
       console.log("[web] Captured ref_console_radio_filled.png");
     }
 
+    if (SCREENS.includes("repeater_sheet") || SCREENS.includes("repeater_signed_in") || SCREENS.includes("repeater_neighbours")) {
+      await goTab(L.mesh);
+      await sleep(900);
+      await clickText("button, .row", "Hill Repeater");
+      await sleep(700);
+      if (SCREENS.includes("repeater_sheet")) {
+        await cdp.screenshot(path.join(OUT_DIR, "ref_repeater_sheet.png"));
+        console.log("[web] Captured ref_repeater_sheet.png");
+      }
+      if (SCREENS.includes("repeater_signed_in") || SCREENS.includes("repeater_neighbours")) {
+        // Sign in with blank password (demo grants admin)
+        await clickText(".hero-actions button", L.signIn);
+        await sleep(400);
+        await cdp.eval(`(() => {
+          const btn = document.querySelector('dialog[open] button[type="submit"]');
+          if (btn) btn.click();
+        })()`);
+        await sleep(2200);
+        if (SCREENS.includes("repeater_signed_in")) {
+          // Request telemetry and status
+          await cdp.eval(`(() => {
+            const btns = [...document.querySelectorAll('.profile-sheet button.line-action')];
+            if (btns[0]) btns[0].click();
+          })()`);
+          await sleep(1900);
+          await cdp.eval(`(() => {
+            const btns = [...document.querySelectorAll('.profile-sheet button.line-action')];
+            if (btns[1]) btns[1].click();
+          })()`);
+          await sleep(1900);
+          // Expand pull-sheet to full height so readings, stats, clock, manage, details are visible
+          await cdp.eval(`(() => {
+            const grab = document.querySelector('.pull-sheet .pull-grab');
+            if (grab) grab.click();
+          })()`);
+          await sleep(500);
+          await cdp.screenshot(path.join(OUT_DIR, "ref_repeater_signed_in.png"));
+          console.log("[web] Captured ref_repeater_signed_in.png");
+        }
+        if (SCREENS.includes("repeater_neighbours")) {
+          await clickText(".profile-sheet button.line", L.neighbours);
+          await sleep(500);
+          await clickText("button", L.askRepeater);
+          await sleep(2200);
+          await cdp.screenshot(path.join(OUT_DIR, "ref_repeater_neighbours.png"));
+          console.log("[web] Captured ref_repeater_neighbours.png");
+        }
+      }
+    }
+
     cdp.close();
   } finally {
     chrome.kill();
@@ -335,20 +410,37 @@ async function captureAndroid() {
   try {
     execFileSync("adb", adbArgs("shell", "input", "keyevent", "KEYCODE_WAKEUP"), { stdio: "ignore" });
     execFileSync("adb", adbArgs("shell", "wm", "dismiss-keyguard"), { stdio: "ignore" });
+    execFileSync("adb", adbArgs("shell", "am", "force-stop", "dev.cm4ker.meshnet"), { stdio: "ignore" });
   } catch {}
-  await sleep(1200);
+  await sleep(600);
+  // Warm up Demo connection from a clean process so the first captured screen is already READY
+  execFileSync("adb", adbArgs(
+    "shell", "am", "start",
+    "-n", "dev.cm4ker.meshnet/dev.cm4ker.meshnet.app.MainActivity",
+    "--es", "parity_screen", "mesh",
+    "--es", "parity_theme", THEME,
+    "--es", "parity_lang", LANG,
+  ), { stdio: "ignore" });
+  await sleep(4800);
   for (const screen of SCREENS) {
     const startArgs = [
       "shell", "am", "start",
-      "-n", "dev.cm4ker.meshnet.native/dev.cm4ker.meshnet.app.MainActivity",
+      "-n", "dev.cm4ker.meshnet/dev.cm4ker.meshnet.app.MainActivity",
       "--es", "parity_screen", screen === "console_radio_filled" ? "console_radio" : screen,
       "--es", "parity_theme", THEME,
+      "--es", "parity_lang", LANG,
     ];
     if (screen === "console_radio_filled") {
       startArgs.push("--es", "console_cmd", "ver");
     }
     execFileSync("adb", adbArgs(...startArgs), { stdio: "ignore" });
-    await sleep(screen === "mesh" ? 2600 : screen === "connect" ? 1200 : 1200);
+    const waitMs =
+      screen === "mesh" ? 2600 :
+      screen === "repeater_signed_in" ? 3000 :
+      screen === "repeater_neighbours" ? 2600 :
+      screen === "repeater_sheet" ? 2000 :
+      1400;
+    await sleep(waitMs);
     const raw = execFileSync("adb", adbArgs("exec-out", "screencap", "-p"), { maxBuffer: 20 * 1024 * 1024 });
     const outPath = path.join(OUT_DIR, `nat_${screen}.png`);
     await sharp(raw)

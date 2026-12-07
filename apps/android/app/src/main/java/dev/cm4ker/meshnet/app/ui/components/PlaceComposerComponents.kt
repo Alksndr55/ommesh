@@ -30,8 +30,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -69,6 +67,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Fill
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -79,6 +78,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -96,25 +96,190 @@ import dev.cm4ker.meshnet.app.location.PlaceDraft
 import dev.cm4ker.meshnet.app.location.PlaceFormat
 import dev.cm4ker.meshnet.app.location.PlaceSource
 import dev.cm4ker.meshnet.app.location.ROUGH_M
+import dev.cm4ker.meshnet.app.location.hasValidCoords
 import dev.cm4ker.meshnet.app.model.ContactRecord
+import dev.cm4ker.meshnet.app.model.SelfInfo
+import dev.cm4ker.meshnet.app.model.TelemetryRecord
+import dev.cm4ker.meshnet.app.text.LocalOmmeshLang
+import dev.cm4ker.meshnet.app.text.OmmeshI18n
+import dev.cm4ker.meshnet.app.text.TextFormat
+import dev.cm4ker.meshnet.app.text.i18n
 import dev.cm4ker.meshnet.app.ui.theme.LocalOmmeshColors
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.atan
+import kotlin.math.atan2
 import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.floor
 import kotlin.math.hypot
+import kotlin.math.max
 import kotlin.math.pow
 import kotlin.math.roundToInt
+import kotlin.math.sin
 import kotlin.math.sinh
+import kotlin.math.sqrt
 
 private const val HOLD_MS = 480L
+private const val EARTH_RADIUS_KM = 6371.0088
+
+/**
+ * Resolved radio GPS state matching `apps/web/src/lib/followPhone.ts#radioHasGps`
+ * + `apps/web/src/lib/placeDraft.ts#radioPosition`.
+ */
+data class RadioGpsStatus(
+    val hasGps: Boolean,
+    val position: LatLon?
+)
+
+/**
+ * Determines whether the radio has an active GPS receiver (`customVars["gps"] == "1"` or a valid
+ * channel-1 LPP GPS telemetry reading) and returns its best known position (preferring live LPP
+ * channel-1 GPS fix when GPS is on, else falling back to [SelfInfo]'s configured lat/lon).
+ */
+fun resolveRadioGpsPosition(
+    selfInfo: SelfInfo?,
+    customVars: Map<String, String>,
+    selfTelemetry: TelemetryRecord?
+): RadioGpsStatus {
+    val lppGps = selfTelemetry?.readings?.firstOrNull { r ->
+        r.type == "gps" && r.channel == 1 &&
+            r.lat != null && r.lon != null && hasValidCoords(r.lat, r.lon)
+    }
+    val hasGps = customVars["gps"] == "1" || lppGps != null
+    if (hasGps && lppGps != null && lppGps.lat != null && lppGps.lon != null) {
+        return RadioGpsStatus(hasGps = true, position = LatLon(lppGps.lat, lppGps.lon))
+    }
+    val selfPos = if (selfInfo != null && hasValidCoords(selfInfo.lat, selfInfo.lon)) {
+        LatLon(selfInfo.lat, selfInfo.lon)
+    } else {
+        null
+    }
+    return RadioGpsStatus(hasGps = hasGps, position = selfPos)
+}
+
+/** Great-circle Haversine distance in km (pure Kotlin, matching `geo.ts`). */
+fun placeDistanceKm(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
+    val dLat = Math.toRadians(lat2 - lat1)
+    val dLon = Math.toRadians(lon2 - lon1)
+    val a = sin(dLat / 2.0).pow(2.0) +
+        cos(Math.toRadians(lat1)) * cos(Math.toRadians(lat2)) * sin(dLon / 2.0).pow(2.0)
+    val c = 2.0 * atan2(sqrt(a), sqrt((1.0 - a).coerceAtLeast(0.0)))
+    return EARTH_RADIUS_KM * c
+}
+
+/** Initial great-circle bearing in degrees clockwise from north `[0, 360)`. */
+fun placeBearingDeg(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
+    val phi1 = Math.toRadians(lat1)
+    val phi2 = Math.toRadians(lat2)
+    val dLon = Math.toRadians(lon2 - lon1)
+    val y = sin(dLon) * cos(phi2)
+    val x = cos(phi1) * sin(phi2) - sin(phi1) * cos(phi2) * cos(dLon)
+    return (Math.toDegrees(atan2(y, x)) + 360.0) % 360.0
+}
+
+private val PLACE_SIDE_KEYS = arrayOf("N", "NE", "E", "SE", "S", "SW", "W", "NW")
+
+data class PlaceWords(
+    val head: String,
+    val side: String,
+    val sub: String
+)
+
+private fun formatPlaceDistance(km: Double, lang: String): String = when {
+    km < 1.0 -> OmmeshI18n.t("common.meters", "value" to (km * 1000.0).roundToInt(), lang = lang)
+    km < 100.0 -> {
+        val rounded = String.format(if (lang == "ru") Locale.forLanguageTag("ru") else Locale.US, "%.1f", km)
+        OmmeshI18n.t("common.kilometers", "value" to rounded, lang = lang)
+    }
+    else -> OmmeshI18n.t("common.kilometers", "value" to km.roundToInt(), lang = lang)
+}
+
+private fun formatRoundPlaceDistance(km: Double, lang: String): String = when {
+    km < 1.0 -> OmmeshI18n.t("common.meters", "value" to (km * 1000.0).roundToInt(), lang = lang)
+    km < 10.0 -> {
+        val rounded = (km * 10.0).roundToInt() / 10.0
+        val str = if (rounded == rounded.toLong().toDouble()) {
+            rounded.toLong().toString()
+        } else {
+            String.format(if (lang == "ru") Locale.forLanguageTag("ru") else Locale.US, "%.1f", rounded)
+        }
+        OmmeshI18n.t("common.kilometers", "value" to str, lang = lang)
+    }
+    else -> OmmeshI18n.t("common.kilometers", "value" to km.roundToInt(), lang = lang)
+}
+
+/**
+ * 1-to-1 port of `PlaceCard.tsx#placeWords`:
+ * produces distance/near/yours headline, compass word, and accuracy/rough subtitle.
+ */
+fun formatPlaceWords(
+    lat: Double,
+    lon: Double,
+    rough: Boolean,
+    accuracyM: Double?,
+    me: LatLon?,
+    isOutgoing: Boolean,
+    lang: String = OmmeshI18n.currentLang
+): PlaceWords {
+    val sub = when {
+        rough -> OmmeshI18n.t(
+            "chats.place.roughWithin",
+            "distance" to formatRoundPlaceDistance((accuracyM ?: ROUGH_M.toDouble()) / 1000.0, lang),
+            lang = lang
+        )
+        accuracyM != null && accuracyM > 20.0 -> OmmeshI18n.t(
+            "chats.place.accuracy",
+            "metres" to accuracyM.roundToInt(),
+            lang = lang
+        )
+        else -> ""
+    }
+    if (me == null || !hasValidCoords(me.lat, me.lon)) {
+        return PlaceWords(
+            head = PlaceFormat.coordsText(lat, lon, rough),
+            side = "",
+            sub = sub
+        )
+    }
+    val km = placeDistanceKm(me.lat, me.lon, lat, lon)
+    val nearKm = max(accuracyM ?: 0.0, if (rough) 0.0 else 50.0) / 1000.0
+    if (km <= nearKm) {
+        return PlaceWords(
+            head = OmmeshI18n.t(if (isOutgoing) "chats.place.yours" else "chats.place.near", lang = lang),
+            side = "",
+            sub = sub
+        )
+    }
+    val deg = placeBearingDeg(me.lat, me.lon, lat, lon)
+    val sideKey = PLACE_SIDE_KEYS[((deg + 22.5) / 45.0).toInt() % 8]
+    val side = OmmeshI18n.t("chats.place.side.$sideKey", lang = lang)
+    val prefix = if (rough) "≈ " else ""
+    return PlaceWords(
+        head = prefix + formatPlaceDistance(km, lang),
+        side = side,
+        sub = sub
+    )
+}
+
+/** Localized phone geolocation error message matching `phonePosition.ts#locateText`. */
+fun locateErrorMessage(problem: LocateProblem?, lang: String = OmmeshI18n.currentLang): String = when (problem) {
+    LocateProblem.DENIED -> OmmeshI18n.t("radio.locate.denied", lang = lang)
+    LocateProblem.OFF -> OmmeshI18n.t("radio.locate.off", lang = lang)
+    LocateProblem.TIMEOUT -> OmmeshI18n.t("radio.locate.timeout", lang = lang)
+    else -> OmmeshI18n.t("radio.position.none", lang = lang)
+}
+
+private val placeTimeFmt = object : ThreadLocal<SimpleDateFormat>() {
+    override fun initialValue(): SimpleDateFormat = SimpleDateFormat("HH:mm", Locale.US)
+}
 
 /**
  * Exact 1-to-1 port of `.compose-send` + `.hold-ring` (`Composer.tsx` + `press.ts` + `places.css`).
@@ -218,7 +383,7 @@ fun HoldRingButton(
         Box(
             modifier = Modifier
                 .size(buttonSize)
-                .clip(CircleShape)
+                .clip(c.shape(999.dp))
                 .background(background),
             contentAlignment = Alignment.Center
         ) {
@@ -254,7 +419,8 @@ fun PlaceThumbCanvas(
     modifier: Modifier = Modifier,
     expectedWidth: Dp = 260.dp,
     forceRough: Boolean? = null,
-    showCross: Boolean = true
+    showCross: Boolean = true,
+    me: LatLon? = null
 ) {
     val c = LocalOmmeshColors.current
     val context = LocalContext.current
@@ -325,14 +491,17 @@ fun PlaceThumbCanvas(
         "t2_${lat5}_${lon5}_z${tileZoom}_${bakeWidthPx}x${bakeHeightPx}_${if (c.isDark) "d" else "l"}"
     }
     var bakedThumb by remember(thumbKey) { mutableStateOf(OsmTileCache.peekThumb(thumbKey)) }
+    var tilesFailed by remember(thumbKey) { mutableStateOf(false) }
 
     // 1) Instant RAM hit -> zero LaunchedEffect!
     // 2) Instant persistent disk hit (`filesDir/place_thumbs`) -> ~1ms, zero network!
     // 3) Parallel HiDPI tile load (disk immediate, network debounced 60ms) -> bake opaque RGB_565 once!
+    // 4) If offline / all tiles fail to load, show offline compass arrow fallback (`PlaceCard.tsx:69-84`).
     if (bakedThumb == null) {
         LaunchedEffect(thumbKey) {
             OsmTileCache.loadDiskThumb(context, thumbKey)?.let {
                 bakedThumb = it
+                tilesFailed = false
                 return@LaunchedEffect
             }
             val minTx = floor(cxTile - (bakeWidthPx / 2f) / bakeTilePx).toInt()
@@ -376,8 +545,11 @@ fun PlaceThumbCanvas(
             }
 
             // Bake stitched HiDPI map into 1 cached opaque RGB_565 Bitmap + persistent JPEG
+            val anyReady = coords.any { (tx, ty) -> OsmTileCache.peek(tileZoom, tx, ty) != null }
             val allReady = coords.all { (tx, ty) -> OsmTileCache.peek(tileZoom, tx, ty) != null }
-            if (allReady) {
+            if (!anyReady) {
+                tilesFailed = true
+            } else if (allReady) {
                 OsmTileCache.bakeAndCacheThumb(
                     context = context,
                     key = thumbKey,
@@ -397,7 +569,7 @@ fun PlaceThumbCanvas(
         }
     }
 
-    // Single lightweight Canvas draws the cached opaque RGB_565 map + pin/circle (no extra Box/Image nodes!)
+    // Single lightweight Canvas draws cached opaque RGB_565 map + pin/circle, or offline compass arrow fallback
     Canvas(
         modifier = modifier
             .fillMaxWidth()
@@ -407,7 +579,46 @@ fun PlaceThumbCanvas(
     ) {
         val w = size.width
         val h = size.height
+        val midX = w / 2f
+        val midY = h / 2f
         val readyThumb = bakedThumb
+        if (readyThumb == null && tilesFailed) {
+            // Exact port of `.place-way` offline compass arrow (`PlaceCard.tsx:69-84`)
+            if (me != null && hasValidCoords(me.lat, me.lon)) {
+                val deg = placeBearingDeg(me.lat, me.lon, place.lat, place.lon).toFloat()
+                val dial = minOf(64.dp.toPx(), minOf(w, h) * 0.78f)
+                val scale = dial / 56f
+                drawCircle(
+                    color = c.borderStrong,
+                    radius = 22f * scale,
+                    center = Offset(midX, midY),
+                    style = Stroke(width = 1.5.dp.toPx())
+                )
+                drawLine(
+                    color = c.textMuted,
+                    start = Offset(midX, midY - 26f * scale),
+                    end = Offset(midX, midY - 20f * scale),
+                    strokeWidth = 2.dp.toPx(),
+                    cap = StrokeCap.Round
+                )
+                rotate(degrees = deg, pivot = Offset(midX, midY)) {
+                    val arrow = Path().apply {
+                        moveTo(midX, midY - 18f * scale)
+                        lineTo(midX + 8f * scale, midY + 5f * scale)
+                        lineTo(midX, midY - 1f * scale)
+                        lineTo(midX - 8f * scale, midY + 5f * scale)
+                        close()
+                    }
+                    drawPath(path = arrow, color = c.accent, style = Fill)
+                }
+            } else {
+                val pinW = if (height > 60.dp) 24.dp.toPx() else 16.dp.toPx()
+                val pinH = if (height > 60.dp) 31.dp.toPx() else 21.dp.toPx()
+                drawPlacePin(midX, midY + pinH * 0.35f, pinW, pinH, c.accent, c.bg)
+            }
+            return@Canvas
+        }
+
         if (readyThumb != null) {
             dstRect.set(0f, 0f, w, h)
             drawContext.canvas.nativeCanvas.drawBitmap(readyThumb, null, dstRect, thumbPaint)
@@ -432,8 +643,6 @@ fun PlaceThumbCanvas(
             }
         }
 
-        val midX = w / 2f
-        val midY = h / 2f
         if (rough) {
             val rPx = circleDp * density.density
             drawCircle(
@@ -480,6 +689,7 @@ fun PlaceComposerPanel(
 ) {
     val c = LocalOmmeshColors.current
     val phoneShut = phoneProblem == LocateProblem.DENIED || phoneProblem == LocateProblem.OFF
+    val dropShape = c.shape(999.dp)
 
     Column(
         modifier = Modifier
@@ -491,7 +701,7 @@ fun PlaceComposerPanel(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(132.dp)
-                .clip(RoundedCornerShape(12.dp))
+                .clip(c.shape(12.dp))
                 .clickable(onClick = onPickPoint)
         ) {
             PlaceThumbCanvas(
@@ -506,8 +716,8 @@ fun PlaceComposerPanel(
                     .align(Alignment.TopEnd)
                     .padding(6.dp)
                     .size(26.dp)
-                    .shadow(2.dp, CircleShape)
-                    .clip(CircleShape)
+                    .shadow(2.dp, dropShape)
+                    .clip(dropShape)
                     .background(c.elevated)
                     .clickable(onClick = onRemove),
                 contentAlignment = Alignment.Center
@@ -516,27 +726,27 @@ fun PlaceComposerPanel(
             }
         }
 
-        // Row 1: Откуда место (Телефон / Радио / Указать)
+        // Row 1: Place source (Phone / Radio / Point)
         OmmeshSegmentedRow(
             items = listOf(
-                SegmentItem("Телефон", selected = place.source == PlaceSource.PHONE, dimmed = phoneShut) {
+                SegmentItem(i18n("chats.place.phone"), selected = place.source == PlaceSource.PHONE, dimmed = phoneShut) {
                     onSelectSource(PlaceSource.PHONE)
                 },
-                SegmentItem("Радио", selected = place.source == PlaceSource.RADIO, dimmed = radioAt == null) {
+                SegmentItem(i18n("chats.place.radio"), selected = place.source == PlaceSource.RADIO, dimmed = radioAt == null) {
                     onSelectSource(PlaceSource.RADIO)
                 },
-                SegmentItem("Указать", selected = place.source == PlaceSource.POINT) {
+                SegmentItem(i18n("chats.place.point"), selected = place.source == PlaceSource.POINT) {
                     onPickPoint()
                 }
             )
         )
 
-        // Row 2: Точность (Точно / Примерно) — hidden for POINT
+        // Row 2: Precision (Exact / Rough) — hidden for POINT
         if (place.source != PlaceSource.POINT) {
             OmmeshSegmentedRow(
                 items = listOf(
-                    SegmentItem("Точно", selected = !place.rough) { onSelectRough(false) },
-                    SegmentItem("Примерно", selected = place.rough) { onSelectRough(true) }
+                    SegmentItem(i18n("chats.place.exact"), selected = !place.rough) { onSelectRough(false) },
+                    SegmentItem(i18n("chats.place.rough"), selected = place.rough) { onSelectRough(true) }
                 )
             )
         }
@@ -554,9 +764,10 @@ fun PlaceComposerBar(
     val c = LocalOmmeshColors.current
     val rough = place.sendsRough()
     val sub = when {
-        rough -> "примерно, до 1 км"
-        place.source == PlaceSource.PHONE && place.accuracy != null -> "точно, ±${place.accuracy.roundToInt()} м"
-        else -> "точно"
+        rough -> i18n("chats.place.roughShort")
+        place.source == PlaceSource.PHONE && place.accuracy != null ->
+            i18n("chats.place.exactWithin", "metres" to place.accuracy.roundToInt())
+        else -> i18n("chats.place.exactShort")
     }
     val bytes = remember(place) { place.wireLine().toByteArray(Charsets.UTF_8).size }
 
@@ -571,7 +782,7 @@ fun PlaceComposerBar(
         Box(
             modifier = Modifier
                 .size(40.dp)
-                .clip(RoundedCornerShape(9.dp))
+                .clip(c.shape(9.dp))
         ) {
             PlaceThumbCanvas(
                 place = place,
@@ -583,7 +794,7 @@ fun PlaceComposerBar(
         }
         Column(modifier = Modifier.weight(1f)) {
             Text(
-                text = if (place.source == PlaceSource.POINT) "Указанная точка" else "Ваше место",
+                text = i18n(if (place.source == PlaceSource.POINT) "chats.place.pointed" else "chats.place.yours"),
                 color = c.text,
                 fontSize = 13.sp,
                 fontWeight = FontWeight.SemiBold,
@@ -599,7 +810,7 @@ fun PlaceComposerBar(
             )
         }
         Text(
-            text = "+$bytes Б",
+            text = i18n("chats.composer.plusBytes", "bytes" to bytes),
             color = c.textFaint,
             fontSize = 11.sp,
             fontFamily = FontFamily.Monospace
@@ -621,10 +832,12 @@ private data class SegmentItem(
 @Composable
 private fun OmmeshSegmentedRow(items: List<SegmentItem>) {
     val c = LocalOmmeshColors.current
+    val outerShape = c.shape(9.dp)
+    val itemShape = c.shape(7.dp)
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(9.dp))
+            .clip(outerShape)
             .background(c.panel)
             .padding(2.dp),
         horizontalArrangement = Arrangement.spacedBy(2.dp)
@@ -634,10 +847,10 @@ private fun OmmeshSegmentedRow(items: List<SegmentItem>) {
                 modifier = Modifier
                     .weight(1f)
                     .height(34.dp)
-                    .clip(RoundedCornerShape(7.dp))
+                    .clip(itemShape)
                     .background(if (item.selected) c.elevated else Color.Transparent)
                     .then(
-                        if (item.selected) Modifier.border(1.dp, c.border, RoundedCornerShape(7.dp))
+                        if (item.selected) Modifier.border(1.dp, c.border, itemShape)
                         else Modifier
                     )
                     .clickable(onClick = item.onClick)
@@ -684,14 +897,15 @@ fun AttachComposerBar(
     val pct = (staged.progress * 100f).roundToInt().coerceIn(0, 100)
     val subText = if (isError) {
         when (staged.errorCode) {
-            AttachErrorCode.REFUSED -> "Сервер ответил ${staged.statusCode}."
-            AttachErrorCode.NETWORK -> "Нет ответа от корзины."
-            AttachErrorCode.PHOTO -> "Не удалось прочитать снимок."
-            else -> "Не удалось загрузить"
+            AttachErrorCode.REFUSED -> i18n("chats.attach.refused", "status" to staged.statusCode)
+            AttachErrorCode.NETWORK -> i18n("chats.attach.network")
+            AttachErrorCode.PHOTO -> i18n("chats.attach.photoFailed")
+            else -> i18n("chats.attach.failed")
         }
     } else {
         "${staged.picked.name} · ${AttachmentsEngine.sizeText(staged.sizeBytes)}"
     }
+    val thumbShape = c.shape(6.dp)
 
     Row(
         modifier = Modifier
@@ -707,15 +921,15 @@ fun AttachComposerBar(
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
                     .size(36.dp)
-                    .clip(RoundedCornerShape(6.dp))
-                    .border(1.dp, c.border, RoundedCornerShape(6.dp))
+                    .clip(thumbShape)
+                    .border(1.dp, c.border, thumbShape)
             )
         } else {
             Box(
                 modifier = Modifier
                     .width(34.dp)
                     .height(38.dp)
-                    .clip(RoundedCornerShape(6.dp))
+                    .clip(thumbShape)
                     .background(c.chrome),
                 contentAlignment = Alignment.Center
             ) {
@@ -734,7 +948,7 @@ fun AttachComposerBar(
             verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
             Text(
-                text = if (isError) "Не удалось загрузить" else "Загружаю · $pct %",
+                text = if (isError) i18n("chats.attach.failed") else i18n("chats.attach.uploading", "share" to pct),
                 color = if (isError) c.danger else c.text,
                 fontSize = 13.sp,
                 fontWeight = FontWeight.SemiBold,
@@ -753,7 +967,7 @@ fun AttachComposerBar(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(3.dp)
-                        .clip(RoundedCornerShape(2.dp))
+                        .clip(c.shape(2.dp))
                         .background(c.borderStrong)
                 ) {
                     Box(
@@ -768,12 +982,12 @@ fun AttachComposerBar(
 
         if (isError) {
             Text(
-                text = "Повторить",
+                text = i18n("chats.attach.retry"),
                 color = c.accent,
                 fontSize = 13.sp,
                 fontWeight = FontWeight.SemiBold,
                 modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
+                    .clip(thumbShape)
                     .clickable(onClick = onRetry)
                     .padding(horizontal = 6.dp, vertical = 4.dp)
             )
@@ -807,7 +1021,7 @@ fun AttachMenuSheet(
                     .padding(top = 10.dp, bottom = 4.dp)
                     .width(36.dp)
                     .height(4.dp)
-                    .clip(RoundedCornerShape(2.dp))
+                    .clip(c.shape(2.dp))
                     .background(c.borderStrong)
             )
         }
@@ -819,7 +1033,7 @@ fun AttachMenuSheet(
                 .padding(bottom = 18.dp)
         ) {
             Text(
-                text = "Прикрепить",
+                text = i18n("chats.attach.menuTitle"),
                 color = c.textMuted,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Medium,
@@ -827,8 +1041,8 @@ fun AttachMenuSheet(
             )
             AttachMenuOptionRow(
                 icon = OmmeshIcons.Picture,
-                label = "Фото",
-                hint = "Сжать и отправить ссылку",
+                label = i18n("chats.attach.photo"),
+                hint = i18n("chats.attach.photoHint"),
                 onClick = {
                     onDismiss()
                     onPickPhoto()
@@ -836,8 +1050,8 @@ fun AttachMenuSheet(
             )
             AttachMenuOptionRow(
                 icon = OmmeshIcons.FileIcon,
-                label = "Файл",
-                hint = "До 25 МБ, как есть",
+                label = i18n("chats.attach.file"),
+                hint = i18n("chats.attach.fileHint"),
                 onClick = {
                     onDismiss()
                     onPickFile()
@@ -906,6 +1120,7 @@ fun PlacePickerScreen(
     }
 
     val badInput = typed != null && typed!!.trim().isNotEmpty() && PlaceFormat.pointFromText(typed!!) == null
+    val fieldShape = c.shape(8.dp)
 
     Column(
         modifier = Modifier
@@ -931,18 +1146,18 @@ fun PlacePickerScreen(
                 modifier = Modifier
                     .weight(1f)
                     .heightIn(min = 38.dp)
-                    .clip(RoundedCornerShape(8.dp))
+                    .clip(fieldShape)
                     .background(c.panel)
                     .border(
                         1.dp,
                         if (badInput) c.danger else c.borderStrong,
-                        RoundedCornerShape(8.dp)
+                        fieldShape
                     )
                     .padding(horizontal = 10.dp, vertical = 8.dp),
                 contentAlignment = Alignment.CenterStart
             ) {
                 if (displayText.isEmpty()) {
-                    Text("Координаты или ссылка", color = c.textFaint, fontSize = 13.5.sp)
+                    Text(i18n("chats.place.fieldHint"), color = c.textFaint, fontSize = 13.5.sp)
                 }
                 BasicTextField(
                     value = displayText,
@@ -1113,7 +1328,7 @@ fun PlacePickerScreen(
                 variant = OmmeshButtonVariant.PRIMARY,
                 size = OmmeshButtonSize.LG
             ) {
-                Text("Готово")
+                Text(i18n("chats.place.done"))
             }
         }
     }
@@ -1122,7 +1337,7 @@ fun PlacePickerScreen(
 /**
  * Full-screen 1-to-1 port of `apps/web/src/components/PlaceView.tsx`:
  * Interactive OSM map showing a shared place (pin or rough 1km dashed circle), dashed line to `me`,
- * "Вы и место" fit button, distance/bearing, coordinates copy, "На карте Сети", and external maps intent.
+ * fit button, distance/bearing, formatted caption, coordinates copy, Mesh map link, and external maps intent.
  */
 @Composable
 fun PlaceViewScreen(
@@ -1130,13 +1345,18 @@ fun PlaceViewScreen(
     lon: Double,
     approx: Boolean,
     caption: String,
-    title: String = "Место",
+    title: String = "",
     isOutgoing: Boolean = false,
     me: LatLon?,
     onShowOnMeshMap: ((Double, Double) -> Unit)? = null,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    sender: String? = null,
+    timestamp: Long = 0L,
+    accuracyM: Double? = null,
+    placeLabel: String = ""
 ) {
     val c = LocalOmmeshColors.current
+    val lang = LocalOmmeshLang.current
     val context = LocalContext.current
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
@@ -1150,6 +1370,7 @@ fun PlaceViewScreen(
     }
     var mapSize by remember { mutableStateOf(1080f to 1400f) }
     var copied by remember { mutableStateOf(false) }
+    var revealedSpoilers by remember(caption, placeLabel) { mutableStateOf(emptySet<Int>()) }
 
     LaunchedEffect(copied) {
         if (copied) {
@@ -1158,24 +1379,46 @@ fun PlaceViewScreen(
         }
     }
 
+    val resolvedTitle = title.ifBlank { i18n("chats.place.title") }
+    val fromPart = sender?.takeIf { it.isNotBlank() } ?: if (isOutgoing) i18n("chats.place.fromYou") else null
+    val timePart = if (timestamp > 0L) placeTimeFmt.get()!!.format(Date(timestamp * 1000L)) else null
+    val subtitle = listOfNotNull(fromPart, timePart).joinToString(" · ")
+
     val coordStr = remember(lat, lon, approx) {
-        if (approx) String.format(java.util.Locale.US, "%.2f, %.2f", lat, lon)
-        else String.format(java.util.Locale.US, "%.5f, %.5f", lat, lon)
+        PlaceFormat.coordsText(lat, lon, approx)
     }
 
-    val distLabel = remember(lat, lon, approx, isOutgoing, me) {
-        if (me != null && hasValidPosition(me.lat, me.lon)) {
-            val km = distanceKm(me.lat, me.lon, lat, lon)
-            when {
-                !approx && km < 0.03 -> if (isOutgoing) "Ваше место" else "Рядом с вами"
-                else -> {
-                    val dir = bearingCompassRu(me.lat, me.lon, lat, lon)
-                    val prefix = if (approx) "≈ " else ""
-                    if (km < 1.0) String.format(java.util.Locale.forLanguageTag("ru"), "%s%d м · %s", prefix, (km * 1000).roundToInt(), dir)
-                    else String.format(java.util.Locale.forLanguageTag("ru"), "%s%.1f км · %s", prefix, km, dir)
-                }
-            }
-        } else null
+    val words = remember(lat, lon, approx, accuracyM, isOutgoing, me, lang) {
+        formatPlaceWords(
+            lat = lat,
+            lon = lon,
+            rough = approx,
+            accuracyM = accuracyM,
+            me = me,
+            isOutgoing = isOutgoing,
+            lang = lang
+        )
+    }
+
+    val fullCaption = remember(placeLabel, caption) {
+        listOf(placeLabel.trim(), caption.trim()).filter { it.isNotEmpty() }.joinToString("\n")
+    }
+
+    val formattedCaption = remember(fullCaption, revealedSpoilers, c.text, c.accent, c.textMuted) {
+        if (fullCaption.isEmpty()) null
+        else buildAnnotatedString {
+            TextFormat.appendFormatted(
+                builder = this,
+                text = fullCaption,
+                textColor = c.text,
+                accentColor = c.accent,
+                codeBg = c.text.copy(alpha = 0.10f),
+                spoilerBg = c.textMuted.copy(alpha = 0.25f),
+                spoilerRevealed = false,
+                revealedSpoilers = revealedSpoilers,
+                onRevealSpoilerIndex = { idx -> revealedSpoilers = revealedSpoilers + idx }
+            )
+        }
     }
 
     fun fitMeAndPlace() {
@@ -1199,7 +1442,7 @@ fun PlaceViewScreen(
             .fillMaxSize()
             .background(c.bg)
     ) {
-        // Header
+        // Header with title + sender/time subtitle + fit button
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1212,21 +1455,31 @@ fun PlaceViewScreen(
             OmmeshIconButton(onClick = onBack) {
                 OmmeshIcon(OmmeshIcons.Back, tint = c.text, size = 20.dp)
             }
-            Text(
-                text = title,
-                color = c.text,
-                fontSize = 16.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = resolvedTitle,
+                    color = c.text,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (subtitle.isNotEmpty()) {
+                    Text(
+                        text = subtitle,
+                        color = c.textMuted,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
             if (me != null) {
                 OmmeshButton(
                     onClick = { fitMeAndPlace() },
                     size = OmmeshButtonSize.SM
                 ) {
-                    Text("Вы и место", color = c.text, fontSize = 12.sp)
+                    Text(i18n("chats.place.both"), color = c.text, fontSize = 12.sp)
                 }
             }
         }
@@ -1295,10 +1548,11 @@ fun PlaceViewScreen(
                     drawCircle(color = c.accent, radius = 5.dp.toPx(), center = m)
                 }
 
-                // Target marker (rough 1km circle or pin)
+                // Target marker (rough circle or pin)
                 if (approx) {
                     val metresPerDp = (156_543.033_92 * cos(lat * PI / 180.0)) / 2.0.pow(camera.zoom)
-                    val rPx = (ROUGH_M / metresPerDp).toFloat() * density.density
+                    val radiusM = accuracyM ?: ROUGH_M.toDouble()
+                    val rPx = (radiusM / metresPerDp).toFloat() * density.density
                     drawCircle(color = c.accent.copy(alpha = 0.16f), radius = rPx, center = p)
                     drawCircle(
                         color = c.accent,
@@ -1335,21 +1589,25 @@ fun PlaceViewScreen(
                 .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 12.dp + cornerBottomPad),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            if (distLabel != null || approx) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    if (distLabel != null) {
-                        Text(distLabel, color = c.text, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                    }
-                    if (approx) {
-                        Text("примерно, до 1 км", color = c.textMuted, fontSize = 12.sp)
-                    }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(words.head, color = c.text, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                if (words.side.isNotEmpty()) {
+                    Text("· ${words.side}", color = c.textMuted, fontSize = 14.sp)
                 }
             }
-            if (caption.isNotBlank()) {
-                Text(caption, color = c.text, fontSize = 14.sp, lineHeight = 19.sp)
+            if (words.sub.isNotEmpty()) {
+                Text(words.sub, color = c.textMuted, fontSize = 12.sp)
+            }
+            if (formattedCaption != null) {
+                Text(
+                    text = formattedCaption,
+                    color = c.text,
+                    fontSize = 14.sp,
+                    lineHeight = 19.sp
+                )
             }
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1364,13 +1622,16 @@ fun PlaceViewScreen(
                 )
                 OmmeshButton(
                     onClick = {
-                        val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
-                        cm?.setPrimaryClip(android.content.ClipData.newPlainText("coords", coordStr))
+                        copyToClipboard(context, "coords", coordStr)
                         copied = true
                     },
                     size = OmmeshButtonSize.SM
                 ) {
-                    Text(if (copied) "Скопировано" else "Копировать", color = c.text, fontSize = 12.sp)
+                    Text(
+                        text = i18n(if (copied) "common.copied" else "chats.place.copy"),
+                        color = c.text,
+                        fontSize = 12.sp
+                    )
                 }
             }
             Row(
@@ -1383,21 +1644,35 @@ fun PlaceViewScreen(
                         modifier = Modifier.weight(1f),
                         size = OmmeshButtonSize.DEFAULT
                     ) {
-                        Text("На карте Сети", color = c.text, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(
+                            text = i18n("chats.place.onMesh"),
+                            color = c.text,
+                            fontSize = 13.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
                 OmmeshButton(
                     onClick = {
-                        val uri = android.net.Uri.parse(
-                            String.format(java.util.Locale.US, "geo:%.5f,%.5f?q=%.5f,%.5f", lat, lon, lat, lon)
+                        openExternalMaps(
+                            context = context,
+                            lat = lat,
+                            lon = lon,
+                            label = placeLabel.ifBlank { caption.ifBlank { coordStr } }
                         )
-                        runCatching { context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, uri)) }
                     },
                     modifier = Modifier.weight(1f),
                     variant = OmmeshButtonVariant.PRIMARY,
                     size = OmmeshButtonSize.DEFAULT
                 ) {
-                    Text("В картах", color = c.accentContrast, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(
+                        text = i18n("chats.place.elsewhere"),
+                        color = c.accentContrast,
+                        fontSize = 13.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
         }
