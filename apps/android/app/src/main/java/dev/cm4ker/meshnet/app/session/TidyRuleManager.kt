@@ -2,6 +2,7 @@ package dev.cm4ker.meshnet.app.session
 
 import android.content.SharedPreferences
 import dev.cm4ker.meshnet.app.model.ContactRecord
+import dev.cm4ker.meshnet.app.model.DomainHelpers
 import dev.cm4ker.meshnet.app.model.SessionSnapshot
 import dev.cm4ker.meshnet.app.model.SessionStatus
 import dev.cm4ker.meshnet.app.text.OmmeshI18n
@@ -13,6 +14,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
 import java.util.Locale
 
 enum class KeepReason(val i18nKey: String) {
@@ -60,15 +63,12 @@ object TidyRuleManager {
 
     fun isNodeType(type: Int): Boolean = type == 2 || type == 3 || type == 4
 
-    /**
-     * Exact port of `heardAt` in `apps/web/src/lib/nodes.ts`:
-     * clamps a remote sender's advert timestamp by the local radio's `lastMod` stamp so a
-     * node with a fast clock cannot disguise itself as recently heard.
-     */
-    fun heardAtMs(contact: ContactRecord): Long {
-        val advert = if (contact.lastMod > 0L) minOf(contact.lastAdvert, contact.lastMod) else contact.lastAdvert
-        return advert.coerceAtLeast(0L) * 1000L
-    }
+    /** Canonical Rust `heard_at` in ms (`meshcore_domain::tidy::contact_heard_at_ms`). */
+    fun heardAtMs(contact: ContactRecord): Long = DomainHelpers.contactHeardAtMs(contact)
+
+    /** Canonical Rust `last_word` in ms (`meshcore_domain::tidy::contact_last_word_ms`). */
+    fun lastWordMs(contact: ContactRecord, nowMs: Long = System.currentTimeMillis()): Long =
+        DomainHelpers.contactLastWordMs(contact, nowMs)
 
     /**
      * Repeaters, rooms, and sensors you have signed in to, polled status from, or saved a password for
@@ -110,8 +110,9 @@ object TidyRuleManager {
     }
 
     /**
-     * Computes which contacts would be removed vs kept for a clean-up threshold of [days].
-     * Passing `days == 0` evaluates every contact regardless of last-heard timestamp.
+     * Computes which contacts would be removed vs kept for a clean-up threshold of [days]
+     * via Rust `meshcore_domain::tidy::compute_tidy_plan`.
+     * Passing `days == 0` evaluates every contact regardless of last-word timestamp.
      */
     fun computePlan(
         snapshot: SessionSnapshot,
@@ -119,20 +120,49 @@ object TidyRuleManager {
         days: Int,
         nowMs: Long = System.currentTimeMillis()
     ): TidyPlan {
+        if (snapshot.contacts.isEmpty()) return TidyPlan(emptyList(), emptyList())
         val chats = chatKeys(snapshot)
-        val cutoffMs = nowMs - days.coerceAtLeast(0).toLong() * DAY_MS
-        val quiet = snapshot.contacts
-            .filter { c -> days <= 0 || heardAtMs(c) < cutoffMs }
-            .sortedBy { heardAtMs(it) }
-
+        val byKey = HashMap<String, ContactRecord>(snapshot.contacts.size)
+        val arr = JSONArray()
+        for (c in snapshot.contacts) {
+            val k = c.publicKey.lowercase(Locale.ROOT)
+            byKey[c.publicKey] = c
+            val item = JSONObject()
+                .put("key", c.publicKey)
+                .put("kind", c.type.coerceIn(0, 255))
+                .put("flags", c.flags.coerceIn(0, 255))
+                .put("lastAdvert", c.lastAdvert.coerceIn(0L, UInt.MAX_VALUE.toLong()))
+                .put("lastMod", c.lastMod.coerceIn(0L, UInt.MAX_VALUE.toLong()))
+                .put("unsaved", false)
+                .put("isYours", isYours(snapshot, savedPasswordKeys, c))
+                .put("hasChat", k in chats)
+            c.lastHeardAt?.let { item.put("lastHeardAt", it) }
+            arr.put(item)
+        }
+        val raw = DomainHelpers.computeTidyPlanJson(arr.toString(), days, nowMs)
+        val obj = runCatching { JSONObject(raw) }.getOrNull()
+            ?: return TidyPlan(emptyList(), emptyList())
         val remove = ArrayList<ContactRecord>()
+        val removeArr = obj.optJSONArray("remove")
+        if (removeArr != null) {
+            for (i in 0 until removeArr.length()) {
+                val key = removeArr.optString(i)
+                byKey[key]?.let { remove.add(it) }
+            }
+        }
         val kept = ArrayList<KeptContact>()
-        for (c in quiet) {
-            val reason = keepReason(snapshot, savedPasswordKeys, chats, c)
-            if (reason != null) {
-                kept.add(KeptContact(c, reason))
-            } else {
-                remove.add(c)
+        val keptArr = obj.optJSONArray("kept")
+        if (keptArr != null) {
+            for (i in 0 until keptArr.length()) {
+                val entry = keptArr.optJSONObject(i) ?: continue
+                val contact = byKey[entry.optString("key")] ?: continue
+                val reason = when (entry.optString("reason")) {
+                    "favourite" -> KeepReason.FAVOURITE
+                    "yours" -> KeepReason.YOURS
+                    "chat" -> KeepReason.CHAT
+                    else -> continue
+                }
+                kept.add(KeptContact(contact, reason))
             }
         }
         return TidyPlan(remove = remove, kept = kept)
@@ -145,9 +175,8 @@ object TidyRuleManager {
     }
 
     fun isMemoryTight(snapshot: SessionSnapshot, contactsFull: Boolean = false): Boolean {
-        if (contactsFull) return true
-        val use = memoryUse(snapshot) ?: return false
-        return use.used >= use.max * MEMORY_WARN_RATIO
+        val use = memoryUse(snapshot)
+        return DomainHelpers.isMemoryTight(use?.used ?: 0, use?.max ?: 0, contactsFull)
     }
 
     /** Reads the set of lowercased node keys that have saved passwords in `ommesh_prefs`. */
@@ -162,16 +191,13 @@ object TidyRuleManager {
         return out
     }
 
-    /** Pure check for whether the auto-tidy rule should run now. */
+    /** Pure check for whether the auto-tidy rule should run now (Rust `meshcore_domain::tidy`). */
     fun shouldRunAutoRule(
         days: Int?,
         lastRunAtMs: Long,
         force: Boolean,
         nowMs: Long
-    ): Boolean {
-        if (days == null || days <= 0) return false
-        return force || lastRunAtMs <= 0L || (nowMs - lastRunAtMs >= RULE_EVERY_MS)
-    }
+    ): Boolean = DomainHelpers.shouldRunAutoTidy(days, lastRunAtMs, force, nowMs)
 
     fun getTidyDays(radioKey: String?): Int? =
         if (radioKey.isNullOrEmpty()) null else AppSettingsStore.current.tidyRuleDays(radioKey)

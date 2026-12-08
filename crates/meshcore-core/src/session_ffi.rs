@@ -1291,7 +1291,7 @@ fn contact_record_to_input(c: &ContactRecord) -> ContactInput {
         lat,
         lon,
         last_mod: c.last_mod,
-        last_heard_at: None,
+        last_heard_at: c.last_heard_at,
         path_since: c.path_since,
         unsaved: false,
     }
@@ -3422,6 +3422,7 @@ fn import_history_source(
             lat: c.lat,
             lon: c.lon,
             last_mod: c.last_mod,
+            last_heard_at: c.last_heard_at,
             path_since: c.path_since,
         })
         .collect();

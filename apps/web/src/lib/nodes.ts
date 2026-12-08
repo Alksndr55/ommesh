@@ -6,6 +6,7 @@
  */
 
 import { AclRole, AdvType, MAX_PASSWORD_LEN, contactHops, isNodeType, type ContactRecord, type NodeLogin, type SessionState } from "@meshnet/meshcore";
+import * as wasm from "@meshnet/meshcore-wasm";
 import { t, type Key } from "../i18n/index.js";
 
 export type NodeTab = "overview" | "neighbours" | "history" | "settings" | "access" | "console";
@@ -59,8 +60,7 @@ export function hopsLabel(contact: ContactRecord): string {
  * when it stores the advert, so the advert counts no later than that.
  */
 export function heardAt(contact: ContactRecord): number {
-  const advert = contact.lastMod > 0 ? Math.min(contact.lastAdvert, contact.lastMod) : contact.lastAdvert;
-  return Math.max(contact.lastHeardAt ?? 0, advert * 1000);
+  return wasm.contactHeardAtMs(contact.lastAdvert >>> 0, contact.lastMod >>> 0, contact.lastHeardAt ?? undefined);
 }
 
 export function nodeKindName(type: number): string {

@@ -144,11 +144,9 @@ fun computeNodeClock(login: LoginRecord?): NodeClockState? {
     return NodeClockState(drift = drift, atMs = login.atMs, from = "login")
 }
 
-/** Exact port of `heardAt` from `apps/web/src/lib/nodes.ts`: guards against adverts stamped in the future. */
-fun computeHeardAtMs(contact: ContactRecord): Long? {
-    val advertSecs = if (contact.lastMod > 0L) minOf(contact.lastAdvert, contact.lastMod) else contact.lastAdvert
-    return if (advertSecs > 0L) advertSecs * 1000L else null
-}
+/** Canonical Rust `heard_at` in ms (`meshcore_domain::tidy::contact_heard_at_ms`). */
+fun computeHeardAtMs(contact: ContactRecord): Long? =
+    contact.heardAtMs.takeIf { it > 0L }
 
 private data class ProfileToastState(
     val text: String,
@@ -276,7 +274,7 @@ fun NodeProfileScreen(
             else -> OmmeshI18n.t("mesh.profile.noPosition", lang = lang)
         }
     }
-    val heardMs = remember(contact.lastAdvert, contact.lastMod) { computeHeardAtMs(contact) }
+    val heardMs = remember(contact.lastAdvert, contact.lastMod, contact.lastHeardAt) { computeHeardAtMs(contact) }
     val kindLine = OmmeshI18n.t(
         "mesh.profile.kindHeard",
         "kind" to nodeKindRu(contact.type),

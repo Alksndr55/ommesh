@@ -198,12 +198,20 @@ data class ContactRecord(
     val lat: Double,
     val lon: Double,
     val lastMod: Long,
+    val lastHeardAt: Long? = null,
     val pathSince: Long? = null
 ) {
     val conversationId: String get() = "c:${publicKey.lowercase()}"
 
-    /** Exact port of `heardAt` (in seconds): clamps sender's fast clock by local radio's `lastMod`. */
-    val heardAtSecs: Long get() = if (lastMod > 0L) minOf(lastAdvert, lastMod) else lastAdvert
+    /** Canonical Rust `heard_at` in ms (`meshcore_domain::tidy::contact_heard_at_ms`). */
+    val heardAtMs: Long get() = DomainHelpers.contactHeardAtMs(this)
+
+    /** Canonical Rust `heard_at` in seconds. */
+    val heardAtSecs: Long get() = heardAtMs / 1000L
+
+    /** Canonical Rust `last_word` in ms (`meshcore_domain::tidy::contact_last_word_ms`). */
+    fun lastWordMs(nowMs: Long = System.currentTimeMillis()): Long =
+        DomainHelpers.contactLastWordMs(this, nowMs)
 
     val typeLabel: String
         get() = when (type) {
@@ -1017,6 +1025,7 @@ data class SessionSnapshot(
             lat = o.optDouble("lat", 0.0),
             lon = o.optDouble("lon", 0.0),
             lastMod = o.optLong("lastMod"),
+            lastHeardAt = if (o.has("lastHeardAt") && !o.isNull("lastHeardAt")) o.optLong("lastHeardAt") else null,
             pathSince = if (o.has("pathSince") && !o.isNull("pathSince")) o.optLong("pathSince") else null
         )
 
@@ -1101,6 +1110,7 @@ data class SessionSnapshot(
                                 lat = o.optDouble("lat", 0.0),
                                 lon = o.optDouble("lon", 0.0),
                                 lastMod = o.optLong("lastMod"),
+                                lastHeardAt = if (o.has("lastHeardAt") && !o.isNull("lastHeardAt")) o.optLong("lastHeardAt") else null,
                                 pathSince = if (o.has("pathSince") && !o.isNull("pathSince")) o.optLong("pathSince") else null
                             )
                         )

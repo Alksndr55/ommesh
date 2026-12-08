@@ -3,13 +3,18 @@ package dev.cm4ker.meshnet.app.model
 import androidx.compose.runtime.Immutable
 import dev.cm4ker.meshnet.app.text.OmmeshI18n
 import dev.cm4ker.meshnet.core.domainBatteryPercent
+import dev.cm4ker.meshnet.core.domainComputeTidyPlanJson
+import dev.cm4ker.meshnet.core.domainContactHeardAtMs
+import dev.cm4ker.meshnet.core.domainContactLastWordMs
 import dev.cm4ker.meshnet.core.domainFilterAndSortNodesJson
 import dev.cm4ker.meshnet.core.domainHistoryFileName
+import dev.cm4ker.meshnet.core.domainIsMemoryTight
 import dev.cm4ker.meshnet.core.domainLoraBandwidthsHz
 import dev.cm4ker.meshnet.core.domainParsePastedKeyJson
 import dev.cm4ker.meshnet.core.domainPresetLabel
 import dev.cm4ker.meshnet.core.domainRadioPresetsJson
 import dev.cm4ker.meshnet.core.domainRegionName
+import dev.cm4ker.meshnet.core.domainShouldRunAutoTidy
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.TimeZone
@@ -239,19 +244,19 @@ object DomainHelpers {
         for (c in contacts) {
             val k = c.publicKey.lowercase()
             val loggedIn = if (yoursKeys != null) k in yoursKeys else logins[k]?.ok == true
-            arr.put(
-                JSONObject()
-                    .put("publicKey", c.publicKey)
-                    .put("name", c.name)
-                    .put("kind", c.type.coerceIn(0, 255))
-                    .put("flags", c.flags.coerceIn(0, 255))
-                    .put("lastAdvert", c.lastAdvert.coerceIn(0L, UInt.MAX_VALUE.toLong()))
-                    .put("lastMod", c.lastMod.coerceIn(0L, UInt.MAX_VALUE.toLong()))
-                    .put("lat", if (c.lat.isFinite()) c.lat else 0.0)
-                    .put("lon", if (c.lon.isFinite()) c.lon else 0.0)
-                    .put("outPathLen", c.outPathLen.coerceIn(0, 255))
-                    .put("loggedIn", loggedIn)
-            )
+            val item = JSONObject()
+                .put("publicKey", c.publicKey)
+                .put("name", c.name)
+                .put("kind", c.type.coerceIn(0, 255))
+                .put("flags", c.flags.coerceIn(0, 255))
+                .put("lastAdvert", c.lastAdvert.coerceIn(0L, UInt.MAX_VALUE.toLong()))
+                .put("lastMod", c.lastMod.coerceIn(0L, UInt.MAX_VALUE.toLong()))
+                .put("lat", if (c.lat.isFinite()) c.lat else 0.0)
+                .put("lon", if (c.lon.isFinite()) c.lon else 0.0)
+                .put("outPathLen", c.outPathLen.coerceIn(0, 255))
+                .put("loggedIn", loggedIn)
+            c.lastHeardAt?.let { item.put("lastHeardAt", it) }
+            arr.put(item)
         }
         val raw = domainFilterAndSortNodesJson(
             itemsJson = arr.toString(),
@@ -274,4 +279,54 @@ object DomainHelpers {
         }
         return NodeOrderResult(ordered, res.optInt("hiddenSilent", 0))
     }
+
+    /** Canonical Rust `heard_at` in ms (`meshcore_domain::tidy::contact_heard_at_ms`). */
+    fun contactHeardAtMs(contact: ContactRecord): Long =
+        domainContactHeardAtMs(
+            lastAdvert = contact.lastAdvert.coerceIn(0L, UInt.MAX_VALUE.toLong()).toUInt(),
+            lastMod = contact.lastMod.coerceIn(0L, UInt.MAX_VALUE.toLong()).toUInt(),
+            lastHeardAtMs = contact.lastHeardAt
+        )
+
+    /** Canonical Rust `last_word` in ms (`meshcore_domain::tidy::contact_last_word_ms`). */
+    fun contactLastWordMs(
+        contact: ContactRecord,
+        nowMs: Long = System.currentTimeMillis()
+    ): Long =
+        domainContactLastWordMs(
+            lastAdvert = contact.lastAdvert.coerceIn(0L, UInt.MAX_VALUE.toLong()).toUInt(),
+            lastMod = contact.lastMod.coerceIn(0L, UInt.MAX_VALUE.toLong()).toUInt(),
+            lastHeardAtMs = contact.lastHeardAt,
+            nowMs = nowMs
+        )
+
+    /** Delegates clean-up planning to Rust `meshcore_domain::tidy::compute_tidy_plan`. */
+    fun computeTidyPlanJson(contactsJson: String, days: Int, nowMs: Long): String =
+        domainComputeTidyPlanJson(
+            contactsJson = contactsJson,
+            days = days.coerceAtLeast(0).toUInt(),
+            nowMs = nowMs
+        )
+
+    /** Delegates radio table fullness check to Rust `meshcore_domain::tidy::is_memory_tight`. */
+    fun isMemoryTight(used: Int, max: Int, contactsFull: Boolean): Boolean =
+        domainIsMemoryTight(
+            used = used.coerceAtLeast(0).toUInt(),
+            max = max.coerceAtLeast(0).toUInt(),
+            contactsFull = contactsFull
+        )
+
+    /** Delegates auto-tidy schedule check to Rust `meshcore_domain::tidy::should_run_auto_tidy`. */
+    fun shouldRunAutoTidy(
+        days: Int?,
+        lastRunAtMs: Long,
+        force: Boolean,
+        nowMs: Long
+    ): Boolean =
+        domainShouldRunAutoTidy(
+            days = days?.takeIf { it > 0 }?.toUInt(),
+            lastRunAtMs = lastRunAtMs,
+            force = force,
+            nowMs = nowMs
+        )
 }

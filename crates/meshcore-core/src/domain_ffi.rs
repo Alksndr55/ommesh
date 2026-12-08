@@ -4,7 +4,8 @@
 //! Android share one canonical Rust implementation.
 
 use meshcore_domain::{
-    battery, cli, composer, coverage, format, history, los, node_order, omapp, place, presets, text,
+    battery, cli, composer, coverage, format, history, los, node_order, omapp, place, presets,
+    text, tidy,
 };
 use serde::{Deserialize, Serialize};
 
@@ -553,6 +554,8 @@ struct OwnedNodeSortItem {
     last_advert: u32,
     #[serde(default)]
     last_mod: u32,
+    #[serde(default)]
+    last_heard_at: Option<i64>,
     lat: f64,
     lon: f64,
     out_path_len: u8,
@@ -590,6 +593,7 @@ pub fn domain_filter_and_sort_nodes_json(
             flags: it.flags,
             last_advert: it.last_advert,
             last_mod: it.last_mod,
+            last_heard_at_ms: it.last_heard_at,
             lat: it.lat,
             lon: it.lon,
             out_path_len: it.out_path_len,
@@ -630,6 +634,54 @@ pub fn domain_filter_and_sort_nodes_json(
         hidden_silent,
     })
     .unwrap_or_else(|_| "{\"indices\":[],\"hiddenSilent\":0}".to_string())
+}
+
+// ---- Contact Freshness & Clean-Up (`meshcore_domain::tidy`) ----
+
+#[uniffi::export]
+pub fn domain_contact_heard_at_ms(
+    last_advert: u32,
+    last_mod: u32,
+    last_heard_at_ms: Option<i64>,
+) -> i64 {
+    tidy::contact_heard_at_ms(last_advert, last_mod, last_heard_at_ms)
+}
+
+#[uniffi::export]
+pub fn domain_contact_last_word_ms(
+    last_advert: u32,
+    last_mod: u32,
+    last_heard_at_ms: Option<i64>,
+    now_ms: i64,
+) -> i64 {
+    tidy::contact_last_word_ms(last_advert, last_mod, last_heard_at_ms, now_ms)
+}
+
+#[uniffi::export]
+pub fn domain_compute_tidy_plan_json(
+    contacts_json: String,
+    days: u32,
+    now_ms: i64,
+) -> String {
+    let inputs: Vec<tidy::TidyContactInput> =
+        serde_json::from_str(&contacts_json).unwrap_or_default();
+    let plan = tidy::compute_tidy_plan(&inputs, days, now_ms);
+    serde_json::to_string(&plan).unwrap_or_else(|_| "{\"remove\":[],\"kept\":[]}".to_string())
+}
+
+#[uniffi::export]
+pub fn domain_is_memory_tight(used: u32, max: u32, contacts_full: bool) -> bool {
+    tidy::is_memory_tight(used as usize, max as usize, contacts_full)
+}
+
+#[uniffi::export]
+pub fn domain_should_run_auto_tidy(
+    days: Option<u32>,
+    last_run_at_ms: i64,
+    force: bool,
+    now_ms: i64,
+) -> bool {
+    tidy::should_run_auto_tidy(days, last_run_at_ms, force, now_ms)
 }
 
 // ---- Protocol Helpers (`meshcore_protocol`) ----

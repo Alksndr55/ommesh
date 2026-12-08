@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::los::distance_m;
+use crate::tidy::{contact_heard_at_ms, contact_last_word_ms, DAY_MS};
 
 pub const FLAG_FAVOURITE: u8 = 0x01;
 
@@ -37,6 +38,7 @@ pub struct NodeSortItem<'a> {
     pub flags: u8,
     pub last_advert: u32,
     pub last_mod: u32,
+    pub last_heard_at_ms: Option<i64>,
     pub lat: f64,
     pub lon: f64,
     pub out_path_len: u8,
@@ -52,26 +54,21 @@ impl<'a> NodeSortItem<'a> {
         matches!(self.kind, 2 | 3 | 4)
     }
 
-    /// Exact port of `heardAt` in `apps/web/src/lib/nodes.ts`:
-    /// clamps a sender's advert clock by the local radio's `last_mod` stamp so a
-    /// node whose RTC runs ahead cannot top the list.
-    pub fn heard_at(&self) -> u32 {
-        if self.last_mod > 0 {
-            self.last_advert.min(self.last_mod)
-        } else {
-            self.last_advert
-        }
+    /// Canonical `heard_at` in ms (`tidy::contact_heard_at_ms`): clamps sender's fast clock
+    /// by local radio's `last_mod` and honours direct `last_heard_at_ms` observations.
+    pub fn heard_at_ms(&self) -> i64 {
+        contact_heard_at_ms(self.last_advert, self.last_mod, self.last_heard_at_ms)
     }
 
-    /// Exact port of `lastWord` in `apps/web/src/lib/silentNodes.ts`:
-    /// uses the local radio's `last_mod` when available, falling back to `last_advert`
-    /// clamped to `now_secs`.
-    pub fn last_word(&self, now_secs: u32) -> u32 {
-        if self.last_mod > 0 {
-            self.last_mod
-        } else {
-            self.last_advert.min(now_secs)
-        }
+    /// Canonical `last_word` in ms (`tidy::contact_last_word_ms`): uses local radio `last_mod`
+    /// and `last_heard_at_ms`, never trusting a slow remote advert clock.
+    pub fn last_word_ms(&self, now_ms: i64) -> i64 {
+        contact_last_word_ms(
+            self.last_advert,
+            self.last_mod,
+            self.last_heard_at_ms,
+            now_ms,
+        )
     }
 
     pub fn has_position(&self) -> bool {
@@ -112,9 +109,10 @@ pub fn filter_and_sort_nodes(
     self_pos: Option<(f64, f64)>,
 ) -> (Vec<usize>, usize) {
     let q = query.trim().to_lowercase();
-    let silent_span_secs = silent_days
+    let now_ms = i64::from(now_secs) * 1000;
+    let silent_span_ms = silent_days
         .filter(|&d| d > 0)
-        .map(|d| d.saturating_mul(86_400));
+        .map(|d| i64::from(d).saturating_mul(DAY_MS));
 
     let mut visible = Vec::new();
     let mut hidden_silent = 0usize;
@@ -129,13 +127,13 @@ pub fn filter_and_sort_nodes(
         {
             continue;
         }
-        if let Some(span_secs) = silent_span_secs {
+        if let Some(span_ms) = silent_span_ms {
             // Keep people (kind == 1), favourites, and managed ("yours") nodes even when silent.
             if q.is_empty()
                 && item.is_node_type()
                 && !item.is_favourite()
                 && !item.logged_in
-                && now_secs.saturating_sub(item.last_word(now_secs)) >= span_secs
+                && now_ms.saturating_sub(item.last_word_ms(now_ms)) >= span_ms
             {
                 hidden_silent += 1;
                 continue;
@@ -161,15 +159,15 @@ pub fn filter_and_sort_nodes(
             }
         }
         let primary = match sort {
-            NodeSort::Heard => b.heard_at().cmp(&a.heard_at()),
+            NodeSort::Heard => b.heard_at_ms().cmp(&a.heard_at_ms()),
             NodeSort::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
             NodeSort::Nearest => dist_of(a)
                 .total_cmp(&dist_of(b))
-                .then_with(|| b.heard_at().cmp(&a.heard_at())),
+                .then_with(|| b.heard_at_ms().cmp(&a.heard_at_ms())),
             NodeSort::Relays => {
                 let ah = a.hops().unwrap_or(255);
                 let bh = b.hops().unwrap_or(255);
-                ah.cmp(&bh).then_with(|| b.heard_at().cmp(&a.heard_at()))
+                ah.cmp(&bh).then_with(|| b.heard_at_ms().cmp(&a.heard_at_ms()))
             }
         };
         primary
@@ -194,6 +192,7 @@ mod tests {
                 flags: 0,
                 last_advert: 1_000_000,
                 last_mod: 1_000_000,
+                last_heard_at_ms: None,
                 lat: 56.0,
                 lon: 73.0,
                 out_path_len: 1,
@@ -206,6 +205,7 @@ mod tests {
                 flags: 0,
                 last_advert: 900_000,
                 last_mod: 900_000,
+                last_heard_at_ms: None,
                 lat: 55.01,
                 lon: 73.01,
                 out_path_len: 0,
@@ -218,6 +218,7 @@ mod tests {
                 flags: FLAG_FAVOURITE,
                 last_advert: 100,
                 last_mod: 100,
+                last_heard_at_ms: None,
                 lat: 57.0,
                 lon: 73.0,
                 out_path_len: 0xff,
@@ -230,6 +231,7 @@ mod tests {
                 flags: 0,
                 last_advert: 100,
                 last_mod: 100,
+                last_heard_at_ms: None,
                 lat: 0.0,
                 lon: 0.0,
                 out_path_len: 0xff,
@@ -242,6 +244,7 @@ mod tests {
                 flags: 0,
                 last_advert: 100,
                 last_mod: 100,
+                last_heard_at_ms: None,
                 lat: 0.0,
                 lon: 0.0,
                 out_path_len: 0xff,
@@ -273,6 +276,7 @@ mod tests {
                 flags: 0,
                 last_advert: now + 86_400 * 30, // clock 30 days ahead
                 last_mod: now - 86_400 * 10,    // actually heard 10 days ago
+                last_heard_at_ms: None,
                 lat: 0.0,
                 lon: 0.0,
                 out_path_len: 0xff,
@@ -285,6 +289,7 @@ mod tests {
                 flags: 0,
                 last_advert: now + 3_600, // clock 1 hour ahead
                 last_mod: now - 3_000,    // actually heard 50 min ago
+                last_heard_at_ms: None,
                 lat: 0.0,
                 lon: 0.0,
                 out_path_len: 0xff,
@@ -297,6 +302,7 @@ mod tests {
                 flags: 0,
                 last_advert: now - 120, // heard 2 min ago
                 last_mod: now - 120,
+                last_heard_at_ms: None,
                 lat: 0.0,
                 lon: 0.0,
                 out_path_len: 0xff,

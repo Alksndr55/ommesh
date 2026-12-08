@@ -27,3 +27,4 @@ pub mod presets;
 pub mod routing;
 pub mod storage;
 pub mod text;
+pub mod tidy;

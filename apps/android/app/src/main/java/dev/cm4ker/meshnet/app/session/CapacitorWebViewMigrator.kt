@@ -206,6 +206,9 @@ object CapacitorMigrationConverter {
                 out.put("lat", finiteDouble(c.optDouble("lat", 0.0)))
                 out.put("lon", finiteDouble(c.optDouble("lon", 0.0)))
                 out.put("lastMod", c.optLong("lastMod", 0L).coerceAtLeast(0L))
+                if (c.has("lastHeardAt") && !c.isNull("lastHeardAt")) {
+                    out.put("lastHeardAt", c.optLong("lastHeardAt", 0L))
+                }
                 if (c.has("pathSince") && !c.isNull("pathSince")) {
                     out.put("pathSince", c.optLong("pathSince", 0L))
                 }

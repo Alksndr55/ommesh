@@ -7,7 +7,8 @@ import { ago } from "../lib/format.js";
 import { useSavedPasswords } from "../lib/secrets.js";
 import { useSession } from "../lib/session.js";
 import { KEEP_LABELS, TIDY_DAYS, tidyPlan, useTidyDays, type KeepReason } from "../lib/tidy.js";
-import { heardAt, kindLabel } from "../lib/nodes.js";
+import { kindLabel } from "../lib/nodes.js";
+import { lastWord } from "../lib/silentNodes.js";
 import { Button } from "../ui/Button.js";
 import { Group, LinkRow, SelectRow } from "../ui/List.js";
 import { Sheet } from "../ui/Sheet.js";
@@ -129,7 +130,7 @@ function PickList({ title, rows, picked, onToggle }: { title: string; rows: { co
               <span className="row-main">
                 <span className="row-top">
                   <span className="row-title">{c.name || c.prefix}</span>
-                  <span className="row-when muted">{ago(heardAt(c) || null)}</span>
+                  <span className="row-when muted">{ago(lastWord(c, Date.now()) || null)}</span>
                 </span>
                 <span className="row-sub muted">{reason ? `${kindLabel(c.type)} · ${t(KEEP_LABELS[reason])}` : kindLabel(c.type)}</span>
               </span>

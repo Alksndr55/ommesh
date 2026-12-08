@@ -4535,3 +4535,40 @@ test("a mirrored setChannel from the other app updates and clears channels immed
   assert.equal(session.getState().channels.find((c) => c.index === 12), undefined);
   await session.disconnect();
 });
+
+test("a previously removed contact that advertises again gets a fresh lastHeardAt (#145)", async () => {
+  let clock = 1_750_000_000_000;
+  const radio = new ScriptedRadio();
+  const session = new MeshSession({ now: () => clock });
+  await session.connect(radio);
+  const bobHex = toHex(BOB);
+  assert.ok(session.getState().contacts[bobHex]);
+
+  await session.removeContacts([bobHex], "tidy");
+  assert.equal(session.getState().contacts[bobHex], undefined);
+  assert.ok(session.getState().removed[bobHex]);
+
+  // Radio re-discovers Bob with a broken slow clock (2 years behind), fresh lastMod, and sends PUSH_ADVERT.
+  clock += 5_000;
+  const slowBob = new ByteWriter()
+    .u8(Resp.Contact)
+    .bytes(BOB)
+    .u8(2)
+    .u8(0)
+    .u8(0xff)
+    .zeros(64)
+    .fixedString("PereletaKrupskoy", 32)
+    .u32(Math.floor(clock / 1000) - 700 * 86_400)
+    .i32(0)
+    .i32(0)
+    .u32(Math.floor(clock / 1000))
+    .toBytes();
+  radio.contacts = [slowBob];
+  radio.push(new ByteWriter().u8(Push.Advert).bytes(BOB).toBytes());
+  await tick(600);
+
+  const returned = session.getState().contacts[bobHex]!;
+  assert.equal(returned.lastHeardAt, clock);
+  assert.equal(session.getState().removed[bobHex], undefined);
+  await session.disconnect();
+});

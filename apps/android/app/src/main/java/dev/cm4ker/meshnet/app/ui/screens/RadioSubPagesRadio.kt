@@ -2320,7 +2320,7 @@ private fun CleanUpPickList(
             if (idx > 0) OmmeshRowDivider()
             val checked = ct.publicKey in picked
             val name = ct.name.ifBlank { ct.publicKey.take(10) }
-            val heardMs = TidyRuleManager.heardAtMs(ct)
+            val heardMs = TidyRuleManager.lastWordMs(ct)
             val ago = if (heardMs > 0L) formatAgo(heardMs / 1000L) else i18n("common.never")
             val kindText = nodeKindRu(ct.type)
             val subText = if (reason != null) "$kindText · ${reason.label(lang)}" else kindText

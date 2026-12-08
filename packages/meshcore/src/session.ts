@@ -1551,6 +1551,7 @@ export class MeshSession {
    * whole list would be told as news, a notice for every node it holds.
    */
   private contactsKnown: string | null = null;
+  private pendingAdvertHeard = new Map<string, number>();
   private focused: string | null = null;
   /** Messages the reader keeps out of sight, from a sender they blocked (`setHidden`). */
   private hidden: (message: MessageRecord) => boolean = () => false;
@@ -2235,9 +2236,15 @@ export class MeshSession {
     const now = this.now();
     const found: ContactRecord[] = [];
     for (const c of fresh) {
-      const previous = contacts[toHex(c.publicKey)];
-      const isNew = announce && known && !previous && !this.state.removed[toHex(c.publicKey)];
-      const record = toRecord(c, isNew ? now : (previous?.lastHeardAt ?? null), previous, now);
+      const key = toHex(c.publicKey);
+      const previous = contacts[key];
+      const pendingHeard = this.pendingAdvertHeard.get(key) ?? null;
+      if (pendingHeard !== null) this.pendingAdvertHeard.delete(key);
+      const isNew = announce && known && !previous && !this.state.removed[key];
+      const justHeard = announce && known && !previous ? now : null;
+      const modAdvanced = previous && c.lastMod > previous.lastMod ? Math.min(c.lastMod * 1000, now) : null;
+      const heardAt = Math.max(previous?.lastHeardAt ?? 0, pendingHeard ?? 0, justHeard ?? 0, modAdvanced ?? 0) || null;
+      const record = toRecord(c, heardAt, previous, now);
       contacts[record.key] = record;
       if (isNew) found.push(record);
     }
@@ -6959,14 +6966,18 @@ export class MeshSession {
       case "advert": {
         const key = toHex(frame.publicKey);
         const contact = this.state.contacts[key];
+        const now = this.now();
         // Only a contact the radio holds is announced this way: one it did not keep before has been added now.
         if (contact && !contact.unsaved) {
           this.set({
             contacts: {
               ...this.state.contacts,
-              [key]: { ...contact, lastHeardAt: this.now(), lastAdvert: Math.floor(this.now() / 1000) },
+              [key]: { ...contact, lastHeardAt: now, lastAdvert: Math.floor(now / 1000) },
             },
           });
+        } else {
+          // Remember the local hear timestamp even when a previously removed contact reappears.
+          this.pendingAdvertHeard.set(key, now);
         }
         // The radio has taken the advert's name, place and kind into its contact and says only whose
         // it heard: a renamed or moved node is read back, with any other heard in the same half second.

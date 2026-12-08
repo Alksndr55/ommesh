@@ -11,11 +11,9 @@
 
 import { useSyncExternalStore } from "react";
 import { isFavourite, isNodeType, type ContactRecord, type SessionState } from "@meshnet/meshcore";
+import * as wasm from "@meshnet/meshcore-wasm";
 import type { Key } from "../i18n/index.js";
-import { heardAt } from "./nodes.js";
 import { readSetting, writeSetting } from "./storage.js";
-
-const DAY_MS = 24 * 3600 * 1000;
 
 /** The choices for "not heard for". */
 export const TIDY_DAYS = [7, 30, 90] as const;
@@ -59,19 +57,34 @@ export interface TidyPlan {
   kept: { contact: ContactRecord; reason: KeepReason }[];
 }
 
+interface WasmTidyPlan {
+  remove: string[];
+  kept: { key: string; reason: KeepReason }[];
+}
+
 /** What a clean-up of the nodes not heard for `days` would take off the radio; 0 days takes every one it keeps. */
 export function tidyPlan(state: SessionState, saved: readonly string[], days: number, now: number): TidyPlan {
   const chats = chatKeys(state);
-  const before = now - days * DAY_MS;
-  // With 0 days, every one, even one stamped by a radio clock that runs ahead of ours.
-  const quiet = Object.values(state.contacts)
-    .filter((c) => !c.unsaved && (days === 0 || heardAt(c) < before))
-    .sort((a, b) => heardAt(a) - heardAt(b));
+  const inputs = Object.values(state.contacts).map((c) => ({
+    key: c.key,
+    kind: c.type & 0xff,
+    flags: c.flags & 0xff,
+    lastAdvert: c.lastAdvert >>> 0,
+    lastMod: c.lastMod >>> 0,
+    lastHeardAt: c.lastHeardAt ?? null,
+    unsaved: !!c.unsaved,
+    isYours: isYours(state, saved, c),
+    hasChat: chats.has(c.key),
+  }));
+  const raw = wasm.computeTidyPlan(inputs, Math.max(0, Math.floor(days)), now) as WasmTidyPlan;
   const plan: TidyPlan = { remove: [], kept: [] };
-  for (const c of quiet) {
-    const reason = keepReason(state, saved, chats, c);
-    if (reason) plan.kept.push({ contact: c, reason });
-    else plan.remove.push(c);
+  for (const key of raw.remove) {
+    const contact = state.contacts[key];
+    if (contact) plan.remove.push(contact);
+  }
+  for (const item of raw.kept) {
+    const contact = state.contacts[item.key];
+    if (contact) plan.kept.push({ contact, reason: item.reason });
   }
   return plan;
 }
@@ -88,7 +101,7 @@ export function memoryUse(state: SessionState): { used: number; max: number } | 
 /** Whether the Mesh list should say how full the radio is. */
 export function memoryTight(state: SessionState): boolean {
   const use = memoryUse(state);
-  return state.contactsFull || (!!use && use.used >= use.max * MEMORY_WARN);
+  return wasm.isMemoryTight(use?.used ?? 0, use?.max ?? 0, state.contactsFull);
 }
 
 // ---- the rule, per radio: 0 is off ----

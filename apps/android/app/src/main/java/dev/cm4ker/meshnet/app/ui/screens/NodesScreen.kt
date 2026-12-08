@@ -3951,7 +3951,7 @@ private fun CleanUpPickRow(
 ) {
     val c = LocalOmmeshColors.current
     val name = contact.name.ifBlank { contact.publicKey.take(12) }
-    val heardSec = TidyRuleManager.heardAtMs(contact) / 1000L
+    val heardSec = TidyRuleManager.lastWordMs(contact, nowMs) / 1000L
     val whenStr = if (heardSec > 0L) formatAgo(heardSec, nowMs) else ""
     val sub = if (reason != null) "${nodeKindRu(contact.type)} · ${i18n(reason.i18nKey)}" else nodeKindRu(contact.type)
     val checkShape = c.shape(4.dp)
@@ -4362,7 +4362,7 @@ private fun NodeListRow(
     val pk = node.publicKey
     val displayName = remember(node.name, pk) { node.name.ifBlank { pk.take(10) } }
     val avatarName = remember(node.name, pk) { node.name.ifBlank { pk.take(8) } }
-    val heardMs = remember(node.lastAdvert, node.lastMod) { computeHeardAtMs(node) }
+    val heardMs = remember(node.lastAdvert, node.lastMod, node.lastHeardAt) { computeHeardAtMs(node) }
     val agoStr = remember(heardMs, nowMs) {
         if (heardMs != null && heardMs > 0L) formatAgo(heardMs / 1000L, nowMs) else ""
     }

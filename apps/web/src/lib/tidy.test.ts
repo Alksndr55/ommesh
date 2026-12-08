@@ -81,6 +81,29 @@ test("a node whose clock runs ahead is judged by when the radio stored its adver
   );
 });
 
+test("a repeater whose clock runs behind or reset is not removed when the radio heard it recently (#145)", () => {
+  // Repeater rebooted without RTC: lastAdvert is 2 years behind, but local radio stored it 5 min ago.
+  const slowClock = contact(1, "PereletaKrupskoy", 0, {
+    type: AdvType.Repeater,
+    lastAdvert: Math.floor((NOW - 700 * DAY) / 1000),
+    lastMod: Math.floor((NOW - 300_000) / 1000),
+  });
+  // Radio dropped reset-clock adverts so lastMod is 40 days old, but app heard it on the air 1h ago.
+  const droppedAdverts = contact(2, "RebootedRpt", 40, {
+    type: AdvType.Repeater,
+    lastHeardAt: NOW - 3_600_000,
+  });
+  // Added by key or restored from Removed: lastAdvert=0, lastMod=now.
+  const addedByKey = contact(3, "ByKey", 0, {
+    type: AdvType.Repeater,
+    lastAdvert: 0,
+    lastMod: Math.floor(NOW / 1000),
+  });
+  const plan = tidyPlan(state([slowClock, droppedAdverts, addedByKey]), [], 30, NOW);
+  assert.deepEqual(plan.remove, []);
+  assert.deepEqual(plan.kept, []);
+});
+
 test("a clean-up of every node takes even one heard just now, and still keeps a favourite", () => {
   // Stamped a minute ahead of us, by a radio clock that runs fast.
   const now = contact(1, "now", -1 / 1440);

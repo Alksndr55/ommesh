@@ -8,6 +8,7 @@
 
 import { useSyncExternalStore } from "react";
 import { isFavourite, isNodeType, type ContactRecord } from "@meshnet/meshcore";
+import * as wasm from "@meshnet/meshcore-wasm";
 import type { Key } from "../i18n/index.js";
 import { readSetting, writeSetting } from "./storage.js";
 
@@ -60,8 +61,7 @@ export function useSilentDays(): SilentDays {
  * moves when this app writes the contact; that keeps a node shown, never hides one.
  */
 export function lastWord(c: ContactRecord, now: number): number {
-  const radio = c.lastMod > 0 ? c.lastMod * 1000 : Math.min(c.lastAdvert * 1000, now);
-  return Math.max(c.lastHeardAt ?? 0, radio);
+  return wasm.contactLastWordMs(c.lastAdvert >>> 0, c.lastMod >>> 0, c.lastHeardAt ?? undefined, now);
 }
 
 /** Whether the node is one to hide for its silence: a repeater, a room or a sensor, not starred, unheard this many days. */

@@ -15,6 +15,7 @@ use meshcore_domain::{
     routing::{self, LinkBook, LinkGraph, RoutingContact},
     storage,
     text::{self, LookalikeLevel},
+    tidy::{self, TidyContactInput},
 };
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
@@ -619,6 +620,8 @@ struct OwnedNodeSortItem {
     last_advert: u32,
     #[serde(default)]
     last_mod: u32,
+    #[serde(default)]
+    last_heard_at: Option<f64>,
     lat: f64,
     lon: f64,
     out_path_len: u8,
@@ -654,6 +657,7 @@ pub fn filter_and_sort_nodes(
             flags: o.flags,
             last_advert: o.last_advert,
             last_mod: o.last_mod,
+            last_heard_at_ms: o.last_heard_at.map(|v| v as i64),
             lat: o.lat,
             lon: o.lon,
             out_path_len: o.out_path_len,
@@ -690,6 +694,86 @@ pub fn filter_and_sort_nodes(
         visible,
         hidden_silent,
     })
+}
+
+// ---- Contact Freshness & Clean-Up (`meshcore_domain::tidy`) ----
+
+#[wasm_bindgen(js_name = contactHeardAtMs)]
+pub fn contact_heard_at_ms(
+    last_advert: u32,
+    last_mod: u32,
+    last_heard_at_ms: Option<f64>,
+) -> f64 {
+    tidy::contact_heard_at_ms(last_advert, last_mod, last_heard_at_ms.map(|v| v as i64)) as f64
+}
+
+#[wasm_bindgen(js_name = contactLastWordMs)]
+pub fn contact_last_word_ms(
+    last_advert: u32,
+    last_mod: u32,
+    last_heard_at_ms: Option<f64>,
+    now_ms: f64,
+) -> f64 {
+    tidy::contact_last_word_ms(
+        last_advert,
+        last_mod,
+        last_heard_at_ms.map(|v| v as i64),
+        now_ms as i64,
+    ) as f64
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JsTidyContactInput {
+    key: String,
+    kind: u8,
+    flags: u8,
+    last_advert: u32,
+    #[serde(default)]
+    last_mod: u32,
+    #[serde(default)]
+    last_heard_at: Option<f64>,
+    #[serde(default)]
+    unsaved: bool,
+    #[serde(default)]
+    is_yours: bool,
+    #[serde(default)]
+    has_chat: bool,
+}
+
+#[wasm_bindgen(js_name = computeTidyPlan)]
+pub fn compute_tidy_plan(contacts: JsValue, days: u32, now_ms: f64) -> Result<JsValue, JsError> {
+    let raw: Vec<JsTidyContactInput> = from_js(contacts)?;
+    let inputs: Vec<TidyContactInput> = raw
+        .into_iter()
+        .map(|c| TidyContactInput {
+            key: c.key,
+            kind: c.kind,
+            flags: c.flags,
+            last_advert: c.last_advert,
+            last_mod: c.last_mod,
+            last_heard_at: c.last_heard_at.map(|v| v as i64),
+            unsaved: c.unsaved,
+            is_yours: c.is_yours,
+            has_chat: c.has_chat,
+        })
+        .collect();
+    to_js(&tidy::compute_tidy_plan(&inputs, days, now_ms as i64))
+}
+
+#[wasm_bindgen(js_name = isMemoryTight)]
+pub fn is_memory_tight(used: usize, max: usize, contacts_full: bool) -> bool {
+    tidy::is_memory_tight(used, max, contacts_full)
+}
+
+#[wasm_bindgen(js_name = shouldRunAutoTidy)]
+pub fn should_run_auto_tidy(
+    days: Option<u32>,
+    last_run_at_ms: f64,
+    force: bool,
+    now_ms: f64,
+) -> bool {
+    tidy::should_run_auto_tidy(days, last_run_at_ms as i64, force, now_ms as i64)
 }
 
 // ---- Routing Codec & Link Graph ----

@@ -379,4 +379,90 @@ class RustDomainFfiTest {
         assertEquals("omsk", survey.regions[0].name)
         assertEquals(2, survey.regions[0].repeaters)
     }
+
+    @Test
+    fun tidyPlanRunsInRustAndNeverRemovesHeardSlowClockRepeaters() {
+        val nowSec = 1_750_000_000L
+        val nowMs = nowSec * 1000L
+        val daySec = 86_400L
+
+        val slowClockRepeater = ContactRecord(
+            publicKey = "11".repeat(32),
+            type = 2,
+            flags = 0,
+            outPathLen = 1,
+            outPath = "aa",
+            name = "PereletaKrupskoy",
+            lastAdvert = nowSec - 700 * daySec, // reset/slow remote RTC
+            lat = 55.0,
+            lon = 73.0,
+            lastMod = nowSec - 300L // local radio stored advert 5 min ago
+        )
+        val droppedAdvertRepeater = ContactRecord(
+            publicKey = "22".repeat(32),
+            type = 2,
+            flags = 0,
+            outPathLen = 1,
+            outPath = "bb",
+            name = "RebootedRpt",
+            lastAdvert = nowSec - 40 * daySec,
+            lat = 55.0,
+            lon = 73.0,
+            lastMod = nowSec - 40 * daySec,
+            lastHeardAt = nowMs - 3_600_000L // heard via LogRxData / reply 1h ago
+        )
+        val fastClockStale = ContactRecord(
+            publicKey = "33".repeat(32),
+            type = 2,
+            flags = 0,
+            outPathLen = 255,
+            outPath = "",
+            name = "FastClockOld",
+            lastAdvert = nowSec + daySec, // fast remote clock
+            lat = 0.0,
+            lon = 0.0,
+            lastMod = nowSec - 50 * daySec // actually 50 days old
+        )
+        val favStale = ContactRecord(
+            publicKey = "44".repeat(32),
+            type = 2,
+            flags = 1,
+            outPathLen = 255,
+            outPath = "",
+            name = "FavOld",
+            lastAdvert = nowSec - 60 * daySec,
+            lat = 0.0,
+            lon = 0.0,
+            lastMod = nowSec - 60 * daySec
+        )
+
+        val snap = SessionSnapshot(
+            contacts = listOf(slowClockRepeater, droppedAdvertRepeater, fastClockStale, favStale)
+        )
+        val plan = dev.cm4ker.meshnet.app.session.TidyRuleManager.computePlan(
+            snapshot = snap,
+            savedPasswordKeys = emptySet(),
+            days = 30,
+            nowMs = nowMs
+        )
+        assertEquals(listOf("FastClockOld"), plan.remove.map { it.name })
+        assertEquals(listOf("FavOld"), plan.kept.map { it.contact.name })
+        assertEquals(nowMs - 300_000L, slowClockRepeater.lastWordMs(nowMs))
+        assertEquals(nowMs - 3_600_000L, droppedAdvertRepeater.lastWordMs(nowMs))
+        assertEquals(nowMs - 3_600_000L, droppedAdvertRepeater.heardAtMs)
+
+        // Silent-node hiding in Rust also honours lastHeardAt.
+        val filtered = DomainHelpers.filterAndSortNodes(
+            contacts = listOf(slowClockRepeater, droppedAdvertRepeater, fastClockStale),
+            logins = emptyMap(),
+            filter = "all",
+            sort = "heard",
+            favouritesFirst = false,
+            query = "",
+            silentDays = 30,
+            nowSecs = nowSec
+        )
+        assertEquals(1, filtered.hiddenSilent)
+        assertEquals(listOf("RebootedRpt", "PereletaKrupskoy"), filtered.contacts.map { it.name })
+    }
 }

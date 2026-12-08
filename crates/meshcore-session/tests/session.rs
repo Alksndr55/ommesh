@@ -4626,3 +4626,104 @@ fn own_stats_tracks_radio_freshness_independently_of_other_readings() {
     assert_eq!(after_recover.radio_at_ms, now + 90_200);
     assert_eq!(after_recover.radio_failed_at_ms, 0);
 }
+
+#[test]
+fn last_heard_at_tracks_raw_adverts_reappearing_removed_contacts_acks_and_replies() {
+    let mut session = MeshSession::new("Ommesh");
+    let now = 1_750_000_000_000i64;
+    complete_handshake(&mut session, now);
+
+    // 1. Existing repeater whose adverts the radio drops after a clock reset: LogRxData advert
+    // carries its full 32-byte key and advances last_heard_at (throttled to 60s).
+    let rpt_key = [0x66u8; 32];
+    let rpt_hex = "66".repeat(32);
+    let mut old_contact = ByteWriter::new();
+    old_contact
+        .u8(RESP_CONTACT)
+        .bytes(&rpt_key)
+        .u8(ADV_TYPE_REPEATER)
+        .u8(0)
+        .u8(0xFF)
+        .bytes(&[0u8; 64])
+        .fixed_string("PereletaKrupskoy", 32)
+        .u32(((now / 1000) - 40 * 86_400) as u32)
+        .i32(0)
+        .i32(0)
+        .u32(((now / 1000) - 40 * 86_400) as u32);
+    let eff_sync = session.refresh_contacts(now + 1_000);
+    ack_writes(&mut session, &eff_sync, now + 1_000);
+    session.on_frame(&[RESP_CONTACTS_START, 1, 0, 0, 0], now + 1_010);
+    session.on_frame(&old_contact.into_bytes(), now + 1_020);
+    let mut end_contacts = ByteWriter::new();
+    end_contacts
+        .u8(RESP_END_OF_CONTACTS)
+        .u32(((now / 1000) - 40 * 86_400) as u32);
+    session.on_frame(&end_contacts.into_bytes(), now + 1_030);
+    assert_eq!(
+        session.snapshot().contacts.iter().find(|c| c.public_key == rpt_hex).unwrap().last_heard_at,
+        None
+    );
+
+    // Feed raw flood advert packet in LogRxData: header = route FLOOD (0x01) | (PAYLOAD_TYPE_ADVERT=4 << 2) = 0x11,
+    // path_len = 0, payload = 32-byte key + 4-byte old timestamp.
+    let mut raw_adv = vec![0x11u8, 0x00u8];
+    raw_adv.extend_from_slice(&rpt_key);
+    raw_adv.extend_from_slice(&1_000u32.to_le_bytes());
+    let mut rx_frame = ByteWriter::new();
+    rx_frame.u8(PUSH_LOG_RX_DATA).u8(20).u8(0xB0).bytes(&raw_adv);
+    let eff_rx = session.on_frame(&rx_frame.into_bytes(), now + 2_000);
+    assert!(
+        eff_rx.iter().any(|e| matches!(e, SessionEffect::PersistRequired)),
+        "raw advert in LogRxData must persist updated last_heard_at"
+    );
+    assert_eq!(
+        session.snapshot().contacts.iter().find(|c| c.public_key == rpt_hex).unwrap().last_heard_at,
+        Some(now + 2_000)
+    );
+
+    // 2. Remove the repeater, then have it advertise again (PUSH_ADVERT + GetContactByKey) while
+    // still sitting in removed_contacts: pending_heard_at must populate last_heard_at on return.
+    let eff_rm = session.remove_contact(&rpt_hex, now + 3_000);
+    ack_writes(&mut session, &eff_rm, now + 3_000);
+    session.on_frame(&[RESP_OK], now + 3_010);
+    assert!(session.snapshot().contacts.iter().all(|c| c.public_key != rpt_hex));
+    assert!(session.snapshot().removed_contacts.contains_key(&rpt_hex));
+
+    let mut adv_push = ByteWriter::new();
+    adv_push.u8(PUSH_ADVERT).bytes(&rpt_key);
+    let eff_adv = session.on_frame(&adv_push.into_bytes(), now + 5_000);
+    ack_writes(&mut session, &eff_adv, now + 5_000);
+    // Radio returns contact with slow remote clock (2 years behind) but fresh local last_mod.
+    let mut slow_returned = ByteWriter::new();
+    slow_returned
+        .u8(RESP_CONTACT)
+        .bytes(&rpt_key)
+        .u8(ADV_TYPE_REPEATER)
+        .u8(0)
+        .u8(0xFF)
+        .bytes(&[0u8; 64])
+        .fixed_string("PereletaKrupskoy", 32)
+        .u32(((now / 1000) - 700 * 86_400) as u32)
+        .i32(0)
+        .i32(0)
+        .u32(((now + 5_000) / 1000) as u32);
+    session.on_frame(&slow_returned.into_bytes(), now + 5_050);
+
+    let returned = session
+        .snapshot()
+        .contacts
+        .iter()
+        .find(|c| c.public_key == rpt_hex)
+        .cloned()
+        .expect("re-advertised contact must return");
+    assert_eq!(returned.last_heard_at, Some(now + 5_000));
+
+    // 3. StatusResponse also advances last_heard_at.
+    let mut status = ByteWriter::new();
+    status.u8(PUSH_STATUS_RESPONSE).u8(0).bytes(&rpt_key[..6]).bytes(&[0u8; 4]);
+    session.on_frame(&status.into_bytes(), now + 10_000);
+    assert_eq!(
+        session.snapshot().contacts.iter().find(|c| c.public_key == rpt_hex).unwrap().last_heard_at,
+        Some(now + 10_000)
+    );
+}

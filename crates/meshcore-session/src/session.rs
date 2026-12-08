@@ -163,6 +163,11 @@ pub struct ContactRecord {
     pub lat: f64,
     pub lon: f64,
     pub last_mod: u32,
+    /// When this radio or app last heard directly from this contact (local ms):
+    /// raw advert in `LogRxData`, advert/path push, incoming DM/CLI reply, ACK, or
+    /// login/status/telemetry/binary response. Overrides slow or reset remote clocks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_heard_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path_since: Option<i64>,
 }
@@ -180,6 +185,7 @@ impl From<&Contact> for ContactRecord {
             lat: c.lat,
             lon: c.lon,
             last_mod: c.last_mod,
+            last_heard_at: None,
             path_since: None,
         }
     }
@@ -1543,6 +1549,7 @@ pub struct MeshSession {
     sensor_series: BTreeMap<String, SensorSeriesRecord>,
     sensor_watches: BTreeMap<String, SensorWatchRecord>,
     contacts_cursor: u32,
+    pending_heard_at: HashMap<String, i64>,
     record_frames: bool,
     recent_frames: VecDeque<RecordedFrameRecord>,
     echo_watch: HashMap<String, EchoWatchEntry>,
@@ -1657,6 +1664,7 @@ impl MeshSession {
             sensor_series: BTreeMap::new(),
             sensor_watches: BTreeMap::new(),
             contacts_cursor: 0,
+            pending_heard_at: HashMap::new(),
             record_frames: false,
             recent_frames: VecDeque::new(),
             echo_watch: HashMap::new(),
@@ -1957,8 +1965,16 @@ impl MeshSession {
     pub fn meta_snapshot(&self) -> MetaSnapshot {
         let mut contacts: Vec<ContactRecord> = self.contacts.values().cloned().collect();
         contacts.sort_by(|a, b| {
-            let ha = if a.last_mod > 0 { a.last_advert.min(a.last_mod) } else { a.last_advert };
-            let hb = if b.last_mod > 0 { b.last_advert.min(b.last_mod) } else { b.last_advert };
+            let ha = meshcore_domain::tidy::contact_heard_at_ms(
+                a.last_advert,
+                a.last_mod,
+                a.last_heard_at,
+            );
+            let hb = meshcore_domain::tidy::contact_heard_at_ms(
+                b.last_advert,
+                b.last_mod,
+                b.last_heard_at,
+            );
             hb.cmp(&ha).then_with(|| a.name.cmp(&b.name))
         });
         let channels: Vec<ChannelRecord> = self.channels.values().cloned().collect();
@@ -2324,6 +2340,7 @@ impl MeshSession {
         self.sensor_series.clear();
         self.sensor_watches.clear();
         self.contacts_cursor = 0;
+        self.pending_heard_at.clear();
         self.echo_watch.clear();
         self.echo_watch_order.clear();
         self.heard_packets.clear();
@@ -4578,6 +4595,7 @@ impl MeshSession {
             lat: existing.as_ref().map(|c| c.lat).unwrap_or(0.0),
             lon: existing.as_ref().map(|c| c.lon).unwrap_or(0.0),
             last_mod: (now_ms / 1000).max(0) as u32,
+            last_heard_at: existing.as_ref().and_then(|c| c.last_heard_at),
             path_since: existing.as_ref().and_then(|c| c.path_since),
         };
         out.extend(self.push_contact_record(rec, now_ms));
@@ -4614,7 +4632,8 @@ impl MeshSession {
             last_advert: 0,
             lat: 0.0,
             lon: 0.0,
-            last_mod: 0,
+            last_mod: (now_ms / 1000).max(0) as u32,
+            last_heard_at: (now_ms > 0).then_some(now_ms),
             path_since: Some(now_ms),
         };
         out.extend(self.push_contact_record(rec, now_ms));
@@ -7330,6 +7349,8 @@ impl MeshSession {
                                 if let (Some(contact), Some(dr)) =
                                     (matched_chat, parse_direct_reaction(&text))
                                 {
+                                    let heard_at = (i64::from(timestamp) * 1000).min(now_ms);
+                                    let hc = self.note_heard_from(&contact.public_key, heard_at);
                                     let conv = contact_conversation(&contact.public_key);
                                     let mc = self.apply_reaction(
                                         &conv,
@@ -7342,8 +7363,8 @@ impl MeshSession {
                                         now_ms,
                                         out,
                                     );
-                                    dirty |= mc;
-                                    persist |= mc;
+                                    dirty |= mc || hc;
+                                    persist |= mc || hc;
                                 } else {
                                     self.ingest_cli_reply(sender_prefix, text, timestamp, now_ms, out);
                                     dirty = true;
@@ -7657,6 +7678,8 @@ impl MeshSession {
                             if let (Some(contact), Some(dr)) =
                                 (matched_chat, parse_direct_reaction(&text))
                             {
+                                let heard_at = (i64::from(timestamp) * 1000).min(now_ms);
+                                let hc = self.note_heard_from(&contact.public_key, heard_at);
                                 let conv = contact_conversation(&contact.public_key);
                                 let meta_changed = self.apply_reaction(
                                     &conv,
@@ -7668,7 +7691,7 @@ impl MeshSession {
                                     true,
                                     now_ms,
                                     out,
-                                );
+                                ) || hc;
                                 self.enqueue_sync_next(now_ms, out);
                                 if meta_changed {
                                     (true, true)
@@ -9443,6 +9466,9 @@ impl MeshSession {
                     }
                 }
                 if let Some((conv, msg_id)) = delivered {
+                    let ack_heard = conv
+                        .strip_prefix("c:")
+                        .is_some_and(|key| self.note_heard_from(key, now_ms));
                     if let Some(tid) = self.msg_ack_timers.remove(&msg_id) {
                         self.cancel_timer_id(tid, out);
                     }
@@ -9459,22 +9485,37 @@ impl MeshSession {
                         &mut rcmds,
                     );
                     self.apply_routing_cmds(rcmds, now_ms, out);
-                    return (false, false);
+                    return (ack_heard, ack_heard);
                 }
                 (false, false)
             }
             Frame::NewAdvert { contact } => {
-                let rec = ContactRecord::from(&contact);
+                let mut rec = ContactRecord::from(&contact);
+                if now_ms > 0 {
+                    rec.last_heard_at = Some(now_ms);
+                }
                 self.upsert_contact_at(rec, now_ms, out);
                 (true, true)
             }
             Frame::Advert { public_key } | Frame::PathUpdated { public_key } => {
+                let key = to_hex(&public_key);
+                let mut heard_changed = false;
+                if now_ms > 0 {
+                    if self.note_heard_from(&key, now_ms) {
+                        heard_changed = true;
+                    } else {
+                        let slot = self.pending_heard_at.entry(key).or_insert(0);
+                        if now_ms > *slot {
+                            *slot = now_ms;
+                        }
+                    }
+                }
                 if let Some(client) = self.client.as_mut() {
                     let (id, effs) = client.enqueue_get_contact_by_key(public_key);
                     self.pending.insert(id, PendingOp::GetContacts { full: false });
                     self.translate_client_effects(effs, now_ms, out);
                 }
-                (false, false)
+                (heard_changed, heard_changed)
             }
             Frame::LoginSuccess {
                 admin_flag,
@@ -9502,6 +9543,7 @@ impl MeshSession {
                         at_ms: now_ms,
                     },
                 );
+                self.note_heard_from(&target_key, now_ms);
                 self.clear_remote_activity_for(&target_key, out);
                 (true, true)
             }
@@ -9524,6 +9566,7 @@ impl MeshSession {
                         at_ms: now_ms,
                     },
                 );
+                self.note_heard_from(&target_key, now_ms);
                 self.clear_remote_activity_for(&target_key, out);
                 (true, true)
             }
@@ -9571,6 +9614,7 @@ impl MeshSession {
                     },
                 );
                 if target != "self" {
+                    self.note_heard_from(&target, now_ms);
                     self.clear_remote_activity_for(&target, out);
                 }
                 (true, true)
@@ -9587,6 +9631,7 @@ impl MeshSession {
                     .contacts
                     .get(&target_key)
                     .is_some_and(|c| c.kind == 3);
+                let heard_changed = self.note_heard_from(&target_key, now_ms);
                 self.clear_remote_activity_for(&target_key, out);
                 if let Some(stats) = read_node_stats(&raw, is_room) {
                     self.record_status_sample(
@@ -9612,7 +9657,7 @@ impl MeshSession {
                         at_ms: now_ms,
                     },
                 );
-                (true, false)
+                (true, heard_changed)
             }
             Frame::BinaryResponse { tag, data } => {
                 let survey_hit = self
@@ -9647,6 +9692,7 @@ impl MeshSession {
                             offset,
                             order,
                         } => {
+                            let hc = self.note_heard_from(&key, now_ms);
                             self.clear_remote_activity_for(&key, out);
                             if let Ok(page) = read_neighbours(&data, prefix_len) {
                                 let rows: Vec<NeighbourRecord> = page
@@ -9695,10 +9741,12 @@ impl MeshSession {
                                     &mut rcmds,
                                 );
                                 self.apply_routing_cmds(rcmds, now_ms, out);
-                                return (true, false);
+                                return (true, hc);
                             }
+                            return (hc, hc);
                         }
                         PendingBinaryOp::AccessList { key } => {
+                            let hc = self.note_heard_from(&key, now_ms);
                             self.clear_remote_activity_for(&key, out);
                             let entries = read_access_list(&data)
                                 .into_iter()
@@ -9714,9 +9762,10 @@ impl MeshSession {
                                     at_ms: now_ms,
                                 },
                             );
-                            return (true, false);
+                            return (true, hc);
                         }
                         PendingBinaryOp::OwnerInfo { key } => {
+                            let hc = self.note_heard_from(&key, now_ms);
                             self.clear_remote_activity_for(&key, out);
                             let info = read_owner_info(&data);
                             self.owner_info.insert(
@@ -9728,9 +9777,10 @@ impl MeshSession {
                                     at_ms: now_ms,
                                 },
                             );
-                            return (true, false);
+                            return (true, hc);
                         }
                         PendingBinaryOp::NodeMcrs { key } => {
+                            let hc = self.note_heard_from(&key, now_ms);
                             self.clear_remote_activity_for(&key, out);
                             if let Some(info) = read_mcrs_info(&data) {
                                 self.node_mcrs.insert(
@@ -9745,10 +9795,12 @@ impl MeshSession {
                                         at_ms: now_ms,
                                     },
                                 );
-                                return (true, false);
+                                return (true, hc);
                             }
+                            return (hc, hc);
                         }
                         PendingBinaryOp::AvgMinMax { key, window_secs } => {
+                            let hc = self.note_heard_from(&key, now_ms);
                             self.clear_remote_activity_for(&key, out);
                             if let Ok(avg) = read_avg_min_max(&data) {
                                 self.sensor_series.insert(
@@ -9762,8 +9814,10 @@ impl MeshSession {
                                 );
                                 return (true, true);
                             }
+                            return (hc, hc);
                         }
                         PendingBinaryOp::Subscribe { key, tag: watch_tag } => {
+                            let hc = self.note_heard_from(&key, now_ms);
                             self.clear_remote_activity_for(&key, out);
                             let ans = read_subscribe_answer(&data);
                             if let Some(w) = self.sensor_watches.get_mut(&key) {
@@ -9780,10 +9834,12 @@ impl MeshSession {
                                     return (true, true);
                                 }
                             }
+                            return (hc, hc);
                         }
                         PendingBinaryOp::Unsubscribe { key } => {
+                            let hc = self.note_heard_from(&key, now_ms);
                             self.clear_remote_activity_for(&key, out);
-                            return (false, false);
+                            return (hc, hc);
                         }
                     }
                 }
@@ -10044,6 +10100,24 @@ impl MeshSession {
                 if self.air_packets.len() >= MAX_AIR_PACKETS {
                     self.air_packets.remove(0);
                 }
+                let mut advert_heard = false;
+                if let Some(ref origin) = origin_key {
+                    // An advert names its sender by the full 32-byte key. The radio drops one
+                    // stamped no later than the last it kept (e.g. a repeater restarted without
+                    // its clock), yet the node was heard on the air by our clock (#101, #145).
+                    if now_ms > 0 {
+                        let prev = self
+                            .contacts
+                            .get(origin)
+                            .and_then(|c| c.last_heard_at)
+                            .unwrap_or(0);
+                        if now_ms.saturating_sub(prev) >= 60_000
+                            && self.note_heard_from(origin, now_ms)
+                        {
+                            advert_heard = true;
+                        }
+                    }
+                }
                 let pkt_rec = AirPacketRecord {
                     at_ms: now_ms,
                     snr,
@@ -10063,7 +10137,7 @@ impl MeshSession {
                     .on_air_packet(&pkt_rec, self_pk, &mut rcmds);
                 self.air_packets.push(pkt_rec);
                 self.apply_routing_cmds(rcmds, now_ms, out);
-                (true, false)
+                (true, advert_heard)
             }
             Frame::ContactDeleted { public_key } => {
                 let key = to_hex(&public_key);
@@ -11588,6 +11662,8 @@ impl MeshSession {
             .find(|k| k.starts_with(&prefix_hex))
             .cloned()
             .unwrap_or(prefix_hex);
+        let heard_at = (i64::from(timestamp) * 1000).min(now_ms);
+        self.note_heard_from(&key, heard_at);
         let (reply_tag, body) = split_cli_tag(&text);
         let next_id = self.alloc_msg_id(now_ms);
         let mut matched_cmd: Option<String> = None;
@@ -12147,7 +12223,11 @@ impl MeshSession {
             .find(|c| c.public_key.starts_with(&prefix_hex))
             .cloned();
         let (conversation, sender_name) = match matched {
-            Some(c) => (contact_conversation(&c.public_key), Some(c.name)),
+            Some(c) => {
+                let heard_at = (i64::from(timestamp) * 1000).min(now_ms);
+                self.note_heard_from(&c.public_key, heard_at);
+                (contact_conversation(&c.public_key), Some(c.name))
+            }
             None => (prefix_conversation(&prefix_hex), Some(prefix_hex.clone())),
         };
         let id = self.alloc_msg_id(now_ms);
@@ -12472,6 +12552,23 @@ impl MeshSession {
         meta_changed
     }
 
+    /// Notes that a contact was heard at `at_ms` (local ms) from a packet only it could
+    /// have sent: its advert, message, acknowledgement, learned route, or reply (#94, #101, #145).
+    fn note_heard_from(&mut self, key: &str, at_ms: i64) -> bool {
+        if at_ms <= 0 {
+            return false;
+        }
+        let k = key.to_ascii_lowercase();
+        let Some(c) = self.contacts.get_mut(&k) else {
+            return false;
+        };
+        if c.last_heard_at.unwrap_or(0) >= at_ms {
+            return false;
+        }
+        c.last_heard_at = Some(at_ms);
+        true
+    }
+
     fn upsert_contact(&mut self, rec: ContactRecord, out: &mut Vec<SessionEffect>) {
         self.upsert_contact_at(rec, 0, out);
     }
@@ -12484,6 +12581,24 @@ impl MeshSession {
     ) {
         let key = rec.public_key.to_ascii_lowercase();
         let name = rec.name.clone();
+        let prev_heard = self.contacts.get(&key).and_then(|c| c.last_heard_at);
+        let prev_last_mod = self.contacts.get(&key).map(|c| c.last_mod);
+        let pending_heard = self.pending_heard_at.remove(&key);
+        let mod_advanced_heard = if now_ms > 0 {
+            match prev_last_mod {
+                Some(prev_lm) if rec.last_mod > prev_lm => {
+                    Some((i64::from(rec.last_mod) * 1000).min(now_ms))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        rec.last_heard_at = [rec.last_heard_at, prev_heard, pending_heard, mod_advanced_heard]
+            .into_iter()
+            .flatten()
+            .filter(|&t| t > 0)
+            .max();
         if rec.path_since.is_none() {
             if rec.out_path_len == 0xFF {
                 rec.path_since = None;

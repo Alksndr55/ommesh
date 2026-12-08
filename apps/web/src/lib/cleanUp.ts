@@ -7,6 +7,7 @@
 
 import { useSyncExternalStore } from "react";
 import type { RemovedBy } from "@meshnet/meshcore";
+import * as wasm from "@meshnet/meshcore-wasm";
 import { errorText } from "../i18n/errors.js";
 import { t } from "../i18n/index.js";
 import { hasSavedPassword } from "./secrets.js";
@@ -87,18 +88,17 @@ export async function removeNodes(keys: string[], rule = false, by: RemovedBy = 
 // ---- the rule ----
 
 let lastRule = 0;
-const RULE_EVERY_MS = 24 * 3600 * 1000;
 
 /** The tidy-up rule, if it is on for this radio: the nodes not heard for its days go, and only those. */
 async function runRule(force = false): Promise<void> {
   const state = session.getState();
   if (state.status !== "ready" || !state.self || state.removing) return;
   const days = tidyDays(state.self.key);
-  if (!days) return;
-  if (!force && Date.now() - lastRule < RULE_EVERY_MS) return;
-  lastRule = Date.now();
+  const now = Date.now();
+  if (!wasm.shouldRunAutoTidy(days > 0 ? days : undefined, lastRule, force, now)) return;
+  lastRule = now;
   const saved = Object.keys(state.contacts).filter(hasSavedPassword);
-  const plan = tidyPlan(state, saved, days, Date.now());
+  const plan = tidyPlan(state, saved, days, now);
   await removeNodes(
     plan.remove.map((c) => c.key),
     true,
