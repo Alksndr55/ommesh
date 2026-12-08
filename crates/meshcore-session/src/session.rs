@@ -1337,6 +1337,7 @@ const DAY_MS: i64 = 24 * 3600 * 1000;
 const MAX_HISTORY_SAMPLES: usize = 256;
 const CLOCK_RESET_TIME: i64 = 1_715_770_351;
 const REMOTE_JOB_TIMEOUT_MS: u64 = 15_000;
+const CLI_REPLY_TIMEOUT_MS: u64 = 18_000;
 
 #[derive(Clone, Debug)]
 enum PendingBinaryOp {
@@ -1400,6 +1401,7 @@ enum TimerTarget {
     NodeDiscover { tag: u32 },
     SurveyCheck { tag: u32 },
     RemoteActivity { id: String },
+    CliReplyTimeout { key: String, entry_id: String },
     MessageAck { conversation: String, message_id: String },
     MessageRetry { conversation: String, message_id: String },
     ChannelSilence { conversation: String, message_id: String },
@@ -1811,14 +1813,14 @@ impl MeshSession {
         self.consoles = snapshot.consoles;
         for list in self.consoles.values_mut() {
             for entry in list.iter_mut() {
-                if entry.status == "queued" || entry.status == "waiting" {
+                if entry.status == "queued" || entry.status == "waiting" || entry.status == "sent" {
                     entry.status = "timeout".into();
                 }
             }
         }
         self.own_console = snapshot.own_console;
         for entry in self.own_console.iter_mut() {
-            if entry.status == "queued" || entry.status == "waiting" {
+            if entry.status == "queued" || entry.status == "waiting" || entry.status == "sent" {
                 entry.status = "timeout".into();
             }
         }
@@ -2510,6 +2512,23 @@ impl MeshSession {
                 if self.remote_active.as_ref().is_some_and(|j| j.id == id) {
                     self.remote_active = None;
                     self.remote_timer_id = None;
+                    out.push(SessionEffect::MetaChanged);
+                    out.push(SessionEffect::StateChanged);
+                }
+            }
+            TimerTarget::CliReplyTimeout { key, entry_id } => {
+                let mut timed_out = false;
+                if let Some(list) = self.consoles.get_mut(&key) {
+                    if let Some(entry) = list.iter_mut().rev().find(|e| e.id == entry_id) {
+                        if entry.status == "waiting" || entry.status == "sent" {
+                            entry.status = "timeout".into();
+                            timed_out = true;
+                        }
+                    }
+                }
+                if timed_out {
+                    self.clear_remote_activity_for(&key, &mut out);
+                    out.push(SessionEffect::PersistRequired);
                     out.push(SessionEffect::MetaChanged);
                     out.push(SessionEffect::StateChanged);
                 }
@@ -8229,14 +8248,21 @@ impl MeshSession {
                 (false, false)
             }
             PendingOp::SendCli { key, entry_id } => {
-                if let Some(list) = self.consoles.get_mut(&key) {
-                    if let Some(entry) = list.iter_mut().rev().find(|e| e.id == entry_id) {
-                        if entry.status == "waiting" {
-                            entry.status = "sent".into();
-                        }
-                    }
+                // Keep the console entry in `"waiting"` until the remote node's reply arrives or
+                // the reply timeout fires, matching `ConsoleStatus` in `packages/meshcore/src/session.ts`.
+                let still_waiting = self
+                    .consoles
+                    .get(&key)
+                    .and_then(|list| list.iter().rev().find(|e| e.id == entry_id))
+                    .is_some_and(|e| e.status == "waiting");
+                if still_waiting {
+                    self.alloc_timer(
+                        TimerTarget::CliReplyTimeout { key, entry_id },
+                        CLI_REPLY_TIMEOUT_MS,
+                        out,
+                    );
                 }
-                (true, false)
+                (false, false)
             }
             PendingOp::RunOwnCli { key, entry_id, tag } => {
                 let reply_text = frames.into_iter().find_map(|f| match f {
@@ -9080,6 +9106,7 @@ impl MeshSession {
                         entry.error = if is_timeout { None } else { Some(msg.clone()) };
                     }
                 }
+                self.clear_remote_activity_for(&key, out);
                 out.push(SessionEffect::Log {
                     line: format!("CLI failed: {msg}"),
                 });

@@ -2811,7 +2811,16 @@ fn repeater_card_parity_histories_clock_owner_mcrs_access_settings_and_undo() {
     ack_writes(&mut session, &eff, cli_t);
     let mut s4 = ByteWriter::new();
     s4.u8(RESP_SENT).u8(0).u32(504).u32(1200);
-    session.on_frame(&s4.into_bytes(), cli_t + 10);
+    let sent_eff = session.on_frame(&s4.into_bytes(), cli_t + 10);
+    assert_eq!(
+        session.meta_snapshot().consoles[&rep_hex].last().unwrap().status,
+        "waiting",
+        "CLI entry must stay waiting after local RESP_SENT until remote reply arrives"
+    );
+    assert!(
+        sent_eff.iter().any(|e| matches!(e, SessionEffect::SetTimer { millis: 18_000, .. })),
+        "CLI reply timeout timer should be scheduled on RESP_SENT"
+    );
     let eff = session.on_frame(&[PUSH_MSG_WAITING], cli_t + 100);
     ack_writes(&mut session, &eff, cli_t + 100);
     let mut reply_frame = ByteWriter::new();
@@ -4458,4 +4467,60 @@ fn restore_snapshot_migrates_legacy_self_prefix_telemetry_into_self() {
     assert!(restored.telemetry.contains_key("self"));
     assert!(!restored.battery_history.contains_key("195102f65b60"));
     assert_eq!(restored.battery_history["self"][0].mv, 4780);
+}
+
+#[test]
+fn send_cli_stays_waiting_after_radio_sent_and_times_out_if_node_is_silent() {
+    use meshcore_session::ConsoleEntryRecord;
+
+    let mut session = MeshSession::new("Ommesh");
+    let now = 1_750_000_000_000i64;
+    let rep_key = [0x42u8; 32];
+    let rep_hex = rep_key.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    complete_handshake(&mut session, now);
+    session.on_frame(
+        &build_contact_frame(PUSH_NEW_ADVERT, "AVA5", &rep_key, ADV_TYPE_REPEATER),
+        now + 100,
+    );
+
+    let eff = session.send_cli(&rep_hex, "get name", now + 1_000);
+    ack_writes(&mut session, &eff, now + 1_000);
+
+    let mut resp_sent = ByteWriter::new();
+    resp_sent.u8(RESP_SENT).u8(0).u32(901).u32(1200);
+    let sent_eff = session.on_frame(&resp_sent.into_bytes(), now + 1_200);
+    let entry = session.meta_snapshot().consoles[&rep_hex].last().unwrap().clone();
+    assert_eq!(entry.status, "waiting");
+
+    let reply_timer = sent_eff
+        .iter()
+        .find_map(|e| match e {
+            SessionEffect::SetTimer { timer_id, millis } if *millis == 18_000 => Some(*timer_id),
+            _ => None,
+        })
+        .expect("18s CLI reply timeout timer scheduled");
+
+    session.on_timeout(reply_timer, now + 19_200);
+    let after = session.meta_snapshot();
+    assert_eq!(after.consoles[&rep_hex].last().unwrap().status, "timeout");
+    assert!(after.remote_active.is_none());
+
+    // Legacy persisted `"sent"` console entries recover as `"timeout"` on restore.
+    let mut snap = session.snapshot();
+    snap.consoles.entry(rep_hex.clone()).or_default().push(ConsoleEntryRecord {
+        id: "legacy-sent".into(),
+        command: "get radio".into(),
+        tag: "ab".into(),
+        reply: None,
+        status: "sent".into(),
+        error: None,
+        at_ms: now,
+    });
+    session.restore(snap);
+    let restored = session.meta_snapshot();
+    let legacy = restored.consoles[&rep_hex]
+        .iter()
+        .find(|e| e.id == "legacy-sent")
+        .expect("legacy entry present");
+    assert_eq!(legacy.status, "timeout");
 }

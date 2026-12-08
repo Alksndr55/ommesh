@@ -1,11 +1,17 @@
 package dev.cm4ker.meshnet.app
 
 import dev.cm4ker.meshnet.app.model.ChunkedMessageList
+import dev.cm4ker.meshnet.app.model.ConsoleEntryRecord
 import dev.cm4ker.meshnet.app.model.MessageDirection
 import dev.cm4ker.meshnet.app.model.MessageRecord
 import dev.cm4ker.meshnet.app.model.MessageStatus
+import dev.cm4ker.meshnet.app.model.SessionSnapshot
 import dev.cm4ker.meshnet.app.text.CliCatalog
 import dev.cm4ker.meshnet.app.text.CliTarget
+import dev.cm4ker.meshnet.app.ui.screens.awaitCliReply
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -141,5 +147,74 @@ class PerformanceAndConsoleTest {
         val projY = viewH / 2.0 + (dev.cm4ker.meshnet.app.ui.components.OsmTileCache.latToTileY(pinnedLat, camZoom) - dev.cm4ker.meshnet.app.ui.components.OsmTileCache.latToTileY(camLat, camZoom)) * tilePx
         assertTrue("Pinned X drifted: $projX vs $centroidX", kotlin.math.abs(projX - centroidX) < 0.01)
         assertTrue("Pinned Y drifted: $projY vs $centroidY", kotlin.math.abs(projY - centroidY) < 0.01)
+    }
+
+    @Test
+    fun awaitCliReplyWaitsThroughWaitingAndLegacySentUntilDone() = runBlocking {
+        val nodeKey = "424242424242"
+        var snap = SessionSnapshot()
+
+        val outcome = awaitCliReply(
+            getSnapshot = { snap },
+            nodeKey = nodeKey,
+            command = "get radio",
+            onSendCli = { cmd ->
+                snap = SessionSnapshot(
+                    consoles = mapOf(
+                        nodeKey to listOf(
+                            ConsoleEntryRecord(
+                                id = "c1",
+                                command = cmd,
+                                tag = "a1",
+                                reply = null,
+                                status = "waiting",
+                                error = null,
+                                atMs = 1000L
+                            )
+                        )
+                    )
+                )
+                launch {
+                    delay(150)
+                    // Simulate legacy `"sent"` transition before remote node answers.
+                    snap = SessionSnapshot(
+                        consoles = mapOf(
+                            nodeKey to listOf(
+                                ConsoleEntryRecord(
+                                    id = "c1",
+                                    command = cmd,
+                                    tag = "a1",
+                                    reply = null,
+                                    status = "sent",
+                                    error = null,
+                                    atMs = 1000L
+                                )
+                            )
+                        )
+                    )
+                    delay(150)
+                    snap = SessionSnapshot(
+                        consoles = mapOf(
+                            nodeKey to listOf(
+                                ConsoleEntryRecord(
+                                    id = "c1",
+                                    command = cmd,
+                                    tag = "a1",
+                                    reply = "> 868.731,62.5,7,7",
+                                    status = "done",
+                                    error = null,
+                                    atMs = 1000L
+                                )
+                            )
+                        )
+                    )
+                }
+            },
+            timeoutMs = 2_000L
+        )
+
+        assertTrue("Expected ok outcome after waiting/sent -> done", outcome.ok)
+        assertFalse(outcome.timedOut)
+        assertEquals("> 868.731,62.5,7,7", outcome.reply)
     }
 }

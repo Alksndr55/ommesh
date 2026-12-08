@@ -318,7 +318,7 @@ internal suspend fun awaitCliReply(
             if (found != null) trackedId = found.id
             found
         }
-        if (entry != null && entry.status != "queued" && entry.status != "waiting") {
+        if (entry != null && entry.status != "queued" && entry.status != "waiting" && entry.status != "sent") {
             return when (entry.status) {
                 "done" -> {
                     val reply = entry.reply.orEmpty()

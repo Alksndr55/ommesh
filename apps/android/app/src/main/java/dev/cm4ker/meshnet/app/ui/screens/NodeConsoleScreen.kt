@@ -1037,7 +1037,7 @@ fun NodeConsoleScreen(
         val masked = selectedEntry.command.contains("••")
         val cmdText = if (selectedEntry.command.isNotBlank() && !masked) selectedEntry.command else null
         val replyText = if (selectedEntry.status == "done" && !selectedEntry.reply.isNullOrBlank()) selectedEntry.reply else null
-        val settled = selectedEntry.status != "queued" && selectedEntry.status != "waiting"
+        val settled = selectedEntry.status != "queued" && selectedEntry.status != "waiting" && selectedEntry.status != "sent"
         ModalBottomSheet(
             onDismissRequest = { menuEntry = null },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -1387,7 +1387,7 @@ private fun ConsoleEntryRow(
                     lineHeight = 18.sp,
                     style = monoNoPad
                 )
-                "waiting" -> Row(
+                "waiting", "sent" -> Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
