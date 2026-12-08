@@ -28,6 +28,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -199,6 +200,7 @@ import dev.cm4ker.meshnet.app.ui.components.ChatDay
 import dev.cm4ker.meshnet.app.ui.components.ChatDaysSheet
 import dev.cm4ker.meshnet.app.ui.components.ChatDisplayItem
 import dev.cm4ker.meshnet.app.ui.components.ChatFloatingDayOverlay
+import dev.cm4ker.meshnet.app.ui.components.ChatScrollStick
 import dev.cm4ker.meshnet.app.ui.components.ChatZoom
 import dev.cm4ker.meshnet.app.ui.components.ChatZoomAnchor
 import dev.cm4ker.meshnet.app.ui.components.ChatZoomVisibleItem
@@ -270,10 +272,14 @@ import dev.cm4ker.meshnet.app.ui.theme.LocalOmmeshColors
 import dev.cm4ker.meshnet.app.ui.theme.LocalOmmeshTextScale
 import dev.cm4ker.meshnet.app.ui.theme.ThemeLook
 import dev.cm4ker.meshnet.app.ui.theme.senderNameColor
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
@@ -442,8 +448,13 @@ private class ConversationUiState(
     conversationId: String,
     initialDraft: String,
     initialFindSender: String?,
+    initialPinnedToBottom: Boolean,
     prefs: SharedPreferences
 ) {
+    /** Whether the viewport is pinned to live incoming messages (parity with `stuck` in `ChatView.tsx`). */
+    var pinnedToBottom by mutableStateOf(initialPinnedToBottom)
+    /** Set while the user is actively dragging/wheeling the message list so programmatic/IME resizes never unpin. */
+    var userInputScrolling by mutableStateOf(false)
     /** Temporary per-chat text scale while pinched away from the reader's usual size (`null` = normal). */
     var chatZoomScale by mutableStateOf<Float?>(null)
     /** Anchor captured before a zoom reflow so `LazyColumn` keeps the pinched line under the fingers. */
@@ -1043,6 +1054,7 @@ private class ConversationActions(
         } else {
             callbacks.onSend(wireFull)
         }
+        ui.pinnedToBottom = true
         ui.draft = TextFieldValue("")
         ui.replyTarget = null
         ui.autoQuoteLine = ""
@@ -1061,6 +1073,7 @@ private class ConversationActions(
     }
 
     fun sendSplitParts(parts: List<String>, firstLead: String) {
+        ui.pinnedToBottom = true
         ui.draft = TextFieldValue("")
         ui.replyTarget = null
         ui.autoQuoteLine = ""
@@ -1253,7 +1266,13 @@ private fun ConversationScreenBody(
     }
 
     val ui = remember(config.conversationId, prefs) {
-        ConversationUiState(config.conversationId, config.initialDraft, config.initialFindSender, prefs)
+        ConversationUiState(
+            conversationId = config.conversationId,
+            initialDraft = config.initialDraft,
+            initialFindSender = config.initialFindSender,
+            initialPinnedToBottom = config.initialJumpMessageId == null,
+            prefs = prefs
+        )
     }
     remember(config.conversationId, config.initialFindSender) {
         ui.applyInitialFindSender(config.initialFindSender)
@@ -1389,6 +1408,9 @@ private fun rememberConversationDerived(
             val idx = firstUnreadIncomingIndex(messages, countNow)
             messages.getOrNull(idx)?.id
         } else null
+        if (config.initialJumpMessageId == null && appPrefs.openAtUnread && firstUnreadMsgId != null) {
+            ui.pinnedToBottom = false
+        }
         unreadDividerLocked = true
     }
 
@@ -1446,6 +1468,7 @@ private fun rememberConversationDerived(
             private var lastTickMs = 0L
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
                 if (source == NestedScrollSource.UserInput && abs(available.y) > 0.5f) {
+                    ui.userInputScrolling = true
                     val now = android.os.SystemClock.uptimeMillis()
                     if (now - lastTickMs >= 120L) {
                         lastTickMs = now
@@ -1828,18 +1851,24 @@ private fun ConversationPreEffects(
             !derived.listState.canScrollForward || visible.last().index >= total - 1
         }
     }
+    val effectiveAtBottom = ChatScrollStick.effectiveAtBottom(
+        isSearching = ui.searching,
+        pinnedToBottom = ui.pinnedToBottom,
+        layoutAtBottom = isAtBottom
+    )
 
     // Keep the Rust session informed of which conversation is actually mounted on screen.
     val latestOnSetViewing by rememberUpdatedState(callbacks.onSetViewing)
     DisposableEffect(conversationId) {
-        latestOnSetViewing?.invoke(conversationId, false)
+        val openAtBottom = ui.pinnedToBottom && !ui.searching && (config.snapshot.unread[conversationId] ?: 0) == 0
+        latestOnSetViewing?.invoke(conversationId, openAtBottom)
         onDispose {
             latestOnSetViewing?.invoke(null, false)
         }
     }
-    LaunchedEffect(conversationId, isAtBottom, config.isAppForeground) {
+    LaunchedEffect(conversationId, effectiveAtBottom, config.isAppForeground) {
         if (config.isAppForeground) {
-            latestOnSetViewing?.invoke(conversationId, isAtBottom)
+            latestOnSetViewing?.invoke(conversationId, effectiveAtBottom)
         }
     }
 
@@ -1907,6 +1936,7 @@ private fun ConversationPreEffects(
         val targetId = config.initialJumpMessageId ?: return@LaunchedEffect
         val idx = derived.displayItems.indexOfFirst { it is ChatDisplayItem.MessageItem && it.msg.id == targetId }
         if (idx >= 0) {
+            ui.pinnedToBottom = false
             derived.listState.scrollToItem(idx)
             ui.flashMsgId = targetId
         }
@@ -2089,6 +2119,7 @@ private fun ConversationMainEffects(
         if (hits.first.isNotEmpty()) {
             ui.matchCursor = hits.first.lastIndex
             val target = hits.first[ui.matchCursor]
+            ui.pinnedToBottom = false
             if (abs(target - derived.listState.firstVisibleItemIndex) > 25) {
                 derived.listState.scrollToItem(target)
             } else {
@@ -2099,30 +2130,191 @@ private fun ConversationMainEffects(
         }
     }
 
-    val prevCountRef = remember(config.conversationId) { intArrayOf(derived.displayItems.size) }
-    LaunchedEffect(derived.displayItems.size) {
-        val prevCount = prevCountRef[0]
-        val nextCount = derived.displayItems.size
-        prevCountRef[0] = nextCount
-        if (nextCount > 0 && !ui.searching) {
-            if (prevCount == 0 && config.initialJumpMessageId == null) {
-                val unreadIdx = if (derived.appPrefs.openAtUnread && derived.firstUnreadMsgId != null) {
-                    derived.displayItems.indexOfFirst {
-                        it is ChatDisplayItem.MessageItem && it.msg.id == derived.firstUnreadMsgId
-                    }.takeIf { it >= 0 }
-                } else null
-                derived.listState.scrollToItem(unreadIdx ?: (nextCount - 1))
-                return@LaunchedEffect
+    val density = LocalDensity.current
+    val stickThresholdPx = remember(density) { with(density) { ChatScrollStick.STICK_THRESHOLD_DP.dp.roundToPx() } }
+    val isDraggedState = derived.listState.interactionSource.collectIsDraggedAsState()
+    val latestDisplayItems by rememberUpdatedState(derived.displayItems)
+
+    // Update `pinnedToBottom` ONLY from user-driven drags/flings/wheel scrolls,
+    // never from IME/composer viewport resizes or arriving messages.
+    LaunchedEffect(derived.listState, stickThresholdPx) {
+        var trackingUserScroll = false
+        snapshotFlow {
+            val info = derived.listState.layoutInfo
+            val last = info.visibleItemsInfo.lastOrNull()
+            val dist = ChatScrollStick.distanceFromBottomPx(
+                totalItemsCount = info.totalItemsCount,
+                lastVisibleIndex = last?.index ?: -1,
+                lastVisibleOffset = last?.offset ?: 0,
+                lastVisibleSize = last?.size ?: 0,
+                viewportEndOffset = info.viewportEndOffset,
+                afterContentPadding = info.afterContentPadding,
+                canScrollForward = derived.listState.canScrollForward
+            )
+            ScrollTrackSample(
+                dragged = isDraggedState.value || ui.userInputScrolling,
+                scrolling = derived.listState.isScrollInProgress,
+                distanceFromBottomPx = dist,
+                totalItemsCount = info.totalItemsCount
+            )
+        }.collect { sample ->
+            if (sample.dragged) {
+                trackingUserScroll = true
             }
-            val currentUnread = config.snapshot.unread[config.conversationId] ?: 0
-            val lastItem = derived.displayItems.lastOrNull() as? ChatDisplayItem.MessageItem
-            val lastIsOutgoing = lastItem?.msg?.direction == MessageDirection.OUT
-            val lastVisible = derived.listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
-            val wasAtBottom = prevCount > 0 && (lastVisible < 0 || lastVisible >= prevCount - 4)
-            if (config.isAppForeground && wasAtBottom && (currentUnread == 0 || lastIsOutgoing)) {
-                derived.listState.scrollToItem(nextCount - 1)
+            if (trackingUserScroll) {
+                if (sample.totalItemsCount > 0) {
+                    ui.pinnedToBottom = ChatScrollStick.isWithinStickThreshold(
+                        distanceFromBottomPx = sample.distanceFromBottomPx,
+                        thresholdPx = stickThresholdPx
+                    )
+                }
+                if (!isDraggedState.value && !sample.scrolling) {
+                    ui.userInputScrolling = false
+                    trackingUserScroll = false
+                }
             }
         }
+    }
+
+    // Compensate for viewport height changes (IME open/close, multiline composer growth, reply/overflow bars)
+    // so the live bottom stays right above the composer while typing (parity with `ChatView.tsx` ResizeObserver).
+    LaunchedEffect(derived.listState, config.conversationId) {
+        var prevViewportHeight = 0
+        snapshotFlow { derived.listState.layoutInfo.viewportSize.height }.collect { nextHeight ->
+            if (nextHeight <= 0) {
+                prevViewportHeight = 0
+                return@collect
+            }
+            val prevHeight = prevViewportHeight
+            prevViewportHeight = nextHeight
+            val items = latestDisplayItems
+            when (
+                val action = ChatScrollStick.onViewportHeightChanged(
+                    prevHeightPx = prevHeight,
+                    nextHeightPx = nextHeight,
+                    pinnedToBottom = ui.pinnedToBottom,
+                    totalItemsCount = items.size,
+                    canScrollForward = derived.listState.canScrollForward
+                )
+            ) {
+                ChatScrollStick.ViewportResizeAction.None -> Unit
+                is ChatScrollStick.ViewportResizeAction.PinToBottom -> {
+                    if (action.shrunkPx > 0f) {
+                        safeScrollBy(derived.listState, action.shrunkPx)
+                    }
+                    if (derived.listState.canScrollForward && items.isNotEmpty()) {
+                        scrollListToBottom(derived.listState, items.lastIndex)
+                    }
+                }
+                is ChatScrollStick.ViewportResizeAction.ShiftBy -> {
+                    safeScrollBy(derived.listState, action.deltaPx)
+                }
+            }
+        }
+    }
+
+    val lastDisplayKey = derived.displayItems.lastOrNull()?.key
+    val prevListRef = remember(config.conversationId) {
+        object {
+            var count: Int = derived.displayItems.size
+            var lastKey: String? = lastDisplayKey
+            var initialized: Boolean = false
+        }
+    }
+    LaunchedEffect(config.conversationId, derived.displayItems.size, lastDisplayKey) {
+        val prevCount = prevListRef.count
+        val prevLastKey = prevListRef.lastKey
+        val firstRun = !prevListRef.initialized
+        val nextCount = derived.displayItems.size
+        prevListRef.count = nextCount
+        prevListRef.lastKey = lastDisplayKey
+        prevListRef.initialized = true
+
+        if (nextCount == 0 || ui.searching) return@LaunchedEffect
+
+        if ((firstRun || prevCount == 0) && config.initialJumpMessageId == null) {
+            val unreadIdx = if (derived.appPrefs.openAtUnread && derived.firstUnreadMsgId != null) {
+                derived.displayItems.indexOfFirst {
+                    it is ChatDisplayItem.MessageItem && it.msg.id == derived.firstUnreadMsgId
+                }.takeIf { it >= 0 }
+            } else null
+            if (unreadIdx != null) {
+                if (prevCount == 0) {
+                    derived.listState.scrollToItem(unreadIdx)
+                }
+                snapshotFlow { derived.listState.layoutInfo.visibleItemsInfo.isNotEmpty() }.first { it }
+                ui.pinnedToBottom = !derived.listState.canScrollForward
+            } else {
+                ui.pinnedToBottom = true
+                scrollListToBottom(derived.listState, nextCount - 1)
+            }
+            return@LaunchedEffect
+        }
+
+        val appendedAtEnd = prevCount > 0 && nextCount >= prevCount && lastDisplayKey != prevLastKey
+        if (!appendedAtEnd) return@LaunchedEffect
+
+        val currentUnread = config.snapshot.unread[config.conversationId] ?: 0
+        val lastItem = derived.displayItems.lastOrNull() as? ChatDisplayItem.MessageItem
+        val lastIsOutgoing = lastItem?.msg?.direction == MessageDirection.OUT
+        when (
+            ChatScrollStick.onItemsAppended(
+                isSearching = ui.searching,
+                isAppForeground = config.isAppForeground,
+                pinnedToBottom = ui.pinnedToBottom,
+                currentUnread = currentUnread,
+                lastIsOutgoing = lastIsOutgoing
+            )
+        ) {
+            ChatScrollStick.AppendAction.SCROLL_TO_BOTTOM_AND_PIN -> {
+                ui.pinnedToBottom = true
+                scrollListToBottom(derived.listState, nextCount - 1)
+            }
+            ChatScrollStick.AppendAction.UNPIN_AND_STAY -> {
+                ui.pinnedToBottom = false
+            }
+            ChatScrollStick.AppendAction.KEEP_POSITION -> Unit
+        }
+    }
+}
+
+private data class ScrollTrackSample(
+    val dragged: Boolean,
+    val scrolling: Boolean,
+    val distanceFromBottomPx: Int,
+    val totalItemsCount: Int
+)
+
+private suspend fun safeScrollBy(listState: LazyListState, deltaPx: Float) {
+    if (abs(deltaPx) <= 0.5f) return
+    try {
+        listState.scrollBy(deltaPx)
+    } catch (e: CancellationException) {
+        if (!currentCoroutineContext().isActive) throw e
+    }
+}
+
+private suspend fun scrollListToBottom(listState: LazyListState, lastIndex: Int) {
+    if (lastIndex < 0) return
+    try {
+        listState.scrollToItem(lastIndex)
+        var guard = 0
+        while (listState.canScrollForward && guard < 3) {
+            val info = listState.layoutInfo
+            val last = info.visibleItemsInfo.lastOrNull()
+            val remaining = if (last != null && last.index == lastIndex) {
+                (last.offset + last.size + info.afterContentPadding - info.viewportEndOffset)
+                    .coerceAtLeast(0)
+            } else {
+                info.viewportSize.height.coerceAtLeast(1)
+            }
+            if (remaining <= 0) break
+            val consumed = listState.scrollBy(remaining.toFloat())
+            if (consumed <= 0.5f) break
+            guard++
+        }
+    } catch (e: CancellationException) {
+        if (!currentCoroutineContext().isActive) throw e
     }
 }
 
@@ -2759,6 +2951,7 @@ private fun ConversationMessageFeed(
                                         val targetMsg = (displayItems[targetIdx] as ChatDisplayItem.MessageItem).msg
                                         ui.returnStack.add(msg.id)
                                         ui.flashMsgId = targetMsg.id
+                                        ui.pinnedToBottom = false
                                         scope.launch { listState.animateScrollToItem(targetIdx) }
                                     } else {
                                         overlay.showToast(OmmeshI18n.t("chats.reply.notFound", lang = lang))
@@ -2896,7 +3089,11 @@ private fun ConversationMessageFeed(
                     val idx = displayItems.indexOfFirst { it is ChatDisplayItem.MessageItem && it.msg.id == nextId }
                     if (idx >= 0) {
                         ui.flashMsgId = nextId
-                        scope.launch { listState.animateScrollToItem(idx) }
+                        ui.pinnedToBottom = false
+                        scope.launch {
+                            listState.animateScrollToItem(idx)
+                            if (!listState.canScrollForward) ui.pinnedToBottom = true
+                        }
                     }
                 }
             },
@@ -2907,16 +3104,22 @@ private fun ConversationMessageFeed(
                         val idx = displayItems.indexOfFirst { it is ChatDisplayItem.MessageItem && it.msg.id == originId }
                         if (idx >= 0) {
                             ui.flashMsgId = originId
+                            ui.pinnedToBottom = false
                             listState.animateScrollToItem(idx)
+                            if (!listState.canScrollForward) ui.pinnedToBottom = true
                             return@launch
                         }
                     }
                     if (displayItems.isNotEmpty()) {
                         val last = displayItems.lastIndex
+                        ui.pinnedToBottom = true
                         if (abs(last - listState.firstVisibleItemIndex) > 40) {
-                            listState.scrollToItem(last)
+                            scrollListToBottom(listState, last)
                         } else {
                             listState.animateScrollToItem(last)
+                            if (listState.canScrollForward) {
+                                scrollListToBottom(listState, last)
+                            }
                         }
                     }
                 }
@@ -3238,6 +3441,7 @@ private fun ConversationComposerSection(
                             if (ui.matchDisplayIndices.isNotEmpty()) {
                                 val next = if (ui.matchCursor > 0) ui.matchCursor - 1 else ui.matchDisplayIndices.lastIndex
                                 ui.matchCursor = next
+                                ui.pinnedToBottom = false
                                 derived.scope.launch { derived.listState.animateScrollToItem(ui.matchDisplayIndices[next]) }
                             }
                         },
@@ -3250,6 +3454,7 @@ private fun ConversationComposerSection(
                             if (ui.matchDisplayIndices.isNotEmpty()) {
                                 val next = if (ui.matchCursor < ui.matchDisplayIndices.lastIndex) ui.matchCursor + 1 else 0
                                 ui.matchCursor = next
+                                ui.pinnedToBottom = false
                                 derived.scope.launch { derived.listState.animateScrollToItem(ui.matchDisplayIndices[next]) }
                             }
                         },
@@ -4241,11 +4446,15 @@ private fun ConversationDialogsAndSheets(
             currentDayIndex = dayPickerDayIdx,
             onSelectDay = { day ->
                 ui.dayPickerDayIdx = null
+                ui.pinnedToBottom = false
                 derived.scope.launch {
                     derived.listState.scrollToItem(
                         day.fromIndex.coerceIn(0, (derived.displayItems.size - 1).coerceAtLeast(0)),
                         scrollOffset = 0
                     )
+                    if (!derived.listState.canScrollForward) {
+                        ui.pinnedToBottom = true
+                    }
                 }
             },
             onDismiss = { ui.dayPickerDayIdx = null }

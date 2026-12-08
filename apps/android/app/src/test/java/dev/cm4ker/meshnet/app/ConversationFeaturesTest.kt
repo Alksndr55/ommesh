@@ -14,6 +14,7 @@ import dev.cm4ker.meshnet.app.text.BodySegment
 import dev.cm4ker.meshnet.app.text.ComposerFormatChoice
 import dev.cm4ker.meshnet.app.text.TextFormat
 import dev.cm4ker.meshnet.app.ui.components.ChatDisplayItem
+import dev.cm4ker.meshnet.app.ui.components.ChatScrollStick
 import dev.cm4ker.meshnet.app.ui.components.ChatZoom
 import dev.cm4ker.meshnet.app.ui.components.ChatZoomVisibleItem
 import dev.cm4ker.meshnet.app.ui.components.LinkPreviewUiState
@@ -470,5 +471,213 @@ class ConversationFeaturesTest {
             ChatZoomVisibleItem(key = "m2", index = 1, offset = 140, size = 120)
         )
         assertEquals(0f, ChatZoom.computeAnchorCorrection(settled, anchor), 0.0001f)
+    }
+
+    @Test
+    fun chatScrollStickDistanceAndThresholdTrackLiveBottom() {
+        assertEquals(
+            0,
+            ChatScrollStick.distanceFromBottomPx(
+                totalItemsCount = 0,
+                lastVisibleIndex = -1,
+                lastVisibleOffset = 0,
+                lastVisibleSize = 0,
+                viewportEndOffset = 1000,
+                afterContentPadding = 60,
+                canScrollForward = false
+            )
+        )
+        assertEquals(
+            0,
+            ChatScrollStick.distanceFromBottomPx(
+                totalItemsCount = 20,
+                lastVisibleIndex = 19,
+                lastVisibleOffset = 840,
+                lastVisibleSize = 100,
+                viewportEndOffset = 1000,
+                afterContentPadding = 60,
+                canScrollForward = false
+            )
+        )
+        // Last item partially below bottom edge by 35px (including afterContentPadding).
+        val dist = ChatScrollStick.distanceFromBottomPx(
+            totalItemsCount = 20,
+            lastVisibleIndex = 19,
+            lastVisibleOffset = 875,
+            lastVisibleSize = 100,
+            viewportEndOffset = 1000,
+            afterContentPadding = 60,
+            canScrollForward = true
+        )
+        assertEquals(35, dist)
+        assertTrue(ChatScrollStick.isWithinStickThreshold(dist, thresholdPx = 120))
+        assertFalse(ChatScrollStick.isWithinStickThreshold(dist, thresholdPx = 20))
+
+        // Last item scrolled completely below viewport.
+        val offscreen = ChatScrollStick.distanceFromBottomPx(
+            totalItemsCount = 20,
+            lastVisibleIndex = 17,
+            lastVisibleOffset = 850,
+            lastVisibleSize = 100,
+            viewportEndOffset = 1000,
+            afterContentPadding = 60,
+            canScrollForward = true
+        )
+        assertEquals(Int.MAX_VALUE, offscreen)
+        assertFalse(ChatScrollStick.isWithinStickThreshold(offscreen, thresholdPx = 120))
+    }
+
+    @Test
+    fun chatScrollStickCompensatesImeAndComposerViewportResize() {
+        // Keyboard opens while pinned to bottom: advance by exact shrink delta and keep pinned.
+        assertEquals(
+            ChatScrollStick.ViewportResizeAction.PinToBottom(720f),
+            ChatScrollStick.onViewportHeightChanged(
+                prevHeightPx = 1800,
+                nextHeightPx = 1080,
+                pinnedToBottom = true,
+                totalItemsCount = 30,
+                canScrollForward = true
+            )
+        )
+        // Multiline composer grows by 66px while typing at bottom.
+        assertEquals(
+            ChatScrollStick.ViewportResizeAction.PinToBottom(66f),
+            ChatScrollStick.onViewportHeightChanged(
+                prevHeightPx = 1080,
+                nextHeightPx = 1014,
+                pinnedToBottom = true,
+                totalItemsCount = 30,
+                canScrollForward = true
+            )
+        )
+        // Keyboard closes while pinned to bottom: do not scroll upward away from live bottom.
+        assertEquals(
+            ChatScrollStick.ViewportResizeAction.None,
+            ChatScrollStick.onViewportHeightChanged(
+                prevHeightPx = 1080,
+                nextHeightPx = 1800,
+                pinnedToBottom = true,
+                totalItemsCount = 30,
+                canScrollForward = false
+            )
+        )
+        // Keyboard opens while scrolled up reading history: keep message above composer in sight.
+        assertEquals(
+            ChatScrollStick.ViewportResizeAction.ShiftBy(720f),
+            ChatScrollStick.onViewportHeightChanged(
+                prevHeightPx = 1800,
+                nextHeightPx = 1080,
+                pinnedToBottom = false,
+                totalItemsCount = 30,
+                canScrollForward = true
+            )
+        )
+        // Keyboard closes while reading history (still has content below): shift back cleanly.
+        assertEquals(
+            ChatScrollStick.ViewportResizeAction.ShiftBy(-720f),
+            ChatScrollStick.onViewportHeightChanged(
+                prevHeightPx = 1080,
+                nextHeightPx = 1800,
+                pinnedToBottom = false,
+                totalItemsCount = 30,
+                canScrollForward = true
+            )
+        )
+        // Keyboard closes when already clamped to end: do not over-scroll upward.
+        assertEquals(
+            ChatScrollStick.ViewportResizeAction.None,
+            ChatScrollStick.onViewportHeightChanged(
+                prevHeightPx = 1080,
+                nextHeightPx = 1800,
+                pinnedToBottom = false,
+                totalItemsCount = 30,
+                canScrollForward = false
+            )
+        )
+        // Initial layout or empty list produces no action.
+        assertEquals(
+            ChatScrollStick.ViewportResizeAction.None,
+            ChatScrollStick.onViewportHeightChanged(0, 1800, true, 30, false)
+        )
+        assertEquals(
+            ChatScrollStick.ViewportResizeAction.None,
+            ChatScrollStick.onViewportHeightChanged(1800, 1080, true, 0, false)
+        )
+    }
+
+    @Test
+    fun chatScrollStickAppendAndEffectiveAtBottomHandleTypingBackgroundAndSearch() {
+        // Incoming message while typing at bottom in foreground -> auto-scroll!
+        assertEquals(
+            ChatScrollStick.AppendAction.SCROLL_TO_BOTTOM_AND_PIN,
+            ChatScrollStick.onItemsAppended(
+                isSearching = false,
+                isAppForeground = true,
+                pinnedToBottom = true,
+                currentUnread = 0,
+                lastIsOutgoing = false
+            )
+        )
+        // Incoming message while user scrolled up reading history -> stay put.
+        assertEquals(
+            ChatScrollStick.AppendAction.KEEP_POSITION,
+            ChatScrollStick.onItemsAppended(
+                isSearching = false,
+                isAppForeground = true,
+                pinnedToBottom = false,
+                currentUnread = 0,
+                lastIsOutgoing = false
+            )
+        )
+        // Incoming message in background or with unread backlog -> unpin and do not jump past unread.
+        assertEquals(
+            ChatScrollStick.AppendAction.UNPIN_AND_STAY,
+            ChatScrollStick.onItemsAppended(
+                isSearching = false,
+                isAppForeground = false,
+                pinnedToBottom = true,
+                currentUnread = 0,
+                lastIsOutgoing = false
+            )
+        )
+        assertEquals(
+            ChatScrollStick.AppendAction.UNPIN_AND_STAY,
+            ChatScrollStick.onItemsAppended(
+                isSearching = false,
+                isAppForeground = true,
+                pinnedToBottom = true,
+                currentUnread = 2,
+                lastIsOutgoing = false
+            )
+        )
+        // Outgoing message always scrolls to bottom and re-pins.
+        assertEquals(
+            ChatScrollStick.AppendAction.SCROLL_TO_BOTTOM_AND_PIN,
+            ChatScrollStick.onItemsAppended(
+                isSearching = false,
+                isAppForeground = true,
+                pinnedToBottom = false,
+                currentUnread = 2,
+                lastIsOutgoing = true
+            )
+        )
+        // In-chat search never auto-scrolls away from matches.
+        assertEquals(
+            ChatScrollStick.AppendAction.KEEP_POSITION,
+            ChatScrollStick.onItemsAppended(
+                isSearching = true,
+                isAppForeground = true,
+                pinnedToBottom = true,
+                currentUnread = 0,
+                lastIsOutgoing = true
+            )
+        )
+
+        // Effective at-bottom stays true while pinned even across 1-frame IME/append layout transitions.
+        assertTrue(ChatScrollStick.effectiveAtBottom(isSearching = false, pinnedToBottom = true, layoutAtBottom = false))
+        assertTrue(ChatScrollStick.effectiveAtBottom(isSearching = false, pinnedToBottom = false, layoutAtBottom = true))
+        assertFalse(ChatScrollStick.effectiveAtBottom(isSearching = false, pinnedToBottom = false, layoutAtBottom = false))
+        assertFalse(ChatScrollStick.effectiveAtBottom(isSearching = true, pinnedToBottom = true, layoutAtBottom = true))
     }
 }
