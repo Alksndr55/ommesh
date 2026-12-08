@@ -365,6 +365,9 @@ object TextFormat {
         return outside || inside
     }
 
+    /** String-annotation tag marking self-mentions so Compose bubbles can draw a rounded pill behind them. */
+    const val SELF_MENTION_TAG = "self_mention"
+
     /** Appends formatted body (bold/italic/strike/code/block/spoiler/math + @mentions + geo: + URLs) into an AnnotatedString.Builder. */
     fun appendFormatted(
         builder: AnnotatedString.Builder,
@@ -383,7 +386,8 @@ object TextFormat {
         highlightQuery: String? = null,
         highlightBg: Color = Color.Unspecified,
         inlineLinkMarkUrls: Set<String> = emptySet(),
-        baseFontSize: TextUnit = 14.sp
+        baseFontSize: TextUnit = 14.sp,
+        annotateSelfMention: Boolean = false
     ) {
         appendNodes(
             builder = builder,
@@ -403,7 +407,8 @@ object TextFormat {
             highlightQuery = highlightQuery,
             highlightBg = highlightBg,
             inlineLinkMarkUrls = inlineLinkMarkUrls,
-            baseFontSize = baseFontSize
+            baseFontSize = baseFontSize,
+            annotateSelfMention = annotateSelfMention
         )
     }
 
@@ -426,7 +431,8 @@ object TextFormat {
         highlightQuery: String? = null,
         highlightBg: Color = Color.Unspecified,
         inlineLinkMarkUrls: Set<String> = emptySet(),
-        baseFontSize: TextUnit = 14.sp
+        baseFontSize: TextUnit = 14.sp,
+        annotateSelfMention: Boolean = false
     ) {
         val q = highlightQuery?.trim().orEmpty()
         var nextSpoilerIdx = spoilerOffset
@@ -463,15 +469,19 @@ object TextFormat {
                 val rawUrl = m.groupValues[3]
                 if (mentionName.isNotEmpty()) {
                     val isSelf = !selfName.isNullOrBlank() && mentionName.equals(selfName, ignoreCase = true)
+                    val s = builder.length
                     builder.pushStyle(
                         SpanStyle(
                             color = accentColor,
                             fontWeight = FontWeight.Medium,
-                            background = if (isSelf) accentSubtle else Color.Unspecified
+                            background = if (isSelf && !annotateSelfMention) accentSubtle else Color.Unspecified
                         )
                     )
                     appendHighlighted("@$mentionName", allowHighlight)
                     builder.pop()
+                    if (isSelf && annotateSelfMention) {
+                        builder.addStringAnnotation(SELF_MENTION_TAG, "", s, builder.length)
+                    }
                 } else if (rawUrl.isNotEmpty() && allowLinks) {
                     val parsed = linkOf(rawUrl)
                     if (parsed != null) {
@@ -535,12 +545,15 @@ object TextFormat {
                     SpanStyle(
                         color = accentColor,
                         fontWeight = FontWeight.Medium,
-                        background = accentSubtle
+                        background = if (annotateSelfMention) Color.Unspecified else accentSubtle
                     )
                 )
-                builder.append(" $coordLabel ")
+                builder.append(if (annotateSelfMention) coordLabel else " $coordLabel ")
                 builder.pop()
                 val e = builder.length
+                if (annotateSelfMention && e > s) {
+                    builder.addStringAnnotation(SELF_MENTION_TAG, "", s, e)
+                }
                 if (onOpenPlaceMark != null && e > s) {
                     builder.addLink(
                         clickable = LinkAnnotation.Clickable(

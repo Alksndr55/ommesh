@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
@@ -50,6 +51,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -163,6 +165,61 @@ private val ToolReturnTargetSaver = listSaver<ToolReturnTarget?, Any?>(
             channelInfoIdx = list[2] as Int?,
             profileKey = list[3] as String?
         )
+    }
+)
+
+/** Per-tab navigation overlay state preserved when switching between bottom tabs (`nav.ts` stacks parity). */
+private data class TabNavState(
+    val activeConversation: String? = null,
+    val jumpMessageId: String? = null,
+    val findSender: String? = null,
+    val openChannelInfoIdx: Int? = null,
+    val openProfileKey: String? = null,
+    val openConsoleKey: String? = null,
+    val openNodeSubPage: NodeSubPageKind? = null,
+    val openMiniAppId: String? = null,
+    val openMiniAppActivityId: String? = null
+)
+
+private val TabNavStatesSaver = listSaver<MutableMap<WorkspaceTab, TabNavState>, Any?>(
+    save = { map ->
+        buildList {
+            for ((k, v) in map) {
+                add(k.name)
+                add(v.activeConversation)
+                add(v.jumpMessageId)
+                add(v.findSender)
+                add(v.openChannelInfoIdx)
+                add(v.openProfileKey)
+                add(v.openConsoleKey)
+                add(v.openNodeSubPage?.name)
+                add(v.openMiniAppId)
+                add(v.openMiniAppActivityId)
+            }
+        }
+    },
+    restore = { list ->
+        val out = mutableMapOf<WorkspaceTab, TabNavState>()
+        var i = 0
+        while (i + 9 < list.size) {
+            val tabKey = runCatching { WorkspaceTab.valueOf(list[i] as String) }.getOrNull()
+            if (tabKey != null) {
+                val subPageName = list[i + 7] as? String
+                out[tabKey] = TabNavState(
+                    activeConversation = list[i + 1] as? String,
+                    jumpMessageId = list[i + 2] as? String,
+                    findSender = list[i + 3] as? String,
+                    openChannelInfoIdx = list[i + 4] as? Int,
+                    openProfileKey = list[i + 5] as? String,
+                    openConsoleKey = list[i + 6] as? String,
+                    openNodeSubPage = subPageName?.let { runCatching { NodeSubPageKind.valueOf(it) }.getOrNull() },
+                    openMiniAppId = list[i + 8] as? String,
+                    openMiniAppActivityId = list[i + 9] as? String
+                )
+            }
+            i += 10
+        }
+        out
     }
 )
 
@@ -403,7 +460,11 @@ fun WorkspaceScreen(
     var openNodeSubPage by rememberSaveable { mutableStateOf<NodeSubPageKind?>(null) }
     var openMiniAppId by rememberSaveable { mutableStateOf<String?>(null) }
     var openMiniAppActivityId by rememberSaveable { mutableStateOf<String?>(null) }
-    var internalSubPageReq by remember { mutableStateOf<Pair<Int, SettingsSubPage>?>(null) }
+    val savedTabStates = rememberSaveable(saver = TabNavStatesSaver) {
+        mutableMapOf<WorkspaceTab, TabNavState>()
+    }
+    val tabSaveableStateHolder = rememberSaveableStateHolder()
+    var internalSubPageReq by remember { mutableStateOf<Pair<Int, SettingsSubPage?>?>(null) }
     var mapFocusTarget by remember { mutableStateOf<Pair<Int, LatLon>?>(null) }
     var surveyTool by remember { mutableStateOf<SurveyToolState?>(null) }
     var toolReturnTarget by rememberSaveable(stateSaver = ToolReturnTargetSaver) { mutableStateOf(null) }
@@ -412,16 +473,35 @@ fun WorkspaceScreen(
     var prevActiveRoutingTool by remember { mutableStateOf(activeRoutingTool) }
     var suppressNextAutoReturn by remember { mutableStateOf(false) }
 
+    fun snapshotCurrentTabNav() = TabNavState(
+        activeConversation = activeConversation,
+        jumpMessageId = jumpMessageId,
+        findSender = findSender,
+        openChannelInfoIdx = openChannelInfoIdx,
+        openProfileKey = openProfileKey,
+        openConsoleKey = openConsoleKey,
+        openNodeSubPage = openNodeSubPage,
+        openMiniAppId = openMiniAppId,
+        openMiniAppActivityId = openMiniAppActivityId
+    )
+
+    fun applyTabNav(state: TabNavState) {
+        activeConversation = state.activeConversation
+        jumpMessageId = state.jumpMessageId
+        findSender = state.findSender
+        openChannelInfoIdx = state.openChannelInfoIdx
+        openProfileKey = state.openProfileKey
+        openConsoleKey = state.openConsoleKey
+        openNodeSubPage = state.openNodeSubPage
+        openMiniAppId = state.openMiniAppId
+        openMiniAppActivityId = state.openMiniAppActivityId
+    }
+
     fun openSettingsSubPage(page: SettingsSubPage) {
-        openConsoleKey = null
-        openNodeSubPage = null
-        openChannelInfoIdx = null
-        openProfileKey = null
-        openMiniAppId = null
-        openMiniAppActivityId = null
-        activeConversation = null
-        jumpMessageId = null
-        findSender = null
+        if (tab != WorkspaceTab.SETTINGS) {
+            savedTabStates[tab] = snapshotCurrentTabNav()
+        }
+        applyTabNav(TabNavState())
         tab = WorkspaceTab.SETTINGS
         val nextSeq = (internalSubPageReq?.first ?: 0) + 1
         internalSubPageReq = nextSeq to page
@@ -429,26 +509,24 @@ fun WorkspaceScreen(
 
     fun handleOpenSection(target: String) {
         val clean = target.trim().lowercase(Locale.ROOT)
-        openConsoleKey = null
-        openNodeSubPage = null
-        openChannelInfoIdx = null
-        openProfileKey = null
-        openMiniAppId = null
-        openMiniAppActivityId = null
-        activeConversation = null
-        jumpMessageId = null
-        findSender = null
-        when {
-            clean == "chats" -> tab = WorkspaceTab.CHATS
-            clean == "mesh" -> tab = WorkspaceTab.MESH
-            clean == "apps" -> tab = WorkspaceTab.APPS
-            clean.startsWith("radio/") -> {
-                val mapped = mapRadioPageSlug(clean.removePrefix("radio/"))
-                tab = WorkspaceTab.SETTINGS
-                if (mapped != null) {
-                    val nextSeq = (internalSubPageReq?.first ?: 0) + 1
-                    internalSubPageReq = nextSeq to mapped
-                }
+        val destTab = when {
+            clean == "chats" -> WorkspaceTab.CHATS
+            clean == "mesh" -> WorkspaceTab.MESH
+            clean == "apps" -> WorkspaceTab.APPS
+            clean.startsWith("radio/") -> WorkspaceTab.SETTINGS
+            else -> return
+        }
+        if (tab != destTab) {
+            savedTabStates[tab] = snapshotCurrentTabNav()
+        }
+        applyTabNav(TabNavState())
+        savedTabStates.remove(destTab)
+        tab = destTab
+        if (clean.startsWith("radio/")) {
+            val mapped = mapRadioPageSlug(clean.removePrefix("radio/"))
+            if (mapped != null) {
+                val nextSeq = (internalSubPageReq?.first ?: 0) + 1
+                internalSubPageReq = nextSeq to mapped
             }
         }
     }
@@ -506,9 +584,10 @@ fun WorkspaceScreen(
         } else {
             suppressNextAutoReturn = false
         }
-        activeConversation = null
-        openChannelInfoIdx = null
-        openProfileKey = null
+        if (tab != WorkspaceTab.MESH) {
+            savedTabStates[tab] = snapshotCurrentTabNav()
+        }
+        applyTabNav(TabNavState())
         tab = WorkspaceTab.MESH
         openTool(engine)
     }
@@ -563,15 +642,10 @@ fun WorkspaceScreen(
 
     fun openRunningSurveyNow() {
         val run = surveyState.run ?: return
-        openChannelInfoIdx = null
-        openMiniAppId = null
-        openMiniAppActivityId = null
-        openProfileKey = null
-        openConsoleKey = null
-        openNodeSubPage = null
-        activeConversation = null
-        jumpMessageId = null
-        findSender = null
+        if (tab != WorkspaceTab.MESH) {
+            savedTabStates[tab] = snapshotCurrentTabNav()
+        }
+        applyTabNav(TabNavState())
         dismissRoutingTools()
         tab = WorkspaceTab.MESH
         surveyTool = SurveyToolState(view = SurveyView.RUN, id = run.id)
@@ -604,16 +678,11 @@ fun WorkspaceScreen(
     LaunchedEffect(openConversationRequest?.first) {
         val conv = openConversationRequest?.second
         if (!conv.isNullOrBlank()) {
-            openConsoleKey = null
-            openNodeSubPage = null
-            openChannelInfoIdx = null
-            openProfileKey = null
-            openMiniAppId = null
-            openMiniAppActivityId = null
-            jumpMessageId = null
-            findSender = null
+            if (tab != WorkspaceTab.CHATS) {
+                savedTabStates[tab] = snapshotCurrentTabNav()
+            }
+            applyTabNav(TabNavState(activeConversation = conv))
             tab = WorkspaceTab.CHATS
-            activeConversation = conv
             convReloadSeq += 1
         }
     }
@@ -637,13 +706,10 @@ fun WorkspaceScreen(
         MiniAppsStore.ensureLoaded(wsContext)
         val installed = MiniAppsStore.state.value.installed[rawId]
             ?: rawId.toIntOrNull()?.let { MiniAppsStore.findInstalledByAppId(it) }
-        openConsoleKey = null
-        openNodeSubPage = null
-        openChannelInfoIdx = null
-        openProfileKey = null
-        activeConversation = null
-        jumpMessageId = null
-        findSender = null
+        if (tab != WorkspaceTab.APPS) {
+            savedTabStates[tab] = snapshotCurrentTabNav()
+        }
+        applyTabNav(TabNavState())
         tab = WorkspaceTab.APPS
         if (installed != null) {
             MiniAppsStore.setPendingOpenActivity(installed.id, actId)
@@ -667,22 +733,19 @@ fun WorkspaceScreen(
     val showOfflineBanner = linkState.dropped && snapshot.status != SessionStatus.READY
 
     fun selectTab(nextTab: WorkspaceTab) {
-        openConsoleKey = null
-        openNodeSubPage = null
-        openChannelInfoIdx = null
-        if (nextTab != WorkspaceTab.MESH) {
-            openProfileKey = null
+        if (nextTab == tab) {
+            // Second tap on the active tab returns to its root (`goSection(section, reset = true)` in nav.ts).
+            applyTabNav(TabNavState())
+            savedTabStates.remove(tab)
+            if (tab == WorkspaceTab.SETTINGS) {
+                val nextSeq = (internalSubPageReq?.first ?: 0) + 1
+                internalSubPageReq = nextSeq to null
+            }
+            return
         }
-        if (nextTab != WorkspaceTab.APPS) {
-            openMiniAppId = null
-            openMiniAppActivityId = null
-        }
-        if (nextTab != WorkspaceTab.CHATS) {
-            activeConversation = null
-            jumpMessageId = null
-            findSender = null
-        }
+        savedTabStates[tab] = snapshotCurrentTabNav()
         tab = nextTab
+        applyTabNav(savedTabStates[nextTab] ?: TabNavState())
     }
 
     // ---- Shared screen slots reused across Portrait, Sideways Landscape, and Wide 2-Pane ----
@@ -1235,7 +1298,7 @@ fun WorkspaceScreen(
             },
             onOpenProfile = { openProfileKey = it },
             onOpenChannelInfo = { openChannelInfoIdx = it },
-            onOpenSettings = { tab = WorkspaceTab.SETTINGS },
+            onOpenSettings = { selectTab(WorkspaceTab.SETTINGS) },
             onOpenConversationAtMessage = { convId, msgId ->
                 openConsoleKey = null
                 openNodeSubPage = null
@@ -1394,7 +1457,7 @@ fun WorkspaceScreen(
             onExportHistoryJson = onExportHistoryJson,
             onRestoreBackupJson = onRestoreBackupJson,
             onDisconnect = onDisconnect,
-            paritySubPage = internalSubPageReq?.second ?: parityRoute?.settingsSubPage,
+            paritySubPage = if (internalSubPageReq != null) internalSubPageReq?.second else parityRoute?.settingsSubPage,
             paritySeq = (parityRoute?.seq ?: 0) * 1000 + (internalSubPageReq?.first ?: 0),
             controller = controller,
             onOpenSection = ::handleOpenSection
@@ -1484,7 +1547,9 @@ fun WorkspaceScreen(
                                         .width(360.dp)
                                         .fillMaxHeight()
                                 ) {
-                                    renderChatsRoot()
+                                    tabSaveableStateHolder.SaveableStateProvider("root:CHATS") {
+                                        renderChatsRoot()
+                                    }
                                 }
                                 Box(
                                     modifier = Modifier
@@ -1526,7 +1591,9 @@ fun WorkspaceScreen(
                                                 .width(360.dp)
                                                 .fillMaxHeight()
                                         ) {
-                                            renderMeshRoot(null)
+                                            tabSaveableStateHolder.SaveableStateProvider("root:MESH") {
+                                                renderMeshRoot(null)
+                                            }
                                         }
                                         Box(
                                             modifier = Modifier
@@ -1548,7 +1615,9 @@ fun WorkspaceScreen(
                                         }
                                     }
                                 } else {
-                                    renderMeshRoot(null)
+                                    tabSaveableStateHolder.SaveableStateProvider("root:MESH") {
+                                        renderMeshRoot(null)
+                                    }
                                 }
                             }
                             WorkspaceTab.APPS -> Row(modifier = Modifier.fillMaxSize()) {
@@ -1557,7 +1626,9 @@ fun WorkspaceScreen(
                                         .width(360.dp)
                                         .fillMaxHeight()
                                 ) {
-                                    renderAppsRoot()
+                                    tabSaveableStateHolder.SaveableStateProvider("root:APPS") {
+                                        renderAppsRoot()
+                                    }
                                 }
                                 Box(
                                     modifier = Modifier
@@ -1596,7 +1667,9 @@ fun WorkspaceScreen(
                                                 .width(360.dp)
                                                 .fillMaxHeight()
                                         ) {
-                                            renderSettingsRoot()
+                                            tabSaveableStateHolder.SaveableStateProvider("root:SETTINGS") {
+                                                renderSettingsRoot()
+                                            }
                                         }
                                         Box(
                                             modifier = Modifier
@@ -1618,7 +1691,9 @@ fun WorkspaceScreen(
                                         }
                                     }
                                 } else {
-                                    renderSettingsRoot()
+                                    tabSaveableStateHolder.SaveableStateProvider("root:SETTINGS") {
+                                        renderSettingsRoot()
+                                    }
                                 }
                             }
                         }
@@ -1666,11 +1741,13 @@ fun WorkspaceScreen(
                                 chInfoIdx != null -> renderChannelInfoDetail(chInfoIdx)
                                 miniAppId != null -> renderMiniAppDetail(miniAppId)
                                 activeConv != null -> renderConversationDetail(activeConv)
-                                else -> when (tab) {
-                                    WorkspaceTab.CHATS -> renderChatsRoot()
-                                    WorkspaceTab.MESH -> renderMeshRoot(profileKey)
-                                    WorkspaceTab.APPS -> renderAppsRoot()
-                                    WorkspaceTab.SETTINGS -> renderSettingsRoot()
+                                else -> tabSaveableStateHolder.SaveableStateProvider("root:${tab.name}") {
+                                    when (tab) {
+                                        WorkspaceTab.CHATS -> renderChatsRoot()
+                                        WorkspaceTab.MESH -> renderMeshRoot(profileKey)
+                                        WorkspaceTab.APPS -> renderAppsRoot()
+                                        WorkspaceTab.SETTINGS -> renderSettingsRoot()
+                                    }
                                 }
                             }
                         }
@@ -1693,11 +1770,13 @@ fun WorkspaceScreen(
                             chInfoIdx != null -> renderChannelInfoDetail(chInfoIdx)
                             miniAppId != null -> renderMiniAppDetail(miniAppId)
                             activeConv != null -> renderConversationDetail(activeConv)
-                            else -> when (tab) {
-                                WorkspaceTab.CHATS -> renderChatsRoot()
-                                WorkspaceTab.MESH -> renderMeshRoot(profileKey)
-                                WorkspaceTab.APPS -> renderAppsRoot()
-                                WorkspaceTab.SETTINGS -> renderSettingsRoot()
+                            else -> tabSaveableStateHolder.SaveableStateProvider("root:${tab.name}") {
+                                when (tab) {
+                                    WorkspaceTab.CHATS -> renderChatsRoot()
+                                    WorkspaceTab.MESH -> renderMeshRoot(profileKey)
+                                    WorkspaceTab.APPS -> renderAppsRoot()
+                                    WorkspaceTab.SETTINGS -> renderSettingsRoot()
+                                }
                             }
                         }
                     }
@@ -1780,16 +1859,11 @@ fun WorkspaceScreen(
                 val next = if (cur.isEmpty()) shareReq.second else "$cur ${shareReq.second}"
                 DraftsStore.set(effectiveRadioKey, convId, next)
                 onConsumeIncomingShare()
-                openConsoleKey = null
-                openNodeSubPage = null
-                openChannelInfoIdx = null
-                openProfileKey = null
-                openMiniAppId = null
-                openMiniAppActivityId = null
-                jumpMessageId = null
-                findSender = null
+                if (tab != WorkspaceTab.CHATS) {
+                    savedTabStates[tab] = snapshotCurrentTabNav()
+                }
+                applyTabNav(TabNavState(activeConversation = convId))
                 tab = WorkspaceTab.CHATS
-                activeConversation = convId
                 convReloadSeq += 1
             },
             onDismiss = onConsumeIncomingShare
@@ -2252,5 +2326,24 @@ internal fun rememberBottomCornerClearance(): Pair<Dp, Dp> {
         val extraBottom = (12.dp - navBottomDp).coerceAtLeast(0.dp)
         val extraHoriz = if (navBottomPx == 0) 10.dp else 4.dp
         extraBottom to extraHoriz
+    }
+}
+
+/**
+ * Returns how much of the workspace content pane above the bottom tab bar is covered by the soft keyboard.
+ * On portrait phones the tab bar stays underneath the IME, so only the portion of the IME taller than the
+ * tab bar overlaps the screen content. On sideways phones and tablets there is no bottom tab bar.
+ */
+@Composable
+internal fun rememberWorkspaceImeOverlapDp(): Dp {
+    val density = LocalDensity.current
+    val hasBottomBar = workspaceHasBottomBar()
+    val (cornerBottomPad, _) = rememberBottomCornerClearance()
+    val navBarBottomDp = with(density) { WindowInsets.navigationBars.getBottom(this).toDp() }
+    val imeBottomDp = with(density) { WindowInsets.ime.getBottom(this).toDp() }
+    return if (hasBottomBar) {
+        (imeBottomDp - (52.dp + navBarBottomDp + cornerBottomPad)).coerceAtLeast(0.dp)
+    } else {
+        imeBottomDp
     }
 }

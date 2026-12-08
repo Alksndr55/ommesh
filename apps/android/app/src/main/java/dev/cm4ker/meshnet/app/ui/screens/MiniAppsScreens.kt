@@ -56,6 +56,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -389,7 +390,7 @@ fun MiniAppsScreen(
     }
 
     val state by MiniAppsStore.state.collectAsState()
-    var filter by remember { mutableStateOf("all") }
+    var filter by rememberSaveable { mutableStateOf("all") }
     var busyId by remember { mutableStateOf<String?>(null) }
     var busyPendingAppId by remember { mutableStateOf<Int?>(null) }
     var statusMsg by remember { mutableStateOf<String?>(null) }

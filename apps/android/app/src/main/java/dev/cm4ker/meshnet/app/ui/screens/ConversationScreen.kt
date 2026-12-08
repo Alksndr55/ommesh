@@ -56,6 +56,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.InlineTextContent
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -127,9 +128,11 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.SoftwareKeyboardController
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -139,6 +142,7 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
@@ -5165,8 +5169,10 @@ private fun MessageBubbleSurface(
     val faintColor = if (picked) c.accentContrast.copy(alpha = 0.7f) else c.bubbleTextFaint
     val accentColor = if (picked) c.accentContrast else c.bubbleAccent
     val dangerColor = if (picked) c.accentContrast else c.bubbleDanger
-    val codeBg = c.text.copy(alpha = 0.10f)
-    val spoilerBg = c.textFaint.copy(alpha = 0.85f)
+    val bubbleAccentSubtle = if (picked) Color.Unspecified else c.bubbleAccentSubtle
+    val mentionCornerDp = c.radius(4.dp)
+    val codeBg = textColor.copy(alpha = 0.13f)
+    val spoilerBg = faintColor.copy(alpha = 0.85f)
     val highlightBg = c.warning.copy(alpha = 0.35f)
 
     val shownFallback = if (preDisplayBody != null) null else remember(msg.text, readCyrillic) {
@@ -5209,13 +5215,13 @@ private fun MessageBubbleSurface(
     val needsRichInline = replyHead != null || hasRich || !highlightQuery.isNullOrBlank()
     val fullAnnotatedText = remember(
         msg.text, replyHead, displayBody, hasRich, hasBlocks,
-        revealedSpoilers, selfName, accentColor, textColor, c.accentSubtle,
+        revealedSpoilers, selfName, accentColor, textColor, bubbleAccentSubtle,
         highlightQuery, linkMarkUrlsSet
     ) {
         if (hasBlocks || !needsRichInline) null
         else buildAnnotatedString {
             if (replyHead != null) {
-                appendReplyHead(replyHead, selfName, accentColor, picked, c.accentSubtle, onJumpToQuote)
+                appendReplyHead(replyHead, selfName, accentColor, picked, onJumpToQuote)
                 if (displayBody.isNotEmpty()) {
                     append(if (replyHead.quote != null) "\n" else replyHead.gap.ifEmpty { " " })
                 }
@@ -5225,7 +5231,7 @@ private fun MessageBubbleSurface(
                 text = displayBody,
                 selfName = selfName,
                 accentColor = accentColor,
-                accentSubtle = if (picked) Color.Unspecified else c.accentSubtle,
+                accentSubtle = bubbleAccentSubtle,
                 textColor = textColor,
                 codeBg = codeBg,
                 spoilerBg = spoilerBg,
@@ -5235,7 +5241,8 @@ private fun MessageBubbleSurface(
                 onOpenPlaceMark = openGeoMark,
                 highlightQuery = highlightQuery,
                 highlightBg = highlightBg,
-                inlineLinkMarkUrls = linkMarkUrlsSet
+                inlineLinkMarkUrls = linkMarkUrlsSet,
+                annotateSelfMention = true
             )
         }
     }
@@ -5359,14 +5366,14 @@ private fun MessageBubbleSurface(
                         listOf(place.place.label.trim(), place.caption.trim()).filter { it.isNotEmpty() }.joinToString("\n")
                     }
                     if (fullCap.isNotEmpty()) {
-                        val capAnnotated = remember(fullCap, revealedSpoilers, selfName, accentColor, textColor, highlightQuery) {
+                        val capAnnotated = remember(fullCap, revealedSpoilers, selfName, accentColor, textColor, bubbleAccentSubtle, highlightQuery) {
                             buildAnnotatedString {
                                 TextFormat.appendFormatted(
                                     builder = this,
                                     text = fullCap,
                                     selfName = selfName,
                                     accentColor = accentColor,
-                                    accentSubtle = if (picked) Color.Unspecified else c.accentSubtle,
+                                    accentSubtle = bubbleAccentSubtle,
                                     textColor = textColor,
                                     codeBg = codeBg,
                                     spoilerBg = spoilerBg,
@@ -5375,14 +5382,17 @@ private fun MessageBubbleSurface(
                                     onRevealSpoilerIndex = onRevealSpoilerIndex,
                                     onOpenPlaceMark = openGeoMark,
                                     highlightQuery = highlightQuery,
-                                    highlightBg = highlightBg
+                                    highlightBg = highlightBg,
+                                    annotateSelfMention = true
                                 )
                             }
                         }
-                        Text(
+                        BubbleRichText(
                             text = capAnnotated,
                             color = textColor,
                             style = bodyStyle,
+                            mentionBg = bubbleAccentSubtle,
+                            cornerRadiusDp = mentionCornerDp,
                             modifier = Modifier.padding(top = 3.dp)
                         )
                     }
@@ -5395,19 +5405,25 @@ private fun MessageBubbleSurface(
                     if (hasBlocks && segments != null) {
                         Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                             if (replyHead != null) {
-                                val headAnn = remember(replyHead, selfName, accentColor, picked, c.accentSubtle) {
+                                val headAnn = remember(replyHead, selfName, accentColor, picked) {
                                     buildAnnotatedString {
-                                        appendReplyHead(replyHead, selfName, accentColor, picked, c.accentSubtle, onJumpToQuote)
+                                        appendReplyHead(replyHead, selfName, accentColor, picked, onJumpToQuote)
                                     }
                                 }
-                                Text(text = headAnn, color = textColor, style = bodyStyle)
+                                BubbleRichText(
+                                    text = headAnn,
+                                    color = textColor,
+                                    style = bodyStyle,
+                                    mentionBg = bubbleAccentSubtle,
+                                    cornerRadiusDp = mentionCornerDp
+                                )
                             }
                             segments.forEach { seg ->
                                 when (seg) {
                                     is BodySegment.Inline -> {
                                         val segAnn = remember(
                                             seg.nodes, seg.spoilerOffset, revealedSpoilers, selfName,
-                                            accentColor, textColor, highlightQuery, linkMarkUrlsSet
+                                            accentColor, textColor, bubbleAccentSubtle, highlightQuery, linkMarkUrlsSet
                                         ) {
                                             buildAnnotatedString {
                                                 TextFormat.appendNodes(
@@ -5416,7 +5432,7 @@ private fun MessageBubbleSurface(
                                                     spoilerOffset = seg.spoilerOffset,
                                                     selfName = selfName,
                                                     accentColor = accentColor,
-                                                    accentSubtle = if (picked) Color.Unspecified else c.accentSubtle,
+                                                    accentSubtle = bubbleAccentSubtle,
                                                     textColor = textColor,
                                                     codeBg = codeBg,
                                                     spoilerBg = spoilerBg,
@@ -5426,16 +5442,19 @@ private fun MessageBubbleSurface(
                                                     onOpenPlaceMark = openGeoMark,
                                                     highlightQuery = highlightQuery,
                                                     highlightBg = highlightBg,
-                                                    inlineLinkMarkUrls = linkMarkUrlsSet
+                                                    inlineLinkMarkUrls = linkMarkUrlsSet,
+                                                    annotateSelfMention = true
                                                 )
                                             }
                                         }
                                         if (segAnn.isNotEmpty()) {
-                                            Text(
+                                            BubbleRichText(
                                                 text = segAnn,
                                                 inlineContent = linkMarkInlineContent,
                                                 color = textColor,
-                                                style = bodyStyle
+                                                style = bodyStyle,
+                                                mentionBg = bubbleAccentSubtle,
+                                                cornerRadiusDp = mentionCornerDp
                                             )
                                         }
                                     }
@@ -5472,11 +5491,13 @@ private fun MessageBubbleSurface(
                         }
                     } else if (fullAnnotatedText != null) {
                         if (fullAnnotatedText.isNotEmpty()) {
-                            Text(
+                            BubbleRichText(
                                 text = fullAnnotatedText,
                                 inlineContent = linkMarkInlineContent,
                                 color = textColor,
-                                style = bodyStyle
+                                style = bodyStyle,
+                                mentionBg = bubbleAccentSubtle,
+                                cornerRadiusDp = mentionCornerDp
                             )
                         }
                     } else if (displayBody.isNotEmpty()) {
@@ -5657,21 +5678,23 @@ private fun androidx.compose.ui.text.AnnotatedString.Builder.appendReplyHead(
     selfName: String?,
     accentColor: Color,
     picked: Boolean,
-    accentSubtle: Color,
     onJumpToQuote: (String?, String?) -> Unit
 ) {
     val headStart = length
     if (!replyHead.mention.isNullOrBlank()) {
         val isSelf = !selfName.isNullOrBlank() && replyHead.mention.equals(selfName, ignoreCase = true)
+        val mStart = length
         pushStyle(
             SpanStyle(
                 color = accentColor,
-                fontWeight = FontWeight.Medium,
-                background = if (isSelf && !picked) accentSubtle else Color.Unspecified
+                fontWeight = FontWeight.Medium
             )
         )
         append("@${replyHead.mention}")
         pop()
+        if (isSelf && !picked) {
+            addStringAnnotation(TextFormat.SELF_MENTION_TAG, "", mStart, length)
+        }
     }
     if (replyHead.quote != null) {
         if (!replyHead.mention.isNullOrBlank()) append(replyHead.gap.ifEmpty { " " })
@@ -5687,6 +5710,77 @@ private fun androidx.compose.ui.text.AnnotatedString.Builder.appendReplyHead(
         ),
         start = headStart,
         end = headEnd
+    )
+}
+
+/**
+ * Renders rich message text and draws soft rounded pills behind [TextFormat.SELF_MENTION_TAG] spans
+ * (matching `.mention.me` in `links.css`: `border-radius: 4px`, translucent `--accent-subtle`).
+ */
+@Composable
+private fun BubbleRichText(
+    text: AnnotatedString,
+    color: Color,
+    style: TextStyle,
+    mentionBg: Color,
+    cornerRadiusDp: Dp,
+    inlineContent: Map<String, InlineTextContent> = emptyMap(),
+    modifier: Modifier = Modifier
+) {
+    val mentionRanges = remember(text) {
+        text.getStringAnnotations(TextFormat.SELF_MENTION_TAG, 0, text.length)
+    }
+    if (mentionRanges.isEmpty() || mentionBg == Color.Unspecified) {
+        Text(
+            text = text,
+            inlineContent = inlineContent,
+            color = color,
+            style = style,
+            modifier = modifier
+        )
+        return
+    }
+    var layoutResult by remember(text) { mutableStateOf<TextLayoutResult?>(null) }
+    Text(
+        text = text,
+        inlineContent = inlineContent,
+        color = color,
+        style = style,
+        onTextLayout = { layoutResult = it },
+        modifier = modifier.drawBehind {
+            val lr = layoutResult ?: return@drawBehind
+            val radPx = cornerRadiusDp.toPx()
+            val padX = 2.5.dp.toPx()
+            val padY = 0.5.dp.toPx()
+            for (range in mentionRanges) {
+                if (range.start >= range.end || range.end > text.length) continue
+                val startLine = lr.getLineForOffset(range.start)
+                val endLine = lr.getLineForOffset((range.end - 1).coerceAtLeast(range.start))
+                for (line in startLine..endLine) {
+                    val lineStart = if (line == startLine) range.start else lr.getLineStart(line)
+                    val lineEnd = if (line == endLine) range.end else lr.getLineEnd(line, visibleEnd = true)
+                    if (lineStart >= lineEnd) continue
+                    val left = lr.getHorizontalPosition(lineStart, usePrimaryDirection = true)
+                    val right = if (line < endLine || (line + 1 < lr.lineCount && lr.getLineStart(line + 1) == lineEnd)) {
+                        lr.getLineRight(line)
+                    } else {
+                        lr.getHorizontalPosition(lineEnd, usePrimaryDirection = true)
+                    }
+                    val minX = minOf(left, right) - padX
+                    val maxX = maxOf(left, right) + padX
+                    val top = lr.getLineTop(line) + padY
+                    val bottom = lr.getLineBottom(line) - padY
+                    if (maxX > minX && bottom > top) {
+                        drawRoundRect(
+                            color = mentionBg,
+                            topLeft = Offset(minX, top),
+                            size = Size(maxX - minX, bottom - top),
+                            cornerRadius = CornerRadius(radPx, radPx)
+                        )
+                    }
+                }
+            }
+        }
     )
 }
 

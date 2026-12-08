@@ -7,6 +7,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.AnimationVector1D
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.LinearOutSlowInEasing
@@ -35,6 +36,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -43,6 +45,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -78,6 +81,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -87,7 +91,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -107,6 +110,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -321,6 +325,7 @@ private class NodesScreenUiState(
     var phoneMoving by mutableStateOf(false)
     var pendingLocateSize by mutableStateOf(1080f to 1600f)
     var pendingSurveyStart by mutableStateOf<Boolean?>(null)
+    var searchFocused by mutableStateOf(false)
 
     fun showFollowPill(text: String, anchor: FollowPillAnchor) {
         followPillAnchor = anchor
@@ -474,6 +479,7 @@ fun NodesScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
+    val focusManager = LocalFocusManager.current
     val haptics = LocalHapticFeedback.current
     val topBannerPresent = LocalTopBannerPresent.current
     val statusBarTopPx = if (topBannerPresent) 0f else WindowInsets.statusBars.getTop(density).toFloat()
@@ -515,7 +521,33 @@ fun NodesScreen(
         val savedDays = mapPrefs.getInt("mesh_silent_days", 0)
         mutableStateOf(if (savedDays > 0) savedDays else null)
     }
-    val ui = remember {
+    val ui = rememberSaveable(
+        saver = listSaver<NodesScreenUiState, Any?>(
+            save = { st ->
+                listOf(
+                    st.grouping,
+                    st.followPrefCourse,
+                    st.showSilentTemp,
+                    st.pickedCoverageCellId,
+                    st.whoHearsOpen,
+                    st.camInitialized,
+                    st.showPhoneDot
+                )
+            },
+            restore = { list ->
+                NodesScreenUiState(
+                    initialGrouping = (list.getOrNull(0) as? Boolean) ?: true,
+                    initialFollowPrefCourse = (list.getOrNull(1) as? Boolean) ?: true
+                ).apply {
+                    showSilentTemp = (list.getOrNull(2) as? Boolean) ?: false
+                    pickedCoverageCellId = list.getOrNull(3) as? String
+                    whoHearsOpen = (list.getOrNull(4) as? Boolean) ?: false
+                    camInitialized = (list.getOrNull(5) as? Boolean) ?: false
+                    showPhoneDot = (list.getOrNull(6) as? Boolean) ?: false
+                }
+            }
+        )
+    ) {
         NodesScreenUiState(
             initialGrouping = mapPrefs.getBoolean("grouping_on", true),
             initialFollowPrefCourse = mapPrefs.getBoolean("survey_follow_course", true)
@@ -657,8 +689,13 @@ fun NodesScreen(
         }
     }
 
-    // Smooth GPU-translated 3-detent Pull-Sheet (peek / half / full)
-    val sheetFracAnim = remember { Animatable(0.46f) }
+    // Smooth GPU-translated 3-detent Pull-Sheet (peek / half / full), preserved across tab switches
+    val sheetFracAnim = rememberSaveable(
+        saver = listSaver<Animatable<Float, AnimationVector1D>, Float>(
+            save = { listOf(it.value) },
+            restore = { list -> Animatable(list.getOrElse(0) { 0.46f }) }
+        )
+    ) { Animatable(0.46f) }
     // Separate Pull-Sheet for Node Profile (`PULL_HALF = 0.56f`, `full = 0.92f` matching PullSheet.tsx)
     val profileSheetFracAnim = remember { Animatable(0f) }
     val profileScrollState = rememberScrollState()
@@ -1082,7 +1119,10 @@ fun NodesScreen(
             activeSurveyTool != null -> stepBackSurveyTool()
             ui.whoHearsOpen -> ui.whoHearsOpen = false
             ui.groupNodes != null -> ui.groupNodes = null
-            else -> scope.launch { sheetFracAnim.animateTo(0.46f, tween(210)) }
+            else -> {
+                if (ui.searchFocused) focusManager.clearFocus()
+                scope.launch { sheetFracAnim.animateTo(0.46f, tween(210)) }
+            }
         }
     }
 
@@ -1359,6 +1399,7 @@ fun NodesScreen(
                 override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
                     // At top of list in full detent, pulling DOWN collapses sheet!
                     if (available.y > 0f) {
+                        if (ui.searchFocused) focusManager.clearFocus()
                         val cur = sheetFracAnim.value
                         val deltaFrac = -available.y / totalHeightPx
                         val next = (cur + deltaFrac).coerceIn(peekFrac, fullFrac)
@@ -1870,6 +1911,9 @@ fun NodesScreen(
                         var lastDy = 0f
                         detectVerticalDragGestures(
                             onVerticalDrag = { _, dragAmount ->
+                                if (dragAmount > 0f && ui.searchFocused) {
+                                    focusManager.clearFocus()
+                                }
                                 lastDy = dragAmount
                                 val deltaFrac = -dragAmount / totalHeightPx
                                 scope.launch {
@@ -1891,6 +1935,9 @@ fun NodesScreen(
                                 sheetFracAnim.value < (peekFrac + halfFrac) / 2f -> halfFrac
                                 sheetFracAnim.value < (halfFrac + fullFrac) / 2f -> fullFrac
                                 else -> peekFrac
+                            }
+                            if (next < fullFrac - 0.05f && ui.searchFocused) {
+                                focusManager.clearFocus()
                             }
                             scope.launch { sheetFracAnim.animateTo(next, tween(210)) }
                         }
@@ -1993,6 +2040,11 @@ fun NodesScreen(
                         itemsFilteredOut -> i18n("mesh.list.shown", "shown" to filteredNodes.size, "count" to snapshot.contacts.size)
                         else -> i18n("mesh.list.count", count = snapshot.contacts.size)
                     }
+                    MeshSearchImeObserver(
+                        searchFocused = ui.searchFocused,
+                        fullFrac = fullFrac,
+                        sheetFracAnim = sheetFracAnim
+                    )
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -2002,21 +2054,29 @@ fun NodesScreen(
                     ) {
                         OmmeshSearchField(
                             value = query,
-                            onValueChange = { query = it },
+                            onValueChange = { next ->
+                                query = next
+                                if (next.isNotEmpty() && sheetFracAnim.value < fullFrac - 0.05f) {
+                                    scope.launch { sheetFracAnim.animateTo(fullFrac, tween(220)) }
+                                }
+                            },
                             placeholder = i18n("mesh.find"),
                             trailingNote = countNote,
                             noteHighlighted = itemsFilteredOut,
-                            modifier = Modifier
-                                .weight(1f)
-                                .onFocusChanged { st ->
-                                    if (st.isFocused && sheetFracAnim.value < fullFrac - 0.05f) {
-                                        scope.launch { sheetFracAnim.animateTo(fullFrac, tween(220)) }
-                                    }
+                            onFocusChange = { focused ->
+                                ui.searchFocused = focused
+                                if (focused && sheetFracAnim.value < fullFrac - 0.05f) {
+                                    scope.launch { sheetFracAnim.animateTo(fullFrac, tween(220)) }
                                 }
+                            },
+                            modifier = Modifier.weight(1f)
                         )
                         Box {
                             OmmeshIconButton(
-                                onClick = { ui.filterOpen = true },
+                                onClick = {
+                                    if (ui.searchFocused) focusManager.clearFocus()
+                                    ui.filterOpen = true
+                                },
                                 active = filterChanged,
                                 size = 34.dp,
                                 modifier = Modifier
@@ -2547,6 +2607,26 @@ private fun MeshMapControlsColumn(
     }
 }
 
+/**
+ * Watches the IME visibility in an isolated composition scope so keyboard animations never recompose
+ * the full map BoxWithConstraints, while still expanding the sheet if the keyboard reopens on an
+ * already-focused search field.
+ */
+@Composable
+private fun MeshSearchImeObserver(
+    searchFocused: Boolean,
+    fullFrac: Float,
+    sheetFracAnim: Animatable<Float, *>
+) {
+    val density = LocalDensity.current
+    val imeVisible = WindowInsets.ime.getBottom(density) > 0
+    LaunchedEffect(searchFocused, imeVisible) {
+        if (searchFocused && imeVisible && sheetFracAnim.value < fullFrac - 0.05f) {
+            sheetFracAnim.animateTo(fullFrac, tween(220))
+        }
+    }
+}
+
 @Composable
 private fun MeshSheetBody(
     ui: NodesScreenUiState,
@@ -2592,7 +2672,9 @@ private fun MeshSheetBody(
     val c = LocalOmmeshColors.current
     val context = LocalContext.current
     val density = LocalDensity.current
+    val focusManager = LocalFocusManager.current
     val haptics = LocalHapticFeedback.current
+    val imeOverlapDp = rememberWorkspaceImeOverlapDp()
 
     Column(
         modifier = modifier.background(c.bg)
@@ -2786,7 +2868,7 @@ private fun MeshSheetBody(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
-                        .padding(horizontal = 24.dp),
+                        .padding(start = 24.dp, end = 24.dp, bottom = imeOverlapDp),
                     contentAlignment = Alignment.Center
                 ) {
                     val emptyKey = when {
@@ -2808,8 +2890,9 @@ private fun MeshSheetBody(
                 // Reactive battery types map backed by ommesh_prefs (zero SharedPreferences reads per row!)
                 val batteryTypesByKey = rememberBatteryTypesMap(appSharedPrefs)
                 val currentSelectProfile by rememberUpdatedState(actions.onSelectProfile)
-                val onRowClick = remember(ui) {
+                val onRowClick = remember(ui, focusManager) {
                     { pk: String ->
+                        if (ui.searchFocused) focusManager.clearFocus()
                         if (ui.picking) {
                             ui.pickedKeys = if (pk in ui.pickedKeys) ui.pickedKeys - pk else ui.pickedKeys + pk
                             if (ui.pickedKeys.isEmpty()) ui.picking = false
@@ -2831,6 +2914,7 @@ private fun MeshSheetBody(
                 val isGroupMode = ui.groupNodes != null
                 LazyColumn(
                     state = listState,
+                    contentPadding = PaddingValues(bottom = imeOverlapDp),
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()

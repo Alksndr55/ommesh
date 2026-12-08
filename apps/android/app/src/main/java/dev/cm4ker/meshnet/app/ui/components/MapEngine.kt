@@ -16,7 +16,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -361,12 +362,25 @@ class MapCameraState(
     }
 }
 
+private val MapCameraStateSaver = listSaver<MapCameraState, Double>(
+    save = { listOf(it.lat, it.lon, it.zoom, it.bearing) },
+    restore = { list ->
+        MapCameraState(
+            initialLat = list.getOrElse(0) { 55.0 },
+            initialLon = list.getOrElse(1) { 73.37 },
+            initialZoom = list.getOrElse(2) { 10.5 }
+        ).apply {
+            bearing = list.getOrElse(3) { 0.0 }
+        }
+    }
+)
+
 @Composable
 fun rememberMapCameraState(
     initialLat: Double,
     initialLon: Double,
     initialZoom: Double
-): MapCameraState = remember {
+): MapCameraState = rememberSaveable(saver = MapCameraStateSaver) {
     MapCameraState(initialLat, initialLon, initialZoom)
 }
 

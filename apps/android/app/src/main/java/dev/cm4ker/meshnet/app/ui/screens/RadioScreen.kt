@@ -32,9 +32,11 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -164,6 +166,11 @@ private data class SettingsToastState(
     val onAction: (() -> Unit)? = null
 )
 
+private val SettingsSubPageListSaver = listSaver<List<SettingsSubPage>, String>(
+    save = { list -> list.map { it.name } },
+    restore = { names -> names.mapNotNull { runCatching { SettingsSubPage.valueOf(it) }.getOrNull() } }
+)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun RadioScreen(
@@ -217,7 +224,10 @@ fun RadioScreen(
     }
 
     var subPage by rememberSaveable { mutableStateOf<SettingsSubPage?>(null) }
-    var navHistory by remember { mutableStateOf<List<SettingsSubPage>>(emptyList()) }
+    var navHistory by rememberSaveable(stateSaver = SettingsSubPageListSaver) {
+        mutableStateOf<List<SettingsSubPage>>(emptyList())
+    }
+    var handledParitySeq by rememberSaveable { mutableIntStateOf(0) }
     var searching by rememberSaveable { mutableStateOf(false) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var advertSheetOpen by remember { mutableStateOf(false) }
@@ -225,7 +235,8 @@ fun RadioScreen(
     val flashState = remember { SettingFlashState() }
 
     LaunchedEffect(paritySeq) {
-        if (paritySeq > 0) {
+        if (paritySeq > handledParitySeq) {
+            handledParitySeq = paritySeq
             navHistory = emptyList()
             subPage = paritySubPage
         }

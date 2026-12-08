@@ -104,6 +104,8 @@ data class OmmeshColors(
     val look: ThemeLook? = null
 ) {
     val accentSubtle: Color get() = lerp(bg, accent, 0.18f)
+    /** Translucent bubble-local accent tint, matching `--accent-subtle` inside bubbles (`themes.css:98`). */
+    val bubbleAccentSubtle: Color get() = bubbleAccent.copy(alpha = 0.16f)
     val dangerSubtle: Color get() = lerp(bg, danger, 0.14f)
     val successSubtle: Color get() = lerp(bg, success, 0.14f)
     val warningSubtle: Color get() = lerp(bg, warning, 0.14f)
