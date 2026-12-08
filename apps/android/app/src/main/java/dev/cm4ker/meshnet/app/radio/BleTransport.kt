@@ -166,6 +166,30 @@ object BleScanner {
     }
 
     /**
+     * Flags for registering a dynamic receiver for Bluetooth broadcasts.
+     *
+     * On Android 13+ (API 33+), Bluetooth broadcasts come from the privileged Bluetooth
+     * process rather than the core `system` UID, so [Context.RECEIVER_EXPORTED] is required
+     * to receive `ACTION_BOND_STATE_CHANGED` and `ACTION_STATE_CHANGED`.
+     */
+    internal fun bluetoothReceiverFlags(sdkInt: Int = Build.VERSION.SDK_INT): Int? =
+        if (sdkInt >= Build.VERSION_CODES.TIRAMISU) Context.RECEIVER_EXPORTED else null
+
+    internal fun registerBluetoothReceiver(
+        context: Context,
+        receiver: BroadcastReceiver,
+        filter: IntentFilter
+    ) {
+        val flags = bluetoothReceiverFlags()
+        if (flags != null) {
+            context.registerReceiver(receiver, filter, flags)
+        } else {
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            context.registerReceiver(receiver, filter)
+        }
+    }
+
+    /**
      * Observes system Bluetooth adapter on/off transitions.
      * Returns an idempotent unregister lambda.
      */
@@ -186,11 +210,7 @@ object BleScanner {
         }
         val filter = IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
         runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                appCtx.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
-            } else {
-                appCtx.registerReceiver(receiver, filter)
-            }
+            registerBluetoothReceiver(appCtx, receiver, filter)
         }
         return {
             if (unregistered.compareAndSet(false, true)) {
@@ -383,6 +403,7 @@ class BleTransport(
     }
 
     private var bondTimeoutRunnable: Runnable? = null
+    private var bondPollRunnable: Runnable? = null
 
     private val easePriorityRunnable = Runnable {
         lastHighPriorityAtMs = 0L
@@ -498,6 +519,8 @@ class BleTransport(
         bondingInProgress = false
         bondTimeoutRunnable?.let { main.removeCallbacks(it) }
         bondTimeoutRunnable = null
+        bondPollRunnable?.let { main.removeCallbacks(it) }
+        bondPollRunnable = null
         val r = bondReceiver
         bondReceiver = null
         if (r != null) {
@@ -530,6 +553,11 @@ class BleTransport(
         val timeout = Runnable {
             if (!bondingInProgress || closed) return@Runnable
             cleanupBonding()
+            // Re-check actual system bondState before giving up, in case a ROM dropped the broadcast.
+            if (runCatching { device.bondState }.getOrDefault(BluetoothDevice.BOND_NONE) == BluetoothDevice.BOND_BONDED) {
+                onBonded()
+                return@Runnable
+            }
             failWith(
                 NeedsPairingException(
                     OmmeshI18n.t("connect.error.phonePairing", "name" to deviceName),
@@ -539,6 +567,19 @@ class BleTransport(
         }
         bondTimeoutRunnable = timeout
         main.postDelayed(timeout, PAIR_TIMEOUT_MS)
+
+        val poll = object : Runnable {
+            override fun run() {
+                if (!bondingInProgress || closed) return
+                if (runCatching { device.bondState }.getOrDefault(BluetoothDevice.BOND_NONE) == BluetoothDevice.BOND_BONDED) {
+                    cleanupBonding()
+                    onBonded()
+                    return
+                }
+                main.postDelayed(this, BOND_POLL_MS)
+            }
+        }
+        bondPollRunnable = poll
 
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(ctx: Context?, intent: Intent?) {
@@ -578,16 +619,25 @@ class BleTransport(
         val filter = IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
         val appCtx = context.applicationContext
         runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                appCtx.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
-            } else {
-                appCtx.registerReceiver(receiver, filter)
-            }
+            BleScanner.registerBluetoothReceiver(appCtx, receiver, filter)
         }
+
+        // Bonding could have completed in the window between the initial check and registerReceiver.
+        if (runCatching { device.bondState }.getOrDefault(BluetoothDevice.BOND_NONE) == BluetoothDevice.BOND_BONDED) {
+            cleanupBonding()
+            onBonded()
+            return
+        }
+        main.postDelayed(poll, BOND_POLL_MS)
 
         if (currentState == BluetoothDevice.BOND_NONE) {
             val started = runCatching { device.createBond() }.getOrDefault(false)
             if (!started) {
+                if (runCatching { device.bondState }.getOrDefault(BluetoothDevice.BOND_NONE) == BluetoothDevice.BOND_BONDED) {
+                    cleanupBonding()
+                    onBonded()
+                    return
+                }
                 cleanupBonding()
                 failWith(
                     NeedsPairingException(
@@ -936,6 +986,7 @@ class BleTransport(
 
     companion object {
         const val PAIR_TIMEOUT_MS = 40_000L
+        const val BOND_POLL_MS = 1_000L
         const val MTU_TIMEOUT_MS = 2_000L
         const val DISCOVER_RETRY_MS = 1_000L
         const val MAX_DISCOVER_RETRIES = 5
@@ -966,8 +1017,22 @@ class BleTransport(
                 val mainHandler = Handler(Looper.getMainLooper())
                 val finished = AtomicBoolean(false)
                 var receiver: BroadcastReceiver? = null
-                val timeoutRunnable = Runnable {
+                lateinit var timeoutRunnable: Runnable
+                lateinit var pollRunnable: Runnable
+
+                fun finishSuccess() {
                     if (finished.compareAndSet(false, true)) {
+                        mainHandler.removeCallbacks(timeoutRunnable)
+                        mainHandler.removeCallbacks(pollRunnable)
+                        receiver?.let { runCatching { appCtx.unregisterReceiver(it) } }
+                        cont.resume(Unit)
+                    }
+                }
+
+                fun finishFailure() {
+                    if (finished.compareAndSet(false, true)) {
+                        mainHandler.removeCallbacks(timeoutRunnable)
+                        mainHandler.removeCallbacks(pollRunnable)
                         receiver?.let { runCatching { appCtx.unregisterReceiver(it) } }
                         cont.resumeWithException(
                             NeedsPairingException(
@@ -975,6 +1040,25 @@ class BleTransport(
                                 deviceName
                             )
                         )
+                    }
+                }
+
+                timeoutRunnable = Runnable {
+                    if (runCatching { device.bondState }.getOrDefault(BluetoothDevice.BOND_NONE) == BluetoothDevice.BOND_BONDED) {
+                        finishSuccess()
+                    } else {
+                        finishFailure()
+                    }
+                }
+
+                pollRunnable = object : Runnable {
+                    override fun run() {
+                        if (finished.get()) return
+                        if (runCatching { device.bondState }.getOrDefault(BluetoothDevice.BOND_NONE) == BluetoothDevice.BOND_BONDED) {
+                            finishSuccess()
+                            return
+                        }
+                        mainHandler.postDelayed(this, BOND_POLL_MS)
                     }
                 }
 
@@ -991,56 +1075,42 @@ class BleTransport(
                         val state = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.ERROR)
                         val prev = intent.getIntExtra(BluetoothDevice.EXTRA_PREVIOUS_BOND_STATE, BluetoothDevice.ERROR)
                         if (state == BluetoothDevice.BOND_BONDED) {
-                            if (finished.compareAndSet(false, true)) {
-                                mainHandler.removeCallbacks(timeoutRunnable)
-                                runCatching { appCtx.unregisterReceiver(this) }
-                                cont.resume(Unit)
-                            }
+                            finishSuccess()
                         } else if (state == BluetoothDevice.BOND_NONE &&
                             (prev == BluetoothDevice.BOND_BONDING || prev == BluetoothDevice.BOND_BONDED)
                         ) {
-                            if (finished.compareAndSet(false, true)) {
-                                mainHandler.removeCallbacks(timeoutRunnable)
-                                runCatching { appCtx.unregisterReceiver(this) }
-                                cont.resumeWithException(
-                                    NeedsPairingException(
-                                        OmmeshI18n.t("connect.error.phonePairing", "name" to deviceName),
-                                        deviceName
-                                    )
-                                )
-                            }
+                            finishFailure()
                         }
                     }
                 }
 
                 val filter = IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
                 runCatching {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        appCtx.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
-                    } else {
-                        appCtx.registerReceiver(receiver, filter)
-                    }
+                    BleScanner.registerBluetoothReceiver(appCtx, receiver, filter)
+                }
+                if (runCatching { device.bondState }.getOrDefault(BluetoothDevice.BOND_NONE) == BluetoothDevice.BOND_BONDED) {
+                    finishSuccess()
+                    return@suspendCancellableCoroutine
                 }
                 mainHandler.postDelayed(timeoutRunnable, timeoutMs)
+                mainHandler.postDelayed(pollRunnable, BOND_POLL_MS)
 
                 cont.invokeOnCancellation {
                     if (finished.compareAndSet(false, true)) {
                         mainHandler.removeCallbacks(timeoutRunnable)
+                        mainHandler.removeCallbacks(pollRunnable)
                         receiver?.let { runCatching { appCtx.unregisterReceiver(it) } }
                     }
                 }
 
                 if (initialState == BluetoothDevice.BOND_NONE) {
                     val started = runCatching { device.createBond() }.getOrDefault(false)
-                    if (!started && finished.compareAndSet(false, true)) {
-                        mainHandler.removeCallbacks(timeoutRunnable)
-                        receiver?.let { runCatching { appCtx.unregisterReceiver(it) } }
-                        cont.resumeWithException(
-                            NeedsPairingException(
-                                OmmeshI18n.t("connect.error.phonePairing", "name" to deviceName),
-                                deviceName
-                            )
-                        )
+                    if (!started) {
+                        if (runCatching { device.bondState }.getOrDefault(BluetoothDevice.BOND_NONE) == BluetoothDevice.BOND_BONDED) {
+                            finishSuccess()
+                        } else {
+                            finishFailure()
+                        }
                     }
                 }
             }

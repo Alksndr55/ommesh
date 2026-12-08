@@ -1152,7 +1152,8 @@ final class MeshRelay {
             }
         };
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            context.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED);
+            // Bluetooth broadcasts come from the privileged Bluetooth process rather than the system UID.
+            context.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED);
         } else {
             context.registerReceiver(receiver, filter);
         }
