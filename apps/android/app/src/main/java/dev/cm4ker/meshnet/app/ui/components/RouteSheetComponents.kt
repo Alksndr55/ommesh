@@ -1027,7 +1027,7 @@ private fun RelayChoiceRow(
     } else null
     val restBits = buildList {
         if (!choice.placed) add(OmmeshI18n.t("tools.route.offMap", lang = lang))
-        val adv = choice.contact?.lastAdvert ?: 0L
+        val adv = choice.contact?.heardAtSecs ?: 0L
         if (adv > 0L) add(OmmeshI18n.t("tools.route.pick.heard", "time" to formatAgo(adv), lang = lang))
     }
     Row(

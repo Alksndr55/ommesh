@@ -1199,7 +1199,7 @@ fun MessageDetailsSheet(
                         fontSize = 12.5.sp
                     )
                     ambiguousCandidates.forEach { cand ->
-                        val heardMs = if (cand.lastAdvert > 0L) cand.lastAdvert * 1000L else null
+                        val heardMs = if (cand.heardAtSecs > 0L) cand.heardAtSecs * 1000L else null
                         Text(
                             text = i18n(
                                 "chats.details.candidate",

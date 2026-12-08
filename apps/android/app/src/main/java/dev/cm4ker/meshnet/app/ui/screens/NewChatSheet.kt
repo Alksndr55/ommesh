@@ -274,7 +274,7 @@ fun NewChatSheet(
                             .filter { isConversationNodeType(it.type) && (q.isEmpty() || it.name.lowercase(Locale.ROOT).contains(q)) }
                             .sortedWith(
                                 compareByDescending<ContactRecord> { (it.flags and 1) != 0 }
-                                    .thenByDescending { it.lastAdvert }
+                                    .thenByDescending { it.heardAtSecs }
                             )
                     }
                     if (people.isEmpty()) {

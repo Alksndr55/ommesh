@@ -113,11 +113,11 @@ class RustDomainFfiTest {
             ),
             ContactRecord(
                 publicKey = "bb".repeat(32),
-                type = 1,
+                type = 2, // repeater: hidden when silent
                 flags = 0,
                 outPathLen = 2,
                 outPath = "1122",
-                name = "OldNode",
+                name = "OldRepeater",
                 lastAdvert = now - 20 * 86_400L, // 20 days ago
                 lat = 55.1,
                 lon = 73.4,
@@ -134,6 +134,30 @@ class RustDomainFfiTest {
                 lat = 55.02,
                 lon = 73.31,
                 lastMod = now - 300
+            ),
+            ContactRecord(
+                publicKey = "dd".repeat(32),
+                type = 1, // person: never hidden when silent
+                flags = 0,
+                outPathLen = 0xff,
+                outPath = "",
+                name = "OldPerson",
+                lastAdvert = now - 40 * 86_400L,
+                lat = 0.0,
+                lon = 0.0,
+                lastMod = now - 40 * 86_400L
+            ),
+            ContactRecord(
+                publicKey = "ee".repeat(32),
+                type = 2, // fast-clock repeater: lastAdvert in future, lastMod 50 min ago
+                flags = 0,
+                outPathLen = 0xff,
+                outPath = "",
+                name = "FastClockRelay",
+                lastAdvert = now + 7_200L,
+                lat = 0.0,
+                lon = 0.0,
+                lastMod = now - 3_000L
             )
         )
         val logins = mapOf(
@@ -152,9 +176,13 @@ class RustDomainFfiTest {
             selfLat = 55.0,
             selfLon = 73.3
         )
-        assertEquals(2, res7.contacts.size)
+        assertEquals(4, res7.contacts.size)
         assertEquals(1, res7.hiddenSilent)
-        assertEquals("RelayA", res7.contacts[0].name)
+        // RelayA (fav, 1m) -> MyRepeater (5m) -> FastClockRelay (clamped to 50m) -> OldPerson (40d)
+        assertEquals(
+            listOf("RelayA", "MyRepeater", "FastClockRelay", "OldPerson"),
+            res7.contacts.map { it.name }
+        )
 
         val yours = DomainHelpers.filterAndSortNodes(
             contacts = contacts,

@@ -2494,7 +2494,7 @@ fun MiniAppHostScreen(
                 }
                 .sortedWith(
                     compareByDescending<ContactRecord> { (it.flags and 1) != 0 }
-                        .thenByDescending { it.lastAdvert }
+                        .thenByDescending { it.heardAtSecs }
                         .thenBy { it.name.ifBlank { it.publicKey }.lowercase(Locale.US) }
                 )
         }

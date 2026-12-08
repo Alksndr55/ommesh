@@ -113,7 +113,7 @@ fun SpanSheetPanel(
         val repeaters = remember(snapshot.contacts, tool.from) {
             snapshot.contacts
                 .filter { it.type == 2 && !it.publicKey.equals(tool.from, ignoreCase = true) }
-                .sortedByDescending { it.lastAdvert }
+                .sortedByDescending { it.heardAtSecs }
         }
         Column(
             modifier = Modifier
@@ -143,8 +143,8 @@ fun SpanSheetPanel(
                         if (idx > 0) OmmeshRowDivider()
                         OmmeshLinkRow(
                             label = rep.name.ifBlank { rep.publicKey.take(8) },
-                            hint = if (rep.lastAdvert > 0) {
-                                OmmeshI18n.t("tools.nb.heard", "time" to formatAgo(rep.lastAdvert), lang = lang)
+                            hint = if (rep.heardAtSecs > 0) {
+                                OmmeshI18n.t("tools.nb.heard", "time" to formatAgo(rep.heardAtSecs), lang = lang)
                             } else null,
                             onClick = { routingEngine.openSpan(tool.from, rep.publicKey) }
                         )

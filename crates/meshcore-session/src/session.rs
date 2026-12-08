@@ -1943,7 +1943,11 @@ impl MeshSession {
 
     pub fn meta_snapshot(&self) -> MetaSnapshot {
         let mut contacts: Vec<ContactRecord> = self.contacts.values().cloned().collect();
-        contacts.sort_by(|a, b| b.last_advert.cmp(&a.last_advert).then_with(|| a.name.cmp(&b.name)));
+        contacts.sort_by(|a, b| {
+            let ha = if a.last_mod > 0 { a.last_advert.min(a.last_mod) } else { a.last_advert };
+            let hb = if b.last_mod > 0 { b.last_advert.min(b.last_mod) } else { b.last_advert };
+            hb.cmp(&ha).then_with(|| a.name.cmp(&b.name))
+        });
         let channels: Vec<ChannelRecord> = self.channels.values().cloned().collect();
         let (unread_reaction_counts, unread_reaction_msg_ids) = self.compute_unread_reactions();
         MetaSnapshot {

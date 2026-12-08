@@ -494,7 +494,7 @@ fun NodesScreen(
         mutableStateOf(NodeSortOrder.entries.firstOrNull { it.id == savedId } ?: NodeSortOrder.RECENT)
     }
     var pinnedFirst by remember {
-        mutableStateOf(mapPrefs.getBoolean("mesh_fav_first", true))
+        mutableStateOf(mapPrefs.getBoolean("mesh_fav_first", false))
     }
     androidx.compose.runtime.DisposableEffect(mapPrefs) {
         val listener = SharedPreferences.OnSharedPreferenceChangeListener { sp, key ->
@@ -502,7 +502,7 @@ fun NodesScreen(
                 val id = sp.getString("mesh_sort", NodeSortOrder.RECENT.id)
                 sortOrder = NodeSortOrder.entries.firstOrNull { it.id == id } ?: NodeSortOrder.RECENT
             } else if (key == "mesh_fav_first") {
-                pinnedFirst = sp.getBoolean("mesh_fav_first", true)
+                pinnedFirst = sp.getBoolean("mesh_fav_first", false)
             }
         }
         mapPrefs.registerOnSharedPreferenceChangeListener(listener)
@@ -645,6 +645,14 @@ fun NodesScreen(
     }
 
     val listState = rememberLazyListState()
+    var listOrderInit by remember { mutableStateOf(false) }
+    LaunchedEffect(kindFilter, sortOrder, pinnedFirst, silentDays, query) {
+        if (listOrderInit) {
+            listState.scrollToItem(0)
+        } else {
+            listOrderInit = true
+        }
+    }
 
     // Smooth GPU-translated 3-detent Pull-Sheet (peek / half / full)
     val sheetFracAnim = remember { Animatable(0.46f) }
@@ -701,11 +709,20 @@ fun NodesScreen(
 
     val filterChanged = kindFilter != NodeKindFilter.ALL ||
         sortOrder != NodeSortOrder.RECENT ||
-        !pinnedFirst ||
+        pinnedFirst ||
         silentDays != null
 
+    val yoursKeys = remember(snapshot.contacts, snapshot.logins, snapshot.statusHistory, savedPasswordKeys) {
+        buildSet {
+            for (c in snapshot.contacts) {
+                if (TidyRuleManager.isYours(snapshot, savedPasswordKeys, c)) {
+                    add(c.publicKey.lowercase(Locale.ROOT))
+                }
+            }
+        }
+    }
     val effectiveSort = if (sortOrder == NodeSortOrder.NEAR && !selfHasPos) NodeSortOrder.RECENT else sortOrder
-    val nodeOrderStrict = remember(snapshot.contacts, snapshot.logins, query, kindFilter, effectiveSort, pinnedFirst, silentDays, self) {
+    val nodeOrderStrict = remember(snapshot.contacts, snapshot.logins, yoursKeys, query, kindFilter, effectiveSort, pinnedFirst, silentDays, self) {
         DomainHelpers.filterAndSortNodes(
             contacts = snapshot.contacts,
             logins = snapshot.logins,
@@ -716,10 +733,11 @@ fun NodesScreen(
             silentDays = silentDays,
             nowSecs = System.currentTimeMillis() / 1000L,
             selfLat = if (selfHasPos) self!!.lat else null,
-            selfLon = if (selfHasPos) self!!.lon else null
+            selfLon = if (selfHasPos) self!!.lon else null,
+            yoursKeys = yoursKeys
         )
     }
-    val nodeOrderAllSilent = remember(snapshot.contacts, snapshot.logins, query, kindFilter, effectiveSort, pinnedFirst, ui.showSilentTemp, self) {
+    val nodeOrderAllSilent = remember(snapshot.contacts, snapshot.logins, yoursKeys, query, kindFilter, effectiveSort, pinnedFirst, ui.showSilentTemp, self) {
         if (!ui.showSilentTemp || silentDays == null) null else {
             DomainHelpers.filterAndSortNodes(
                 contacts = snapshot.contacts,
@@ -731,7 +749,8 @@ fun NodesScreen(
                 silentDays = null,
                 nowSecs = System.currentTimeMillis() / 1000L,
                 selfLat = if (selfHasPos) self!!.lat else null,
-                selfLon = if (selfHasPos) self!!.lon else null
+                selfLon = if (selfHasPos) self!!.lon else null,
+                yoursKeys = yoursKeys
             )
         }
     }
@@ -2022,8 +2041,10 @@ fun NodesScreen(
                 }
             }
 
-            // Active filter chips strip (horizontally scrollable `.chip-clear` pills so chips never clip off-screen!)
-            if (showDefaultListChrome && filterChanged) {
+            // Active filter chips strip (1-to-1 with `ActiveFilters` in Mesh.tsx: only kind & sort order;
+            // persistent preferences like "Favourites on top" and "Hide silent" are indicated by the filter button dot).
+            val hasActiveChips = kindFilter != NodeKindFilter.ALL || effectiveSort != NodeSortOrder.RECENT
+            if (showDefaultListChrome && hasActiveChips) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -2035,15 +2056,8 @@ fun NodesScreen(
                     if (kindFilter != NodeKindFilter.ALL) {
                         ActiveFilterClearChip(label = i18n(kindFilter.labelKey)) { updateKindFilter(NodeKindFilter.ALL) }
                     }
-                    if (sortOrder != NodeSortOrder.RECENT) {
-                        ActiveFilterClearChip(label = i18n(sortOrder.labelKey)) { updateSortOrder(NodeSortOrder.RECENT) }
-                    }
-                    if (!pinnedFirst) {
-                        ActiveFilterClearChip(label = i18n("mesh.sort.pinned")) { updatePinnedFirst(true) }
-                    }
-                    if (silentDays != null) {
-                        val sKey = SILENT_DAY_OPTIONS.firstOrNull { it.first == silentDays }?.second ?: "mesh.silent.month"
-                        ActiveFilterClearChip(label = i18n(sKey)) { updateSilentDays(null) }
+                    if (effectiveSort != NodeSortOrder.RECENT) {
+                        ActiveFilterClearChip(label = i18n(effectiveSort.labelKey)) { updateSortOrder(NodeSortOrder.RECENT) }
                     }
                 }
             }
@@ -2288,7 +2302,7 @@ fun NodesScreen(
             onReset = {
                 updateKindFilter(NodeKindFilter.ALL)
                 updateSortOrder(NodeSortOrder.RECENT)
-                updatePinnedFirst(true)
+                updatePinnedFirst(false)
                 updateSilentDays(null)
                 ui.filterOpen = false
             },

@@ -231,13 +231,14 @@ object DomainHelpers {
         silentDays: Int?,
         nowSecs: Long = System.currentTimeMillis() / 1000L,
         selfLat: Double? = null,
-        selfLon: Double? = null
+        selfLon: Double? = null,
+        yoursKeys: Set<String>? = null
     ): NodeOrderResult {
         if (contacts.isEmpty()) return NodeOrderResult(emptyList(), 0)
         val arr = JSONArray()
         for (c in contacts) {
             val k = c.publicKey.lowercase()
-            val loggedIn = logins[k]?.ok == true
+            val loggedIn = if (yoursKeys != null) k in yoursKeys else logins[k]?.ok == true
             arr.put(
                 JSONObject()
                     .put("publicKey", c.publicKey)
@@ -245,6 +246,7 @@ object DomainHelpers {
                     .put("kind", c.type.coerceIn(0, 255))
                     .put("flags", c.flags.coerceIn(0, 255))
                     .put("lastAdvert", c.lastAdvert.coerceIn(0L, UInt.MAX_VALUE.toLong()))
+                    .put("lastMod", c.lastMod.coerceIn(0L, UInt.MAX_VALUE.toLong()))
                     .put("lat", if (c.lat.isFinite()) c.lat else 0.0)
                     .put("lon", if (c.lon.isFinite()) c.lon else 0.0)
                     .put("outPathLen", c.outPathLen.coerceIn(0, 255))

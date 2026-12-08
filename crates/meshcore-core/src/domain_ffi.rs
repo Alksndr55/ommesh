@@ -551,6 +551,8 @@ struct OwnedNodeSortItem {
     kind: u8,
     flags: u8,
     last_advert: u32,
+    #[serde(default)]
+    last_mod: u32,
     lat: f64,
     lon: f64,
     out_path_len: u8,
@@ -587,6 +589,7 @@ pub fn domain_filter_and_sort_nodes_json(
             kind: it.kind,
             flags: it.flags,
             last_advert: it.last_advert,
+            last_mod: it.last_mod,
             lat: it.lat,
             lon: it.lon,
             out_path_len: it.out_path_len,

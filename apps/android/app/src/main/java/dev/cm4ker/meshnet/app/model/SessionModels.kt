@@ -200,6 +200,9 @@ data class ContactRecord(
 ) {
     val conversationId: String get() = "c:${publicKey.lowercase()}"
 
+    /** Exact port of `heardAt` (in seconds): clamps sender's fast clock by local radio's `lastMod`. */
+    val heardAtSecs: Long get() = if (lastMod > 0L) minOf(lastAdvert, lastMod) else lastAdvert
+
     val typeLabel: String
         get() = when (type) {
             1 -> "Chat"
