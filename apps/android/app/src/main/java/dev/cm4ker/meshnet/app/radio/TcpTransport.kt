@@ -85,7 +85,22 @@ class TcpTransport internal constructor(
             (deadlineNs - System.nanoTime()).coerceAtLeast(0L),
             TimeUnit.NANOSECONDS
         )
-        return readerDone && writerDone
+        if (!readerDone || !writerDone) return false
+        // ThreadPoolExecutor signals awaitTermination() from processWorkerExit() on the
+        // worker thread itself, before Thread.run() returns and isAlive becomes false.
+        // Join both worker threads so callers observing live JVM threads see a clean exit.
+        return joinWorkerThread(readerThread, deadlineNs) &&
+            joinWorkerThread(writerThread, deadlineNs)
+    }
+
+    private fun joinWorkerThread(thread: Thread?, deadlineNs: Long): Boolean {
+        if (thread == null || !thread.isAlive) return true
+        if (Thread.currentThread() === thread) return false
+        val remainingNs = deadlineNs - System.nanoTime()
+        if (remainingNs <= 0L) return !thread.isAlive
+        val remainingMs = ((remainingNs + 999_999L) / 1_000_000L).coerceAtLeast(1L)
+        thread.join(remainingMs)
+        return !thread.isAlive
     }
 
     override fun start(

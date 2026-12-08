@@ -151,6 +151,7 @@ class TcpTransportTest {
             } finally {
                 serverThread.join(2_000)
                 transport.close()
+                transport.awaitExecutorsTerminated(1_000L)
                 callbackExec.shutdownNow()
             }
         }
@@ -213,6 +214,7 @@ class TcpTransportTest {
             } finally {
                 serverThread.join(2_000)
                 transport.close()
+                transport.awaitExecutorsTerminated(1_000L)
                 callbackExec.shutdownNow()
             }
         }
@@ -225,6 +227,7 @@ class TcpTransportTest {
             Thread(r, "TcpTestMain").apply { isDaemon = true }
         }
         val allSockets = CopyOnWriteArrayList<Socket>()
+        val createdTransports = mutableListOf<TcpTransport>()
         val baselineThreads = countLiveTcpThreads()
 
         ServerSocket(0, 8, InetAddress.getByName("127.0.0.1")).use { server ->
@@ -256,6 +259,7 @@ class TcpTransportTest {
                         socketFactory = { Socket().also { allSockets.add(it) } },
                         dispatchCallback = { action -> callbackExec.execute(action) }
                     )
+                    createdTransports.add(transport)
 
                     transport.start(
                         onConnected = { connected.countDown() },
@@ -287,6 +291,10 @@ class TcpTransportTest {
                     countLiveTcpThreads()
                 )
             } finally {
+                createdTransports.forEach {
+                    it.close()
+                    it.awaitExecutorsTerminated(1_000L)
+                }
                 serverThread.join(2_000)
                 callbackExec.shutdownNow()
             }
@@ -456,6 +464,7 @@ class TcpTransportTest {
             } finally {
                 serverThread.join(2_000)
                 active.close()
+                active.awaitExecutorsTerminated(1_000L)
             }
         }
     }
@@ -490,6 +499,7 @@ class TcpTransportTest {
             } finally {
                 serverThread.join(2_000)
                 transport.close()
+                transport.awaitExecutorsTerminated(1_000L)
             }
         }
     }
