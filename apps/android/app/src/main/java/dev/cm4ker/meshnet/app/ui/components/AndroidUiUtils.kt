@@ -34,8 +34,12 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -124,6 +128,71 @@ fun writeBatteryType(prefs: SharedPreferences, nodePublicKey: String, type: Stri
         edit.putString("battery_type_$key", normalizeBatteryType(type))
     }
     edit.apply()
+}
+
+/** Reactive wrapper around [readBatteryChemistry] that updates immediately on SharedPreferences writes/sync. */
+@Composable
+fun rememberBatteryChemistry(prefs: SharedPreferences, radioPublicKey: String?): String {
+    val key = radioPublicKey?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+    var value by remember(prefs, key) { mutableStateOf(readBatteryChemistry(prefs, key)) }
+    DisposableEffect(prefs, key) {
+        val prefKey = key?.let { "battery_type_$it" }
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { p, changedKey ->
+            if (changedKey == null || changedKey == prefKey || changedKey == "battery_chemistry") {
+                value = readBatteryChemistry(p, key)
+            }
+        }
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+        value = readBatteryChemistry(prefs, key)
+        onDispose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+    }
+    return value
+}
+
+/** Reactive wrapper around [readChosenBatteryType] that updates immediately on SharedPreferences writes/sync. */
+@Composable
+fun rememberChosenBatteryType(prefs: SharedPreferences, nodePublicKey: String?): String? {
+    val key = nodePublicKey?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+    var value by remember(prefs, key) { mutableStateOf(readChosenBatteryType(prefs, key)) }
+    DisposableEffect(prefs, key) {
+        val prefKey = key?.let { "battery_type_$it" }
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { p, changedKey ->
+            if (changedKey == null || changedKey == prefKey) {
+                value = readChosenBatteryType(p, key)
+            }
+        }
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+        value = readChosenBatteryType(prefs, key)
+        onDispose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+    }
+    return value
+}
+
+/** Reactive map of `lowercaseNodeKey -> batteryType` backed by `ommesh_prefs` (`battery_type_*`). */
+@Composable
+fun rememberBatteryTypesMap(prefs: SharedPreferences): Map<String, String> {
+    fun loadAll(p: SharedPreferences): Map<String, String> {
+        val map = HashMap<String, String>()
+        for ((k, v) in p.all) {
+            if (k.startsWith("battery_type_") && v is String) {
+                val nodeKey = k.removePrefix("battery_type_").lowercase(Locale.ROOT)
+                if (nodeKey.isNotEmpty()) map[nodeKey] = normalizeBatteryType(v)
+            }
+        }
+        return map
+    }
+    var value by remember(prefs) { mutableStateOf(loadAll(prefs)) }
+    DisposableEffect(prefs) {
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { p, changedKey ->
+            if (changedKey == null || changedKey.startsWith("battery_type_")) {
+                value = loadAll(p)
+            }
+        }
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+        value = loadAll(prefs)
+        onDispose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+    }
+    return value
 }
 
 fun readSavedNodePassword(prefs: SharedPreferences, nodePublicKey: String): String? =

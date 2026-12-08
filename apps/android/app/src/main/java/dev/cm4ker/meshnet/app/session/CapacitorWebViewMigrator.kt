@@ -1031,7 +1031,138 @@ object CapacitorMigrationConverter {
             }
         }
 
+        applied += applyPerNodeLocalStorage(
+            localStorage = localStorage,
+            prefs = prefs,
+            context = context
+        )
+
         return applied to draftsApplied
+    }
+
+    /**
+     * Migrates per-node & mesh-list Capacitor `localStorage` settings (`meshnet.batteryTypes`,
+     * `meshnet.antennas`, `meshnet.nodeOrder.2` / `meshnet.nodeOrder`, `meshnet.tidy.<radioKey>`)
+     * without overwriting entries already configured in native Android.
+     *
+     * Safe to run both during initial migration and as a non-destructive v3 backfill for users who
+     * already upgraded on v1/v2 before these keys were included.
+     */
+    fun applyPerNodeLocalStorage(
+        localStorage: Map<String, String>,
+        prefs: SharedPreferences,
+        context: Context? = null
+    ): Int {
+        if (localStorage.isEmpty()) return 0
+        var applied = 0
+        val validBatteryTypes = setOf("liion", "linear", "lifepo4", "naion", "lto2s", "none")
+
+        // Battery chemistry per node (`meshnet.batteryTypes`: { [nodeKey]: BatteryType })
+        parseJsonObject(localStorage["meshnet.batteryTypes"])?.let { obj ->
+            val edit = prefs.edit()
+            var changed = false
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val origKey = keys.next()
+                val rawKey = origKey.trim().lowercase()
+                if (rawKey.isEmpty()) continue
+                val prefKey = "battery_type_$rawKey"
+                if (prefs.contains(prefKey)) continue
+                val rawType = obj.optString(origKey, "").trim().lowercase()
+                val norm = when (rawType) {
+                    "li-ion" -> "liion"
+                    "na-ion" -> "naion"
+                    "lto" -> "lto2s"
+                    in validBatteryTypes -> rawType
+                    else -> null
+                }
+                if (norm != null) {
+                    edit.putString(prefKey, norm)
+                    changed = true
+                    applied += 1
+                }
+            }
+            if (changed) edit.apply()
+        }
+
+        // Antenna heights per node (`meshnet.antennas`: { [nodeKey]: metres })
+        parseJsonObject(localStorage["meshnet.antennas"])?.let { obj ->
+            val edit = prefs.edit()
+            var changed = false
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val origKey = keys.next()
+                val rawKey = origKey.trim()
+                if (rawKey.isEmpty()) continue
+                val prefKey = "ant_h_$rawKey"
+                if (prefs.contains(prefKey)) continue
+                val metres = obj.optDouble(origKey, Double.NaN)
+                if (metres.isFinite() && metres in 0.0..1000.0) {
+                    edit.putFloat(prefKey, metres.toFloat())
+                    changed = true
+                    applied += 1
+                }
+            }
+            if (changed) edit.apply()
+        }
+
+        // Mesh list sort order & favourites-first (`meshnet.nodeOrder.2` / `meshnet.nodeOrder`)
+        if (context != null) {
+            val savedOrderObj = parseJsonObject(localStorage["meshnet.nodeOrder.2"])
+            val oldOrderObj = if (savedOrderObj == null) parseJsonObject(localStorage["meshnet.nodeOrder"]) else null
+            val orderObj = savedOrderObj ?: oldOrderObj
+            if (orderObj != null) {
+                val mapPrefs = context.applicationContext.getSharedPreferences("ommesh_map_prefs", Context.MODE_PRIVATE)
+                val edit = mapPrefs.edit()
+                var changed = false
+                if (!mapPrefs.contains("mesh_sort")) {
+                    val webOrder = orderObj.optString("order", "").trim().lowercase()
+                    val androidOrder = when (webOrder) {
+                        "near" -> "nearest"
+                        "heard", "name", "relays" -> webOrder
+                        else -> null
+                    }
+                    if (androidOrder != null) {
+                        edit.putString("mesh_sort", androidOrder)
+                        changed = true
+                        applied += 1
+                    }
+                }
+                if (!mapPrefs.contains("mesh_fav_first") && savedOrderObj != null && savedOrderObj.has("pinned")) {
+                    edit.putBoolean("mesh_fav_first", savedOrderObj.optBoolean("pinned", false))
+                    changed = true
+                    applied += 1
+                }
+                if (changed) edit.apply()
+            }
+        }
+
+        // Auto-tidy rule per radio (`meshnet.tidy.<radioKey>`: number of days)
+        val tidyEntries = LinkedHashMap<String, Int>()
+        for ((k, raw) in localStorage) {
+            if (!k.startsWith("meshnet.tidy.")) continue
+            val rk = k.removePrefix("meshnet.tidy.").trim().lowercase()
+            val days = raw.trim().toIntOrNull() ?: continue
+            if (rk.isNotEmpty() && days > 0) {
+                tidyEntries[rk] = days
+            }
+        }
+        if (tidyEntries.isNotEmpty()) {
+            AppSettingsStore.update { cur ->
+                val merged = LinkedHashMap(cur.tidyRuleDaysByRadio)
+                var changed = false
+                for ((rk, days) in tidyEntries) {
+                    if (!merged.containsKey(rk)) {
+                        merged[rk] = days
+                        changed = true
+                        applied += 1
+                    }
+                }
+                if (changed) cur.copy(tidyRuleDaysByRadio = merged) else cur
+            }
+        }
+
+        return applied
     }
 
     private fun normalizeMessageStatus(raw: String): String = when (raw.trim().lowercase()) {
@@ -1143,10 +1274,12 @@ object CapacitorMigrationConverter {
 object CapacitorWebViewMigrator {
     private const val TAG = "OmmeshMigrator"
     private const val KEY_MIGRATED_V1 = "capacitor_migrated_v1"
-    private const val KEY_MIGRATED = "capacitor_migrated_v2"
-    private const val KEY_ATTEMPTS = "capacitor_migration_attempts_v2"
+    private const val KEY_MIGRATED_V2 = "capacitor_migrated_v2"
+    private const val KEY_MIGRATED = "capacitor_migrated_v3"
+    private const val KEY_ATTEMPTS = "capacitor_migration_attempts_v3"
     private const val MAX_ATTEMPTS = 3
     private const val MIGRATION_URL = "https://localhost/__ommesh_migrate__"
+    private const val MIGRATION_LS_ONLY_URL = "https://localhost/__ommesh_migrate_ls__"
     private const val BRIDGE_NAME = "__ommeshMigrate"
     private const val EXTRACTION_TIMEOUT_MS = 20_000L
     private const val IMPORT_TIMEOUT_MS = 30_000L
@@ -1166,10 +1299,15 @@ object CapacitorWebViewMigrator {
         val dataDir = appCtx.filesDir.parentFile ?: return false
         val idbDir = File(dataDir, "app_webview/Default/IndexedDB")
         val lsDir = File(dataDir, "app_webview/Default/Local Storage")
-        val hasWebViewData = (idbDir.isDirectory && (idbDir.listFiles()?.isNotEmpty() == true)) ||
-            (lsDir.isDirectory && (lsDir.listFiles()?.isNotEmpty() == true))
+        val alreadyMigratedV2 = prefs.getBoolean(KEY_MIGRATED_V2, false)
+        val hasLsData = lsDir.isDirectory && (lsDir.listFiles()?.isNotEmpty() == true)
+        val hasWebViewData = if (alreadyMigratedV2) {
+            hasLsData
+        } else {
+            (idbDir.isDirectory && (idbDir.listFiles()?.isNotEmpty() == true)) || hasLsData
+        }
         if (!hasWebViewData) {
-            // Fresh native install: mark done immediately so we never touch WebView.
+            // Fresh native install (or no localStorage to backfill): mark done immediately so we never touch WebView.
             prefs.edit().putBoolean(KEY_MIGRATED, true).apply()
             return false
         }
@@ -1190,11 +1328,15 @@ object CapacitorWebViewMigrator {
             return CapacitorMigrationResult(attempted = false, succeeded = true)
         }
 
+        val alreadyMigratedV2 = prefs.getBoolean(KEY_MIGRATED_V2, false)
         val attempt = prefs.getInt(KEY_ATTEMPTS, 0) + 1
         prefs.edit().putInt(KEY_ATTEMPTS, attempt).apply()
-        Log.i(TAG, "Starting one-shot Capacitor WebView migration (attempt $attempt/$MAX_ATTEMPTS)")
+        Log.i(
+            TAG,
+            "Starting one-shot Capacitor WebView migration (attempt $attempt/$MAX_ATTEMPTS, lsOnly=$alreadyMigratedV2)"
+        )
 
-        val extracted = extractFromWebView(appCtx)
+        val extracted = extractFromWebView(appCtx, localStorageOnly = alreadyMigratedV2)
         if (extracted == null) {
             Log.w(TAG, "WebView extraction timed out or failed")
             if (attempt >= MAX_ATTEMPTS) {
@@ -1208,9 +1350,28 @@ object CapacitorWebViewMigrator {
         }
 
         val result = withContext(Dispatchers.IO) {
+            if (alreadyMigratedV2) {
+                val perNodeApplied = CapacitorMigrationConverter.applyPerNodeLocalStorage(
+                    localStorage = extracted.localStorage,
+                    prefs = prefs,
+                    context = appCtx
+                )
+                prefs.edit().putBoolean(KEY_MIGRATED, true).apply()
+                Log.i(TAG, "Capacitor v3 per-node settings backfill finished: settings=$perNodeApplied")
+                return@withContext CapacitorMigrationResult(
+                    attempted = true,
+                    succeeded = true,
+                    settingsKeysApplied = perNodeApplied
+                )
+            }
+
             val alreadyMigratedSettings = prefs.getBoolean(KEY_MIGRATED_V1, false)
             val (settingsApplied, draftsApplied) = if (alreadyMigratedSettings) {
-                0 to 0
+                CapacitorMigrationConverter.applyPerNodeLocalStorage(
+                    localStorage = extracted.localStorage,
+                    prefs = prefs,
+                    context = appCtx
+                ) to 0
             } else {
                 CapacitorMigrationConverter.applyLocalStorage(
                     localStorage = extracted.localStorage,
@@ -1244,7 +1405,10 @@ object CapacitorWebViewMigrator {
             }
 
             if (restoreOk) {
-                prefs.edit().putBoolean(KEY_MIGRATED, true).apply()
+                prefs.edit()
+                    .putBoolean(KEY_MIGRATED_V2, true)
+                    .putBoolean(KEY_MIGRATED, true)
+                    .apply()
             }
 
             Log.i(
@@ -1276,7 +1440,7 @@ object CapacitorWebViewMigrator {
     )
 
     @SuppressLint("SetJavaScriptEnabled")
-    private suspend fun extractFromWebView(appCtx: Context): WebViewDump? {
+    private suspend fun extractFromWebView(appCtx: Context, localStorageOnly: Boolean = false): WebViewDump? {
         val localStorageMap = ConcurrentHashMap<String, String>()
         val radioHeads = ConcurrentHashMap<String, Pair<String, Boolean>>()
         val radioChunks = ConcurrentHashMap<String, ConcurrentHashMap<Int, String>>()
@@ -1353,10 +1517,17 @@ object CapacitorWebViewMigrator {
                                 ByteArrayInputStream(MIGRATION_HTML.toByteArray(Charsets.UTF_8))
                             )
                         }
+                        if (url == MIGRATION_LS_ONLY_URL) {
+                            return WebResourceResponse(
+                                "text/html",
+                                "utf-8",
+                                ByteArrayInputStream(MIGRATION_LS_ONLY_HTML.toByteArray(Charsets.UTF_8))
+                            )
+                        }
                         return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                     }
                 }
-                wv.loadUrl(MIGRATION_URL)
+                wv.loadUrl(if (localStorageOnly) MIGRATION_LS_ONLY_URL else MIGRATION_URL)
             }
 
             val ok = withTimeoutOrNull(EXTRACTION_TIMEOUT_MS) { completed.await() } ?: false
@@ -1477,6 +1648,32 @@ object CapacitorWebViewMigrator {
             }
 
             try { db.close(); } catch (_) {}
+            bridge.onDone();
+          } catch (err) {
+            bridge.onError(String(err && err.message ? err.message : err));
+          }
+        })();
+        </script></body></html>
+    """.trimIndent()
+
+    private val MIGRATION_LS_ONLY_HTML = """
+        <!doctype html>
+        <html><head><meta charset="utf-8"></head><body><script>
+        (function() {
+          const bridge = window.$BRIDGE_NAME;
+          if (!bridge) return;
+          try {
+            const ls = {};
+            try {
+              for (let i = 0; i < localStorage.length; i++) {
+                const k = localStorage.key(i);
+                if (k && k.startsWith("meshnet.")) {
+                  const v = localStorage.getItem(k);
+                  if (v !== null) ls[k] = v;
+                }
+              }
+            } catch (_) {}
+            bridge.onLocalStorage(JSON.stringify(ls));
             bridge.onDone();
           } catch (err) {
             bridge.onError(String(err && err.message ? err.message : err));

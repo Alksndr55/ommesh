@@ -202,6 +202,7 @@ import dev.cm4ker.meshnet.app.ui.components.SurveyBadge
 import dev.cm4ker.meshnet.app.ui.components.SurveySheetPanel
 import dev.cm4ker.meshnet.app.ui.components.WhoHearsPanel
 import dev.cm4ker.meshnet.app.ui.components.mapGestures
+import dev.cm4ker.meshnet.app.ui.components.rememberBatteryTypesMap
 import dev.cm4ker.meshnet.app.ui.components.rememberMapCameraState
 import dev.cm4ker.meshnet.app.ui.components.sheetShape
 import dev.cm4ker.meshnet.app.ui.components.bearingCompassRu
@@ -2784,16 +2785,8 @@ private fun MeshSheetBody(
                 }
             } else {
                 val listNowMs = remember(shownList) { System.currentTimeMillis() }
-                // Cache battery types once outside LazyColumn composition (zero SharedPreferences reads per row!)
-                val batteryTypesByKey = remember(snapshot.contacts, activeProfileKey, appSharedPrefs) {
-                    val map = HashMap<String, String>()
-                    for (ct in snapshot.contacts) {
-                        val lk = ct.publicKey.lowercase(Locale.ROOT)
-                        val saved = appSharedPrefs.getString("battery_type_$lk", null)
-                        if (saved != null) map[lk] = saved
-                    }
-                    map
-                }
+                // Reactive battery types map backed by ommesh_prefs (zero SharedPreferences reads per row!)
+                val batteryTypesByKey = rememberBatteryTypesMap(appSharedPrefs)
                 val currentSelectProfile by rememberUpdatedState(actions.onSelectProfile)
                 val onRowClick = remember(ui) {
                     { pk: String ->

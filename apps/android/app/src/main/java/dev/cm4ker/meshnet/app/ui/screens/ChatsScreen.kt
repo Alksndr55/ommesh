@@ -98,7 +98,7 @@ import dev.cm4ker.meshnet.app.ui.components.OmmeshToastBanner
 import dev.cm4ker.meshnet.app.ui.components.channelAccessOf
 import dev.cm4ker.meshnet.app.ui.components.copyToClipboard
 import dev.cm4ker.meshnet.app.ui.components.formatAgo
-import dev.cm4ker.meshnet.app.ui.components.readBatteryChemistry
+import dev.cm4ker.meshnet.app.ui.components.rememberBatteryChemistry
 import dev.cm4ker.meshnet.app.ui.theme.LocalOmmeshColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -474,9 +474,7 @@ fun ChatsScreen(
 
     val sortOrder = remember(appPrefs.chatSortOrder) { ChatSortOrder.parse(appPrefs.chatSortOrder) }
     val channelsFirst = appPrefs.chatChannelsFirst
-    val batteryChem = remember(prefs, snapshot.selfInfo?.publicKey, appPrefs) {
-        readBatteryChemistry(prefs, snapshot.selfInfo?.publicKey)
-    }
+    val batteryChem = rememberBatteryChemistry(prefs, snapshot.selfInfo?.publicKey)
 
     // Auto-refresh ticker for QuietChip expiry, scheduled quiet hours, timed chat mutes, and TwoAppsStrip
     LaunchedEffect(appPrefs, snapshot.sharedAt, nowMs) {

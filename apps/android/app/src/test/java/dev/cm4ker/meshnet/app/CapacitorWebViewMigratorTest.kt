@@ -537,4 +537,31 @@ class CapacitorWebViewMigratorTest {
             tempRoot.deleteRecursively()
         }
     }
+
+    @Test
+    fun migratesPerNodeBatteryTypesAntennasAndTidyWithoutOverwritingNativeChoices() {
+        val nodeA = "aa".repeat(32)
+        val nodeB = "bb".repeat(32)
+        val nodeC = "cc".repeat(32)
+        val radioKey = "11".repeat(32)
+
+        // Pre-populate one native choice that must NOT be overwritten during backfill.
+        prefs.edit().putString("battery_type_$nodeB", "lto2s").apply()
+
+        val ls = mapOf(
+            "meshnet.batteryTypes" to """{"${nodeA.uppercase()}":"lifepo4","$nodeB":"liion","$nodeC":"none","bad":"bogus"}""",
+            "meshnet.antennas" to """{"$nodeA":12.5,"$nodeB":9999}""",
+            "meshnet.tidy.$radioKey" to "14"
+        )
+
+        val count = CapacitorMigrationConverter.applyPerNodeLocalStorage(ls, prefs, context = null)
+        assertEquals(4, count) // nodeA battery, nodeC battery, nodeA antenna, radioKey tidy
+        assertEquals("lifepo4", prefs.getString("battery_type_$nodeA", null))
+        assertEquals("lto2s", prefs.getString("battery_type_$nodeB", null))
+        assertEquals("none", prefs.getString("battery_type_$nodeC", null))
+        assertNull(prefs.getString("battery_type_bad", null))
+        assertEquals(12.5f, prefs.getFloat("ant_h_$nodeA", -1f), 0.01f)
+        assertFalse(prefs.contains("ant_h_$nodeB"))
+        assertEquals(14, AppSettingsStore.current.tidyRuleDays(radioKey))
+    }
 }

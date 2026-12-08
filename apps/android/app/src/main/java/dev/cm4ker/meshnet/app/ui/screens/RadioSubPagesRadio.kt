@@ -117,7 +117,8 @@ import dev.cm4ker.meshnet.app.ui.components.formatAgo
 import dev.cm4ker.meshnet.app.ui.components.formatAgoPhrase
 import dev.cm4ker.meshnet.app.ui.components.formatNumberRu
 import dev.cm4ker.meshnet.app.ui.components.nodeKindRu
-import dev.cm4ker.meshnet.app.ui.components.readBatteryChemistry
+import dev.cm4ker.meshnet.app.ui.components.rememberBatteryChemistry
+import dev.cm4ker.meshnet.app.ui.components.rememberChosenBatteryType
 import dev.cm4ker.meshnet.app.ui.components.readChosenBatteryType
 import dev.cm4ker.meshnet.app.ui.components.sharePlainText
 import dev.cm4ker.meshnet.app.ui.components.sheetShape
@@ -798,8 +799,8 @@ internal fun OwnReadingsSubPage(
     }
 
     val selfKey = self.publicKey.lowercase(Locale.ROOT)
-    var chosenBattery by remember(selfKey) { mutableStateOf(readChosenBatteryType(prefs, selfKey)) }
-    val batteryType = chosenBattery ?: readBatteryChemistry(prefs, selfKey)
+    val chosenBattery = rememberChosenBatteryType(prefs, selfKey)
+    val batteryType = rememberBatteryChemistry(prefs, selfKey)
     var showBatterySheet by remember { mutableStateOf(false) }
     var clearLineTarget by remember { mutableStateOf<Triple<String, String, Boolean>?>(null) }
 
@@ -1114,7 +1115,6 @@ internal fun OwnReadingsSubPage(
                             value = preview,
                             checked = chosenBattery == opt.id,
                             onSelect = {
-                                chosenBattery = opt.id
                                 writeBatteryType(prefs, selfKey, opt.id)
                                 showBatterySheet = false
                             }

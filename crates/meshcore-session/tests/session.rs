@@ -4300,3 +4300,162 @@ fn device_with_40_channels_queries_slots_past_32() {
     assert!(queried_slots.contains(&35));
     assert!(session.snapshot().channels.iter().any(|c| c.index == 35 && c.name == "#slot35"));
 }
+
+#[test]
+fn self_telemetry_is_fire_and_forget_and_keyed_under_self_for_own_prefix() {
+    let mut session = MeshSession::new("Ommesh");
+    let now = 1_730_050_000_000;
+    let self_pk: [u8; 32] = [
+        0x19, 0x51, 0x02, 0xf6, 0x5b, 0x60, 0x35, 0xda, 0xfc, 0x2f, 0x56, 0xe9, 0x69, 0x04, 0x54,
+        0xb1, 0x1d, 0x24, 0xe4, 0x25, 0x88, 0x01, 0x90, 0x9f, 0xd8, 0x48, 0xbd, 0xec, 0x17, 0xcc,
+        0xd4, 0xee,
+    ];
+    let eff = session.connect(now);
+    ack_writes(&mut session, &eff, now);
+    let eff = session.on_frame(&build_self_info("PKIO", &self_pk), now + 10);
+    ack_writes(&mut session, &eff, now + 10);
+    let eff = session.on_frame(&build_device_info(1), now + 20);
+    ack_writes(&mut session, &eff, now + 20);
+    let mut pending_cmds = sent_frames(&eff);
+    for step in 0..16 {
+        let ts = now + 30 + step * 5;
+        let Some((_, cmd)) = pending_cmds.first().cloned() else {
+            break;
+        };
+        pending_cmds.remove(0);
+        let reply = match cmd[0] {
+            CMD_SET_DEVICE_TIME => vec![RESP_OK],
+            CMD_GET_CONTACTS => {
+                let mut cs = ByteWriter::new();
+                cs.u8(RESP_CONTACTS_START).u32(0);
+                session.on_frame(&cs.into_bytes(), ts);
+                let mut eoc = ByteWriter::new();
+                eoc.u8(RESP_END_OF_CONTACTS).u32(0);
+                eoc.into_bytes()
+            }
+            CMD_GET_BATT_AND_STORAGE => build_batt(4100),
+            CMD_GET_DEFAULT_FLOOD_SCOPE => vec![RESP_DEFAULT_FLOOD_SCOPE, 0],
+            CMD_GET_CHANNEL => build_channel_info(0, "Public", &[0x8b; 16]),
+            CMD_SYNC_NEXT_MESSAGE => vec![RESP_NO_MORE_MESSAGES],
+            _ => vec![RESP_OK],
+        };
+        let next = session.on_frame(&reply, ts);
+        ack_writes(&mut session, &next, ts);
+        pending_cmds.extend(sent_frames(&next));
+    }
+
+    // Request own telemetry: must emit 4-byte CMD_SEND_TELEMETRY_REQ and arm a 300ms fire-and-forget timer.
+    let req_eff = session.send_telemetry_req(None, now + 500);
+    let sent = sent_frames(&req_eff);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].1, vec![CMD_SEND_TELEMETRY_REQ, 0, 0, 0]);
+    let write_eff = ack_writes(&mut session, &req_eff, now + 505);
+    let timer = write_eff
+        .iter()
+        .find_map(|e| match e {
+            SessionEffect::SetTimer { timer_id, millis } => Some((*timer_id, *millis)),
+            _ => None,
+        })
+        .expect("self telemetry must arm short fire-and-forget timer");
+    assert_eq!(timer.1, 300);
+
+    // Real firmware pushes PUSH_TELEMETRY_RESPONSE with the radio's own 6-byte public key prefix (no RESP_OK).
+    let mut push = ByteWriter::new();
+    push.u8(PUSH_TELEMETRY_RESPONSE)
+        .u8(0)
+        .bytes(&self_pk[..6])
+        .bytes(&[
+            1, 0x74, 0x01, 0xDE, // ch1 voltage: 4.78V (478 cV)
+            1, 0x67, 0x01, 0x4D, // ch1 temperature: 33.3°C (333 / 10)
+        ]);
+    let push_eff = session.on_frame(&push.into_bytes(), now + 540);
+    assert!(push_eff
+        .iter()
+        .any(|e| matches!(e, SessionEffect::StateChanged)));
+
+    // 300ms timeout completes cleanly without emitting "command failed".
+    let done_eff = session.on_timeout(timer.0, now + 805);
+    assert!(
+        !done_eff
+            .iter()
+            .any(|e| matches!(e, SessionEffect::Log { line } if line.contains("command failed"))),
+        "self telemetry must not fail on timeout: {done_eff:?}"
+    );
+
+    let snap = session.snapshot();
+    let self_tel = snap
+        .telemetry
+        .get("self")
+        .expect("own telemetry must be stored under \"self\"");
+    assert_eq!(self_tel.readings.len(), 2);
+    assert!(
+        !snap.telemetry.contains_key("195102f65b60"),
+        "own telemetry must not leak under 6-byte prefix"
+    );
+    assert!(
+        !snap.battery_history.contains_key("195102f65b60"),
+        "own battery history must not leak under 6-byte prefix"
+    );
+    // Coalesced with handshake battery sample (4100 mV) into "self" (mean = 4440 mV, n = 2).
+    assert_eq!(
+        snap.battery_history
+            .get("self")
+            .and_then(|list| list.last())
+            .map(|s| (s.mv, s.n)),
+        Some((4440, 2))
+    );
+}
+
+#[test]
+fn restore_snapshot_migrates_legacy_self_prefix_telemetry_into_self() {
+    use meshcore_protocol::lpp::LppReading;
+    use meshcore_session::{BatterySampleRecord, SelfInfoRecord, TelemetryRecord};
+
+    let mut session = MeshSession::new("Ommesh");
+    let mut snap = session.snapshot();
+    let self_key = "195102f65b6035dafc2f56e9690454b11d24e4258801909fd848bdec17ccd4ee".to_string();
+    snap.self_info = Some(SelfInfoRecord {
+        name: "PKIO".into(),
+        public_key: self_key,
+        adv_type: ADV_TYPE_CHAT,
+        tx_power: 22,
+        max_tx_power: 22,
+        lat: 54.97,
+        lon: 73.40,
+        frequency_khz: 868_731,
+        bandwidth_hz: 62_500,
+        spreading_factor: 7,
+        coding_rate: 7,
+        manual_add_contacts: 0,
+        telemetry_mode_base: 2,
+        telemetry_mode_location: 0,
+        telemetry_mode_environment: 0,
+        advert_loc_policy: 0,
+        multi_acks: 0,
+    });
+    snap.telemetry.insert(
+        "195102f65b60".into(),
+        TelemetryRecord {
+            readings: vec![LppReading::Temperature {
+                channel: 1,
+                celsius: 33.3,
+            }],
+            at_ms: 1_796_704_775_318,
+        },
+    );
+    snap.battery_history.insert(
+        "195102f65b60".into(),
+        vec![BatterySampleRecord {
+            at_ms: 1_796_704_775_318,
+            mv: 4780,
+            n: 1,
+        }],
+    );
+
+    session.restore(snap);
+    let restored = session.snapshot();
+    assert!(!restored.telemetry.contains_key("195102f65b60"));
+    assert!(restored.telemetry.contains_key("self"));
+    assert!(!restored.battery_history.contains_key("195102f65b60"));
+    assert_eq!(restored.battery_history["self"][0].mv, 4780);
+}

@@ -82,7 +82,7 @@ import dev.cm4ker.meshnet.app.ui.components.OmmeshSheetGrab
 import dev.cm4ker.meshnet.app.ui.components.OmmeshToastBanner
 import dev.cm4ker.meshnet.app.ui.components.SensorUnitMath
 import dev.cm4ker.meshnet.app.ui.components.formatNumberRu
-import dev.cm4ker.meshnet.app.ui.components.readBatteryChemistry
+import dev.cm4ker.meshnet.app.ui.components.rememberBatteryChemistry
 import dev.cm4ker.meshnet.app.ui.components.sheetShape
 import dev.cm4ker.meshnet.app.ui.theme.LocalOmmeshColors
 import dev.cm4ker.meshnet.app.ui.theme.ThemeLook
@@ -686,7 +686,7 @@ private fun RadioHomeView(
     val canShareRadio = remember(context) { BleRelayServer.isAdvertisingSupported(context) }
 
     // Steady battery voltage & readings summary — keyed under "self" in Rust core & Web
-    val battType = remember(selfKey) { readBatteryChemistry(sp, selfKey) }
+    val battType = rememberBatteryChemistry(sp, selfKey)
     val ownTel = snapshot.telemetry["self"]
         ?: snapshot.telemetry[selfKey]
         ?: self?.let { snapshot.telemetry[it.publicKey] }

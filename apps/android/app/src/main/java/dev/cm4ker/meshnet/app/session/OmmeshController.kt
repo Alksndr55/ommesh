@@ -2117,7 +2117,8 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
         sessionHandler.post {
             val nowMs = System.currentTimeMillis()
             val radioKey = cachedMeta.selfInfo?.publicKey
-            val appSettingsJson = AppSettingsStore.exportSyncSettingsJson(activeRadioKey = radioKey)
+            sharedSettingsSync.syncScopes()
+            val appSettingsJson = sharedSettingsSync.engine.snapshot().toString()
             val json = requireSession().exportFullBackupJson("Ommesh Android", appSettingsJson, nowMs)
             if (json != null && !radioKey.isNullOrBlank()) {
                 AppSettingsStore.setLastBackupAt(radioKey, nowMs)
@@ -2150,10 +2151,8 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
                     JSONObject(backupJson).optJSONObject("app")?.optJSONObject("settings")
                 }.getOrNull()
                 if (settingsObj != null) {
-                    AppSettingsStore.adoptSyncSettingsJson(
-                        settingsObj.toString(),
-                        activeRadioKey = cachedMeta.selfInfo?.publicKey
-                    )
+                    sharedSettingsSync.syncScopes()
+                    sharedSettingsSync.engine.adopt(settingsObj)
                 }
             }
             val actions = s.restoreBackupParts(backupJson, lowerParts, nowMs)

@@ -1828,6 +1828,7 @@ impl MeshSession {
         self.status_history = snapshot.status_history;
         self.battery_history = snapshot.battery_history;
         self.reading_history = snapshot.reading_history;
+        self.migrate_self_prefix_telemetry();
         self.owner_info = snapshot.owner_info;
         self.node_mcrs = snapshot.node_mcrs;
         self.access_lists = snapshot.access_lists;
@@ -3696,7 +3697,8 @@ impl MeshSession {
         let Some(client) = self.client.as_mut() else {
             return out;
         };
-        let (id, client_effects) = client.enqueue(RequestSpec::ok("reboot", commands::reboot()));
+        let (id, client_effects) =
+            client.enqueue(RequestSpec::fire_and_forget("reboot", commands::reboot(), 1500));
         self.pending.insert(id, PendingOp::Reboot);
         self.translate_client_effects(client_effects, now_ms, &mut out);
         out
@@ -6497,12 +6499,13 @@ impl MeshSession {
         let Some(client) = self.client.as_mut() else {
             return out;
         };
-        let expect = if is_remote {
-            FrameKind::Sent
+        let spec = if is_remote {
+            RequestSpec::one("sendTelemetryReq", cmd, FrameKind::Sent)
         } else {
-            FrameKind::Ok
+            // Firmware replies to a self telemetry request with only a TelemetryResponse push, never RESP_OK.
+            RequestSpec::fire_and_forget("sendTelemetryReq", cmd, 300)
         };
-        let (id, effs) = client.enqueue(RequestSpec::one("sendTelemetryReq", cmd, expect));
+        let (id, effs) = client.enqueue(spec);
         self.pending
             .insert(id, PendingOp::SendTelemetryReq { target: target.clone() });
         self.translate_client_effects(effs, now_ms, &mut out);
@@ -7436,6 +7439,7 @@ impl MeshSession {
                     let rec = SelfInfoRecord::from(&info);
                     let pk = rec.public_key.clone();
                     self.self_info = Some(rec);
+                    self.migrate_self_prefix_telemetry();
                     if let Some(radio_key) = self.routing_engine.on_self_key(&pk) {
                         out.push(SessionEffect::LinkBookLoadRequired { radio_key });
                     }
@@ -9471,10 +9475,19 @@ impl MeshSession {
             Frame::TelemetryResponse {
                 prefix, readings, ..
             } => {
-                let target = if prefix.is_empty() || prefix.iter().all(|&b| b == 0) {
+                let p_hex = to_hex(&prefix);
+                let is_self = prefix.is_empty()
+                    || prefix.iter().all(|&b| b == 0)
+                    || self.self_info.as_ref().is_some_and(|si| {
+                        !p_hex.is_empty()
+                            && si
+                                .public_key
+                                .to_ascii_lowercase()
+                                .starts_with(&p_hex)
+                    });
+                let target = if is_self {
                     "self".to_string()
                 } else {
-                    let p_hex = to_hex(&prefix);
                     self.contacts
                         .keys()
                         .find(|k| k.starts_with(&p_hex))
@@ -11376,6 +11389,52 @@ impl MeshSession {
             }
         }
         self.peer_data_guard.reset_channel_state();
+    }
+
+    /// Moves any self telemetry / history entries previously filed under the radio's 6-byte
+    /// hex prefix (before `TelemetryResponse` matched `self_info.public_key`) into `"self"`.
+    fn migrate_self_prefix_telemetry(&mut self) {
+        let Some(prefix) = self
+            .self_info
+            .as_ref()
+            .map(|si| si.public_key.to_ascii_lowercase())
+            .filter(|k| k.len() >= 12)
+            .map(|k| k[..12].to_string())
+        else {
+            return;
+        };
+        if let Some(rec) = self.telemetry.remove(&prefix) {
+            let replace = self
+                .telemetry
+                .get("self")
+                .is_none_or(|cur| rec.at_ms >= cur.at_ms);
+            if replace {
+                self.telemetry.insert("self".to_string(), rec);
+            }
+        }
+        if let Some(mut extra) = self.battery_history.remove(&prefix) {
+            let list = self.battery_history.entry("self".to_string()).or_default();
+            list.append(&mut extra);
+            list.sort_by_key(|s| s.at_ms);
+            list.dedup_by(|a, b| a.at_ms == b.at_ms && a.mv == b.mv);
+            if list.len() > MAX_HISTORY_SAMPLES {
+                let drop_n = list.len() - MAX_HISTORY_SAMPLES;
+                list.drain(0..drop_n);
+            }
+        }
+        if let Some(extra_series) = self.reading_history.remove(&prefix) {
+            let target_map = self.reading_history.entry("self".to_string()).or_default();
+            for (line_id, mut samples) in extra_series {
+                let dst = target_map.entry(line_id).or_default();
+                dst.append(&mut samples);
+                dst.sort_by_key(|s| s.at_ms);
+                dst.dedup_by(|a, b| a.at_ms == b.at_ms);
+                if dst.len() > MAX_HISTORY_SAMPLES {
+                    let drop_n = dst.len() - MAX_HISTORY_SAMPLES;
+                    dst.drain(0..drop_n);
+                }
+            }
+        }
     }
 
     fn record_battery_sample(&mut self, key: &str, mv: u16, now_ms: i64) {
