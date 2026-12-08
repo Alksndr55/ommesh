@@ -9,17 +9,40 @@ import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+private fun defaultCallbackDispatcher(): (() -> Unit) -> Unit {
+    val looper = runCatching { Looper.getMainLooper() }.getOrNull()
+    if (looper != null) {
+        val handler = Handler(looper)
+        return { action -> handler.post(action) }
+    }
+    return { action -> action() }
+}
 
 /**
  * MeshCore TCP companion transport (`<` + u16 LE length outbound, `>` + u16 LE length inbound).
  * Uses the same resynchronizing byte-stream decoder as `crates/meshcore-protocol/src/framing.rs`.
  */
-class TcpTransport(
+class TcpTransport internal constructor(
     private val host: String,
-    private val port: Int
+    private val port: Int,
+    private val connectTimeoutMs: Int,
+    private val socketFactory: () -> Socket,
+    private val dispatchCallback: (() -> Unit) -> Unit
 ) : RadioTransport {
+    constructor(host: String, port: Int) : this(
+        host = host,
+        port = port,
+        connectTimeoutMs = CONNECT_TIMEOUT_MS,
+        socketFactory = { Socket() },
+        dispatchCallback = defaultCallbackDispatcher()
+    )
+
     private val normalizedHost: String = normalizeHost(host)
 
     override val label: String = formatLabel(normalizedHost, port)
@@ -28,100 +51,152 @@ class TcpTransport(
     override var lastError: Throwable? = null
         private set
 
-    private val main = Handler(Looper.getMainLooper())
-    private val reader = Executors.newSingleThreadExecutor()
-    private val writer = Executors.newSingleThreadExecutor()
+    private val stateLock = Any()
+    private val started = AtomicBoolean(false)
+    private val closed = AtomicBoolean(false)
+    @Volatile private var readerThread: Thread? = null
+    @Volatile private var writerThread: Thread? = null
+    private val reader = Executors.newSingleThreadExecutor { r ->
+        Thread(r, READER_THREAD_NAME).apply {
+            isDaemon = true
+            readerThread = this
+        }
+    }
+    private val writer = Executors.newSingleThreadExecutor { r ->
+        Thread(r, WRITER_THREAD_NAME).apply {
+            isDaemon = true
+            writerThread = this
+        }
+    }
     @Volatile private var socket: Socket? = null
     @Volatile private var output: OutputStream? = null
-    @Volatile private var closed = false
+
+    internal val isClosed: Boolean get() = closed.get()
+    internal val isReaderShutdown: Boolean get() = reader.isShutdown
+    internal val isWriterShutdown: Boolean get() = writer.isShutdown
+
+    internal fun awaitExecutorsTerminated(timeoutMs: Long = 2_000L): Boolean {
+        val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        val readerDone = reader.awaitTermination(
+            (deadlineNs - System.nanoTime()).coerceAtLeast(0L),
+            TimeUnit.NANOSECONDS
+        )
+        val writerDone = writer.awaitTermination(
+            (deadlineNs - System.nanoTime()).coerceAtLeast(0L),
+            TimeUnit.NANOSECONDS
+        )
+        return readerDone && writerDone
+    }
 
     override fun start(
         onConnected: () -> Unit,
         onFrame: (ByteArray) -> Unit,
         onClosed: (String?) -> Unit
     ) {
+        if (closed.get() || !started.compareAndSet(false, true)) return
         lastError = null
         if (normalizedHost.isBlank()) {
-            closed = true
-            val err = TransportException(OmmeshI18n.t("connect.error.typeAddress"))
-            lastError = err
-            main.post { onClosed(err.message) }
+            closeWithError(
+                TransportException(OmmeshI18n.t("connect.error.typeAddress")),
+                onClosed
+            )
             return
         }
         if (port !in 1..65535) {
-            closed = true
-            val err = TransportException(OmmeshI18n.t("connect.error.notAddress", "address" to "$host:$port"))
-            lastError = err
-            main.post { onClosed(err.message) }
+            closeWithError(
+                TransportException(OmmeshI18n.t("connect.error.notAddress", "address" to "$host:$port")),
+                onClosed
+            )
             return
         }
-        reader.execute {
-            try {
-                val sock = Socket()
-                sock.tcpNoDelay = true
-                sock.keepAlive = true
-                sock.connect(InetSocketAddress(normalizedHost, port), CONNECT_TIMEOUT_MS)
-                if (closed) {
-                    runCatching { sock.close() }
-                    return@execute
-                }
-                socket = sock
-                output = sock.getOutputStream()
-                main.post { if (!closed) onConnected() }
+        try {
+            reader.execute {
+                var sock: Socket? = null
+                try {
+                    if (closed.get()) return@execute
+                    val candidate = socketFactory()
+                    candidate.tcpNoDelay = true
+                    candidate.keepAlive = true
+                    val aborted = synchronized(stateLock) {
+                        if (closed.get()) {
+                            true
+                        } else {
+                            socket = candidate
+                            false
+                        }
+                    }
+                    if (aborted) {
+                        runCatching { candidate.close() }
+                        return@execute
+                    }
+                    sock = candidate
+                    candidate.connect(InetSocketAddress(normalizedHost, port), connectTimeoutMs)
+                    val out = candidate.getOutputStream()
+                    val abortedAfterConnect = synchronized(stateLock) {
+                        if (closed.get()) {
+                            true
+                        } else {
+                            output = out
+                            false
+                        }
+                    }
+                    if (abortedAfterConnect) return@execute
+                    dispatchCallback { if (!closed.get()) onConnected() }
 
-                readLoop(sock.getInputStream(), onFrame)
-                if (!closed) {
-                    closed = true
-                    val msg = OmmeshI18n.t("connect.error.connectionClosed")
-                    lastError = TransportException(msg)
-                    main.post { onClosed(msg) }
-                }
-            } catch (e: SocketTimeoutException) {
-                if (!closed) {
-                    closed = true
+                    readLoop(candidate.getInputStream(), onFrame)
+                    if (!closed.get()) {
+                        val msg = OmmeshI18n.t("connect.error.connectionClosed")
+                        closeWithError(TransportException(msg), onClosed, sock)
+                    }
+                } catch (e: SocketTimeoutException) {
                     val err = TransportTimeoutException(
                         OmmeshI18n.t(
                             "connect.error.noAnswer",
                             "what" to label,
-                            "seconds" to (CONNECT_TIMEOUT_MS / 1000)
+                            "seconds" to ((connectTimeoutMs + 999) / 1000).coerceAtLeast(1)
                         )
                     )
-                    lastError = err
-                    main.post { onClosed(err.message) }
-                }
-            } catch (e: Exception) {
-                if (!closed) {
-                    closed = true
+                    closeWithError(err, onClosed, sock)
+                } catch (e: Exception) {
                     val msg = e.message?.takeIf { it.isNotBlank() }
                         ?: OmmeshI18n.t("connect.error.linkDropped")
-                    lastError = TransportException(msg, e)
-                    main.post { onClosed(msg) }
+                    closeWithError(TransportException(msg, e), onClosed, sock)
+                } finally {
+                    closed.set(true)
+                    releaseResources(sock)
                 }
             }
+        } catch (_: RejectedExecutionException) {
+            closed.set(true)
+            releaseResources()
         }
     }
 
     private fun readLoop(input: InputStream, onFrame: (ByteArray) -> Unit) {
         val buf = ByteArray(4096)
         val decoder = StreamFrameDecoder()
-        while (!closed) {
+        while (!closed.get()) {
             val n = input.read(buf)
             if (n < 0) break
             if (n == 0) continue
             val frames = decoder.push(buf, n)
             for (frame in frames) {
-                main.post { if (!closed) onFrame(frame) }
+                dispatchCallback { if (!closed.get()) onFrame(frame) }
             }
         }
     }
 
     override fun writeFrame(frame: ByteArray, onResult: (ok: Boolean, error: String?) -> Unit) {
-        if (closed || writer.isShutdown) {
-            main.post { onResult(false, OmmeshI18n.t("connect.error.connectionClosed")) }
+        if (closed.get() || writer.isShutdown) {
+            dispatchCallback { onResult(false, OmmeshI18n.t("connect.error.connectionClosed")) }
             return
         }
         try {
             writer.execute {
+                if (closed.get()) {
+                    dispatchCallback { onResult(false, OmmeshI18n.t("connect.error.connectionClosed")) }
+                    return@execute
+                }
                 try {
                     val out = output ?: throw IllegalStateException(OmmeshI18n.t("common.error.notConnected"))
                     val packet = domainFrameForStream(frame)
@@ -130,28 +205,70 @@ class TcpTransport(
                         )
                     out.write(packet)
                     out.flush()
-                    main.post { onResult(true, null) }
+                    dispatchCallback { onResult(true, null) }
                 } catch (e: Exception) {
                     val msg = e.message?.takeIf { it.isNotBlank() }
                         ?: OmmeshI18n.t("connect.error.linkDropped")
-                    main.post { onResult(false, msg) }
+                    dispatchCallback { onResult(false, msg) }
                 }
             }
         } catch (_: RejectedExecutionException) {
-            main.post { onResult(false, OmmeshI18n.t("connect.error.connectionClosed")) }
+            dispatchCallback { onResult(false, OmmeshI18n.t("connect.error.connectionClosed")) }
         }
     }
 
     override fun close() {
-        closed = true
-        runCatching { socket?.close() }
-        reader.shutdownNow()
-        writer.shutdownNow()
+        closed.set(true)
+        releaseResources()
+    }
+
+    private fun closeWithError(
+        error: TransportException,
+        onClosed: (String?) -> Unit,
+        extraSocket: Socket? = null
+    ) {
+        val shouldNotify = closed.compareAndSet(false, true)
+        if (shouldNotify) {
+            lastError = error
+        }
+        releaseResources(extraSocket)
+        if (shouldNotify) {
+            dispatchCallback { onClosed(error.message) }
+        }
+    }
+
+    private fun releaseResources(extraSocket: Socket? = null) {
+        val currentSocket = synchronized(stateLock) {
+            val s = socket
+            socket = null
+            output = null
+            s
+        }
+        if (currentSocket != null) {
+            runCatching { currentSocket.close() }
+        }
+        if (extraSocket != null && extraSocket !== currentSocket) {
+            runCatching { extraSocket.close() }
+        }
+        shutdownExecutor(reader, readerThread)
+        shutdownExecutor(writer, writerThread)
+    }
+
+    private fun shutdownExecutor(executor: ExecutorService, workerThread: Thread?) {
+        // Avoid interrupting the currently exiting worker thread before it finishes posting
+        // callbacks; external callers still use shutdownNow() to cancel queued work.
+        if (Thread.currentThread() === workerThread) {
+            executor.shutdown()
+        } else {
+            executor.shutdownNow()
+        }
     }
 
     companion object {
         const val DEFAULT_TCP_PORT = 5000
         const val CONNECT_TIMEOUT_MS = 10_000
+        internal const val READER_THREAD_NAME = "OmmeshTcpReader"
+        internal const val WRITER_THREAD_NAME = "OmmeshTcpWriter"
 
         /**
          * Strips surrounding brackets from IPv6 literals like `[::1]` or `[fe80::1]`

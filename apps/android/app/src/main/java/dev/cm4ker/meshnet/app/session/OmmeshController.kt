@@ -1286,6 +1286,7 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
                 sessionHandler.post {
                     if (transport !== next) return@post
                     transport = null
+                    runCatching { next.close() }
                     handleTransportClosedOnWorker(
                         attemptId = attemptId,
                         target = target,
