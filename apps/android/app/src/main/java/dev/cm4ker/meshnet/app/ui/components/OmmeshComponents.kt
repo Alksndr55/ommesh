@@ -1912,8 +1912,9 @@ fun distanceKm(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double =
 
 fun bearingCompassRu(lat1: Double, lon1: Double, lat2: Double, lon2: Double): String {
     val deg = LosEngine.bearingDeg(lat1, lon1, lat2, lon2)
+    val norm = if (deg.isFinite()) ((deg % 360.0) + 360.0) % 360.0 else 0.0
     val keys = arrayOf("N", "NE", "E", "SE", "S", "SW", "W", "NW")
-    val k = keys[((deg + 22.5) / 45.0).toInt() % 8]
+    val k = keys[((norm + 22.5) / 45.0).toInt() % 8]
     return OmmeshI18n.t("common.compass.$k")
 }
 

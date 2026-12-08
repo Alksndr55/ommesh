@@ -271,6 +271,123 @@ private enum class FollowPillAnchor { FIT, LOCATE }
 
 private const val SURVEY_FOLLOW_ZOOM = 15.5
 
+/** Bundled mutable UI states for NodesScreen so its BoxWithConstraints lambda stays well under Dalvik's 256-register threshold under R8. */
+@androidx.compose.runtime.Stable
+private class NodesScreenUiState(
+    initialGrouping: Boolean,
+    initialFollowPrefCourse: Boolean
+) {
+    var showSilentTemp by mutableStateOf(false)
+    var filterOpen by mutableStateOf(false)
+    var cleanUpOpen by mutableStateOf(false)
+    var grouping by mutableStateOf(initialGrouping)
+    var removingJob by mutableStateOf<Job?>(null)
+    var removingDone by mutableIntStateOf(0)
+    var removingTotal by mutableIntStateOf(0)
+    var removingStopped by mutableStateOf(false)
+    var internalProfileKey by mutableStateOf<String?>(null)
+    var groupNodes by mutableStateOf<List<ContactRecord>?>(null)
+    var pickedCoverageCellId by mutableStateOf<String?>(null)
+    var whoHearsOpen by mutableStateOf(false)
+    var internalSurveyTool by mutableStateOf<SurveyToolState?>(null)
+    var addingHeardKey by mutableStateOf<String?>(null)
+    var lastHearsFitId by mutableStateOf<String?>(null)
+    var lastFittedSurveyId by mutableStateOf<String?>(null)
+    var locating by mutableStateOf(false)
+    var spotMenu by mutableStateOf<LatLon?>(null)
+    var picking by mutableStateOf(false)
+    var pickedKeys by mutableStateOf<Set<String>>(emptySet())
+    var confirmBatchDelete by mutableStateOf(false)
+    var toastMsg by mutableStateOf<String?>(null)
+    var toastDetail by mutableStateOf<String?>(null)
+    var toastActionLabel by mutableStateOf<String?>(null)
+    var toastAction by mutableStateOf<(() -> Unit)?>(null)
+    var overlayLosPair by mutableStateOf<Triple<LosEnd, LosEnd, MeasuredLeg?>?>(null)
+    var camInitialized by mutableStateOf(false)
+    var showPhoneDot by mutableStateOf(false)
+    var followPrefCourse by mutableStateOf(initialFollowPrefCourse)
+    var followMode by mutableStateOf(SurveyFollowMode.LOOSE)
+    var followPillText by mutableStateOf<String?>(null)
+    var followPillAnchor by mutableStateOf(FollowPillAnchor.LOCATE)
+    var courseAnchor by mutableStateOf<CourseAnchor?>(null)
+    var courseDeg by mutableStateOf<Double?>(null)
+    var phoneMoving by mutableStateOf(false)
+    var pendingLocateSize by mutableStateOf(1080f to 1600f)
+    var pendingSurveyStart by mutableStateOf<Boolean?>(null)
+
+    fun showFollowPill(text: String, anchor: FollowPillAnchor) {
+        followPillAnchor = anchor
+        followPillText = text
+    }
+
+    fun showToast(
+        msg: String,
+        detail: String? = null,
+        actionLabel: String? = null,
+        action: (() -> Unit)? = null
+    ) {
+        toastMsg = msg
+        toastDetail = detail
+        toastActionLabel = actionLabel
+        toastAction = action
+    }
+
+    fun showSimpleToast(msg: String) = showToast(msg)
+
+    fun clearToast() {
+        toastMsg = null
+        toastDetail = null
+        toastActionLabel = null
+        toastAction = null
+    }
+}
+
+/** Bundled sheet-body callbacks so NodesScreen's BoxWithConstraints lambda stays compact under R8. */
+private class MeshSheetBodyActions(
+    val onStepBackRoutingTool: () -> Unit,
+    val onCloseAllRoutingToolsAndReturn: () -> Unit,
+    val onDismissRoutingTools: () -> Unit,
+    val onSendLogin: (String, String) -> Unit,
+    val onRelearnReturnPath: (String, String) -> Unit,
+    val onSelectProfile: (String?) -> Unit,
+    val onSetActiveSurveyTool: (SurveyToolState?) -> Unit,
+    val onStepBackSurveyTool: () -> Unit,
+    val onEndSurveyNow: () -> Unit,
+    val onDeleteSurveyNow: (SurveyRecord) -> Unit,
+    val onStartWhoHearsAsk: () -> Unit,
+    val onAddHeard: (dev.cm4ker.meshnet.app.model.DiscoverHitRecord) -> Unit,
+    val onStartSurvey: () -> Unit,
+    val onStopRemove: () -> Unit
+)
+
+/** Bundled profile-sheet callbacks so NodesScreen's BoxWithConstraints lambda stays compact under R8. */
+private class NodeProfileActions(
+    val mutedIds: Set<String>,
+    val onToggleMute: (String) -> Unit,
+    val onOpenConversation: (String) -> Unit,
+    val onOpenNodePage: (String, NodeSubPageKind) -> Unit,
+    val onSendLogin: (String, String) -> Unit,
+    val onRelearnReturnPath: (String, String) -> Unit,
+    val onLogout: (String) -> Unit,
+    val onSendTelemetryReq: (String) -> Unit,
+    val onSendStatusReq: (String) -> Unit,
+    val onRequestOwnerInfo: (String) -> Unit,
+    val onRequestNodeMcrs: (String) -> Unit,
+    val onResetNodeClock: (String) -> Unit,
+    val onForgetNode: (String) -> Unit,
+    val onRestartReadingLine: (String, String, (String?) -> Unit) -> Unit,
+    val onClearNodeReadings: (String, (String?) -> Unit) -> Unit,
+    val onRestoreNodeReadings: (String) -> Unit,
+    val onSetContactFavourite: (String, Boolean) -> Unit,
+    val onRenameContact: (String, String) -> Unit,
+    val onShareContactOverRadio: (String) -> Unit,
+    val onSendCli: (String, String) -> Unit,
+    val onOpenConsole: (String) -> Unit,
+    val onResetContactPath: (String) -> Unit,
+    val onRemoveContact: (String) -> Unit,
+    val onCaptureToolReturnProfile: (String?) -> Unit
+)
+
 /** Draws a crisp 1dp top rim following the top edge & top rounded corners of a bottom sheet. */
 private fun Modifier.sheetTopBorder(color: Color, cornerRadiusDp: Dp): Modifier = drawWithContent {
     drawContent()
@@ -391,7 +508,12 @@ fun NodesScreen(
         val savedDays = mapPrefs.getInt("mesh_silent_days", 0)
         mutableStateOf(if (savedDays > 0) savedDays else null)
     }
-    var showSilentTemp by remember { mutableStateOf(false) }
+    val ui = remember {
+        NodesScreenUiState(
+            initialGrouping = mapPrefs.getBoolean("grouping_on", true),
+            initialFollowPrefCourse = mapPrefs.getBoolean("survey_follow_course", true)
+        )
+    }
 
     fun updateKindFilter(next: NodeKindFilter) {
         kindFilter = next
@@ -407,48 +529,23 @@ fun NodesScreen(
     }
     fun updateSilentDays(next: Int?) {
         silentDays = next
-        showSilentTemp = false
+        ui.showSilentTemp = false
         mapPrefs.edit().putInt("mesh_silent_days", next ?: 0).apply()
     }
 
-    var filterOpen by remember { mutableStateOf(false) }
-    var cleanUpOpen by remember { mutableStateOf(false) }
-    var grouping by remember { mutableStateOf(mapPrefs.getBoolean("grouping_on", true)) }
-    var removingJob by remember { mutableStateOf<Job?>(null) }
-    var removingDone by remember { mutableIntStateOf(0) }
-    var removingTotal by remember { mutableIntStateOf(0) }
-    var removingStopped by remember { mutableStateOf(false) }
-    var internalProfileKey by remember { mutableStateOf<String?>(null) }
-    val activeProfileKey = if (onSelectProfile != null) selectedProfileKey else internalProfileKey
+    val activeProfileKey = if (onSelectProfile != null) selectedProfileKey else ui.internalProfileKey
     val setActiveProfileKey: (String?) -> Unit = { key ->
-        if (onSelectProfile != null) onSelectProfile(key) else internalProfileKey = key
+        if (onSelectProfile != null) onSelectProfile(key) else ui.internalProfileKey = key
     }
     val activeProfileContact = remember(activeProfileKey, snapshot.contacts) {
         activeProfileKey?.let { key ->
             snapshot.contacts.find { it.publicKey.equals(key, ignoreCase = true) }
         }
     }
-    var groupNodes by remember { mutableStateOf<List<ContactRecord>?>(null) }
-    var pickedCoverageCellId by remember { mutableStateOf<String?>(null) }
-    var whoHearsOpen by remember { mutableStateOf(false) }
-    var internalSurveyTool by remember { mutableStateOf<SurveyToolState?>(null) }
-    val activeSurveyTool = if (onSurveyToolChange != null) surveyTool else internalSurveyTool
+    val activeSurveyTool = if (onSurveyToolChange != null) surveyTool else ui.internalSurveyTool
     val setActiveSurveyTool: (SurveyToolState?) -> Unit = { next ->
-        if (onSurveyToolChange != null) onSurveyToolChange(next) else internalSurveyTool = next
+        if (onSurveyToolChange != null) onSurveyToolChange(next) else ui.internalSurveyTool = next
     }
-    var addingHeardKey by remember { mutableStateOf<String?>(null) }
-    var lastHearsFitId by remember { mutableStateOf<String?>(null) }
-    var lastFittedSurveyId by remember { mutableStateOf<String?>(null) }
-    var locating by remember { mutableStateOf(false) }
-    var spotMenu by remember { mutableStateOf<LatLon?>(null) }
-    var picking by remember { mutableStateOf(false) }
-    var pickedKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
-    var confirmBatchDelete by remember { mutableStateOf(false) }
-    var toastMsg by remember { mutableStateOf<String?>(null) }
-    var toastDetail by remember { mutableStateOf<String?>(null) }
-    var toastActionLabel by remember { mutableStateOf<String?>(null) }
-    var toastAction by remember { mutableStateOf<(() -> Unit)?>(null) }
-    var overlayLosPair by remember { mutableStateOf<Triple<LosEnd, LosEnd, MeasuredLeg?>?>(null) }
 
     val surveyState by SurveyStore.state.collectAsState()
     val runningSurvey = remember(surveyState.run?.id, surveyState.list) {
@@ -472,14 +569,14 @@ fun NodesScreen(
         CommunityCoverageStore.hydrateIfOn(context)
     }
     LaunchedEffect(coverageLayer.on) {
-        if (!coverageLayer.on) pickedCoverageCellId = null
+        if (!coverageLayer.on) ui.pickedCoverageCellId = null
     }
-    val pickedCell = remember(pickedCoverageCellId, coverageLayer.data, coverageLayer.on) {
-        if (!coverageLayer.on) null else pickedCoverageCellId?.let { CommunityCoverageStore.findCell(coverageLayer.data, it) }
+    val pickedCell = remember(ui.pickedCoverageCellId, coverageLayer.data, coverageLayer.on) {
+        if (!coverageLayer.on) null else ui.pickedCoverageCellId?.let { CommunityCoverageStore.findCell(coverageLayer.data, it) }
     }
-    LaunchedEffect(pickedCoverageCellId, pickedCell) {
-        if (pickedCoverageCellId != null && pickedCell == null && coverageLayer.data != null) {
-            pickedCoverageCellId = null
+    LaunchedEffect(ui.pickedCoverageCellId, pickedCell) {
+        if (ui.pickedCoverageCellId != null && pickedCell == null && coverageLayer.data != null) {
+            ui.pickedCoverageCellId = null
         }
     }
 
@@ -492,7 +589,7 @@ fun NodesScreen(
         snapshot.discoveredNodes,
         routingState,
         activeProfileContact?.publicKey,
-        whoHearsOpen,
+        ui.whoHearsOpen,
         displayedSurvey,
         pickedSurveyPointIdx,
         pickedCell
@@ -504,7 +601,7 @@ fun NodesScreen(
                 surveyOverlay(displayedSurvey, pickedSurveyPointIdx, snapshot)
             pickedCell != null ->
                 coverageOverlay(pickedCell, snapshot)
-            whoHearsOpen ->
+            ui.whoHearsOpen ->
                 hearsOverlay(snapshot)
             routingEngine != null ->
                 routingEngine.computeOverlay(activeProfileContact?.publicKey)
@@ -519,38 +616,24 @@ fun NodesScreen(
 
     // Draw-phase-only geographic camera (0 recompositions during pan/pinch/fling/flyTo!)
     val camera = rememberMapCameraState(baseLat, baseLon, 10.5)
-    var camInitialized by remember { mutableStateOf(false) }
-    var showPhoneDot by remember { mutableStateOf(false) }
 
     val phoneState by PhoneLocationStore.state.collectAsState()
-    var followPrefCourse by remember { mutableStateOf(mapPrefs.getBoolean("survey_follow_course", true)) }
-    var followMode by remember { mutableStateOf(SurveyFollowMode.LOOSE) }
-    var followPillText by remember { mutableStateOf<String?>(null) }
-    var followPillAnchor by remember { mutableStateOf(FollowPillAnchor.LOCATE) }
-    var courseAnchor by remember { mutableStateOf<CourseAnchor?>(null) }
-    var courseDeg by remember { mutableStateOf<Double?>(null) }
-    var phoneMoving by remember { mutableStateOf(false) }
 
-    fun showFollowPill(text: String, anchor: FollowPillAnchor) {
-        followPillAnchor = anchor
-        followPillText = text
-    }
-
-    LaunchedEffect(followPillText, followPillAnchor) {
-        if (followPillText != null) {
+    LaunchedEffect(ui.followPillText, ui.followPillAnchor) {
+        if (ui.followPillText != null) {
             delay(1_800L)
-            followPillText = null
+            ui.followPillText = null
         }
     }
 
     LaunchedEffect(isSurveying) {
         if (isSurveying) {
-            showPhoneDot = true
-            followMode = if (followPrefCourse) SurveyFollowMode.COURSE else SurveyFollowMode.NORTH
+            ui.showPhoneDot = true
+            ui.followMode = if (ui.followPrefCourse) SurveyFollowMode.COURSE else SurveyFollowMode.NORTH
         } else {
-            followMode = SurveyFollowMode.LOOSE
-            courseAnchor = null
-            phoneMoving = false
+            ui.followMode = SurveyFollowMode.LOOSE
+            ui.courseAnchor = null
+            ui.phoneMoving = false
             if (abs(camera.bearing) >= 0.5) {
                 camera.resetBearingNorth(scope)
             }
@@ -567,9 +650,9 @@ fun NodesScreen(
 
     LaunchedEffect(activeRoutingTool) {
         if (activeRoutingTool != null) {
-            pickedCoverageCellId = null
-            groupNodes = null
-            whoHearsOpen = false
+            ui.pickedCoverageCellId = null
+            ui.groupNodes = null
+            ui.whoHearsOpen = false
             setActiveSurveyTool(null)
             if (sheetFracAnim.value < 0.44f) {
                 sheetFracAnim.animateTo(0.50f, tween(210))
@@ -578,9 +661,9 @@ fun NodesScreen(
     }
     LaunchedEffect(activeSurveyTool?.view, activeSurveyTool?.point) {
         if (activeSurveyTool != null) {
-            pickedCoverageCellId = null
-            groupNodes = null
-            whoHearsOpen = false
+            ui.pickedCoverageCellId = null
+            ui.groupNodes = null
+            ui.whoHearsOpen = false
             val target = if (activeSurveyTool.view == SurveyView.RUN && activeSurveyTool.point == null) 0.34f else 0.48f
             if (sheetFracAnim.value < target - 0.04f || activeSurveyTool.view == SurveyView.RUN) {
                 sheetFracAnim.animateTo(target, tween(210))
@@ -588,30 +671,27 @@ fun NodesScreen(
         }
     }
 
-    LaunchedEffect(toastMsg, toastActionLabel) {
-        if (toastMsg != null) {
-            delay(if (toastActionLabel != null) 8_000L else 2_200L)
-            toastMsg = null
-            toastDetail = null
-            toastActionLabel = null
-            toastAction = null
+    LaunchedEffect(ui.toastMsg, ui.toastActionLabel) {
+        if (ui.toastMsg != null) {
+            delay(if (ui.toastActionLabel != null) 8_000L else 2_200L)
+            ui.clearToast()
         }
     }
 
     // After "+ Добавить" on an unknown repeater in WhoHears, open its profile once the contact is stored.
-    LaunchedEffect(addingHeardKey, snapshot.contacts) {
-        val targetKey = addingHeardKey ?: return@LaunchedEffect
+    LaunchedEffect(ui.addingHeardKey, snapshot.contacts) {
+        val targetKey = ui.addingHeardKey ?: return@LaunchedEffect
         val added = snapshot.contacts.find { it.publicKey.equals(targetKey, ignoreCase = true) }
         if (added != null) {
-            addingHeardKey = null
-            whoHearsOpen = false
+            ui.addingHeardKey = null
+            ui.whoHearsOpen = false
             setActiveProfileKey(added.publicKey)
         }
     }
-    LaunchedEffect(addingHeardKey) {
-        if (addingHeardKey != null) {
+    LaunchedEffect(ui.addingHeardKey) {
+        if (ui.addingHeardKey != null) {
             delay(5_000L)
-            addingHeardKey = null
+            ui.addingHeardKey = null
         }
     }
 
@@ -635,8 +715,8 @@ fun NodesScreen(
             selfLon = if (selfHasPos) self!!.lon else null
         )
     }
-    val nodeOrderAllSilent = remember(snapshot.contacts, snapshot.logins, query, kindFilter, effectiveSort, pinnedFirst, showSilentTemp, self) {
-        if (!showSilentTemp || silentDays == null) null else {
+    val nodeOrderAllSilent = remember(snapshot.contacts, snapshot.logins, query, kindFilter, effectiveSort, pinnedFirst, ui.showSilentTemp, self) {
+        if (!ui.showSilentTemp || silentDays == null) null else {
             DomainHelpers.filterAndSortNodes(
                 contacts = snapshot.contacts,
                 logins = snapshot.logins,
@@ -651,18 +731,18 @@ fun NodesScreen(
             )
         }
     }
-    val filteredNodes = if (showSilentTemp && nodeOrderAllSilent != null) nodeOrderAllSilent.contacts else nodeOrderStrict.contacts
+    val filteredNodes = if (ui.showSilentTemp && nodeOrderAllSilent != null) nodeOrderAllSilent.contacts else nodeOrderStrict.contacts
     val hiddenSilentCount = nodeOrderStrict.hiddenSilent
-    val visiblePickedKeys = remember(pickedKeys, filteredNodes) {
-        if (pickedKeys.isEmpty()) emptyList() else {
+    val visiblePickedKeys = remember(ui.pickedKeys, filteredNodes) {
+        if (ui.pickedKeys.isEmpty()) emptyList() else {
             val vis = filteredNodes.mapTo(HashSet(filteredNodes.size)) { it.publicKey }
-            pickedKeys.filter { it in vis }
+            ui.pickedKeys.filter { it in vis }
         }
     }
 
     val activeRun = surveyState.run
     val showSurveyBadge = runningSurvey != null && activeRun != null &&
-        activeRoutingTool == null && pickedCoverageCellId == null && !whoHearsOpen &&
+        activeRoutingTool == null && ui.pickedCoverageCellId == null && !ui.whoHearsOpen &&
         (activeSurveyTool == null || activeSurveyTool.view == SurveyView.RUN)
     val badgeExtraTopPx = if (showSurveyBadge) 84f * density.density else 0f
     val mapPadTopPx = statusBarTopPx + 56f * density.density + badgeExtraTopPx
@@ -721,18 +801,18 @@ fun NodesScreen(
     }
 
     fun locatePhone(viewW: Float, viewH: Float) {
-        if (locating) return
-        locating = true
+        if (ui.locating) return
+        ui.locating = true
         val coverFrac = if (activeProfileContact != null) profileSheetFracAnim.value else sheetFracAnim.value
         scope.launch {
             val res = PhoneLocationStore.locateOnce(context)
-            locating = false
+            ui.locating = false
             res.onSuccess { fix ->
-                showPhoneDot = true
+                ui.showPhoneDot = true
                 val center = visibleCenterFor(viewW, viewH, coverFrac)
                 camera.easeTo(fix.lat, fix.lon, max(14.0, camera.zoom), viewW, viewH, density.density, scope, center.x, center.y)
             }.onFailure {
-                toastMsg = locateErrorMessageRu(PhoneLocationStore.state.value.problem)
+                ui.toastMsg = locateErrorMessageRu(PhoneLocationStore.state.value.problem)
                 if (selfHasPos) {
                     val center = visibleCenterFor(viewW, viewH, coverFrac)
                     camera.easeTo(self!!.lat, self.lon, max(13.0, camera.zoom), viewW, viewH, density.density, scope, center.x, center.y)
@@ -741,39 +821,25 @@ fun NodesScreen(
         }
     }
 
-    fun showToast(
-        msg: String,
-        detail: String? = null,
-        actionLabel: String? = null,
-        action: (() -> Unit)? = null
-    ) {
-        toastMsg = msg
-        toastDetail = detail
-        toastActionLabel = actionLabel
-        toastAction = action
-    }
-
-    fun showSimpleToast(msg: String) = showToast(msg)
-
     fun stopSequentialRemove() {
-        removingStopped = true
-        removingJob?.cancel()
-        removingJob = null
+        ui.removingStopped = true
+        ui.removingJob?.cancel()
+        ui.removingJob = null
     }
 
     fun runSequentialRemove(keys: List<String>) {
-        if (keys.isEmpty() || removingJob != null) return
-        removingStopped = false
-        removingDone = 0
-        removingTotal = keys.size
+        if (keys.isEmpty() || ui.removingJob != null) return
+        ui.removingStopped = false
+        ui.removingDone = 0
+        ui.removingTotal = keys.size
         val removedKeys = ArrayList<String>(keys.size)
-        removingJob = scope.launch {
+        ui.removingJob = scope.launch {
             try {
                 for (pk in keys) {
-                    if (removingStopped || latestSnapshot.status != SessionStatus.READY) break
+                    if (ui.removingStopped || latestSnapshot.status != SessionStatus.READY) break
                     onRemoveContact(pk)
                     removedKeys.add(pk)
-                    removingDone += 1
+                    ui.removingDone += 1
                     // Wait briefly for the radio to confirm contact removal before sending the next one
                     val deadline = System.currentTimeMillis() + 1_200L
                     while (System.currentTimeMillis() < deadline) {
@@ -784,20 +850,17 @@ fun NodesScreen(
                 }
             } finally {
                 val count = removedKeys.size
-                removingJob = null
-                removingTotal = 0
-                removingDone = 0
+                ui.removingJob = null
+                ui.removingTotal = 0
+                ui.removingDone = 0
                 if (count > 0) {
                     val canRestore = controller != null
-                    showToast(
+                    ui.showToast(
                         msg = OmmeshI18n.t("contacts.cleanUp.removed", count = count, lang = lang),
                         actionLabel = if (canRestore) OmmeshI18n.t("common.undo", lang = lang) else null,
                         action = if (canRestore) {
                             {
-                                toastMsg = null
-                                toastDetail = null
-                                toastActionLabel = null
-                                toastAction = null
+                                ui.clearToast()
                                 scope.launch {
                                     var restored = 0
                                     for (rk in removedKeys) {
@@ -807,7 +870,7 @@ fun NodesScreen(
                                         delay(220)
                                     }
                                     if (restored > 0) {
-                                        showSimpleToast(OmmeshI18n.t("contacts.cleanUp.putBack", count = restored, lang = lang))
+                                        ui.showSimpleToast(OmmeshI18n.t("contacts.cleanUp.putBack", count = restored, lang = lang))
                                     }
                                 }
                             }
@@ -821,22 +884,22 @@ fun NodesScreen(
     fun launchSurveyNow(fromHold: Boolean) {
         val ctrl = controller
         if (ctrl == null || snapshot.status != SessionStatus.READY) {
-            showSimpleToast(OmmeshI18n.t("tools.survey.needRadio", lang = lang))
+            ui.showSimpleToast(OmmeshI18n.t("tools.survey.needRadio", lang = lang))
             return
         }
         val id = SurveyStore.startSurvey(context, ctrl) { msg, detail ->
-            showToast(msg, detail)
+            ui.showToast(msg, detail)
         } ?: return
         if (fromHold) {
             SurveyStore.markHoldUsed(context)
         }
         onDismissRoutingTools()
-        pickedCoverageCellId = null
-        groupNodes = null
-        whoHearsOpen = false
+        ui.pickedCoverageCellId = null
+        ui.groupNodes = null
+        ui.whoHearsOpen = false
         setActiveSurveyTool(SurveyToolState(view = SurveyView.RUN, id = id))
         if (fromHold) {
-            showToast(
+            ui.showToast(
                 msg = OmmeshI18n.t("tools.survey.started", lang = lang),
                 detail = OmmeshI18n.t("tools.survey.startedDetail", lang = lang),
                 actionLabel = OmmeshI18n.t("common.cancel", lang = lang),
@@ -844,10 +907,7 @@ fun NodesScreen(
                     val stopped = SurveyStore.stopSurvey(context, ctrl)
                     if (stopped != null) SurveyStore.deleteSurvey(context, stopped.id)
                     setActiveSurveyTool(null)
-                    toastMsg = null
-                    toastDetail = null
-                    toastActionLabel = null
-                    toastAction = null
+                    ui.clearToast()
                 }
             )
         }
@@ -865,22 +925,19 @@ fun NodesScreen(
                 SurveyPhase.OFFLINE -> OmmeshI18n.t("tools.survey.emptyOffline", lang = lang)
                 else -> null
             }
-            showToast(OmmeshI18n.t("tools.survey.empty", lang = lang), reason)
+            ui.showToast(OmmeshI18n.t("tools.survey.empty", lang = lang), reason)
         }
     }
 
     fun deleteSurveyNow(rec: SurveyRecord) {
         val gone = SurveyStore.deleteSurvey(context, rec.id) ?: return
         setActiveSurveyTool(null)
-        showToast(
+        ui.showToast(
             msg = OmmeshI18n.t("tools.survey.deleted", lang = lang),
             actionLabel = OmmeshI18n.t("common.undo", lang = lang),
             action = {
                 SurveyStore.restoreSurvey(context, gone)
-                toastMsg = null
-                toastDetail = null
-                toastActionLabel = null
-                toastAction = null
+                ui.clearToast()
             }
         )
     }
@@ -899,7 +956,7 @@ fun NodesScreen(
             }
             tool.view == SurveyView.LIST -> {
                 setActiveSurveyTool(null)
-                whoHearsOpen = true
+                ui.whoHearsOpen = true
             }
             tool.view == SurveyView.RUN -> {
                 // Collapse the card; the survey keeps running under SurveyStrip.
@@ -908,19 +965,17 @@ fun NodesScreen(
         }
     }
 
-    var pendingLocateSize by remember { mutableStateOf(1080f to 1600f) }
-    var pendingSurveyStart by remember { mutableStateOf<Boolean?>(null) }
     val locPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { granted ->
-        val surveyFromHold = pendingSurveyStart
-        pendingSurveyStart = null
+        val surveyFromHold = ui.pendingSurveyStart
+        ui.pendingSurveyStart = null
         if (granted.values.any { it }) {
             if (surveyFromHold != null) {
                 launchSurveyNow(surveyFromHold)
             } else {
-                locatePhone(pendingLocateSize.first.coerceAtLeast(400f), pendingLocateSize.second.coerceAtLeast(800f))
+                locatePhone(ui.pendingLocateSize.first.coerceAtLeast(400f), ui.pendingLocateSize.second.coerceAtLeast(800f))
             }
         } else {
-            showToast(
+            ui.showToast(
                 msg = OmmeshI18n.t("radio.locate.denied", lang = lang),
                 actionLabel = OmmeshI18n.t("node.page.settings", lang = lang),
                 action = {
@@ -938,13 +993,13 @@ fun NodesScreen(
 
     fun requestAndStartSurvey(fromHold: Boolean) {
         if (snapshot.status != SessionStatus.READY) {
-            showSimpleToast(OmmeshI18n.t("tools.survey.needRadio", lang = lang))
+            ui.showSimpleToast(OmmeshI18n.t("tools.survey.needRadio", lang = lang))
             return
         }
         if (PhoneLocationStore.hasPermission(context)) {
             launchSurveyNow(fromHold)
         } else {
-            pendingSurveyStart = fromHold
+            ui.pendingSurveyStart = fromHold
             locPermLauncher.launch(
                 arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
             )
@@ -983,7 +1038,7 @@ fun NodesScreen(
         androidx.compose.runtime.derivedStateOf { sheetFracAnim.value > 0.75f }
     }
     // Back button steps: close active routing tool -> dismiss profile sheet -> exit picking -> close map tool/group -> fold full sheet to half
-    BackHandler(enabled = activeRoutingTool != null || activeProfileContact != null || picking || groupNodes != null || pickedCoverageCellId != null || activeSurveyTool != null || whoHearsOpen || sheetExpandedForBack) {
+    BackHandler(enabled = activeRoutingTool != null || activeProfileContact != null || ui.picking || ui.groupNodes != null || ui.pickedCoverageCellId != null || activeSurveyTool != null || ui.whoHearsOpen || sheetExpandedForBack) {
         when {
             activeRoutingTool != null -> {
                 if (activeRoutingTool is MeshRoutingTool.Route && activeRoutingTool.draft != null) {
@@ -993,17 +1048,66 @@ fun NodesScreen(
                 }
             }
             activeProfileContact != null -> dismissProfileSheet()
-            picking -> {
-                picking = false
-                pickedKeys = emptySet()
+            ui.picking -> {
+                ui.picking = false
+                ui.pickedKeys = emptySet()
             }
-            pickedCoverageCellId != null -> pickedCoverageCellId = null
+            ui.pickedCoverageCellId != null -> ui.pickedCoverageCellId = null
             activeSurveyTool != null -> stepBackSurveyTool()
-            whoHearsOpen -> whoHearsOpen = false
-            groupNodes != null -> groupNodes = null
+            ui.whoHearsOpen -> ui.whoHearsOpen = false
+            ui.groupNodes != null -> ui.groupNodes = null
             else -> scope.launch { sheetFracAnim.animateTo(0.46f, tween(210)) }
         }
     }
+
+    val sheetActions = MeshSheetBodyActions(
+        onStepBackRoutingTool = onStepBackRoutingTool,
+        onCloseAllRoutingToolsAndReturn = onCloseAllRoutingToolsAndReturn,
+        onDismissRoutingTools = onDismissRoutingTools,
+        onSendLogin = onSendLogin,
+        onRelearnReturnPath = onRelearnReturnPath,
+        onSelectProfile = setActiveProfileKey,
+        onSetActiveSurveyTool = setActiveSurveyTool,
+        onStepBackSurveyTool = ::stepBackSurveyTool,
+        onEndSurveyNow = ::endSurveyNow,
+        onDeleteSurveyNow = ::deleteSurveyNow,
+        onStartWhoHearsAsk = ::startWhoHearsAsk,
+        onAddHeard = { reply ->
+            if (reply.keyHex.length == 64 && ui.addingHeardKey == null) {
+                ui.addingHeardKey = reply.keyHex
+                onAddHeardContact(reply.keyHex, reply.nodeType.coerceAtLeast(1))
+            }
+        },
+        onStartSurvey = { requestAndStartSurvey(fromHold = false) },
+        onStopRemove = ::stopSequentialRemove
+    )
+
+    val profileActions = NodeProfileActions(
+        mutedIds = mutedIds,
+        onToggleMute = onToggleMute,
+        onOpenConversation = onOpenConversation,
+        onOpenNodePage = onOpenNodePage,
+        onSendLogin = onSendLogin,
+        onRelearnReturnPath = onRelearnReturnPath,
+        onLogout = onLogout,
+        onSendTelemetryReq = onSendTelemetryReq,
+        onSendStatusReq = onSendStatusReq,
+        onRequestOwnerInfo = onRequestOwnerInfo,
+        onRequestNodeMcrs = onRequestNodeMcrs,
+        onResetNodeClock = onResetNodeClock,
+        onForgetNode = onForgetNode,
+        onRestartReadingLine = onRestartReadingLine,
+        onClearNodeReadings = onClearNodeReadings,
+        onRestoreNodeReadings = onRestoreNodeReadings,
+        onSetContactFavourite = onSetContactFavourite,
+        onRenameContact = onRenameContact,
+        onShareContactOverRadio = onShareContactOverRadio,
+        onSendCli = onSendCli,
+        onOpenConsole = onOpenConsole,
+        onResetContactPath = onResetContactPath,
+        onRemoveContact = onRemoveContact,
+        onCaptureToolReturnProfile = onCaptureToolReturnProfile
+    )
 
     BoxWithConstraints(
         modifier = Modifier
@@ -1012,8 +1116,8 @@ fun NodesScreen(
     ) {
         val totalHeightPx = with(density) { maxHeight.toPx() }.coerceAtLeast(1f)
         val totalWidthPx = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
-        val showDefaultListChrome = !picking && activeRoutingTool == null && groupNodes == null &&
-            pickedCoverageCellId == null && !whoHearsOpen && activeSurveyTool == null
+        val showDefaultListChrome = !ui.picking && activeRoutingTool == null && ui.groupNodes == null &&
+            ui.pickedCoverageCellId == null && !ui.whoHearsOpen && activeSurveyTool == null
         val listHiddenForProfile = activeProfileContact != null && activeRoutingTool == null
         // Clamp full sheet cleanly right below the status-bar inset (matching Mesh.tsx:1097)
         val fullSheetHPx = (totalHeightPx - statusBarTopPx - 8f * density.density).coerceAtLeast(totalHeightPx * 0.65f)
@@ -1026,8 +1130,8 @@ fun NodesScreen(
 
         // Center initial view on radio in the visible safe area above the half-open list sheet (once measured)
         LaunchedEffect(totalWidthPx, totalHeightPx) {
-            if (!camInitialized && totalHeightPx > 100f) {
-                camInitialized = true
+            if (!ui.camInitialized && totalHeightPx > 100f) {
+                ui.camInitialized = true
                 val center = visibleCenterFor(totalWidthPx, totalHeightPx, sheetFracAnim.value)
                 camera.snapPointTo(baseLat, baseLon, camera.zoom, totalWidthPx, totalHeightPx, density.density, center.x, center.y)
             }
@@ -1037,7 +1141,7 @@ fun NodesScreen(
         LaunchedEffect(focusTarget?.first, totalWidthPx, totalHeightPx) {
             val pt = focusTarget?.second ?: return@LaunchedEffect
             if (totalHeightPx > 100f && hasValidPosition(pt.lat, pt.lon)) {
-                camInitialized = true
+                ui.camInitialized = true
                 val center = visibleCenterFor(totalWidthPx, totalHeightPx, sheetFracAnim.value)
                 camera.easeTo(pt.lat, pt.lon, max(camera.zoom, 14.5), totalWidthPx, totalHeightPx, density.density, scope, center.x, center.y)
             }
@@ -1046,11 +1150,11 @@ fun NodesScreen(
         // "Who hears me" asked: go to this radio, then fit every answering repeater once listening finishes (Mesh.tsx:900-914).
         val hearsAt = snapshot.whoHears.atMs
         val hearsListening = snapshot.whoHears.listening
-        LaunchedEffect(whoHearsOpen, hearsAt, hearsListening, isSurveying, totalWidthPx, totalHeightPx) {
-            if (!whoHearsOpen || isSurveying || hearsAt == null || totalHeightPx <= 100f) return@LaunchedEffect
+        LaunchedEffect(ui.whoHearsOpen, hearsAt, hearsListening, isSurveying, totalWidthPx, totalHeightPx) {
+            if (!ui.whoHearsOpen || isSurveying || hearsAt == null || totalHeightPx <= 100f) return@LaunchedEffect
             val fitId = "hears:$hearsAt:${if (hearsListening) "asked" else "answered"}"
-            if (fitId == lastHearsFitId) return@LaunchedEffect
-            lastHearsFitId = fitId
+            if (fitId == ui.lastHearsFitId) return@LaunchedEffect
+            ui.lastHearsFitId = fitId
             val pts = buildList {
                 if (selfHasPos) add(LatLon(self!!.lat, self.lon))
                 if (!hearsListening) {
@@ -1084,22 +1188,22 @@ fun NodesScreen(
 
         // Live survey follow camera (COURSE / NORTH / ALL) matching MapView.tsx
         val latestFix = phoneState.fix
-        LaunchedEffect(isSurveying, followMode, latestFix?.atMs, runningSurvey?.points?.size, totalWidthPx, totalHeightPx) {
+        LaunchedEffect(isSurveying, ui.followMode, latestFix?.atMs, runningSurvey?.points?.size, totalWidthPx, totalHeightPx) {
             if (!isSurveying || totalHeightPx <= 100f) return@LaunchedEffect
             if (latestFix != null) {
-                val step = geoCourseStep(courseAnchor, latestFix, courseDeg)
-                courseAnchor = step.from
-                courseDeg = step.course
-                phoneMoving = step.moving
+                val step = geoCourseStep(ui.courseAnchor, latestFix, ui.courseDeg)
+                ui.courseAnchor = step.from
+                ui.courseDeg = step.course
+                ui.phoneMoving = step.moving
             }
             val coverFrac = if (activeProfileContact != null) profileSheetFracAnim.value else sheetFracAnim.value
             val visibleH = max(140f, (1f - coverFrac) * totalHeightPx)
             val safeTop = (statusBarTopPx + 28f * density.density + badgeExtraTopPx).coerceIn(0f, visibleH * 0.42f)
-            when (followMode) {
+            when (ui.followMode) {
                 SurveyFollowMode.COURSE, SurveyFollowMode.NORTH -> {
                     val fix = latestFix ?: return@LaunchedEffect
-                    val wantBearing = if (followMode == SurveyFollowMode.COURSE && courseDeg != null) courseDeg!! else 0.0
-                    val targetY = safeTop + (visibleH - safeTop) * (if (followMode == SurveyFollowMode.COURSE && phoneMoving) 0.62f else 0.50f)
+                    val wantBearing = if (ui.followMode == SurveyFollowMode.COURSE && ui.courseDeg != null) ui.courseDeg!! else 0.0
+                    val targetY = safeTop + (visibleH - safeTop) * (if (ui.followMode == SurveyFollowMode.COURSE && ui.phoneMoving) 0.62f else 0.50f)
                     camera.easeTo(
                         targetLat = fix.lat,
                         targetLon = fix.lon,
@@ -1144,9 +1248,9 @@ fun NodesScreen(
         LaunchedEffect(activeSurveyTool?.view, activeSurveyTool?.id, totalWidthPx, totalHeightPx) {
             val tool = activeSurveyTool
             if (tool == null || tool.view != SurveyView.SUMMARY || tool.id == null || totalHeightPx <= 100f) return@LaunchedEffect
-            if (tool.id == lastFittedSurveyId) return@LaunchedEffect
+            if (tool.id == ui.lastFittedSurveyId) return@LaunchedEffect
             val s = surveyState.list.firstOrNull { it.id == tool.id } ?: return@LaunchedEffect
-            lastFittedSurveyId = tool.id
+            ui.lastFittedSurveyId = tool.id
             if (s.points.isNotEmpty()) {
                 camera.fitPoints(
                     pts = s.points.map { LatLon(it.lat, it.lon) },
@@ -1258,20 +1362,20 @@ fun NodesScreen(
         }
 
         // Full-bleed Mesh Map Canvas behind the GPU-translated sheets (strictly clipped, 0 recompositions on pan/pinch/fling!)
-        val heardMapKeys = remember(whoHearsOpen, snapshot.discoveredNodes, activeOverlay.heard) {
+        val heardMapKeys = remember(ui.whoHearsOpen, snapshot.discoveredNodes, activeOverlay.heard) {
             buildSet {
-                if (whoHearsOpen) {
+                if (ui.whoHearsOpen) {
                     snapshot.discoveredNodes.forEach { add(it.keyHex.lowercase(Locale.US)) }
                 }
                 addAll(activeOverlay.heard)
             }
         }
-        val communityOnlyKey = remember(activeProfileContact, activeRoutingTool, activeSurveyTool, whoHearsOpen) {
-            if (activeRoutingTool == null && activeSurveyTool == null && !whoHearsOpen && activeProfileContact?.type == 2) {
+        val communityOnlyKey = remember(activeProfileContact, activeRoutingTool, activeSurveyTool, ui.whoHearsOpen) {
+            if (activeRoutingTool == null && activeSurveyTool == null && !ui.whoHearsOpen && activeProfileContact?.type == 2) {
                 activeProfileContact.publicKey.lowercase(Locale.US)
             } else null
         }
-        val canTapCoverageCell = activeRoutingTool == null && activeSurveyTool == null && !whoHearsOpen
+        val canTapCoverageCell = activeRoutingTool == null && activeSurveyTool == null && !ui.whoHearsOpen
         val pauseSelfPulseProvider = remember(listState, profileScrollState) {
             {
                 sheetFracAnim.value > 0.80f ||
@@ -1305,24 +1409,24 @@ fun NodesScreen(
                 communityCoverage = if (coverageLayer.on) coverageLayer.data else null,
                 communityOnlyKey = communityOnlyKey,
                 canTapCoverageCell = canTapCoverageCell,
-                pickedCoverageCellId = pickedCoverageCellId,
+                pickedCoverageCellId = ui.pickedCoverageCellId,
                 displayedSurvey = displayedSurvey,
                 surveyOnlyKey = surveyOnlyKey,
                 pickedSurveyPointIdx = pickedSurveyPointIdx,
                 isSurveying = isSurveying,
-                grouping = grouping,
-                phoneFix = if (showPhoneDot || isSurveying) phoneState.fix?.let { LatLon(it.lat, it.lon) } else null,
-                phoneAccuracyM = if (showPhoneDot || isSurveying) phoneState.fix?.accuracy else null,
-                phoneCourseDeg = if (isSurveying) courseDeg else null,
-                phoneMoving = isSurveying && phoneMoving,
+                grouping = ui.grouping,
+                phoneFix = if (ui.showPhoneDot || isSurveying) phoneState.fix?.let { LatLon(it.lat, it.lon) } else null,
+                phoneAccuracyM = if (ui.showPhoneDot || isSurveying) phoneState.fix?.accuracy else null,
+                phoneCourseDeg = if (isSurveying) ui.courseDeg else null,
+                phoneMoving = isSurveying && ui.phoneMoving,
                 topSafePx = statusBarTopPx,
                 visibleBottomPxProvider = visibleBottomPxProvider,
                 pauseSelfPulseProvider = pauseSelfPulseProvider,
                 camera = camera,
                 scope = scope,
                 onUserMove = {
-                    if (followMode != SurveyFollowMode.LOOSE) {
-                        followMode = SurveyFollowMode.LOOSE
+                    if (ui.followMode != SurveyFollowMode.LOOSE) {
+                        ui.followMode = SurveyFollowMode.LOOSE
                     }
                 },
                 onTapEmpty = {
@@ -1332,16 +1436,16 @@ fun NodesScreen(
                             routingEngine?.setNeighbourLink(null)
                         tool != null -> {}
                         activeProfileContact != null -> dismissProfileSheet()
-                        pickedCoverageCellId != null -> pickedCoverageCellId = null
-                        groupNodes != null -> groupNodes = null
+                        ui.pickedCoverageCellId != null -> ui.pickedCoverageCellId = null
+                        ui.groupNodes != null -> ui.groupNodes = null
                     }
                 },
                 onSelectSurveyPoint = { pointIdx ->
                     val s = displayedSurvey ?: return@MeshMapCanvas
                     if (activeProfileContact != null) setActiveProfileKey(null)
-                    groupNodes = null
-                    pickedCoverageCellId = null
-                    whoHearsOpen = false
+                    ui.groupNodes = null
+                    ui.pickedCoverageCellId = null
+                    ui.whoHearsOpen = false
                     val isRun = surveyState.run?.id == s.id
                     setActiveSurveyTool(
                         SurveyToolState(
@@ -1360,7 +1464,7 @@ fun NodesScreen(
                             if (nk == tool.key) {
                                 // Destination node itself — tapping it is a no-op
                             } else if (node.type != 2) {
-                                toastMsg = OmmeshI18n.t("tools.onlyRepeaters", lang = lang)
+                                ui.toastMsg = OmmeshI18n.t("tools.onlyRepeaters", lang = lang)
                             } else {
                                 val base = tool.draft ?: snapshot.contacts
                                     .find { it.publicKey.equals(tool.key, ignoreCase = true) }
@@ -1382,7 +1486,7 @@ fun NodesScreen(
                         tool is MeshRoutingTool.Span -> {
                             val nk = node.publicKey.lowercase()
                             if (node.type != 2) {
-                                toastMsg = OmmeshI18n.t("tools.pickRepeater", lang = lang)
+                                ui.toastMsg = OmmeshI18n.t("tools.pickRepeater", lang = lang)
                             } else if (nk != tool.from) {
                                 routingEngine?.openSpan(tool.from, nk)
                             }
@@ -1403,9 +1507,9 @@ fun NodesScreen(
                             }
                         }
                         else -> {
-                            groupNodes = null
-                            pickedCoverageCellId = null
-                            whoHearsOpen = false
+                            ui.groupNodes = null
+                            ui.pickedCoverageCellId = null
+                            ui.whoHearsOpen = false
                             setActiveProfileKey(node.publicKey)
                         }
                     }
@@ -1415,7 +1519,7 @@ fun NodesScreen(
                     if (tool is MeshRoutingTool.Neighbours && line.neighbourKey != null) {
                         routingEngine?.setNeighbourLink(line.neighbourKey)
                     } else if (line.tappable) {
-                        overlayLosPair = Triple(line.from, line.to, line.measured)
+                        ui.overlayLosPair = Triple(line.from, line.to, line.measured)
                     }
                 },
                 onDropHandle = { handle, targetRepeater ->
@@ -1433,7 +1537,7 @@ fun NodesScreen(
                         val rk = targetRepeater.publicKey.lowercase()
                         if (rk == routeKey) return@MeshMapCanvas
                         if (targetRepeater.type != 2) {
-                            toastMsg = OmmeshI18n.t("tools.onlyRepeaters", lang = lang)
+                            ui.toastMsg = OmmeshI18n.t("tools.onlyRepeaters", lang = lang)
                             return@MeshMapCanvas
                         }
                         if (handle.kind == HandleKind.HOP) {
@@ -1448,7 +1552,7 @@ fun NodesScreen(
                             }
                         }
                         if (activeRoutingTool == null && activeProfileContact != null) {
-                            onCaptureToolReturnProfile(activeProfileContact.publicKey)
+                            profileActions.onCaptureToolReturnProfile(activeProfileContact.publicKey)
                         }
                         setActiveProfileKey(null)
                         engine.editRoute(routeKey, baseRelays)
@@ -1456,7 +1560,7 @@ fun NodesScreen(
                         // Dragging a hop handle off onto empty space removes it from the route!
                         baseRelays.removeAt(handle.index)
                         if (activeRoutingTool == null && activeProfileContact != null) {
-                            onCaptureToolReturnProfile(activeProfileContact.publicKey)
+                            profileActions.onCaptureToolReturnProfile(activeProfileContact.publicKey)
                         }
                         setActiveProfileKey(null)
                         engine.editRoute(routeKey, baseRelays)
@@ -1493,22 +1597,22 @@ fun NodesScreen(
                         )
                     } else if (activeRoutingTool == null) {
                         if (activeProfileContact != null) setActiveProfileKey(null)
-                        pickedCoverageCellId = null
-                        whoHearsOpen = false
-                        groupNodes = members
+                        ui.pickedCoverageCellId = null
+                        ui.whoHearsOpen = false
+                        ui.groupNodes = members
                         scope.launch { sheetFracAnim.animateTo(halfFrac, tween(210)) }
                     }
                 },
                 onSelectCoverageCell = { cell ->
                     if (activeProfileContact != null) setActiveProfileKey(null)
-                    groupNodes = null
-                    whoHearsOpen = false
-                    pickedCoverageCellId = cell.id
+                    ui.groupNodes = null
+                    ui.whoHearsOpen = false
+                    ui.pickedCoverageCellId = cell.id
                     scope.launch { sheetFracAnim.animateTo(0.50f.coerceAtMost(fullFrac - 0.10f), tween(210)) }
                 },
                 onLongPressMap = { pt ->
                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                    spotMenu = pt
+                    ui.spotMenu = pt
                 },
                 modifier = Modifier.fillMaxSize().clipToBounds()
             )
@@ -1555,16 +1659,16 @@ fun NodesScreen(
 
             // Floating SurveyBadge HUD while surveying (hidden when another routing tool is open, matching Mesh.tsx:928),
             // or "Put radio here" pill anchored under phone pin when phone fix is shown and far from radio (> 50m).
-            if (showSurveyBadge && runningSurvey != null && activeRun != null) {
+            if (showSurveyBadge) {
                 SurveyBadge(
-                    survey = runningSurvey,
-                    run = activeRun,
+                    survey = runningSurvey!!,
+                    run = activeRun!!,
                     phoneFix = phoneState.fix,
                     onClick = {
                         onDismissRoutingTools()
-                        pickedCoverageCellId = null
-                        groupNodes = null
-                        whoHearsOpen = false
+                        ui.pickedCoverageCellId = null
+                        ui.groupNodes = null
+                        ui.whoHearsOpen = false
                         val idx = lastAskIndex(runningSurvey.points)
                         setActiveSurveyTool(
                             SurveyToolState(
@@ -1580,7 +1684,7 @@ fun NodesScreen(
                         .padding(top = 10.dp)
                 )
             } else if (!isSurveying) {
-                val pFix = if (showPhoneDot) phoneState.fix else null
+                val pFix = if (ui.showPhoneDot) phoneState.fix else null
                 val followingPhone = appPrefs.followPhone(self?.publicKey.orEmpty())
                 val canMoveRadio = snapshot.status == SessionStatus.READY && !followingPhone
                 val distKm = if (pFix != null && selfHasPos) distanceKm(pFix.lat, pFix.lon, self!!.lat, self.lon) else null
@@ -1627,14 +1731,14 @@ fun NodesScreen(
                                 } else {
                                     OmmeshI18n.t("mesh.spot.othersSee", lang = lang)
                                 }
-                                showToast(
+                                ui.showToast(
                                     msg = OmmeshI18n.t("mesh.spot.movedHere", lang = lang),
                                     detail = detail,
                                     actionLabel = if (prevLat != null && prevLon != null) OmmeshI18n.t("common.undo", lang = lang) else null,
                                     action = if (prevLat != null && prevLon != null) {
                                         {
                                             onSetPosition(prevLat, prevLon)
-                                            showSimpleToast(OmmeshI18n.t("mesh.spot.movedBack", lang = lang))
+                                            ui.showSimpleToast(OmmeshI18n.t("mesh.spot.movedBack", lang = lang))
                                         }
                                     } else null
                                 )
@@ -1678,193 +1782,41 @@ fun NodesScreen(
             }
 
             // Top-right floating map controls (1-to-1 with MapView.tsx:1475-1534 & map.css:62-93)
-            Column(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .let { if (!topBannerPresent) it.statusBarsPadding() else it }
-                    .padding(top = 12.dp, end = 12.dp),
-                horizontalAlignment = Alignment.End,
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                // 0. Compass reset button when map is rotated (red danger needle, isolated leaf composable)
-                CompassMapControlButton(
-                    camera = camera,
-                    onResetNorth = {
-                        if (followMode == SurveyFollowMode.COURSE) {
-                            followMode = SurveyFollowMode.NORTH
-                            followPrefCourse = false
-                            mapPrefs.edit().putBoolean("survey_follow_course", false).apply()
-                            showFollowPill(OmmeshI18n.t("mesh.map.north", lang = lang), FollowPillAnchor.LOCATE)
-                        }
-                        camera.resetBearingNorth(scope)
-                    }
-                )
-                // 1. Group / Ungroup markers (GroupIcon)
-                MapControlButton(
-                    icon = OmmeshIcons.Group,
-                    active = grouping,
-                    onClick = {
-                        grouping = !grouping
-                        mapPrefs.edit().putBoolean("grouping_on", grouping).apply()
-                    }
-                )
-                // 2. Community coverage honeycomb layer (CoverageIcon — nw.ommesh.ru/api/coverage)
-                MapControlButton(
-                    icon = OmmeshIcons.Coverage,
-                    active = coverageLayer.on,
-                    loading = coverageLayer.loading,
-                    onClick = {
-                        scope.launch {
-                            val msg = CommunityCoverageStore.toggle(context)
-                            if (msg != null) {
-                                showSimpleToast(msg)
-                            } else {
-                                val st = CommunityCoverageStore.state.value
-                                val data = st.data
-                                if (st.on && data != null && totalWidthPx > 0f && totalHeightPx > 0f) {
-                                    val lvl = CommunityCoverageStore.pickLevel(data, camera.zoom, camera.lat)
-                                    if (lvl != null) {
-                                        val tl = camera.unproject(0f, 0f, totalWidthPx, totalHeightPx, density.density)
-                                        val br = camera.unproject(totalWidthPx, totalHeightPx, totalWidthPx, totalHeightPx, density.density)
-                                        val south = minOf(tl.lat, br.lat)
-                                        val north = maxOf(tl.lat, br.lat)
-                                        val west = minOf(tl.lon, br.lon)
-                                        val east = maxOf(tl.lon, br.lon)
-                                        if (!CommunityCoverageStore.hasCellsInBounds(lvl, south, north, west, east)) {
-                                            showSimpleToast(OmmeshI18n.t("tools.coverage.noneHere", lang = lang))
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                )
-                // 3. Who hears me (WavesIcon — tap opens/closes WhoHears or running survey; hold starts a survey!)
-                val hearsBtnActive = whoHearsOpen || activeSurveyTool != null
-                HearsMapControlButton(
-                    active = hearsBtnActive,
-                    recording = isSurveying,
-                    canHoldStartSurvey = snapshot.status == SessionStatus.READY && !isSurveying,
-                    onTap = {
-                        if (hearsBtnActive) {
-                            whoHearsOpen = false
-                            setActiveSurveyTool(null)
-                        } else if (runningSurvey != null) {
-                            onDismissRoutingTools()
-                            pickedCoverageCellId = null
-                            groupNodes = null
-                            whoHearsOpen = false
-                            setActiveSurveyTool(SurveyToolState(view = SurveyView.RUN, id = runningSurvey.id))
-                        } else {
-                            onDismissRoutingTools()
-                            pickedCoverageCellId = null
-                            groupNodes = null
-                            setActiveSurveyTool(null)
-                            whoHearsOpen = true
-                            scope.launch { sheetFracAnim.animateTo(halfFrac, tween(210)) }
-                        }
-                    },
-                    onHoldDone = {
-                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                        requestAndStartSurvey(fromHold = true)
-                    }
-                )
-                // 4. Fit all nodes (or fit entire survey when surveying)
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    if (followPillText != null && followPillAnchor == FollowPillAnchor.FIT) {
-                        MapHoldWordPill(text = followPillText!!)
-                    }
-                    MapControlButton(
-                        icon = OmmeshIcons.Fit,
-                        active = isSurveying && followMode == SurveyFollowMode.ALL,
-                        onClick = {
-                            if (isSurveying) {
-                                followMode = SurveyFollowMode.ALL
-                                showFollowPill(OmmeshI18n.t("mesh.map.wholeSurvey", lang = lang), FollowPillAnchor.FIT)
-                            } else if (displayedSurvey != null && displayedSurvey.points.isNotEmpty()) {
-                                val coverFrac = if (activeProfileContact != null) profileSheetFracAnim.value else sheetFracAnim.value
-                                camera.fitPoints(
-                                    pts = displayedSurvey.points.map { LatLon(it.lat, it.lon) },
-                                    fallbackLat = baseLat,
-                                    fallbackLon = baseLon,
-                                    viewW = totalWidthPx,
-                                    viewH = totalHeightPx,
-                                    density = density.density,
-                                    coverBottomFrac = coverFrac,
-                                    scope = scope,
-                                    maxZoom = SURVEY_FOLLOW_ZOOM,
-                                    padTopPx = mapPadTopPx,
-                                    padRightPx = mapPadRightPx
-                                )
-                            } else {
-                                fitAllNodes(totalWidthPx, totalHeightPx)
-                            }
-                        }
+            MeshMapControlsColumn(
+                ui = ui,
+                camera = camera,
+                coverageLayer = coverageLayer,
+                activeSurveyTool = activeSurveyTool,
+                isSurveying = isSurveying,
+                online = snapshot.status == SessionStatus.READY,
+                runningSurvey = runningSurvey,
+                displayedSurvey = displayedSurvey,
+                topBannerPresent = topBannerPresent,
+                totalWidthPx = totalWidthPx,
+                totalHeightPx = totalHeightPx,
+                mapPadTopPx = mapPadTopPx,
+                mapPadRightPx = mapPadRightPx,
+                baseLat = baseLat,
+                baseLon = baseLon,
+                coverFrac = if (activeProfileContact != null) profileSheetFracAnim.value else sheetFracAnim.value,
+                halfFrac = halfFrac,
+                sheetFracAnim = sheetFracAnim,
+                mapPrefs = mapPrefs,
+                lang = lang,
+                scope = scope,
+                onDismissRoutingTools = onDismissRoutingTools,
+                onSetActiveSurveyTool = setActiveSurveyTool,
+                onRequestAndStartSurvey = { requestAndStartSurvey(fromHold = true) },
+                onFitAllNodes = { fitAllNodes(totalWidthPx, totalHeightPx) },
+                onLocatePhone = { locatePhone(totalWidthPx, totalHeightPx) },
+                onRequestLocationPerm = {
+                    ui.pendingLocateSize = totalWidthPx to totalHeightPx
+                    locPermLauncher.launch(
+                        arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
                     )
-                }
-                // 5. Where am I / Survey follow toggle (Heading / LocateOn / Locate)
-                val locateIcon = when {
-                    isSurveying && followMode == SurveyFollowMode.COURSE -> OmmeshIcons.Heading
-                    isSurveying && followMode == SurveyFollowMode.NORTH -> OmmeshIcons.LocateOn
-                    else -> OmmeshIcons.Locate
-                }
-                val locateActive = if (isSurveying) {
-                    followMode == SurveyFollowMode.COURSE || followMode == SurveyFollowMode.NORTH
-                } else showPhoneDot
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    if (followPillText != null && followPillAnchor == FollowPillAnchor.LOCATE) {
-                        MapHoldWordPill(text = followPillText!!)
-                    }
-                    MapControlButton(
-                        icon = locateIcon,
-                        active = locateActive,
-                        loading = locating,
-                        onClick = {
-                            if (isSurveying) {
-                                val next = when (followMode) {
-                                    SurveyFollowMode.COURSE -> {
-                                        followPrefCourse = false
-                                        mapPrefs.edit().putBoolean("survey_follow_course", false).apply()
-                                        showFollowPill(OmmeshI18n.t("mesh.map.north", lang = lang), FollowPillAnchor.LOCATE)
-                                        SurveyFollowMode.NORTH
-                                    }
-                                    SurveyFollowMode.NORTH -> {
-                                        followPrefCourse = true
-                                        mapPrefs.edit().putBoolean("survey_follow_course", true).apply()
-                                        showFollowPill(OmmeshI18n.t("mesh.map.course", lang = lang), FollowPillAnchor.LOCATE)
-                                        SurveyFollowMode.COURSE
-                                    }
-                                    else -> {
-                                        val pref = if (followPrefCourse) SurveyFollowMode.COURSE else SurveyFollowMode.NORTH
-                                        showFollowPill(
-                                            OmmeshI18n.t(
-                                                if (pref == SurveyFollowMode.COURSE) "mesh.map.course" else "mesh.map.north",
-                                                lang = lang
-                                            ),
-                                            FollowPillAnchor.LOCATE
-                                        )
-                                        pref
-                                    }
-                                }
-                                followMode = next
-                            } else if (PhoneLocationStore.hasPermission(context)) {
-                                locatePhone(totalWidthPx, totalHeightPx)
-                            } else {
-                                pendingLocateSize = totalWidthPx to totalHeightPx
-                                locPermLauncher.launch(
-                                    arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
-                                )
-                            }
-                        }
-                    )
-                }
-            }
+                },
+                modifier = Modifier.align(Alignment.TopEnd)
+            )
         }
 
         // Bottom: GPU-translated 3-detent Pull-Sheet (slides down out of sight while Node Profile PullSheet is open!)
@@ -1927,7 +1879,7 @@ fun NodesScreen(
                     )
                 }
 
-                if (picking) {
+                if (ui.picking) {
                     // Multi-select header (`MeshPickHead` in Mesh.tsx)
                     Row(
                         modifier = Modifier
@@ -1937,8 +1889,8 @@ fun NodesScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         OmmeshIconButton(onClick = {
-                            picking = false
-                            pickedKeys = emptySet()
+                            ui.picking = false
+                            ui.pickedKeys = emptySet()
                         }) {
                             OmmeshIcon(OmmeshIcons.Close, tint = c.textMuted, size = 18.dp)
                         }
@@ -1958,15 +1910,15 @@ fun NodesScreen(
                             modifier = Modifier
                                 .clip(c.shape(6.dp))
                                 .clickable {
-                                    pickedKeys = if (allPicked) emptySet() else filteredNodes.map { it.publicKey }.toSet()
+                                    ui.pickedKeys = if (allPicked) emptySet() else filteredNodes.map { it.publicKey }.toSet()
                                 }
                                 .padding(horizontal = 8.dp, vertical = 6.dp)
                         )
                     }
-                } else if (activeRoutingTool != null || pickedCoverageCellId != null || whoHearsOpen || activeSurveyTool != null) {
+                } else if (activeRoutingTool != null || ui.pickedCoverageCellId != null || ui.whoHearsOpen || activeSurveyTool != null) {
                     // Tool panels render their own header inside the sheet body
-                } else if (groupNodes != null) {
-                    val members = groupNodes!!
+                } else if (ui.groupNodes != null) {
+                    val members = ui.groupNodes!!
                     val spotWhere = remember(members, self, selfHasPos, lang) {
                         val first = members.firstOrNull { hasValidPosition(it.lat, it.lon) }
                         if (first != null && selfHasPos) {
@@ -2001,7 +1953,7 @@ fun NodesScreen(
                                 )
                             }
                         }
-                        OmmeshIconButton(onClick = { groupNodes = null }) {
+                        OmmeshIconButton(onClick = { ui.groupNodes = null }) {
                             OmmeshIcon(OmmeshIcons.Close, tint = c.textMuted, size = 18.dp)
                         }
                     }
@@ -2038,7 +1990,7 @@ fun NodesScreen(
                         )
                         Box {
                             OmmeshIconButton(
-                                onClick = { filterOpen = true },
+                                onClick = { ui.filterOpen = true },
                                 active = filterChanged,
                                 size = 34.dp,
                                 modifier = Modifier
@@ -2098,373 +2050,52 @@ fun NodesScreen(
             val memoryTight = TidyRuleManager.isMemoryTight(snapshot, contactsFull)
 
             // Sheet body: plain rectangular c.bg (no rounded-rect clip mask over LazyColumn/ScrollView!)
-            Column(
+            MeshSheetBody(
+                ui = ui,
+                actions = sheetActions,
+                snapshot = snapshot,
+                controller = controller,
+                routingEngine = routingEngine,
+                activeRoutingTool = activeRoutingTool,
+                pickedCell = pickedCell,
+                coverageLayer = coverageLayer,
+                activeSurveyTool = activeSurveyTool,
+                surveyState = surveyState,
+                runningSurvey = runningSurvey,
+                filteredNodes = filteredNodes,
+                query = query,
+                kindFilter = kindFilter,
+                pinnedFirst = pinnedFirst,
+                silentDays = silentDays,
+                hiddenSilentCount = hiddenSilentCount,
+                showDefaultListChrome = showDefaultListChrome,
+                memoryTight = memoryTight,
+                memUse = memUse,
+                contactsFull = contactsFull,
+                activeProfileKey = activeProfileKey,
+                savedPasswordKeys = savedPasswordKeys,
+                appSharedPrefs = appSharedPrefs,
+                phoneFix = phoneState.fix,
+                self = self,
+                selfHasPos = selfHasPos,
+                listState = listState,
+                sheetNestedScroll = sheetNestedScroll,
+                camera = camera,
+                baseLat = baseLat,
+                baseLon = baseLon,
+                totalWidthPx = totalWidthPx,
+                totalHeightPx = totalHeightPx,
+                mapPadTopPx = mapPadTopPx,
+                mapPadRightPx = mapPadRightPx,
+                sheetFracAnim = sheetFracAnim,
+                scope = scope,
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .background(c.bg)
-            ) {
-            if (activeRoutingTool != null) {
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .nestedScroll(sheetNestedScroll)
-                        .verticalScroll(rememberScrollState())
-                ) {
-                    when (activeRoutingTool) {
-                        is MeshRoutingTool.Route -> RouteSheetPanel(
-                            tool = activeRoutingTool,
-                            snapshot = snapshot,
-                            routingEngine = routingEngine,
-                            onOpenLos = { a, b, measured -> overlayLosPair = Triple(a, b, measured) },
-                            onToast = { showSimpleToast(it) },
-                            onUndoToast = { msg, detail, label, act ->
-                                showToast(msg, detail, label) {
-                                    toastMsg = null
-                                    act?.invoke()
-                                }
-                            },
-                            onClose = onStepBackRoutingTool
-                        )
-                        is MeshRoutingTool.Span -> SpanSheetPanel(
-                            tool = activeRoutingTool,
-                            snapshot = snapshot,
-                            routingEngine = routingEngine,
-                            onOpenLos = { a, b, measured -> overlayLosPair = Triple(a, b, measured) },
-                            onClose = onStepBackRoutingTool
-                        )
-                        is MeshRoutingTool.Neighbours -> NeighboursSheetPanel(
-                            tool = activeRoutingTool,
-                            snapshot = snapshot,
-                            routingEngine = routingEngine,
-                            onOpenProfile = { key ->
-                                onDismissRoutingTools()
-                                setActiveProfileKey(key)
-                            },
-                            onOpenLos = { a, b, measured -> overlayLosPair = Triple(a, b, measured) },
-                            onFitNeighbours = {
-                                val nbTool = routingEngine.state.value.activeTool as? MeshRoutingTool.Neighbours
-                                if (nbTool != null && totalHeightPx > 100f) {
-                                    val pts = buildList {
-                                        val hub = snapshot.contacts.find { it.publicKey.equals(nbTool.key, ignoreCase = true) }
-                                        if (hub != null && hasValidPosition(hub.lat, hub.lon)) {
-                                            add(LatLon(hub.lat, hub.lon))
-                                        }
-                                        val rows = routingEngine.neighbourRows(nbTool.key, routingEngine.state.value.neighbourSort, snapshot.contacts)
-                                        for (r in rows) {
-                                            val cNb = r.contact
-                                            if (r.placed && cNb != null && passesNeighbourFilter(r, nbTool.filter)) {
-                                                add(LatLon(cNb.lat, cNb.lon))
-                                            }
-                                        }
-                                    }
-                                    if (pts.isNotEmpty()) {
-                                        camera.fitPoints(
-                                            pts = pts,
-                                            fallbackLat = baseLat,
-                                            fallbackLon = baseLon,
-                                            viewW = totalWidthPx,
-                                            viewH = totalHeightPx,
-                                            density = density.density,
-                                            coverBottomFrac = sheetFracAnim.value,
-                                            scope = scope,
-                                            padTopPx = mapPadTopPx,
-                                            padRightPx = mapPadRightPx
-                                        )
-                                    }
-                                }
-                            },
-                            onCloseAll = onCloseAllRoutingToolsAndReturn,
-                            onClose = onStepBackRoutingTool,
-                            onSendLogin = onSendLogin,
-                            onRelearnReturnPath = onRelearnReturnPath,
-                            onToast = { showSimpleToast(it) }
-                        )
-                    }
-                }
-            } else if (pickedCell != null) {
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .nestedScroll(sheetNestedScroll)
-                        .verticalScroll(rememberScrollState())
-                ) {
-                    CoverageCellPanel(
-                        cell = pickedCell,
-                        layer = coverageLayer,
-                        contacts = snapshot.contacts,
-                        onRefresh = {
-                            scope.launch {
-                                val msg = CommunityCoverageStore.refresh(context)
-                                if (msg != null) toastMsg = msg
-                            }
-                        },
-                        onSelectContact = { key ->
-                            pickedCoverageCellId = null
-                            setActiveProfileKey(key)
-                        },
-                        onClose = { pickedCoverageCellId = null }
-                    )
-                }
-            } else if (activeSurveyTool != null) {
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .nestedScroll(sheetNestedScroll)
-                        .verticalScroll(rememberScrollState())
-                ) {
-                    SurveySheetPanel(
-                        tool = activeSurveyTool,
-                        surveyState = surveyState,
-                        snapshot = snapshot,
-                        controller = controller,
-                        phoneFix = phoneState.fix,
-                        onToolChange = { next -> setActiveSurveyTool(next) },
-                        onBack = { stepBackSurveyTool() },
-                        onCloseAll = { setActiveSurveyTool(null) },
-                        onStopSurvey = { endSurveyNow() },
-                        onDeleteSurvey = { rec -> deleteSurveyNow(rec) },
-                        onToast = { title, detail, actionLabel, action ->
-                            showToast(title, detail, actionLabel, action)
-                        }
-                    )
-                }
-            } else if (whoHearsOpen) {
-                val keptSurveys = remember(surveyState.list, surveyState.run?.id) {
-                    val runId = surveyState.run?.id
-                    surveyState.list.count { it.id != runId }
-                }
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .nestedScroll(sheetNestedScroll)
-                        .verticalScroll(rememberScrollState())
-                ) {
-                    WhoHearsPanel(
-                        online = snapshot.status == SessionStatus.READY,
-                        hears = snapshot.whoHears,
-                        replies = snapshot.discoveredNodes,
-                        contacts = snapshot.contacts,
-                        runningSurvey = runningSurvey,
-                        keptSurveysCount = keptSurveys,
-                        surveyHoldUsed = surveyState.holdUsed,
-                        addingKey = addingHeardKey,
-                        onAskNow = { startWhoHearsAsk() },
-                        onAddHeard = { reply ->
-                            if (reply.keyHex.length == 64 && addingHeardKey == null) {
-                                addingHeardKey = reply.keyHex
-                                onAddHeardContact(reply.keyHex, reply.nodeType.coerceAtLeast(1))
-                            }
-                        },
-                        onStartSurvey = { requestAndStartSurvey(fromHold = false) },
-                        onOpenRunningSurvey = {
-                            val run = surveyState.run
-                            if (run != null) {
-                                whoHearsOpen = false
-                                setActiveSurveyTool(SurveyToolState(view = SurveyView.RUN, id = run.id))
-                            }
-                        },
-                        onOpenSurveyList = {
-                            whoHearsOpen = false
-                            setActiveSurveyTool(SurveyToolState(view = SurveyView.LIST))
-                        },
-                        onSelectContact = { key ->
-                            whoHearsOpen = false
-                            setActiveProfileKey(key)
-                        },
-                        onClose = { whoHearsOpen = false }
-                    )
-                }
-            } else {
-                val shownList = groupNodes ?: filteredNodes
-                if (shownList.isEmpty()) {
-                    if (removingTotal > 0 || (showDefaultListChrome && memoryTight)) {
-                        MeshMemoryStrip(
-                            removingDone = removingDone,
-                            removingTotal = removingTotal,
-                            contactsFull = contactsFull,
-                            memUsed = memUse?.used ?: snapshot.contacts.size,
-                            memMax = memUse?.max ?: snapshot.contacts.size,
-                            online = snapshot.status == SessionStatus.READY,
-                            onStopRemove = ::stopSequentialRemove,
-                            onOpenCleanUp = { cleanUpOpen = true }
-                        )
-                    }
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth()
-                            .padding(horizontal = 24.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        val emptyKey = when {
-                            snapshot.contacts.isEmpty() -> "mesh.list.empty"
-                            kindFilter == NodeKindFilter.YOURS && query.isBlank() -> "mesh.list.emptyYours"
-                            kindFilter == NodeKindFilter.FAVOURITES && query.isBlank() -> "mesh.list.emptyFavourites"
-                            else -> "mesh.list.noMatch"
-                        }
-                        Text(
-                            text = i18n(emptyKey),
-                            color = c.textMuted,
-                            fontSize = 14.sp,
-                            lineHeight = 20.sp,
-                            textAlign = TextAlign.Center
-                        )
-                    }
-                } else {
-                    val listNowMs = remember(shownList) { System.currentTimeMillis() }
-                    // Cache battery types once outside LazyColumn composition (zero SharedPreferences reads per row!)
-                    val batteryTypesByKey = remember(snapshot.contacts, activeProfileKey, appSharedPrefs) {
-                        val map = HashMap<String, String>()
-                        for (ct in snapshot.contacts) {
-                            val lk = ct.publicKey.lowercase(Locale.ROOT)
-                            val saved = appSharedPrefs.getString("battery_type_$lk", null)
-                            if (saved != null) map[lk] = saved
-                        }
-                        map
-                    }
-                    val currentSetProfile by rememberUpdatedState(setActiveProfileKey)
-                    val onRowClick = remember {
-                        { pk: String ->
-                            if (picking) {
-                                pickedKeys = if (pk in pickedKeys) pickedKeys - pk else pickedKeys + pk
-                                if (pickedKeys.isEmpty()) picking = false
-                            } else {
-                                groupNodes = null
-                                currentSetProfile(pk)
-                            }
-                        }
-                    }
-                    val onRowLongClick = remember {
-                        { pk: String ->
-                            if (groupNodes == null) {
-                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                picking = true
-                                pickedKeys = pickedKeys + pk
-                            }
-                        }
-                    }
-                    val isGroupMode = groupNodes != null
-                    LazyColumn(
-                        state = listState,
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth()
-                            .nestedScroll(sheetNestedScroll)
-                    ) {
-                        if (!isGroupMode && (removingTotal > 0 || (showDefaultListChrome && memoryTight))) {
-                            item(key = "__memory_strip__") {
-                                MeshMemoryStrip(
-                                    removingDone = removingDone,
-                                    removingTotal = removingTotal,
-                                    contactsFull = contactsFull,
-                                    memUsed = memUse?.used ?: snapshot.contacts.size,
-                                    memMax = memUse?.max ?: snapshot.contacts.size,
-                                    online = snapshot.status == SessionStatus.READY,
-                                    onStopRemove = ::stopSequentialRemove,
-                                    onOpenCleanUp = { cleanUpOpen = true }
-                                )
-                            }
-                        }
-                        if (isGroupMode) {
-                            items(shownList, key = { it.publicKey }, contentType = { "group_node" }) { node ->
-                                GroupNodeRow(
-                                    node = node,
-                                    onClickKey = onRowClick
-                                )
-                            }
-                        } else {
-                            items(shownList, key = { it.publicKey }, contentType = { "node" }) { node ->
-                                val lowKey = node.publicKey.lowercase(Locale.ROOT)
-                                val isYours = TidyRuleManager.isYours(snapshot, savedPasswordKeys, node)
-                                val isSignedIn = snapshot.logins[lowKey]?.ok == true
-                                val isNotOnRadio = lowKey in snapshot.removedContacts
-                                val batType = batteryTypesByKey[lowKey]
-                                val batMv: Int? = if (isYours) {
-                                    snapshot.nodeStats[lowKey]?.stats?.batteryMv?.takeIf { it > 0 }
-                                        ?: snapshot.telemetry[lowKey]?.readings
-                                            ?.firstOrNull { it.channel == 1 && it.type == "voltage" }
-                                            ?.value?.let { (it * 1000.0).toInt() }
-                                            ?.takeIf { it > 0 }
-                                } else null
-                                val batPct = if (isYours && batMv != null && batType != "none") {
-                                    DomainHelpers.batteryPercent(batType ?: "liion", batMv)
-                                } else null
-                                val batLow = isYours && batMv != null && batType != "none" &&
-                                    NodeReadingsMath.lowCharge(batMv, batType ?: "liion")
-                                val batApprox = batType == null
-                                val isPinnedHighlight = pinnedFirst && ((node.flags and 1) != 0)
-                                NodeListRow(
-                                    node = node,
-                                    selfLat = self?.lat ?: 0.0,
-                                    selfLon = self?.lon ?: 0.0,
-                                    selfHasPos = selfHasPos,
-                                    nowMs = listNowMs,
-                                    selected = activeProfileKey != null && activeProfileKey.equals(node.publicKey, ignoreCase = true),
-                                    pinnedHighlight = isPinnedHighlight,
-                                    picking = picking,
-                                    picked = node.publicKey in pickedKeys,
-                                    isYours = isYours,
-                                    signedIn = isSignedIn,
-                                    notOnRadio = isNotOnRadio,
-                                    batteryPct = batPct,
-                                    batteryLow = batLow,
-                                    batteryApprox = batApprox,
-                                    onClickKey = onRowClick,
-                                    onLongClickKey = onRowLongClick
-                                )
-                            }
-                        }
-                        if (!isGroupMode && silentDays != null && hiddenSilentCount > 0) {
-                            item(key = "__hidden_silent__") {
-                                val spanText = i18n(silentSpanKey(silentDays))
-                                val summaryText = if (showSilentTemp) {
-                                    i18n("mesh.silent.shown", "span" to spanText, count = hiddenSilentCount)
-                                } else {
-                                    i18n("mesh.silent.hidden", "span" to spanText, count = hiddenSilentCount)
-                                }
-                                val actionText = i18n(if (showSilentTemp) "mesh.silent.hide" else "mesh.silent.show")
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 12.dp, vertical = 8.dp)
-                                ) {
-                                    HorizontalDivider(color = c.border, thickness = 1.dp)
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(horizontal = 4.dp, vertical = 8.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Text(
-                                            text = summaryText,
-                                            color = c.textMuted,
-                                            fontSize = 12.5.sp,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                        OmmeshButton(
-                                            onClick = { showSilentTemp = !showSilentTemp },
-                                            size = OmmeshButtonSize.SM
-                                        ) {
-                                            Text(text = actionText)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        item { Spacer(Modifier.height(24.dp)) }
-                    }
-                }
-            }
-            } // end sheet body Column
+            )
 
             // Multi-select bottom action bar (`MeshPickBar`)
-            if (picking) {
+            if (ui.picking) {
                 HorizontalDivider(color = c.border, thickness = 1.dp)
                 Row(
                     modifier = Modifier
@@ -2480,9 +2111,9 @@ fun NodesScreen(
                         fontSize = 13.sp
                     )
                     OmmeshButton(
-                        onClick = { if (visiblePickedKeys.isNotEmpty()) confirmBatchDelete = true },
+                        onClick = { if (visiblePickedKeys.isNotEmpty()) ui.confirmBatchDelete = true },
                         variant = OmmeshButtonVariant.DANGER,
-                        enabled = visiblePickedKeys.isNotEmpty() && snapshot.status == SessionStatus.READY && removingTotal == 0
+                        enabled = visiblePickedKeys.isNotEmpty() && snapshot.status == SessionStatus.READY && ui.removingTotal == 0
                     ) {
                         Text(
                             text = i18n("mesh.pick.remove", "count" to visiblePickedKeys.size),
@@ -2498,208 +2129,32 @@ fun NodesScreen(
         // Web-style Node Profile PullSheet (`PullSheet` in Workspace.tsx:307-318) over the live Mesh map!
         val profileContact = activeProfileContact
         if (profileContact != null && activeRoutingTool == null) {
-            val profilePlaced = hasValidPosition(profileContact.lat, profileContact.lon)
-            if (!profilePlaced) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .graphicsLayer {
-                            alpha = (profileSheetFracAnim.value / fullFrac).coerceIn(0f, 1f) * 0.42f
-                        }
-                        .background(Color.Black)
-                        .clickable { dismissProfileSheet() }
-                )
-            }
-            val profileNestedScroll = remember(totalHeightPx, profileHalfFrac, fullFrac) {
-                object : NestedScrollConnection {
-                    override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-                        val dy = available.y
-                        val cur = profileSheetFracAnim.value
-                        if (dy < 0f && cur < fullFrac - 0.005f) {
-                            val next = (cur - dy / totalHeightPx).coerceIn(0f, fullFrac)
-                            scope.launch { profileSheetFracAnim.snapTo(next) }
-                            return Offset(0f, dy)
-                        }
-                        if (dy > 0f && cur < fullFrac - 0.005f) {
-                            val next = (cur - dy / totalHeightPx).coerceIn(0f, fullFrac)
-                            scope.launch { profileSheetFracAnim.snapTo(next) }
-                            return Offset(0f, dy)
-                        }
-                        return Offset.Zero
-                    }
-
-                    override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
-                        if (available.y > 0f) {
-                            val next = (profileSheetFracAnim.value - available.y / totalHeightPx).coerceIn(0f, fullFrac)
-                            scope.launch { profileSheetFracAnim.snapTo(next) }
-                            return Offset(0f, available.y)
-                        }
-                        return Offset.Zero
-                    }
-
-                    override suspend fun onPreFling(available: Velocity): Velocity {
-                        val cur = profileSheetFracAnim.value
-                        if (cur < fullFrac - 0.01f) {
-                            settleProfileSheet(available.y, profileHalfFrac, fullFrac)
-                            return available
-                        }
-                        return Velocity.Zero
-                    }
-
-                    override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
-                        val cur = profileSheetFracAnim.value
-                        if (cur < fullFrac - 0.01f) {
-                            settleProfileSheet(available.y, profileHalfFrac, fullFrac)
-                        }
-                        return Velocity.Zero
-                    }
-                }
-            }
-
-            val profileSheetShape = c.sheetShape()
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(fullSheetH)
-                    .align(Alignment.BottomCenter)
-                    .graphicsLayer {
-                        val visPx = profileSheetFracAnim.value * totalHeightPx
-                        translationY = (fullSheetHPx - visPx).coerceAtLeast(0f)
-                    }
-                    .shadow(14.dp, profileSheetShape, clip = false)
-            ) {
-                // Grab handle pill (tap toggles half <-> full; drag pulls up/down/dismisses!)
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(c.bg, profileSheetShape)
-                        .sheetTopBorder(c.border, sheetCornerDp)
-                        .pointerInput(totalHeightPx, profileHalfFrac, fullFrac) {
-                            var lastDy = 0f
-                            detectVerticalDragGestures(
-                                onVerticalDrag = { _, dragAmount ->
-                                    lastDy = dragAmount
-                                    val next = (profileSheetFracAnim.value - dragAmount / totalHeightPx).coerceIn(0f, fullFrac)
-                                    scope.launch { profileSheetFracAnim.snapTo(next) }
-                                },
-                                onDragEnd = { settleProfileSheet(lastDy * 60f, profileHalfFrac, fullFrac) }
-                            )
-                        }
-                        .clickable {
-                            val next = if (profileSheetFracAnim.value < (profileHalfFrac + fullFrac) / 2f) fullFrac else profileHalfFrac
-                            scope.launch { profileSheetFracAnim.animateTo(next, tween(210, easing = FastOutSlowInEasing)) }
-                        }
-                        .padding(top = 10.dp, bottom = 8.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(width = 36.dp, height = 4.dp)
-                            .clip(c.shape(999.dp))
-                            .background(c.borderStrong)
-                    )
-                }
-
-                Box(modifier = Modifier.weight(1f).fillMaxWidth().background(c.bg)) {
-                    NodeProfileScreen(
-                        contact = profileContact,
-                        selfInfo = snapshot.selfInfo,
-                        snapshot = snapshot,
-                        routingEngine = routingEngine,
-                        login = snapshot.logins[profileContact.publicKey.lowercase()],
-                        online = snapshot.status == SessionStatus.READY,
-                        muted = profileContact.conversationId in mutedIds,
-                        sheetMode = true,
-                        mapBeside = true,
-                        scrollState = profileScrollState,
-                        scrollModifier = Modifier.nestedScroll(profileNestedScroll),
-                        onToggleMute = { onToggleMute(profileContact.conversationId) },
-                        onOpenChat = {
-                            val convId = profileContact.conversationId
-                            setActiveProfileKey(null)
-                            onOpenConversation(convId)
-                        },
-                        onShowOnMap = null,
-                        onOpenRoute = routingEngine?.let { engine ->
-                            {
-                                val pk = profileContact.publicKey
-                                onCaptureToolReturnProfile(pk)
-                                setActiveProfileKey(null)
-                                engine.openRoute(pk)
-                            }
-                        },
-                        onOpenSpan = routingEngine?.let { engine ->
-                            {
-                                val pk = profileContact.publicKey
-                                onCaptureToolReturnProfile(pk)
-                                setActiveProfileKey(null)
-                                engine.openSpan(pk)
-                            }
-                        },
-                        onOpenNeighbours = {
-                            onOpenNodePage(profileContact.publicKey, NodeSubPageKind.NEIGHBOURS)
-                        },
-                        onOpenSettings = {
-                            onOpenNodePage(profileContact.publicKey, NodeSubPageKind.SETTINGS)
-                        },
-                        onOpenAccess = {
-                            onOpenNodePage(profileContact.publicKey, NodeSubPageKind.ACCESS)
-                        },
-                        onOpenHistory = {
-                            onOpenNodePage(profileContact.publicKey, NodeSubPageKind.HISTORY)
-                        },
-                        onOpenSensorPush = {
-                            onOpenNodePage(profileContact.publicKey, NodeSubPageKind.SENSOR_PUSH)
-                        },
-                        onSendLogin = { pwd -> onSendLogin(profileContact.publicKey, pwd) },
-                        onRelearnReturnPath = { pwd -> onRelearnReturnPath(profileContact.publicKey, pwd) },
-                        onLogout = { onLogout(profileContact.publicKey) },
-                        onSendTelemetryReq = { onSendTelemetryReq(profileContact.publicKey) },
-                        onSendStatusReq = { onSendStatusReq(profileContact.publicKey) },
-                        onRequestOwnerInfo = { onRequestOwnerInfo(profileContact.publicKey) },
-                        onRequestNodeMcrs = { onRequestNodeMcrs(profileContact.publicKey) },
-                        onResetNodeClock = { onResetNodeClock(profileContact.publicKey) },
-                        onForgetNode = { onForgetNode(profileContact.publicKey) },
-                        onRestartReadingLine = { line, cb ->
-                            onRestartReadingLine(profileContact.publicKey, line, cb)
-                        },
-                        onClearNodeReadings = { cb ->
-                            onClearNodeReadings(profileContact.publicKey, cb)
-                        },
-                        onRestoreNodeReadings = onRestoreNodeReadings,
-                        onSetFavourite = { fav -> onSetContactFavourite(profileContact.publicKey, fav) },
-                        onRenameContact = { name -> onRenameContact(profileContact.publicKey, name) },
-                        onShareContactOverRadio = { onShareContactOverRadio(profileContact.publicKey) },
-                        onSendCli = { cmd -> onSendCli(profileContact.publicKey, cmd) },
-                        onOpenConsole = { onOpenConsole(profileContact.publicKey) },
-                        onResetPath = { onResetContactPath(profileContact.publicKey) },
-                        onRemoveContact = {
-                            onRemoveContact(profileContact.publicKey)
-                            setActiveProfileKey(null)
-                        },
-                        onBack = { dismissProfileSheet() },
-                        onRequestSensorSeries = controller?.let { ctrl ->
-                            { secs -> ctrl.requestSensorSeries(profileContact.publicKey, secs) }
-                        },
-                        onWatchSensor = controller?.let { ctrl ->
-                            { json -> ctrl.watchSensor(profileContact.publicKey, json) }
-                        },
-                        onUnwatchSensor = controller?.let { ctrl ->
-                            { ctrl.unwatchSensor(profileContact.publicKey) }
-                        },
-                        onRestoreContact = {
-                            controller?.restoreContact(profileContact.publicKey)
-                        }
-                    )
-                }
-            }
+            MeshProfilePullSheet(
+                profileContact = profileContact,
+                snapshot = snapshot,
+                controller = controller,
+                routingEngine = routingEngine,
+                actions = profileActions,
+                profileSheetFracAnim = profileSheetFracAnim,
+                profileScrollState = profileScrollState,
+                fullSheetH = fullSheetH,
+                fullSheetHPx = fullSheetHPx,
+                totalHeightPx = totalHeightPx,
+                profileHalfFrac = profileHalfFrac,
+                fullFrac = fullFrac,
+                sheetCornerDp = sheetCornerDp,
+                scope = scope,
+                onDismiss = ::dismissProfileSheet,
+                onSettle = ::settleProfileSheet,
+                onSetActiveProfileKey = setActiveProfileKey
+            )
         }
 
         OmmeshToastBanner(
-            text = toastMsg,
-            detail = toastDetail,
-            actionLabel = toastActionLabel,
-            onAction = toastAction,
+            text = ui.toastMsg,
+            detail = ui.toastDetail,
+            actionLabel = ui.toastActionLabel,
+            onAction = ui.toastAction,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .padding(horizontal = 16.dp, vertical = 20.dp)
@@ -2708,7 +2163,7 @@ fun NodesScreen(
 
     // Long-press on map spot menu (`openSpotMenu` in Mesh.tsx:717-743)
     var spotLosTarget by remember { mutableStateOf<LatLon?>(null) }
-    val spot = spotMenu
+    val spot = ui.spotMenu
     if (spot != null) {
         val selfInfo = snapshot.selfInfo
         val selfHasPosHere = selfInfo != null && hasValidPosition(selfInfo.lat, selfInfo.lon)
@@ -2720,7 +2175,7 @@ fun NodesScreen(
             followingPhone = appPrefs.followPhone(selfInfo?.publicKey.orEmpty()),
             onOpenLos = {
                 spotLosTarget = spot
-                spotMenu = null
+                ui.spotMenu = null
             },
             onSetPosition = { lat, lon ->
                 val prevLat = if (selfHasPosHere) selfInfo!!.lat else null
@@ -2731,28 +2186,28 @@ fun NodesScreen(
                 } else {
                     OmmeshI18n.t("mesh.spot.othersSee", lang = lang)
                 }
-                showToast(
+                ui.showToast(
                     msg = OmmeshI18n.t("mesh.spot.movedHere", lang = lang),
                     detail = detail,
                     actionLabel = if (prevLat != null && prevLon != null) OmmeshI18n.t("common.undo", lang = lang) else null,
                     action = if (prevLat != null && prevLon != null) {
                         {
                             onSetPosition(prevLat, prevLon)
-                            showSimpleToast(OmmeshI18n.t("mesh.spot.movedBack", lang = lang))
+                            ui.showSimpleToast(OmmeshI18n.t("mesh.spot.movedBack", lang = lang))
                         }
                     } else null
                 )
-                spotMenu = null
+                ui.spotMenu = null
             },
             onCopied = {
-                showSimpleToast(OmmeshI18n.t("common.copied", lang = lang))
-                spotMenu = null
+                ui.showSimpleToast(OmmeshI18n.t("common.copied", lang = lang))
+                ui.spotMenu = null
             },
-            onDismiss = { spotMenu = null }
+            onDismiss = { ui.spotMenu = null }
         )
     }
 
-    val activeOverlayLos = overlayLosPair
+    val activeOverlayLos = ui.overlayLosPair
     val ovSelf = snapshot.selfInfo
     if (activeOverlayLos != null && ovSelf != null) {
         dev.cm4ker.meshnet.app.ui.components.LosViewSheet(
@@ -2760,7 +2215,7 @@ fun NodesScreen(
             to = activeOverlayLos.second,
             radio = ovSelf.toLinkRadio(),
             heard = activeOverlayLos.third,
-            onDismiss = { overlayLosPair = null }
+            onDismiss = { ui.overlayLosPair = null }
         )
     }
 
@@ -2788,7 +2243,7 @@ fun NodesScreen(
     }
 
     // Batch delete confirmation (intersects `pickedKeys` with `filteredNodes`, runs sequential removal with Undo!)
-    if (confirmBatchDelete) {
+    if (ui.confirmBatchDelete) {
         OmmeshConfirmDialog(
             title = i18n("contacts.cleanUp.removeNodes", count = visiblePickedKeys.size),
             body = i18n("mesh.profile.removeBody"),
@@ -2796,17 +2251,17 @@ fun NodesScreen(
             confirmVariant = OmmeshButtonVariant.DANGER,
             onConfirm = {
                 val toRemove = visiblePickedKeys.toList()
-                confirmBatchDelete = false
-                picking = false
-                pickedKeys = emptySet()
+                ui.confirmBatchDelete = false
+                ui.picking = false
+                ui.pickedKeys = emptySet()
                 runSequentialRemove(toRemove)
             },
-            onDismiss = { confirmBatchDelete = false }
+            onDismiss = { ui.confirmBatchDelete = false }
         )
     }
 
     // Filter & Sort Bottom Sheet (1-to-1 with FilterSheetHost in Mesh.tsx)
-    if (filterOpen) {
+    if (ui.filterOpen) {
         MeshFilterBottomSheet(
             contacts = snapshot.contacts,
             online = snapshot.status == SessionStatus.READY,
@@ -2823,32 +2278,874 @@ fun NodesScreen(
             onPinnedFirst = ::updatePinnedFirst,
             onFetchContacts = {
                 controller?.refreshContacts(force = true)
-                filterOpen = false
-                showSimpleToast(OmmeshI18n.t("mesh.fetched", lang = lang))
+                ui.filterOpen = false
+                ui.showSimpleToast(OmmeshI18n.t("mesh.fetched", lang = lang))
             },
             onReset = {
                 updateKindFilter(NodeKindFilter.ALL)
                 updateSortOrder(NodeSortOrder.RECENT)
                 updatePinnedFirst(true)
                 updateSilentDays(null)
-                filterOpen = false
+                ui.filterOpen = false
             },
-            onDismiss = { filterOpen = false }
+            onDismiss = { ui.filterOpen = false }
         )
     }
 
     // Full CleanUp Sheet (1-to-1 port of `apps/web/src/components/CleanUp.tsx`)
-    if (cleanUpOpen) {
+    if (ui.cleanUpOpen) {
         MeshCleanUpSheet(
             snapshot = snapshot,
             savedPasswordKeys = savedPasswordKeys,
-            busy = removingTotal > 0,
+            busy = ui.removingTotal > 0,
             onRemoveKeys = { keys ->
-                cleanUpOpen = false
+                ui.cleanUpOpen = false
                 runSequentialRemove(keys)
             },
-            onDismiss = { cleanUpOpen = false }
+            onDismiss = { ui.cleanUpOpen = false }
         )
+    }
+}
+
+@Composable
+private fun MeshMapControlsColumn(
+    ui: NodesScreenUiState,
+    camera: MapCameraState,
+    coverageLayer: dev.cm4ker.meshnet.app.location.CoverageLayerState,
+    activeSurveyTool: SurveyToolState?,
+    isSurveying: Boolean,
+    online: Boolean,
+    runningSurvey: SurveyRecord?,
+    displayedSurvey: SurveyRecord?,
+    topBannerPresent: Boolean,
+    totalWidthPx: Float,
+    totalHeightPx: Float,
+    mapPadTopPx: Float,
+    mapPadRightPx: Float,
+    baseLat: Double,
+    baseLon: Double,
+    coverFrac: Float,
+    halfFrac: Float,
+    sheetFracAnim: Animatable<Float, *>,
+    mapPrefs: SharedPreferences,
+    lang: String,
+    scope: kotlinx.coroutines.CoroutineScope,
+    onDismissRoutingTools: () -> Unit,
+    onSetActiveSurveyTool: (SurveyToolState?) -> Unit,
+    onRequestAndStartSurvey: () -> Unit,
+    onFitAllNodes: () -> Unit,
+    onLocatePhone: () -> Unit,
+    onRequestLocationPerm: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val density = LocalDensity.current
+    val haptics = LocalHapticFeedback.current
+
+    Column(
+        modifier = modifier
+            .let { if (!topBannerPresent) it.statusBarsPadding() else it }
+            .padding(top = 12.dp, end = 12.dp),
+        horizontalAlignment = Alignment.End,
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        // 0. Compass reset button when map is rotated (red danger needle, isolated leaf composable)
+        CompassMapControlButton(
+            camera = camera,
+            onResetNorth = {
+                if (ui.followMode == SurveyFollowMode.COURSE) {
+                    ui.followMode = SurveyFollowMode.NORTH
+                    ui.followPrefCourse = false
+                    mapPrefs.edit().putBoolean("survey_follow_course", false).apply()
+                    ui.showFollowPill(OmmeshI18n.t("mesh.map.north", lang = lang), FollowPillAnchor.LOCATE)
+                }
+                camera.resetBearingNorth(scope)
+            }
+        )
+        // 1. Group / Ungroup markers (GroupIcon)
+        MapControlButton(
+            icon = OmmeshIcons.Group,
+            active = ui.grouping,
+            onClick = {
+                ui.grouping = !ui.grouping
+                mapPrefs.edit().putBoolean("grouping_on", ui.grouping).apply()
+            }
+        )
+        // 2. Community coverage honeycomb layer (CoverageIcon — nw.ommesh.ru/api/coverage)
+        MapControlButton(
+            icon = OmmeshIcons.Coverage,
+            active = coverageLayer.on,
+            loading = coverageLayer.loading,
+            onClick = {
+                scope.launch {
+                    val msg = CommunityCoverageStore.toggle(context)
+                    if (msg != null) {
+                        ui.showSimpleToast(msg)
+                    } else {
+                        val st = CommunityCoverageStore.state.value
+                        val data = st.data
+                        if (st.on && data != null && totalWidthPx > 0f && totalHeightPx > 0f) {
+                            val lvl = CommunityCoverageStore.pickLevel(data, camera.zoom, camera.lat)
+                            if (lvl != null) {
+                                val tl = camera.unproject(0f, 0f, totalWidthPx, totalHeightPx, density.density)
+                                val br = camera.unproject(totalWidthPx, totalHeightPx, totalWidthPx, totalHeightPx, density.density)
+                                val south = minOf(tl.lat, br.lat)
+                                val north = maxOf(tl.lat, br.lat)
+                                val west = minOf(tl.lon, br.lon)
+                                val east = maxOf(tl.lon, br.lon)
+                                if (!CommunityCoverageStore.hasCellsInBounds(lvl, south, north, west, east)) {
+                                    ui.showSimpleToast(OmmeshI18n.t("tools.coverage.noneHere", lang = lang))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        )
+        // 3. Who hears me (WavesIcon — tap opens/closes WhoHears or running survey; hold starts a survey!)
+        val hearsBtnActive = ui.whoHearsOpen || activeSurveyTool != null
+        HearsMapControlButton(
+            active = hearsBtnActive,
+            recording = isSurveying,
+            canHoldStartSurvey = online && !isSurveying,
+            onTap = {
+                if (hearsBtnActive) {
+                    ui.whoHearsOpen = false
+                    onSetActiveSurveyTool(null)
+                } else if (runningSurvey != null) {
+                    onDismissRoutingTools()
+                    ui.pickedCoverageCellId = null
+                    ui.groupNodes = null
+                    ui.whoHearsOpen = false
+                    onSetActiveSurveyTool(SurveyToolState(view = SurveyView.RUN, id = runningSurvey.id))
+                } else {
+                    onDismissRoutingTools()
+                    ui.pickedCoverageCellId = null
+                    ui.groupNodes = null
+                    onSetActiveSurveyTool(null)
+                    ui.whoHearsOpen = true
+                    scope.launch { sheetFracAnim.animateTo(halfFrac, tween(210)) }
+                }
+            },
+            onHoldDone = {
+                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                onRequestAndStartSurvey()
+            }
+        )
+        // 4. Fit all nodes (or fit entire survey when surveying)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            if (ui.followPillText != null && ui.followPillAnchor == FollowPillAnchor.FIT) {
+                MapHoldWordPill(text = ui.followPillText!!)
+            }
+            MapControlButton(
+                icon = OmmeshIcons.Fit,
+                active = isSurveying && ui.followMode == SurveyFollowMode.ALL,
+                onClick = {
+                    if (isSurveying) {
+                        ui.followMode = SurveyFollowMode.ALL
+                        ui.showFollowPill(OmmeshI18n.t("mesh.map.wholeSurvey", lang = lang), FollowPillAnchor.FIT)
+                    } else if (displayedSurvey != null && displayedSurvey.points.isNotEmpty()) {
+                        camera.fitPoints(
+                            pts = displayedSurvey.points.map { LatLon(it.lat, it.lon) },
+                            fallbackLat = baseLat,
+                            fallbackLon = baseLon,
+                            viewW = totalWidthPx,
+                            viewH = totalHeightPx,
+                            density = density.density,
+                            coverBottomFrac = coverFrac,
+                            scope = scope,
+                            maxZoom = SURVEY_FOLLOW_ZOOM,
+                            padTopPx = mapPadTopPx,
+                            padRightPx = mapPadRightPx
+                        )
+                    } else {
+                        onFitAllNodes()
+                    }
+                }
+            )
+        }
+        // 5. Where am I / Survey follow toggle (Heading / LocateOn / Locate)
+        val locateIcon = when {
+            isSurveying && ui.followMode == SurveyFollowMode.COURSE -> OmmeshIcons.Heading
+            isSurveying && ui.followMode == SurveyFollowMode.NORTH -> OmmeshIcons.LocateOn
+            else -> OmmeshIcons.Locate
+        }
+        val locateActive = if (isSurveying) {
+            ui.followMode == SurveyFollowMode.COURSE || ui.followMode == SurveyFollowMode.NORTH
+        } else ui.showPhoneDot
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            if (ui.followPillText != null && ui.followPillAnchor == FollowPillAnchor.LOCATE) {
+                MapHoldWordPill(text = ui.followPillText!!)
+            }
+            MapControlButton(
+                icon = locateIcon,
+                active = locateActive,
+                loading = ui.locating,
+                onClick = {
+                    if (isSurveying) {
+                        val next = when (ui.followMode) {
+                            SurveyFollowMode.COURSE -> {
+                                ui.followPrefCourse = false
+                                mapPrefs.edit().putBoolean("survey_follow_course", false).apply()
+                                ui.showFollowPill(OmmeshI18n.t("mesh.map.north", lang = lang), FollowPillAnchor.LOCATE)
+                                SurveyFollowMode.NORTH
+                            }
+                            SurveyFollowMode.NORTH -> {
+                                ui.followPrefCourse = true
+                                mapPrefs.edit().putBoolean("survey_follow_course", true).apply()
+                                ui.showFollowPill(OmmeshI18n.t("mesh.map.course", lang = lang), FollowPillAnchor.LOCATE)
+                                SurveyFollowMode.COURSE
+                            }
+                            else -> {
+                                val pref = if (ui.followPrefCourse) SurveyFollowMode.COURSE else SurveyFollowMode.NORTH
+                                ui.showFollowPill(
+                                    OmmeshI18n.t(
+                                        if (pref == SurveyFollowMode.COURSE) "mesh.map.course" else "mesh.map.north",
+                                        lang = lang
+                                    ),
+                                    FollowPillAnchor.LOCATE
+                                )
+                                pref
+                            }
+                        }
+                        ui.followMode = next
+                    } else if (PhoneLocationStore.hasPermission(context)) {
+                        onLocatePhone()
+                    } else {
+                        onRequestLocationPerm()
+                    }
+                }
+            )
+        }
+    }
+}
+
+@Composable
+private fun MeshSheetBody(
+    ui: NodesScreenUiState,
+    actions: MeshSheetBodyActions,
+    snapshot: SessionSnapshot,
+    controller: OmmeshController?,
+    routingEngine: RoutingEngine?,
+    activeRoutingTool: MeshRoutingTool?,
+    pickedCell: CommunityCell?,
+    coverageLayer: dev.cm4ker.meshnet.app.location.CoverageLayerState,
+    activeSurveyTool: SurveyToolState?,
+    surveyState: dev.cm4ker.meshnet.app.location.SurveyState,
+    runningSurvey: SurveyRecord?,
+    filteredNodes: List<ContactRecord>,
+    query: String,
+    kindFilter: NodeKindFilter,
+    pinnedFirst: Boolean,
+    silentDays: Int?,
+    hiddenSilentCount: Int,
+    showDefaultListChrome: Boolean,
+    memoryTight: Boolean,
+    memUse: dev.cm4ker.meshnet.app.session.RadioMemoryUse?,
+    contactsFull: Boolean,
+    activeProfileKey: String?,
+    savedPasswordKeys: Set<String>,
+    appSharedPrefs: SharedPreferences,
+    phoneFix: dev.cm4ker.meshnet.app.location.PhoneFix?,
+    self: dev.cm4ker.meshnet.app.model.SelfInfo?,
+    selfHasPos: Boolean,
+    listState: androidx.compose.foundation.lazy.LazyListState,
+    sheetNestedScroll: NestedScrollConnection,
+    camera: MapCameraState,
+    baseLat: Double,
+    baseLon: Double,
+    totalWidthPx: Float,
+    totalHeightPx: Float,
+    mapPadTopPx: Float,
+    mapPadRightPx: Float,
+    sheetFracAnim: Animatable<Float, *>,
+    scope: kotlinx.coroutines.CoroutineScope,
+    modifier: Modifier = Modifier
+) {
+    val c = LocalOmmeshColors.current
+    val context = LocalContext.current
+    val density = LocalDensity.current
+    val haptics = LocalHapticFeedback.current
+
+    Column(
+        modifier = modifier.background(c.bg)
+    ) {
+        if (activeRoutingTool != null && routingEngine != null) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .nestedScroll(sheetNestedScroll)
+                    .verticalScroll(rememberScrollState())
+            ) {
+                when (activeRoutingTool) {
+                    is MeshRoutingTool.Route -> RouteSheetPanel(
+                        tool = activeRoutingTool,
+                        snapshot = snapshot,
+                        routingEngine = routingEngine,
+                        onOpenLos = { a, b, measured -> ui.overlayLosPair = Triple(a, b, measured) },
+                        onToast = { ui.showSimpleToast(it) },
+                        onUndoToast = { msg, detail, label, act ->
+                            ui.showToast(msg, detail, label) {
+                                ui.toastMsg = null
+                                act?.invoke()
+                            }
+                        },
+                        onClose = actions.onStepBackRoutingTool
+                    )
+                    is MeshRoutingTool.Span -> SpanSheetPanel(
+                        tool = activeRoutingTool,
+                        snapshot = snapshot,
+                        routingEngine = routingEngine,
+                        onOpenLos = { a, b, measured -> ui.overlayLosPair = Triple(a, b, measured) },
+                        onClose = actions.onStepBackRoutingTool
+                    )
+                    is MeshRoutingTool.Neighbours -> NeighboursSheetPanel(
+                        tool = activeRoutingTool,
+                        snapshot = snapshot,
+                        routingEngine = routingEngine,
+                        onOpenProfile = { key ->
+                            actions.onDismissRoutingTools()
+                            actions.onSelectProfile(key)
+                        },
+                        onOpenLos = { a, b, measured -> ui.overlayLosPair = Triple(a, b, measured) },
+                        onFitNeighbours = {
+                            val nbTool = routingEngine.state.value.activeTool as? MeshRoutingTool.Neighbours
+                            if (nbTool != null && totalHeightPx > 100f) {
+                                val pts = buildList {
+                                    val hub = snapshot.contacts.find { it.publicKey.equals(nbTool.key, ignoreCase = true) }
+                                    if (hub != null && hasValidPosition(hub.lat, hub.lon)) {
+                                        add(LatLon(hub.lat, hub.lon))
+                                    }
+                                    val rows = routingEngine.neighbourRows(nbTool.key, routingEngine.state.value.neighbourSort, snapshot.contacts)
+                                    for (r in rows) {
+                                        val cNb = r.contact
+                                        if (r.placed && cNb != null && passesNeighbourFilter(r, nbTool.filter)) {
+                                            add(LatLon(cNb.lat, cNb.lon))
+                                        }
+                                    }
+                                }
+                                if (pts.isNotEmpty()) {
+                                    camera.fitPoints(
+                                        pts = pts,
+                                        fallbackLat = baseLat,
+                                        fallbackLon = baseLon,
+                                        viewW = totalWidthPx,
+                                        viewH = totalHeightPx,
+                                        density = density.density,
+                                        coverBottomFrac = sheetFracAnim.value,
+                                        scope = scope,
+                                        padTopPx = mapPadTopPx,
+                                        padRightPx = mapPadRightPx
+                                    )
+                                }
+                            }
+                        },
+                        onCloseAll = actions.onCloseAllRoutingToolsAndReturn,
+                        onClose = actions.onStepBackRoutingTool,
+                        onSendLogin = actions.onSendLogin,
+                        onRelearnReturnPath = actions.onRelearnReturnPath,
+                        onToast = { ui.showSimpleToast(it) }
+                    )
+                }
+            }
+        } else if (pickedCell != null) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .nestedScroll(sheetNestedScroll)
+                    .verticalScroll(rememberScrollState())
+            ) {
+                CoverageCellPanel(
+                    cell = pickedCell,
+                    layer = coverageLayer,
+                    contacts = snapshot.contacts,
+                    onRefresh = {
+                        scope.launch {
+                            val msg = CommunityCoverageStore.refresh(context)
+                            if (msg != null) ui.showSimpleToast(msg)
+                        }
+                    },
+                    onSelectContact = { key ->
+                        ui.pickedCoverageCellId = null
+                        actions.onSelectProfile(key)
+                    },
+                    onClose = { ui.pickedCoverageCellId = null }
+                )
+            }
+        } else if (activeSurveyTool != null) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .nestedScroll(sheetNestedScroll)
+                    .verticalScroll(rememberScrollState())
+            ) {
+                SurveySheetPanel(
+                    tool = activeSurveyTool,
+                    surveyState = surveyState,
+                    snapshot = snapshot,
+                    controller = controller,
+                    phoneFix = phoneFix,
+                    onToolChange = actions.onSetActiveSurveyTool,
+                    onBack = actions.onStepBackSurveyTool,
+                    onCloseAll = { actions.onSetActiveSurveyTool(null) },
+                    onStopSurvey = actions.onEndSurveyNow,
+                    onDeleteSurvey = actions.onDeleteSurveyNow,
+                    onToast = { title, detail, actionLabel, action ->
+                        ui.showToast(title, detail, actionLabel, action)
+                    }
+                )
+            }
+        } else if (ui.whoHearsOpen) {
+            val keptSurveys = remember(surveyState.list, surveyState.run?.id) {
+                val runId = surveyState.run?.id
+                surveyState.list.count { it.id != runId }
+            }
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .nestedScroll(sheetNestedScroll)
+                    .verticalScroll(rememberScrollState())
+            ) {
+                WhoHearsPanel(
+                    online = snapshot.status == SessionStatus.READY,
+                    hears = snapshot.whoHears,
+                    replies = snapshot.discoveredNodes,
+                    contacts = snapshot.contacts,
+                    runningSurvey = runningSurvey,
+                    keptSurveysCount = keptSurveys,
+                    surveyHoldUsed = surveyState.holdUsed,
+                    addingKey = ui.addingHeardKey,
+                    onAskNow = actions.onStartWhoHearsAsk,
+                    onAddHeard = actions.onAddHeard,
+                    onStartSurvey = actions.onStartSurvey,
+                    onOpenRunningSurvey = {
+                        val run = surveyState.run
+                        if (run != null) {
+                            ui.whoHearsOpen = false
+                            actions.onSetActiveSurveyTool(SurveyToolState(view = SurveyView.RUN, id = run.id))
+                        }
+                    },
+                    onOpenSurveyList = {
+                        ui.whoHearsOpen = false
+                        actions.onSetActiveSurveyTool(SurveyToolState(view = SurveyView.LIST))
+                    },
+                    onSelectContact = { key ->
+                        ui.whoHearsOpen = false
+                        actions.onSelectProfile(key)
+                    },
+                    onClose = { ui.whoHearsOpen = false }
+                )
+            }
+        } else {
+            val shownList = ui.groupNodes ?: filteredNodes
+            if (shownList.isEmpty()) {
+                if (ui.removingTotal > 0 || (showDefaultListChrome && memoryTight)) {
+                    MeshMemoryStrip(
+                        removingDone = ui.removingDone,
+                        removingTotal = ui.removingTotal,
+                        contactsFull = contactsFull,
+                        memUsed = memUse?.used ?: snapshot.contacts.size,
+                        memMax = memUse?.max ?: snapshot.contacts.size,
+                        online = snapshot.status == SessionStatus.READY,
+                        onStopRemove = actions.onStopRemove,
+                        onOpenCleanUp = { ui.cleanUpOpen = true }
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .padding(horizontal = 24.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    val emptyKey = when {
+                        snapshot.contacts.isEmpty() -> "mesh.list.empty"
+                        kindFilter == NodeKindFilter.YOURS && query.isBlank() -> "mesh.list.emptyYours"
+                        kindFilter == NodeKindFilter.FAVOURITES && query.isBlank() -> "mesh.list.emptyFavourites"
+                        else -> "mesh.list.noMatch"
+                    }
+                    Text(
+                        text = i18n(emptyKey),
+                        color = c.textMuted,
+                        fontSize = 14.sp,
+                        lineHeight = 20.sp,
+                        textAlign = TextAlign.Center
+                    )
+                }
+            } else {
+                val listNowMs = remember(shownList) { System.currentTimeMillis() }
+                // Cache battery types once outside LazyColumn composition (zero SharedPreferences reads per row!)
+                val batteryTypesByKey = remember(snapshot.contacts, activeProfileKey, appSharedPrefs) {
+                    val map = HashMap<String, String>()
+                    for (ct in snapshot.contacts) {
+                        val lk = ct.publicKey.lowercase(Locale.ROOT)
+                        val saved = appSharedPrefs.getString("battery_type_$lk", null)
+                        if (saved != null) map[lk] = saved
+                    }
+                    map
+                }
+                val currentSelectProfile by rememberUpdatedState(actions.onSelectProfile)
+                val onRowClick = remember(ui) {
+                    { pk: String ->
+                        if (ui.picking) {
+                            ui.pickedKeys = if (pk in ui.pickedKeys) ui.pickedKeys - pk else ui.pickedKeys + pk
+                            if (ui.pickedKeys.isEmpty()) ui.picking = false
+                        } else {
+                            ui.groupNodes = null
+                            currentSelectProfile(pk)
+                        }
+                    }
+                }
+                val onRowLongClick = remember(ui) {
+                    { pk: String ->
+                        if (ui.groupNodes == null) {
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            ui.picking = true
+                            ui.pickedKeys = ui.pickedKeys + pk
+                        }
+                    }
+                }
+                val isGroupMode = ui.groupNodes != null
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .nestedScroll(sheetNestedScroll)
+                ) {
+                    if (!isGroupMode && (ui.removingTotal > 0 || (showDefaultListChrome && memoryTight))) {
+                        item(key = "__memory_strip__") {
+                            MeshMemoryStrip(
+                                removingDone = ui.removingDone,
+                                removingTotal = ui.removingTotal,
+                                contactsFull = contactsFull,
+                                memUsed = memUse?.used ?: snapshot.contacts.size,
+                                memMax = memUse?.max ?: snapshot.contacts.size,
+                                online = snapshot.status == SessionStatus.READY,
+                                onStopRemove = actions.onStopRemove,
+                                onOpenCleanUp = { ui.cleanUpOpen = true }
+                            )
+                        }
+                    }
+                    if (isGroupMode) {
+                        items(shownList, key = { it.publicKey }, contentType = { "group_node" }) { node ->
+                            GroupNodeRow(
+                                node = node,
+                                onClickKey = onRowClick
+                            )
+                        }
+                    } else {
+                        items(shownList, key = { it.publicKey }, contentType = { "node" }) { node ->
+                            val lowKey = node.publicKey.lowercase(Locale.ROOT)
+                            val isYours = TidyRuleManager.isYours(snapshot, savedPasswordKeys, node)
+                            val isSignedIn = snapshot.logins[lowKey]?.ok == true
+                            val isNotOnRadio = lowKey in snapshot.removedContacts
+                            val batType = batteryTypesByKey[lowKey]
+                            val batMv: Int? = if (isYours) {
+                                snapshot.nodeStats[lowKey]?.stats?.batteryMv?.takeIf { it > 0 }
+                                    ?: snapshot.telemetry[lowKey]?.readings
+                                        ?.firstOrNull { it.channel == 1 && it.type == "voltage" }
+                                        ?.value?.let { (it * 1000.0).toInt() }
+                                        ?.takeIf { it > 0 }
+                            } else null
+                            val batPct = if (isYours && batMv != null && batType != "none") {
+                                DomainHelpers.batteryPercent(batType ?: "liion", batMv)
+                            } else null
+                            val batLow = isYours && batMv != null && batType != "none" &&
+                                NodeReadingsMath.lowCharge(batMv, batType ?: "liion")
+                            val batApprox = batType == null
+                            val isPinnedHighlight = pinnedFirst && ((node.flags and 1) != 0)
+                            NodeListRow(
+                                node = node,
+                                selfLat = self?.lat ?: 0.0,
+                                selfLon = self?.lon ?: 0.0,
+                                selfHasPos = selfHasPos,
+                                nowMs = listNowMs,
+                                selected = activeProfileKey != null && activeProfileKey.equals(node.publicKey, ignoreCase = true),
+                                pinnedHighlight = isPinnedHighlight,
+                                picking = ui.picking,
+                                picked = node.publicKey in ui.pickedKeys,
+                                isYours = isYours,
+                                signedIn = isSignedIn,
+                                notOnRadio = isNotOnRadio,
+                                batteryPct = batPct,
+                                batteryLow = batLow,
+                                batteryApprox = batApprox,
+                                onClickKey = onRowClick,
+                                onLongClickKey = onRowLongClick
+                            )
+                        }
+                    }
+                    if (!isGroupMode && silentDays != null && hiddenSilentCount > 0) {
+                        item(key = "__hidden_silent__") {
+                            val spanText = i18n(silentSpanKey(silentDays))
+                            val summaryText = if (ui.showSilentTemp) {
+                                i18n("mesh.silent.shown", "span" to spanText, count = hiddenSilentCount)
+                            } else {
+                                i18n("mesh.silent.hidden", "span" to spanText, count = hiddenSilentCount)
+                            }
+                            val actionText = i18n(if (ui.showSilentTemp) "mesh.silent.hide" else "mesh.silent.show")
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                            ) {
+                                HorizontalDivider(color = c.border, thickness = 1.dp)
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 4.dp, vertical = 8.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = summaryText,
+                                        color = c.textMuted,
+                                        fontSize = 12.5.sp,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    OmmeshButton(
+                                        onClick = { ui.showSilentTemp = !ui.showSilentTemp },
+                                        size = OmmeshButtonSize.SM
+                                    ) {
+                                        Text(text = actionText)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    item { Spacer(Modifier.height(24.dp)) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun androidx.compose.foundation.layout.BoxScope.MeshProfilePullSheet(
+    profileContact: ContactRecord,
+    snapshot: SessionSnapshot,
+    controller: OmmeshController?,
+    routingEngine: RoutingEngine?,
+    actions: NodeProfileActions,
+    profileSheetFracAnim: Animatable<Float, *>,
+    profileScrollState: androidx.compose.foundation.ScrollState,
+    fullSheetH: Dp,
+    fullSheetHPx: Float,
+    totalHeightPx: Float,
+    profileHalfFrac: Float,
+    fullFrac: Float,
+    sheetCornerDp: Dp,
+    scope: kotlinx.coroutines.CoroutineScope,
+    onDismiss: () -> Unit,
+    onSettle: (Float, Float, Float) -> Unit,
+    onSetActiveProfileKey: (String?) -> Unit
+) {
+    val c = LocalOmmeshColors.current
+    val profilePlaced = hasValidPosition(profileContact.lat, profileContact.lon)
+    if (!profilePlaced) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    alpha = (profileSheetFracAnim.value / fullFrac).coerceIn(0f, 1f) * 0.42f
+                }
+                .background(Color.Black)
+                .clickable { onDismiss() }
+        )
+    }
+    val profileNestedScroll = remember(totalHeightPx, profileHalfFrac, fullFrac) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                val dy = available.y
+                val cur = profileSheetFracAnim.value
+                if (dy < 0f && cur < fullFrac - 0.005f) {
+                    val next = (cur - dy / totalHeightPx).coerceIn(0f, fullFrac)
+                    scope.launch { profileSheetFracAnim.snapTo(next) }
+                    return Offset(0f, dy)
+                }
+                if (dy > 0f && cur < fullFrac - 0.005f) {
+                    val next = (cur - dy / totalHeightPx).coerceIn(0f, fullFrac)
+                    scope.launch { profileSheetFracAnim.snapTo(next) }
+                    return Offset(0f, dy)
+                }
+                return Offset.Zero
+            }
+
+            override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+                if (available.y > 0f) {
+                    val next = (profileSheetFracAnim.value - available.y / totalHeightPx).coerceIn(0f, fullFrac)
+                    scope.launch { profileSheetFracAnim.snapTo(next) }
+                    return Offset(0f, available.y)
+                }
+                return Offset.Zero
+            }
+
+            override suspend fun onPreFling(available: Velocity): Velocity {
+                val cur = profileSheetFracAnim.value
+                if (cur < fullFrac - 0.01f) {
+                    onSettle(available.y, profileHalfFrac, fullFrac)
+                    return available
+                }
+                return Velocity.Zero
+            }
+
+            override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+                val cur = profileSheetFracAnim.value
+                if (cur < fullFrac - 0.01f) {
+                    onSettle(available.y, profileHalfFrac, fullFrac)
+                }
+                return Velocity.Zero
+            }
+        }
+    }
+
+    val profileSheetShape = c.sheetShape()
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(fullSheetH)
+            .align(Alignment.BottomCenter)
+            .graphicsLayer {
+                val visPx = profileSheetFracAnim.value * totalHeightPx
+                translationY = (fullSheetHPx - visPx).coerceAtLeast(0f)
+            }
+            .shadow(14.dp, profileSheetShape, clip = false)
+    ) {
+        // Grab handle pill (tap toggles half <-> full; drag pulls up/down/dismisses!)
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(c.bg, profileSheetShape)
+                .sheetTopBorder(c.border, sheetCornerDp)
+                .pointerInput(totalHeightPx, profileHalfFrac, fullFrac) {
+                    var lastDy = 0f
+                    detectVerticalDragGestures(
+                        onVerticalDrag = { _, dragAmount ->
+                            lastDy = dragAmount
+                            val next = (profileSheetFracAnim.value - dragAmount / totalHeightPx).coerceIn(0f, fullFrac)
+                            scope.launch { profileSheetFracAnim.snapTo(next) }
+                        },
+                        onDragEnd = { onSettle(lastDy * 60f, profileHalfFrac, fullFrac) }
+                    )
+                }
+                .clickable {
+                    val next = if (profileSheetFracAnim.value < (profileHalfFrac + fullFrac) / 2f) fullFrac else profileHalfFrac
+                    scope.launch { profileSheetFracAnim.animateTo(next, tween(210, easing = FastOutSlowInEasing)) }
+                }
+                .padding(top = 10.dp, bottom = 8.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(width = 36.dp, height = 4.dp)
+                    .clip(c.shape(999.dp))
+                    .background(c.borderStrong)
+            )
+        }
+
+        Box(modifier = Modifier.weight(1f).fillMaxWidth().background(c.bg)) {
+            NodeProfileScreen(
+                contact = profileContact,
+                selfInfo = snapshot.selfInfo,
+                snapshot = snapshot,
+                routingEngine = routingEngine,
+                login = snapshot.logins[profileContact.publicKey.lowercase()],
+                online = snapshot.status == SessionStatus.READY,
+                muted = profileContact.conversationId in actions.mutedIds,
+                sheetMode = true,
+                mapBeside = true,
+                scrollState = profileScrollState,
+                scrollModifier = Modifier.nestedScroll(profileNestedScroll),
+                onToggleMute = { actions.onToggleMute(profileContact.conversationId) },
+                onOpenChat = {
+                    val convId = profileContact.conversationId
+                    onSetActiveProfileKey(null)
+                    actions.onOpenConversation(convId)
+                },
+                onShowOnMap = null,
+                onOpenRoute = routingEngine?.let { engine ->
+                    {
+                        val pk = profileContact.publicKey
+                        actions.onCaptureToolReturnProfile(pk)
+                        onSetActiveProfileKey(null)
+                        engine.openRoute(pk)
+                    }
+                },
+                onOpenSpan = routingEngine?.let { engine ->
+                    {
+                        val pk = profileContact.publicKey
+                        actions.onCaptureToolReturnProfile(pk)
+                        onSetActiveProfileKey(null)
+                        engine.openSpan(pk)
+                    }
+                },
+                onOpenNeighbours = {
+                    actions.onOpenNodePage(profileContact.publicKey, NodeSubPageKind.NEIGHBOURS)
+                },
+                onOpenSettings = {
+                    actions.onOpenNodePage(profileContact.publicKey, NodeSubPageKind.SETTINGS)
+                },
+                onOpenAccess = {
+                    actions.onOpenNodePage(profileContact.publicKey, NodeSubPageKind.ACCESS)
+                },
+                onOpenHistory = {
+                    actions.onOpenNodePage(profileContact.publicKey, NodeSubPageKind.HISTORY)
+                },
+                onOpenSensorPush = {
+                    actions.onOpenNodePage(profileContact.publicKey, NodeSubPageKind.SENSOR_PUSH)
+                },
+                onSendLogin = { pwd -> actions.onSendLogin(profileContact.publicKey, pwd) },
+                onRelearnReturnPath = { pwd -> actions.onRelearnReturnPath(profileContact.publicKey, pwd) },
+                onLogout = { actions.onLogout(profileContact.publicKey) },
+                onSendTelemetryReq = { actions.onSendTelemetryReq(profileContact.publicKey) },
+                onSendStatusReq = { actions.onSendStatusReq(profileContact.publicKey) },
+                onRequestOwnerInfo = { actions.onRequestOwnerInfo(profileContact.publicKey) },
+                onRequestNodeMcrs = { actions.onRequestNodeMcrs(profileContact.publicKey) },
+                onResetNodeClock = { actions.onResetNodeClock(profileContact.publicKey) },
+                onForgetNode = { actions.onForgetNode(profileContact.publicKey) },
+                onRestartReadingLine = { line, cb ->
+                    actions.onRestartReadingLine(profileContact.publicKey, line, cb)
+                },
+                onClearNodeReadings = { cb ->
+                    actions.onClearNodeReadings(profileContact.publicKey, cb)
+                },
+                onRestoreNodeReadings = actions.onRestoreNodeReadings,
+                onSetFavourite = { fav -> actions.onSetContactFavourite(profileContact.publicKey, fav) },
+                onRenameContact = { name -> actions.onRenameContact(profileContact.publicKey, name) },
+                onShareContactOverRadio = { actions.onShareContactOverRadio(profileContact.publicKey) },
+                onSendCli = { cmd -> actions.onSendCli(profileContact.publicKey, cmd) },
+                onOpenConsole = { actions.onOpenConsole(profileContact.publicKey) },
+                onResetPath = { actions.onResetContactPath(profileContact.publicKey) },
+                onRemoveContact = {
+                    actions.onRemoveContact(profileContact.publicKey)
+                    onSetActiveProfileKey(null)
+                },
+                onBack = onDismiss,
+                onRequestSensorSeries = controller?.let { ctrl ->
+                    { secs -> ctrl.requestSensorSeries(profileContact.publicKey, secs) }
+                },
+                onWatchSensor = controller?.let { ctrl ->
+                    { json -> ctrl.watchSensor(profileContact.publicKey, json) }
+                },
+                onUnwatchSensor = controller?.let { ctrl ->
+                    { ctrl.unwatchSensor(profileContact.publicKey) }
+                },
+                onRestoreContact = {
+                    controller?.restoreContact(profileContact.publicKey)
+                }
+            )
+        }
     }
 }
 
