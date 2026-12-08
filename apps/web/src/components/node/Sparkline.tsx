@@ -1,11 +1,7 @@
 import { useState } from "react";
 import { locale, t } from "../../i18n/index.js";
 import { tx } from "../../i18n/rich.js";
-
-const W = 150;
-const H = 38;
-const PX = 4;
-const PY = 5;
+import { SPARK_H as H, SPARK_PX as PX, SPARK_PY as PY, SPARK_W as W, sparklineHoverIndex, validHoverIndex } from "../../lib/sparkline.js";
 
 /**
  * A week of one reading, or a day when `day` says so, as a line with its area, the latest point
@@ -28,13 +24,13 @@ export function Sparkline({ values, times, unit, digits, day = false }: { values
   const area = `${line}L${x(last).toFixed(1)},${H}L${x(0).toFixed(1)},${H}Z`;
   const low = Math.min(...values);
   const high = Math.max(...values);
-  const text = (v: number) => v.toLocaleString(locale(), { minimumFractionDigits: digits, maximumFractionDigits: digits, useGrouping: false });
+  const text = (v: number) => (Number.isFinite(v) ? v.toLocaleString(locale(), { minimumFractionDigits: digits, maximumFractionDigits: digits, useGrouping: false }) : "—");
+  const active = validHoverIndex(hover, values);
+  const activeTime = active !== null ? times[active] : undefined;
 
   const onMove = (e: React.PointerEvent<SVGSVGElement>) => {
     const box = e.currentTarget.getBoundingClientRect();
-    const fx = ((e.clientX - box.left) / box.width) * W;
-    const i = values.length === 1 ? 0 : Math.round(((fx - PX) / (W - 2 * PX)) * last);
-    setHover(Math.max(0, Math.min(last, i)));
+    setHover(sparklineHoverIndex(e.clientX, box.left, box.width, values.length));
   };
 
   return (
@@ -46,22 +42,26 @@ export function Sparkline({ values, times, unit, digits, day = false }: { values
         aria-label={t("node.sparkline.label", { count: values.length, low: text(low), high: text(high), unit })}
         onPointerMove={onMove}
         onPointerLeave={() => setHover(null)}
+        onPointerCancel={() => setHover(null)}
       >
         <line className="spark-base" x1={0} x2={W} y1={H - 0.5} y2={H - 0.5} />
         {values.length > 1 ? <path className="spark-area" d={area} /> : null}
         {values.length > 1 ? <path className="spark-line" d={line} /> : null}
         <circle className="spark-end" cx={x(last)} cy={y(values[last]!)} r={4} />
-        {hover !== null ? (
+        {active !== null ? (
           <>
-            <line className="spark-hx" x1={x(hover)} x2={x(hover)} y1={0} y2={H} />
-            <circle className="spark-hd" cx={x(hover)} cy={y(values[hover]!)} r={3.5} />
+            <line className="spark-hx" x1={x(active)} x2={x(active)} y1={0} y2={H} />
+            <circle className="spark-hd" cx={x(active)} cy={y(values[active]!)} r={3.5} />
           </>
         ) : null}
       </svg>
       <span className="spark-cap">
-        {hover !== null ? (
+        {active !== null ? (
           <>
-            {stamp(times[hover]!)} · <b>{text(values[hover]!)} {unit}</b>
+            {typeof activeTime === "number" && Number.isFinite(activeTime) ? `${stamp(activeTime)} · ` : null}
+            <b>
+              {text(values[active]!)} {unit}
+            </b>
           </>
         ) : values.length === 1 ? (
           t("node.sparkline.one")
