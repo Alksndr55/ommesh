@@ -1924,9 +1924,15 @@ fun formatDistanceRu(km: Double): String = when {
     else -> OmmeshI18n.t("common.kilometers", "value" to km.roundToInt())
 }
 
-fun routeLabelRu(outPathLen: Int): String? {
+/** Returns known route hop count (0 = direct, 1..63 = relays), or null when route is unknown/flood (`0xFF`). */
+fun routeHopsCount(outPathLen: Int): Int? {
     if (outPathLen == 0xFF || outPathLen < 0) return null
     val hops = outPathLen and 0x3F
+    return if (hops in 0..63) hops else null
+}
+
+fun routeLabelRu(outPathLen: Int): String? {
+    val hops = routeHopsCount(outPathLen) ?: return null
     return when {
         hops == 0 -> OmmeshI18n.t("mesh.hops.direct")
         hops in 1..63 -> OmmeshI18n.t("tools.viaRelays", count = hops)

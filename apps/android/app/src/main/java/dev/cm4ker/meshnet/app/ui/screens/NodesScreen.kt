@@ -62,6 +62,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -107,6 +108,8 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.Placeholder
 import androidx.compose.ui.text.PlaceholderVerticalAlign
 import androidx.compose.ui.text.SpanStyle
@@ -212,7 +215,7 @@ import dev.cm4ker.meshnet.app.ui.components.formatAgo
 import dev.cm4ker.meshnet.app.ui.components.formatDistanceRu
 import dev.cm4ker.meshnet.app.ui.components.hasValidPosition
 import dev.cm4ker.meshnet.app.ui.components.nodeKindRu
-import dev.cm4ker.meshnet.app.ui.components.routeLabelRu
+import dev.cm4ker.meshnet.app.ui.components.routeHopsCount
 import dev.cm4ker.meshnet.app.ui.components.trailingEmoji
 import dev.cm4ker.meshnet.app.ui.theme.LocalOmmeshColors
 import dev.cm4ker.meshnet.app.ui.theme.OmmeshSharedTokens
@@ -4262,12 +4265,22 @@ private fun NodeListRow(
     val agoStr = remember(heardMs, nowMs) {
         if (heardMs != null && heardMs > 0L) formatAgo(heardMs / 1000L, nowMs) else ""
     }
+    val routeHops = remember(isYours, node.outPathLen) {
+        if (isYours) null else routeHopsCount(node.outPathLen)
+    }
+    val routeA11y = remember(routeHops, lang) {
+        when (routeHops) {
+            null -> null
+            0 -> OmmeshI18n.t("mesh.hops.direct", lang = lang)
+            else -> OmmeshI18n.t("tools.viaRelays", count = routeHops, lang = lang)
+        }
+    }
     val subtitle = remember(
-        node.type, node.lat, node.lon, node.outPathLen,
+        node.type, node.lat, node.lon,
         selfLat, selfLon, selfHasPos,
         notOnRadio, isYours, signedIn,
         batteryPct, batteryLow, batteryApprox,
-        c.textMuted, c.accent, c.warning, lang
+        c.textMuted, c.warning, lang
     ) {
         buildAnnotatedString {
             if (isYours) {
@@ -4301,7 +4314,6 @@ private fun NodeListRow(
                     val dir = bearingCompassRu(selfLat, selfLon, node.lat, node.lon)
                     OmmeshI18n.t("mesh.whereFrom", "distance" to formatDistanceRu(km), "direction" to dir, lang = lang)
                 } else null
-                val routeStr = routeLabelRu(node.outPathLen)
                 withStyle(SpanStyle(color = c.textMuted)) {
                     append(nodeKindRu(node.type))
                 }
@@ -4313,10 +4325,6 @@ private fun NodeListRow(
                         append(" · ")
                         append(distStr)
                     }
-                }
-                if (routeStr != null) {
-                    withStyle(SpanStyle(color = c.textMuted)) { append(" · ") }
-                    withStyle(SpanStyle(color = c.accent)) { append(routeStr) }
                 }
             }
         }
@@ -4411,14 +4419,47 @@ private fun NodeListRow(
                     )
                 }
             }
-            Text(
-                text = subtitle,
-                inlineContent = inlineAlertContent,
-                fontSize = 12.5.sp,
-                lineHeight = 16.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = subtitle,
+                    inlineContent = inlineAlertContent,
+                    fontSize = 12.5.sp,
+                    lineHeight = 16.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                if (routeHops != null) {
+                    val isDirect = routeHops == 0
+                    val routeTint = if (isDirect) c.success else c.accent
+                    Row(
+                        modifier = Modifier.semantics(mergeDescendants = true) {
+                            if (routeA11y != null) contentDescription = routeA11y
+                        },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.5.dp)
+                    ) {
+                        OmmeshIcon(
+                            imageVector = if (isDirect) OmmeshIcons.Direct else OmmeshIcons.RelayMini,
+                            tint = routeTint,
+                            size = 13.dp
+                        )
+                        Text(
+                            text = if (isDirect) OmmeshI18n.t("mesh.hops.direct", lang = lang) else routeHops.toString(),
+                            color = routeTint,
+                            fontSize = 12.sp,
+                            lineHeight = 16.sp,
+                            fontWeight = FontWeight.Medium,
+                            style = if (isDirect) LocalTextStyle.current else LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
         }
     }
 }

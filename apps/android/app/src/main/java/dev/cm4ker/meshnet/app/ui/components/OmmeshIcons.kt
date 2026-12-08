@@ -469,6 +469,20 @@ object OmmeshIcons {
         )
     }
 
+    /** Simplified single-wave repeater tower legible at 12-13dp for compact route hop indicators. */
+    val RelayMini: ImageVector by lazy {
+        strokeIcon(
+            name = "RelayMini",
+            strokeWidth = 2.0f,
+            strokePaths = listOf(
+                "M8.5 20.5L12 11l3.5 9.5",
+                "M8.2 5.2a5.4 5.4 0 0 0 0 7.6",
+                "M15.8 5.2a5.4 5.4 0 0 1 0 7.6"
+            ),
+            fillPaths = listOf(circlePath(12f, 9f, 1.7f))
+        )
+    }
+
     val Room: ImageVector by lazy {
         strokeIcon(
             "Room",
