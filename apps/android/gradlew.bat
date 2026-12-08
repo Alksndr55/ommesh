@@ -59,6 +59,14 @@ set JAVA_EXE=%JAVA_HOME%/bin/java.exe
 
 if exist "%JAVA_EXE%" goto execute
 
+@rem Fall back to PATH if JAVA_HOME points to a removed/upgraded JDK inherited by an older shell.
+for %%i in (java.exe) do set "PATH_JAVA=%%~$PATH:i"
+if defined PATH_JAVA (
+    set "JAVA_EXE=%PATH_JAVA%"
+    for %%i in ("%PATH_JAVA%\..\..") do set "JAVA_HOME=%%~fi"
+    goto execute
+)
+
 echo. 1>&2
 echo ERROR: JAVA_HOME is set to an invalid directory: %JAVA_HOME% 1>&2
 echo. 1>&2

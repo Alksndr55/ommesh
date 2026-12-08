@@ -12,21 +12,32 @@ plugins {
 }
 
 @Suppress("UNCHECKED_CAST")
-val repoVersion = (JsonSlurper().parse(rootProject.file("../../package.json")) as Map<String, Any>)["version"] as String
-val appVersion = System.getenv("MESHNET_VERSION") ?: repoVersion
-val buildNumberStr = System.getenv("ANDROID_VERSION_CODE") ?: "1"
+val repoVersion = (
+    JsonSlurper().parseText(
+        providers.fileContents(rootProject.layout.projectDirectory.file("../../package.json")).asText.get()
+    ) as Map<String, Any>
+)["version"] as String
+val appVersion = providers.environmentVariable("MESHNET_VERSION").orNull ?: repoVersion
+val buildNumberStr = providers.environmentVariable("ANDROID_VERSION_CODE").orNull ?: "1"
 val buildNumber = buildNumberStr.toIntOrNull()?.takeIf { it in 1..2_100_000_000 }
     ?: throw GradleException("ANDROID_VERSION_CODE must be an integer from 1 to 2100000000.")
-val debugStore = System.getenv("ANDROID_DEBUG_KEYSTORE_PATH")
+val debugStore = providers.environmentVariable("ANDROID_DEBUG_KEYSTORE_PATH").orNull
 
 val rustOut = layout.buildDirectory.dir("rust").get().asFile
 val cliI18nOut = layout.buildDirectory.dir("generated/cli-i18n").get().asFile
 val webAssetsOut = layout.buildDirectory.dir("generated/web-assets").get().asFile
-val rustAbis = (findProperty("rustAbis") as String?)
+val rustAbis = providers.gradleProperty("rustAbis").orNull
     ?.split(",")
     ?.map { it.trim() }
     ?.filter { it.isNotEmpty() }
     ?: listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+val rustProfile = providers.gradleProperty("rustProfile").orNull
+    ?.trim()
+    ?.lowercase()
+    ?.takeIf { it == "debug" || it == "release" }
+    ?: "release"
+val skipRust = providers.gradleProperty("skipRust").orNull
+    ?.equals("true", ignoreCase = true) == true
 
 android {
     namespace = "dev.cm4ker.meshnet.app"
@@ -72,6 +83,9 @@ android {
     }
 
     buildTypes {
+        debug {
+            isCrunchPngs = false
+        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true
@@ -102,8 +116,8 @@ kotlin {
 
 val rustWorkspace = rootProject.file("../../crates")
 val rustCore = File(rustWorkspace, "meshcore-core")
-val hostOs = System.getProperty("os.name").lowercase()
-val hostArch = System.getProperty("os.arch").lowercase()
+val hostOs = providers.systemProperty("os.name").get().lowercase()
+val hostArch = providers.systemProperty("os.arch").get().lowercase()
 val jvmRustTarget: String? = when {
     hostOs.contains("win") && (hostArch == "amd64" || hostArch == "x86_64") -> "x86_64-pc-windows-msvc"
     hostOs.contains("win") && (hostArch == "aarch64" || hostArch == "arm64") -> "aarch64-pc-windows-msvc"
@@ -147,6 +161,8 @@ val buildHostRustCore = tasks.register<Exec>("buildHostRustCore") {
 val buildRustCore = tasks.register<Exec>("buildRustCore") {
     description = "Builds crates/meshcore-core for Android ABIs via cargo-ndk."
     workingDir = rustCore
+    inputs.property("rustAbis", rustAbis.joinToString(","))
+    inputs.property("rustProfile", rustProfile)
     inputs.dir(File(rustCore, "src"))
     inputs.dir(File(rustWorkspace, "meshcore-protocol/src"))
     inputs.dir(File(rustWorkspace, "meshcore-domain/src"))
@@ -158,17 +174,27 @@ val buildRustCore = tasks.register<Exec>("buildRustCore") {
     )
     outputs.dir(File(rustOut, "jniLibs"))
 
+    val skipRustFlag = skipRust
+    val expectedLibs = rustAbis.map { File(rustOut, "jniLibs/$it/libmeshcore_core.so") }
+    onlyIf { !skipRustFlag || expectedLibs.any { !it.isFile } }
+
     val args = mutableListOf("cargo", "ndk")
     for (abi in rustAbis) {
         args.add("-t")
         args.add(abi)
     }
     args.addAll(
-        listOf(
-            "--platform", "24",
-            "-o", File(rustOut, "jniLibs").path,
-            "build", "--release", "--locked"
-        )
+        buildList {
+            add("--platform")
+            add("24")
+            add("-o")
+            add(File(rustOut, "jniLibs").path)
+            add("build")
+            if (rustProfile == "release") {
+                add("--release")
+            }
+            add("--locked")
+        }
     )
     commandLine(args)
 }
@@ -181,17 +207,27 @@ val bindRustCore = tasks.register<Exec>("bindRustCore") {
     inputs.file(File(rustCore, "uniffi.toml"))
     outputs.dir(File(rustOut, "kotlin"))
 
+    val skipRustFlag = skipRust
+    val kotlinBindingsDir = File(rustOut, "kotlin")
+    onlyIf {
+        if (!skipRustFlag) return@onlyIf true
+        val hasBindings = kotlinBindingsDir.isDirectory &&
+            kotlinBindingsDir.walkTopDown().any { it.isFile && it.extension == "kt" }
+        !hasBindings
+    }
+
     val primaryAbi = if (rustAbis.contains("arm64-v8a")) "arm64-v8a" else rustAbis.first()
     commandLine(
         "cargo", "run", "-q", "--locked", "--features", "bindgen", "--bin", "uniffi-bindgen", "--",
         "generate", "--library", File(rustOut, "jniLibs/$primaryAbi/libmeshcore_core.so").path,
-        "--language", "kotlin", "--no-format", "--out-dir", File(rustOut, "kotlin").path
+        "--language", "kotlin", "--no-format", "--out-dir", kotlinBindingsDir.path
     )
 }
 
 val syncCliI18n = tasks.register("syncCliI18n") {
     description = "Syncs canonical Web i18n JSON bundles (en + ru) from apps/web/src/i18n into Android resources."
     val i18nRoot = rootProject.file("../../apps/web/src/i18n")
+    val outDir = File(cliI18nOut, "i18n")
     val langs = listOf("en", "ru")
     val areas = listOf("app", "apps", "chats", "cli", "common", "connect", "contacts", "mesh", "node", "notices", "radio", "tools")
     for (lang in langs) {
@@ -200,13 +236,12 @@ val syncCliI18n = tasks.register("syncCliI18n") {
         }
     }
     outputs.files(
-        File(cliI18nOut, "i18n/en.json"),
-        File(cliI18nOut, "i18n/ru.json"),
-        File(cliI18nOut, "i18n/cli_en.json"),
-        File(cliI18nOut, "i18n/cli_ru.json")
+        File(outDir, "en.json"),
+        File(outDir, "ru.json"),
+        File(outDir, "cli_en.json"),
+        File(outDir, "cli_ru.json")
     )
     doLast {
-        val outDir = File(cliI18nOut, "i18n")
         outDir.mkdirs()
         for (lang in langs) {
             val allMerged = linkedMapOf<String, Any>()

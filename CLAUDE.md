@@ -17,6 +17,7 @@ pnpm build          # protocol package + web bundle
 pnpm news [X.Y.Z]   # a version's App Store, TestFlight and Telegram texts, from its news file
 cargo test --manifest-path crates/meshcore-core/Cargo.toml   # the Rust radio core (CI runs it)
 pnpm --filter @meshnet/desktop desktop:check                 # cargo check of the Tauri shell
+node apps/android/dev.mjs [--skip-rust] [--watch]            # fast single-ABI debug build/install for apps/android
 ```
 
 Tests use `node:test` through `tsx`, one `*.test.ts` beside the file it tests. One file, or one test by name:
