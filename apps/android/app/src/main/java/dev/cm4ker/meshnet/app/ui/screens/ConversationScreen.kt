@@ -12,6 +12,8 @@ import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -21,9 +23,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -62,6 +64,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
@@ -108,7 +111,11 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerId
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onPlaced
@@ -185,6 +192,9 @@ import dev.cm4ker.meshnet.app.ui.components.ChatDay
 import dev.cm4ker.meshnet.app.ui.components.ChatDaysSheet
 import dev.cm4ker.meshnet.app.ui.components.ChatDisplayItem
 import dev.cm4ker.meshnet.app.ui.components.ChatFloatingDayOverlay
+import dev.cm4ker.meshnet.app.ui.components.ChatZoom
+import dev.cm4ker.meshnet.app.ui.components.ChatZoomAnchor
+import dev.cm4ker.meshnet.app.ui.components.ChatZoomVisibleItem
 import dev.cm4ker.meshnet.app.ui.components.HiddenSenderStrip
 import dev.cm4ker.meshnet.app.ui.components.HoldMenuReactPeopleSection
 import dev.cm4ker.meshnet.app.ui.components.HoldRingButton
@@ -261,6 +271,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 private val BUBBLE_BODY_STYLE = TextStyle(
@@ -414,8 +425,7 @@ private class ConversationCallbacks(
     val onOpenNextUnread: ((String) -> Unit)?,
     val onUndoDeleteMessages: ((List<MessageRecord>) -> Unit)?,
     val onBlockSenderGlobal: ((String) -> Unit)?,
-    val onRequestTelemetry: (() -> Unit)?,
-    val onUpdateTextScaleIdx: ((Int) -> Unit)?
+    val onRequestTelemetry: (() -> Unit)?
 )
 
 private class ConversationUiState(
@@ -424,7 +434,10 @@ private class ConversationUiState(
     initialFindSender: String?,
     prefs: SharedPreferences
 ) {
-    var showZoomPill by mutableStateOf(false)
+    /** Temporary per-chat text scale while pinched away from the reader's usual size (`null` = normal). */
+    var chatZoomScale by mutableStateOf<Float?>(null)
+    /** Anchor captured before a zoom reflow so `LazyColumn` keeps the pinched line under the fingers. */
+    var pendingZoomAnchor: ChatZoomAnchor? = null
     var legacyBlockedSenders by mutableStateOf(
         prefs.getStringSet("blocked_senders_$conversationId", null)?.toSet() ?: emptySet()
     )
@@ -547,8 +560,6 @@ private class ConversationDerivedState(
     val previewsAllowed: Boolean,
     val previewsAutoLoad: Boolean,
     val effectiveBackground: String,
-    val currentTextScale: Float,
-    val scaledBodyStyle: TextStyle,
     val messages: List<MessageRecord>,
     val isChannel: Boolean,
     val isPrefixOnly: Boolean,
@@ -1146,8 +1157,7 @@ fun ConversationScreen(
     nextUnreadChat: Triple<String, String, Int>? = null,
     onUndoDeleteMessages: ((List<MessageRecord>) -> Unit)? = null,
     onBlockSenderGlobal: ((String) -> Unit)? = null,
-    onRequestTelemetry: (() -> Unit)? = null,
-    onUpdateTextScaleIdx: ((Int) -> Unit)? = null
+    onRequestTelemetry: (() -> Unit)? = null
 ) {
     val config = ConversationConfig(
         conversationId = conversationId,
@@ -1190,8 +1200,7 @@ fun ConversationScreen(
         onOpenNextUnread = onOpenNextUnread,
         onUndoDeleteMessages = onUndoDeleteMessages,
         onBlockSenderGlobal = onBlockSenderGlobal,
-        onRequestTelemetry = onRequestTelemetry,
-        onUpdateTextScaleIdx = onUpdateTextScaleIdx
+        onRequestTelemetry = onRequestTelemetry
     )
     ConversationScreenBody(config = config, callbacks = callbacks)
 }
@@ -1307,16 +1316,6 @@ private fun rememberConversationDerived(
             config.backdropEnabled -> "doodles"
             else -> "none"
         }
-    }
-
-    val currentTextScale = appPrefs.textScale()
-    val extraBubbleScale = (currentTextScale / currentTextScale.coerceIn(0.8f, 1.4f)).coerceAtLeast(1f)
-    val scaledBodyStyle = remember(extraBubbleScale) {
-        if (extraBubbleScale <= 1.01f) BUBBLE_BODY_STYLE
-        else BUBBLE_BODY_STYLE.copy(
-            fontSize = (14f * extraBubbleScale).sp,
-            lineHeight = (19f * extraBubbleScale).sp
-        )
     }
 
     val flowMessages = config.messagesFlow?.collectAsState()?.value
@@ -1589,8 +1588,6 @@ private fun rememberConversationDerived(
         previewsAllowed = previewsAllowed,
         previewsAutoLoad = previewsAutoLoad,
         effectiveBackground = effectiveBackground,
-        currentTextScale = currentTextScale,
-        scaledBodyStyle = scaledBodyStyle,
         messages = messages,
         isChannel = isChannel,
         isPrefixOnly = isPrefixOnly,
@@ -2382,55 +2379,172 @@ private fun ConversationMessageFeed(
     val displayItems = derived.displayItems
     val listState = derived.listState
     val scope = derived.scope
-    val latestScaleIdx by rememberUpdatedState(appPrefs.textScaleIdx)
-    val latestOnUpdateScale by rememberUpdatedState(callbacks.onUpdateTextScaleIdx)
+    val baseDensity = LocalDensity.current
+    val baseScale = baseDensity.fontScale
+    val minSpanPx = with(baseDensity) { ChatZoom.MIN_SPAN_DP.dp.toPx() }
+    val slopPx = with(baseDensity) { ChatZoom.SLOP_DP.dp.toPx() }
+    val latestBaseScale by rememberUpdatedState(baseScale)
+    val latestDisplayNotEmpty by rememberUpdatedState(displayItems.isNotEmpty())
     val latestActions by rememberUpdatedState(actions)
+
+    // Changing the app's text size setting drops any temporary chat zoom (parity with `useChatZoom`).
+    LaunchedEffect(baseScale) {
+        ui.chatZoomScale = null
+        ui.pendingZoomAnchor = null
+    }
+
+    // Hold the pinched line under the fingers right after `LazyColumn` re-measures at the new scale.
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.layoutInfo }.collect { info ->
+            val anchor = ui.pendingZoomAnchor ?: return@collect
+            ui.pendingZoomAnchor = null
+            val visible = info.visibleItemsInfo.map { vi ->
+                ChatZoomVisibleItem(
+                    key = vi.key,
+                    index = vi.index,
+                    offset = vi.offset,
+                    size = vi.size
+                )
+            }
+            val delta = ChatZoom.computeAnchorCorrection(visible, anchor)
+            if (delta != 0f) {
+                listState.scrollBy(delta)
+            }
+        }
+    }
+
+    val effectiveListDensity = remember(baseDensity, ui.chatZoomScale) {
+        val zoom = ui.chatZoomScale
+        if (zoom == null) baseDensity
+        else Density(density = baseDensity.density, fontScale = zoom)
+    }
 
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .pointerInput(Unit) {
-                detectTapGestures(onTap = { latestActions.hideKeyboard() })
-            }
-            .pointerInput(Unit) {
-                // Two-finger pinch-to-zoom chat text (`apps/web/src/lib/chatZoom.ts`)
+            .pointerInput(minSpanPx, slopPx) {
+                // Smooth temporary two-finger pinch-to-zoom for chat messages (parity with `apps/web/src/lib/chatZoom.ts`).
                 awaitEachGesture {
-                    awaitFirstDown(requireUnconsumed = false)
-                    var accZoom = 1f
+                    awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                    var tracking = false
+                    var pinching = false
+                    var hadPinch = false
+                    var idA: PointerId? = null
+                    var idB: PointerId? = null
+                    var startSpan = 0f
+                    var startScale = latestBaseScale
+                    var liveScale = startScale
+                    var anchor: ChatZoomAnchor? = null
+
+                    fun settleActivePinch() {
+                        if (!pinching) return
+                        val prevZoom = ui.chatZoomScale
+                        val prevEffective = prevZoom ?: latestBaseScale
+                        val settled = ChatZoom.settleScale(liveScale, latestBaseScale)
+                        val nextEffective = settled ?: latestBaseScale
+                        if (nextEffective != prevEffective) {
+                            ui.pendingZoomAnchor = anchor
+                        }
+                        ui.chatZoomScale = settled
+                        if (settled == null && prevZoom != null) {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        }
+                    }
+
                     while (true) {
-                        val event = awaitPointerEvent()
-                        val pressedCount = event.changes.count { it.pressed }
-                        if (pressedCount == 0) break
-                        if (pressedCount >= 2) {
-                            val z = event.calculateZoom()
-                            if (z.isFinite() && z > 0f && abs(z - 1f) > 0.002f) {
-                                accZoom *= z
-                                if (accZoom >= 1.16f) {
-                                    accZoom = 1f
-                                    val next = (latestScaleIdx + 1).coerceAtMost(OmmeshAppPrefs.TEXT_SCALE_STEPS.lastIndex)
-                                    if (next != latestScaleIdx) {
-                                        AppSettingsStore.setTextScaleIdx(next)
-                                        latestOnUpdateScale?.invoke(next)
-                                        ui.showZoomPill = true
-                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    }
-                                } else if (accZoom <= 0.86f) {
-                                    accZoom = 1f
-                                    val next = (latestScaleIdx - 1).coerceAtLeast(0)
-                                    if (next != latestScaleIdx) {
-                                        AppSettingsStore.setTextScaleIdx(next)
-                                        latestOnUpdateScale?.invoke(next)
-                                        ui.showZoomPill = true
-                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    }
-                                }
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        val pressed = event.changes.filter { it.pressed }
+                        if (pressed.isEmpty()) {
+                            settleActivePinch()
+                            if (hadPinch) {
                                 event.changes.forEach { it.consume() }
                             }
+                            break
+                        }
+
+                        if (pressed.size >= 2 && latestDisplayNotEmpty) {
+                            val pA = if (tracking && idA != null) pressed.firstOrNull { it.id == idA } else null
+                            val pB = if (tracking && idB != null) pressed.firstOrNull { it.id == idB } else null
+
+                            if (!tracking || pA == null || pB == null) {
+                                val first = pressed[0]
+                                val second = pressed[1]
+                                val span = hypot(
+                                    second.position.x - first.position.x,
+                                    second.position.y - first.position.y
+                                )
+                                if (span >= minSpanPx) {
+                                    tracking = true
+                                    pinching = false
+                                    idA = first.id
+                                    idB = second.id
+                                    startSpan = span
+                                    startScale = ui.chatZoomScale ?: latestBaseScale
+                                    liveScale = startScale
+                                    anchor = null
+                                }
+                            } else {
+                                val span = hypot(
+                                    pB.position.x - pA.position.x,
+                                    pB.position.y - pA.position.y
+                                )
+                                if (!pinching && abs(span - startSpan) >= slopPx) {
+                                    pinching = true
+                                    hadPinch = true
+                                    // Re-anchor span and list item when crossing slop so zoom begins with zero jump.
+                                    startSpan = span
+                                    startScale = ui.chatZoomScale ?: latestBaseScale
+                                    liveScale = startScale
+                                    val midY = (pA.position.y + pB.position.y) / 2f
+                                    val info = listState.layoutInfo
+                                    val visible = info.visibleItemsInfo.map { vi ->
+                                        ChatZoomVisibleItem(
+                                            key = vi.key,
+                                            index = vi.index,
+                                            offset = vi.offset,
+                                            size = vi.size
+                                        )
+                                    }
+                                    anchor = ChatZoom.findAnchor(
+                                        visibleItems = visible,
+                                        targetOffsetPx = midY + info.viewportStartOffset
+                                    )
+                                }
+                                if (pinching) {
+                                    event.changes.forEach { it.consume() }
+                                    val nextScale = ChatZoom.pinchScale(
+                                        startScale = startScale,
+                                        startSpanPx = startSpan,
+                                        spanPx = span,
+                                        minSpanPx = minSpanPx
+                                    )
+                                    val prevEffective = ui.chatZoomScale ?: latestBaseScale
+                                    liveScale = nextScale
+                                    if (nextScale != prevEffective) {
+                                        ui.pendingZoomAnchor = anchor
+                                    }
+                                    if (ui.chatZoomScale != nextScale) {
+                                        ui.chatZoomScale = nextScale
+                                    }
+                                }
+                            }
                         } else {
-                            accZoom = 1f
+                            settleActivePinch()
+                            tracking = false
+                            pinching = false
+                            idA = null
+                            idB = null
+                            anchor = null
+                            if (hadPinch) {
+                                // Absorb the remaining finger's release so lifting one finger slightly early does not scroll or tap.
+                                event.changes.forEach { it.consume() }
+                            }
                         }
                     }
                 }
+            }
+            .pointerInput(Unit) {
+                detectTapGestures(onTap = { latestActions.hideKeyboard() })
             }
     ) {
         ChatBackdropCanvas(
@@ -2484,6 +2598,7 @@ private fun ConversationMessageFeed(
                 }
             }
         } else {
+            CompositionLocalProvider(LocalDensity provides effectiveListDensity) {
             LazyColumn(
                 state = listState,
                 modifier = Modifier
@@ -2592,7 +2707,7 @@ private fun ConversationMessageFeed(
                                 canReact = actions.canReact(msg) && !ui.selecting,
                                 pulseFreshReaction = msg.id in ui.freshReactMsgIds,
                                 mePos = derived.mePos,
-                                bodyStyle = derived.scaledBodyStyle,
+                                bodyStyle = BUBBLE_BODY_STYLE,
                                 highlightMatch = isActiveMatch,
                                 highlightQuery = if (isSearchMatch && derived.qTrim.isNotEmpty()) derived.qTrim else null,
                                 faded = isFaded,
@@ -2677,6 +2792,7 @@ private fun ConversationMessageFeed(
                     }
                 }
             }
+            }
         }
 
         // Pull-to-next-unread bar revealed under bottom of message list
@@ -2701,29 +2817,52 @@ private fun ConversationMessageFeed(
             )
         }
 
-        // Pinch-to-zoom reset pill (top-right, shown after pinching when scale != 100%)
-        if (ui.showZoomPill && appPrefs.textScaleIdx != OmmeshAppPrefs.DEFAULT_TEXT_SCALE_IDX) {
-            val pct = (derived.currentTextScale * 100f).roundToInt()
+        // Pinch-to-zoom reset pill (top-right, shown while messages are temporarily zoomed away from usual size)
+        var lastZoomPct by remember { mutableIntStateOf(100) }
+        val activeZoom = ui.chatZoomScale
+        if (activeZoom != null) {
+            lastZoomPct = (activeZoom * 100f).roundToInt()
+        }
+        val resetZoomLabel = i18n("chats.chat.resetZoom")
+        AnimatedVisibility(
+            visible = activeZoom != null,
+            enter = fadeIn(tween(160)) + scaleIn(initialScale = 0.94f, animationSpec = tween(160)),
+            exit = fadeOut(tween(160)) + scaleOut(targetScale = 0.94f, animationSpec = tween(160)),
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(top = 10.dp, end = 12.dp)
+        ) {
             Row(
                 modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(top = 10.dp, end = 12.dp)
-                    .clip(c.shape(14.dp))
+                    .clip(c.shape(999.dp))
                     .background(c.elevated.copy(alpha = 0.94f))
-                    .border(1.dp, c.borderStrong, c.shape(14.dp))
+                    .border(1.dp, c.borderStrong, c.shape(999.dp))
+                    .semantics { contentDescription = resetZoomLabel }
                     .clickable {
-                        AppSettingsStore.setTextScaleIdx(OmmeshAppPrefs.DEFAULT_TEXT_SCALE_IDX)
-                        callbacks.onUpdateTextScaleIdx?.invoke(OmmeshAppPrefs.DEFAULT_TEXT_SCALE_IDX)
-                        ui.showZoomPill = false
+                        val currentZoom = ui.chatZoomScale ?: return@clickable
+                        val info = listState.layoutInfo
+                        val visible = info.visibleItemsInfo.map { vi ->
+                            ChatZoomVisibleItem(
+                                key = vi.key,
+                                index = vi.index,
+                                offset = vi.offset,
+                                size = vi.size
+                            )
+                        }
+                        val midOffset = (info.viewportStartOffset + info.viewportEndOffset) / 2f
+                        if (currentZoom != latestBaseScale) {
+                            ui.pendingZoomAnchor = ChatZoom.findAnchor(visible, midOffset)
+                        }
+                        ui.chatZoomScale = null
                     }
                     .padding(horizontal = 10.dp, vertical = 5.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(5.dp)
             ) {
                 Text(
-                    text = "$pct%",
-                    color = c.text,
-                    fontSize = 12.sp,
+                    text = "$lastZoomPct%",
+                    color = c.textMuted,
+                    fontSize = 11.5.sp,
                     fontWeight = FontWeight.SemiBold,
                     fontFamily = FontFamily.Monospace
                 )
@@ -3731,7 +3870,7 @@ private fun ConversationHoldMenuOverlay(
                     canReact = false,
                     pulseFreshReaction = false,
                     mePos = derived.mePos,
-                    bodyStyle = derived.scaledBodyStyle,
+                    bodyStyle = BUBBLE_BODY_STYLE,
                     readCyrillic = derived.appPrefs.readCyrillic,
                     previewMode = derived.previewMode,
                     linkPreviewsAllowed = derived.previewsAllowed,
@@ -5343,15 +5482,18 @@ private fun MessageBubbleSurface(
 
                 val textLen = fullAnnotatedText?.length ?: displayBody.length
                 val hasNewline = hasBlocks || (fullAnnotatedText?.contains('\n') ?: displayBody.contains('\n'))
+                val maxInlineChars = (24f / density.fontScale.coerceAtLeast(1f)).toInt()
                 val inlineMeta = place == null && !hasBlocks && linkUrls.isEmpty() && reactions.isEmpty() &&
-                    textLen <= 24 && !hasNewline && !showBottomStrip && !directTrying && msg.status != MessageStatus.QUEUED
+                    textLen <= maxInlineChars && !hasNewline && !showBottomStrip && !directTrying && msg.status != MessageStatus.QUEUED
 
                 if (place == null && inlineMeta) {
                     Row(
                         verticalAlignment = Alignment.Bottom,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        MessageBodyContent()
+                        Box(modifier = Modifier.weight(1f, fill = false)) {
+                            MessageBodyContent()
+                        }
                         BubbleMetaRow(
                             timeStr = timeStr,
                             isOut = isOut,

@@ -1187,10 +1187,7 @@ fun WorkspaceScreen(
             onBlockSenderGlobal = { blockId ->
                 AppSettingsStore.blockSender(blockId, blockId.substringAfter(':'))
             },
-            onRequestTelemetry = { onSendTelemetryReq(null) },
-            onUpdateTextScaleIdx = { idx ->
-                AppSettingsStore.setTextScaleIdx(idx, followSystem = false)
-            }
+            onRequestTelemetry = { onSendTelemetryReq(null) }
         )
         }
     }

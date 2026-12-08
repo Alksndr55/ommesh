@@ -14,6 +14,8 @@ import dev.cm4ker.meshnet.app.text.BodySegment
 import dev.cm4ker.meshnet.app.text.ComposerFormatChoice
 import dev.cm4ker.meshnet.app.text.TextFormat
 import dev.cm4ker.meshnet.app.ui.components.ChatDisplayItem
+import dev.cm4ker.meshnet.app.ui.components.ChatZoom
+import dev.cm4ker.meshnet.app.ui.components.ChatZoomVisibleItem
 import dev.cm4ker.meshnet.app.ui.components.LinkPreviewUiState
 import dev.cm4ker.meshnet.app.ui.components.MathFormulaParser
 import dev.cm4ker.meshnet.app.ui.components.MathNode
@@ -412,5 +414,61 @@ class ConversationFeaturesTest {
             canScrollForward = false
         )
         assertEquals("m6", atBottom)
+    }
+
+    @Test
+    fun chatZoomPinchScaleClampsAndPreservesSmoothRatio() {
+        assertEquals(1.50f, ChatZoom.pinchScale(1.0f, 100f, 150f), 0.0001f)
+        assertEquals(2.25f, ChatZoom.pinchScale(1.5f, 100f, 150f), 0.0001f)
+        assertEquals(1.03f, ChatZoom.pinchScale(1.0f, 100f, 103f), 0.0001f)
+        assertEquals(ChatZoom.MAX_SCALE, ChatZoom.pinchScale(1.0f, 100f, 500f), 0.0001f)
+        assertEquals(ChatZoom.MIN_SCALE, ChatZoom.pinchScale(1.0f, 100f, 20f), 0.0001f)
+        assertEquals(1.50f, ChatZoom.pinchScale(1.5f, 5f, 200f, minSpanPx = 10f), 0.0001f)
+        assertEquals(1.00f, ChatZoom.clampScale(Float.NaN), 0.0001f)
+    }
+
+    @Test
+    fun chatZoomSettleSnapsBackNearBaseScale() {
+        assertNull(ChatZoom.settleScale(1.04f, 1.0f))
+        assertNull(ChatZoom.settleScale(0.95f, 1.0f))
+        assertNull(ChatZoom.settleScale(1.53f, 1.5f))
+        assertEquals(1.80f, ChatZoom.settleScale(1.8f, 1.0f)!!, 0.0001f)
+        assertEquals(1.20f, ChatZoom.settleScale(1.2f, 1.5f)!!, 0.0001f)
+        assertEquals(2.60f, ChatZoom.settleScale(2.6f, 2.0f)!!, 0.0001f)
+    }
+
+    @Test
+    fun chatZoomAnchorFindsItemAndCorrectsReflowDrift() {
+        val before = listOf(
+            ChatZoomVisibleItem(key = "m1", index = 0, offset = 100, size = 60),
+            ChatZoomVisibleItem(key = "m2", index = 1, offset = 170, size = 60),
+            ChatZoomVisibleItem(key = "m3", index = 2, offset = 240, size = 80)
+        )
+        // Midpoint of m2 is 170 + 30 = 200 (ratio = 0.5).
+        val anchor = ChatZoom.findAnchor(before, targetOffsetPx = 200f)
+        assertNotNull(anchor)
+        assertEquals("m2", anchor!!.key)
+        assertEquals(0.5f, anchor.ratio, 0.0001f)
+
+        // After zooming to 200%, m1 grew to 120 and m2 grew to 120, pushing m2 down to offset 230.
+        val after = listOf(
+            ChatZoomVisibleItem(key = "m1", index = 0, offset = 100, size = 120),
+            ChatZoomVisibleItem(key = "m2", index = 1, offset = 230, size = 120),
+            ChatZoomVisibleItem(key = "m3", index = 2, offset = 360, size = 160)
+        )
+        // New midpoint of m2 is 230 + 60 = 290; needs +90px forward scroll to return to 200.
+        assertEquals(90f, ChatZoom.computeAnchorCorrection(after, anchor), 0.0001f)
+
+        // When target falls in a gap between items, findAnchor selects the closest item.
+        val gapAnchor = ChatZoom.findAnchor(before, targetOffsetPx = 168f)
+        assertNotNull(gapAnchor)
+        assertEquals("m2", gapAnchor!!.key)
+        assertEquals(0f, gapAnchor.ratio, 0.0001f)
+
+        // Sub-half-pixel drift produces 0 correction to avoid jitter.
+        val settled = listOf(
+            ChatZoomVisibleItem(key = "m2", index = 1, offset = 140, size = 120)
+        )
+        assertEquals(0f, ChatZoom.computeAnchorCorrection(settled, anchor), 0.0001f)
     }
 }
