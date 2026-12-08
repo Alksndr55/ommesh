@@ -148,7 +148,9 @@ data class OwnStats(
     val packetsRecv: Long? = null,
     val packetsSent: Long? = null,
     val recvErrors: Long? = null,
-    val atMs: Long = 0L
+    val atMs: Long = 0L,
+    val radioAtMs: Long = 0L,
+    val radioFailedAtMs: Long = 0L
 )
 
 @Immutable
@@ -1196,7 +1198,9 @@ data class SessionSnapshot(
                     packetsRecv = if (o.isNull("packetsRecv") || !o.has("packetsRecv")) null else o.optLong("packetsRecv"),
                     packetsSent = if (o.isNull("packetsSent") || !o.has("packetsSent")) null else o.optLong("packetsSent"),
                     recvErrors = if (o.isNull("recvErrors") || !o.has("recvErrors")) null else o.optLong("recvErrors"),
-                    atMs = o.optLong("atMs", 0L)
+                    atMs = o.optLong("atMs", 0L),
+                    radioAtMs = o.optLong("radioAtMs", 0L),
+                    radioFailedAtMs = o.optLong("radioFailedAtMs", 0L)
                 )
             } ?: OwnStats()
             val telemetry = mutableMapOf<String, TelemetryRecord>()

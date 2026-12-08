@@ -39,6 +39,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -73,6 +74,7 @@ import dev.cm4ker.meshnet.app.location.hasValidCoords
 import dev.cm4ker.meshnet.app.model.ContactRecord
 import dev.cm4ker.meshnet.app.model.DomainHelpers
 import dev.cm4ker.meshnet.app.model.LppReadingRecord
+import dev.cm4ker.meshnet.app.model.OwnStats
 import dev.cm4ker.meshnet.app.model.RemovedContactRecord
 import dev.cm4ker.meshnet.app.model.SessionSnapshot
 import dev.cm4ker.meshnet.app.model.SessionStatus
@@ -128,7 +130,11 @@ import dev.cm4ker.meshnet.app.ui.theme.ThemeLook
 import dev.cm4ker.meshnet.app.ui.theme.ommeshClassicSunken
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -748,9 +754,12 @@ private fun FrequencySelectField(
 private data class OwnTileUi(
     val id: String,
     val label: String,
+    val badge: String? = null,
     val value: String,
     val unit: String? = null,
     val sub: String? = null,
+    val subWarning: Boolean = false,
+    val stale: Boolean = false,
     val subActionLabel: String? = null,
     val onSubAction: (() -> Unit)? = null,
     val low: Boolean = false,
@@ -763,6 +772,48 @@ private data class OwnTileUi(
     val clearLineKey: String? = null,
     val onClick: (() -> Unit)? = null
 )
+
+internal data class OwnNoiseFreshness(
+    val timestamp: String?,
+    val noNewReading: Boolean,
+    val sub: String
+)
+
+internal fun formatOwnReadingStamp(
+    atMs: Long,
+    nowMs: Long = System.currentTimeMillis(),
+    lang: String = OmmeshI18n.currentLang,
+    timeZone: TimeZone = TimeZone.getDefault()
+): String? {
+    if (atMs <= 0L) return null
+    val calAt = Calendar.getInstance(timeZone).apply { timeInMillis = atMs }
+    val calNow = Calendar.getInstance(timeZone).apply { timeInMillis = nowMs }
+    val sameDay = calAt.get(Calendar.YEAR) == calNow.get(Calendar.YEAR) &&
+        calAt.get(Calendar.DAY_OF_YEAR) == calNow.get(Calendar.DAY_OF_YEAR)
+    val loc = if (lang == OmmeshI18n.LANG_RU) Locale.forLanguageTag("ru") else Locale.US
+    val pattern = if (sameDay) "HH:mm:ss" else "d MMM, HH:mm"
+    return SimpleDateFormat(pattern, loc).apply { this.timeZone = timeZone }.format(Date(atMs))
+}
+
+internal fun resolveOwnNoiseFreshness(
+    stats: OwnStats,
+    nowMs: Long = System.currentTimeMillis(),
+    lang: String = OmmeshI18n.currentLang,
+    timeZone: TimeZone = TimeZone.getDefault()
+): OwnNoiseFreshness {
+    val stamp = formatOwnReadingStamp(stats.radioAtMs, nowMs = nowMs, lang = lang, timeZone = timeZone)
+    val noNewReading = stats.radioFailedAtMs > 0L && stats.radioFailedAtMs >= stats.radioAtMs
+    val sub = if (noNewReading) {
+        OmmeshI18n.t("node.readings.noNewReading", lang = lang)
+    } else {
+        OmmeshI18n.t("node.readings.quieter", lang = lang)
+    }
+    return OwnNoiseFreshness(
+        timestamp = stamp,
+        noNewReading = noNewReading,
+        sub = sub
+    )
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -790,6 +841,15 @@ internal fun OwnReadingsSubPage(
         while (true) {
             delay(30_000L)
             onRefreshOwnReadings()
+        }
+    }
+
+    // Keep relative timestamps and day rollovers moving while the screen stays open.
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(15_000L)
+            nowMs = System.currentTimeMillis()
         }
     }
 
@@ -833,9 +893,16 @@ internal fun OwnReadingsSubPage(
         ?: NodeReadingsMath.selfVoltsMv(readings)
     val steadyMv = latestMv?.let { NodeReadingsMath.steadyMv(battHistory, it) }
     val stats = snapshot.ownStats
+    val latestAtMs = maxOf(
+        ownTel?.atMs ?: 0L,
+        stats.atMs,
+        stats.radioAtMs,
+        battHistory.lastOrNull()?.atMs ?: 0L
+    )
+    val effectiveNowMs = maxOf(nowMs, latestAtMs, stats.radioAtMs)
 
     // Top summary 2-col tiles: Battery, Noise, On air %, Uptime (matching Web NodeReadings.tsx:354-366)
-    val topTiles = remember(steadyMv, battHistory, batteryType, chosenBattery, stats, lang) {
+    val topTiles = remember(steadyMv, battHistory, batteryType, chosenBattery, stats, effectiveNowMs, lang) {
         val list = ArrayList<OwnTileUi>()
         if (steadyMv != null && steadyMv > 0) {
             val weekText = NodeReadingsMath.batteryWeekRange(battHistory)?.let { rng ->
@@ -887,13 +954,17 @@ internal fun OwnReadingsSubPage(
             }
         }
         stats.noiseFloor?.let { nf ->
+            val noiseFreshness = resolveOwnNoiseFreshness(stats, nowMs = effectiveNowMs, lang = lang)
             list.add(
                 OwnTileUi(
                     id = "readings.noise",
                     label = OmmeshI18n.t("node.readings.noise", lang = lang),
+                    badge = noiseFreshness.timestamp,
                     value = nf.toString(),
                     unit = OmmeshI18n.t("node.unit.dbm", lang = lang),
-                    sub = OmmeshI18n.t("node.readings.quieter", lang = lang)
+                    sub = noiseFreshness.sub,
+                    subWarning = noiseFreshness.noNewReading,
+                    stale = noiseFreshness.noNewReading
                 )
             )
         }
@@ -947,17 +1018,12 @@ internal fun OwnReadingsSubPage(
             .map { (ch, list) -> ch to list }
     }
 
-    val latestAtMs = maxOf(
-        ownTel?.atMs ?: 0L,
-        stats.atMs,
-        battHistory.lastOrNull()?.atMs ?: 0L
-    )
     val groupTitle = if (latestAtMs > 0L) {
-        i18n("node.readings.titleAgo", "time" to formatAgo(latestAtMs / 1000L))
+        i18n("node.readings.titleAgo", "time" to formatAgo(latestAtMs / 1000L, effectiveNowMs))
     } else {
         i18n("node.readings.title")
     }
-    val readNote = i18n("radio.sensors.read", "time" to formatAgoPhrase(latestAtMs.takeIf { it > 0L }))
+    val readNote = i18n("radio.sensors.read", "time" to formatAgoPhrase(latestAtMs.takeIf { it > 0L }, effectiveNowMs))
 
     // Group 1: Single primary Readings group (top tiles + channel subsections + Refresh action row)
     OmmeshGroup(title = groupTitle, note = readNote) {
@@ -1247,8 +1313,16 @@ private fun OwnTileCell(tile: OwnTileUi, modifier: Modifier = Modifier) {
     val groupBg = if (c.look == ThemeLook.CLASSIC) c.elevated else c.panel
     val tileBg = lerp(groupBg, c.text, 0.05f)
     val tileShape = c.shape(8.dp)
-    val valueColor = if (tile.low) c.warning else c.text
-    val unitColor = if (tile.low) c.warning else c.textMuted
+    val valueColor = when {
+        tile.low -> c.warning
+        tile.stale -> c.textMuted
+        else -> c.text
+    }
+    val unitColor = when {
+        tile.low -> c.warning
+        tile.stale -> c.textFaint
+        else -> c.textMuted
+    }
 
     Column(
         modifier = modifier
@@ -1259,13 +1333,38 @@ private fun OwnTileCell(tile: OwnTileUi, modifier: Modifier = Modifier) {
             .padding(horizontal = 12.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp)
     ) {
-        Text(
-            text = tile.label,
-            color = c.textMuted,
-            fontSize = 12.sp,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
+        if (!tile.badge.isNullOrBlank()) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = tile.label,
+                    color = c.textMuted,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    text = tile.badge,
+                    color = c.textFaint,
+                    fontSize = 11.sp,
+                    style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+        } else {
+            Text(
+                text = tile.label,
+                color = c.textMuted,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
         Row(
             verticalAlignment = Alignment.Bottom,
             horizontalArrangement = Arrangement.spacedBy(3.dp)
@@ -1318,7 +1417,7 @@ private fun OwnTileCell(tile: OwnTileUi, modifier: Modifier = Modifier) {
                 if (!tile.sub.isNullOrBlank()) {
                     Text(
                         text = tile.sub,
-                        color = c.textFaint,
+                        color = if (tile.subWarning) c.warning else c.textFaint,
                         fontSize = 11.sp,
                         lineHeight = 15.sp,
                         style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),

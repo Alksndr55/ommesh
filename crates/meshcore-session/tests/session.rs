@@ -4524,3 +4524,105 @@ fn send_cli_stays_waiting_after_radio_sent_and_times_out_if_node_is_silent() {
         .expect("legacy entry present");
     assert_eq!(legacy.status, "timeout");
 }
+
+#[test]
+fn own_stats_tracks_radio_freshness_independently_of_other_readings() {
+    let mut session = MeshSession::new("Ommesh");
+    let now = 1_750_000_000_000i64;
+    complete_handshake(&mut session, now);
+
+    // First refresh: Core, Radio, and Packets all answer.
+    let eff1 = session.request_own_stats(now + 1_000);
+    ack_writes(&mut session, &eff1, now + 1_000);
+
+    let mut core = ByteWriter::new();
+    core.u8(RESP_STATS).u8(STATS_TYPE_CORE).u16(4_010).u32(1_200).u16(0).u8(0);
+    let eff_core = session.on_frame(&core.into_bytes(), now + 1_100);
+    ack_writes(&mut session, &eff_core, now + 1_100);
+
+    // Core alone updates at_ms, never radio_at_ms.
+    let after_core = session.snapshot().own_stats;
+    assert_eq!(after_core.uptime_secs, Some(1_200));
+    assert_eq!(after_core.at_ms, now + 1_100);
+    assert_eq!(after_core.radio_at_ms, 0);
+    assert_eq!(after_core.radio_failed_at_ms, 0);
+
+    let mut radio = ByteWriter::new();
+    radio.u8(RESP_STATS).u8(STATS_TYPE_RADIO).u16((-112i16) as u16).u8((-90i8) as u8).u8(20).u32(15).u32(45);
+    let eff_radio = session.on_frame(&radio.into_bytes(), now + 1_200);
+    ack_writes(&mut session, &eff_radio, now + 1_200);
+
+    let mut packets = ByteWriter::new();
+    packets.u8(RESP_STATS).u8(STATS_TYPE_PACKETS).u32(10).u32(5).u32(3).u32(2).u32(7).u32(3).u32(0);
+    let eff_packets = session.on_frame(&packets.into_bytes(), now + 1_300);
+    ack_writes(&mut session, &eff_packets, now + 1_300);
+
+    // Packets bumped at_ms to +1_300, while radio_at_ms stays pinned to the StatsRadio reply at +1_200.
+    let after_first = session.snapshot().own_stats;
+    assert_eq!(after_first.noise_floor, Some(-112));
+    assert_eq!(after_first.at_ms, now + 1_300);
+    assert_eq!(after_first.radio_at_ms, now + 1_200);
+    assert_eq!(after_first.radio_failed_at_ms, 0);
+
+    // Battery refresh alone never touches radio_at_ms.
+    let batt_req = session.refresh_battery(now + 20_000);
+    ack_writes(&mut session, &batt_req, now + 20_000);
+    let mut batt_resp = ByteWriter::new();
+    batt_resp.u8(RESP_BATT_AND_STORAGE).u16(4_000).u32(100).u32(1_000);
+    session.on_frame(&batt_resp.into_bytes(), now + 20_100);
+    assert_eq!(session.snapshot().own_stats.radio_at_ms, now + 1_200);
+
+    // Second refresh: Core answers, StatsRadio times out, Packets answers.
+    let eff2 = session.request_own_stats(now + 60_000);
+    ack_writes(&mut session, &eff2, now + 60_000);
+
+    let mut core2 = ByteWriter::new();
+    core2.u8(RESP_STATS).u8(STATS_TYPE_CORE).u16(4_000).u32(1_260).u16(0).u8(0);
+    let eff_core2 = session.on_frame(&core2.into_bytes(), now + 60_100);
+    let ack_core2 = ack_writes(&mut session, &eff_core2, now + 60_100);
+
+    // Fire timeout for GetStatsRadio (armed once the GetStatsRadio frame finishes writing).
+    let radio_timer = eff_core2
+        .iter()
+        .chain(ack_core2.iter())
+        .find_map(|e| match e {
+            SessionEffect::SetTimer { timer_id, .. } => Some(*timer_id),
+            _ => None,
+        })
+        .expect("timeout timer armed for GetStatsRadio");
+    let eff_timeout = session.on_timeout(radio_timer, now + 68_100);
+    ack_writes(&mut session, &eff_timeout, now + 68_100);
+    assert!(
+        eff_timeout.iter().any(|e| matches!(e, SessionEffect::StateChanged)),
+        "StatsRadio timeout must notify UI"
+    );
+
+    let mut packets2 = ByteWriter::new();
+    packets2.u8(RESP_STATS).u8(STATS_TYPE_PACKETS).u32(12).u32(6).u32(4).u32(2).u32(8).u32(4).u32(0);
+    session.on_frame(&packets2.into_bytes(), now + 68_200);
+
+    // Previous noise floor and its timestamp stay intact; failure timestamp marks no new reading.
+    let after_fail = session.snapshot().own_stats;
+    assert_eq!(after_fail.noise_floor, Some(-112));
+    assert_eq!(after_fail.radio_at_ms, now + 1_200);
+    assert_eq!(after_fail.radio_failed_at_ms, now + 68_100);
+    assert_eq!(after_fail.at_ms, now + 68_200);
+
+    // Third refresh: StatsRadio answers again with the SAME -112 value -> radio_at_ms updates and failure clears.
+    let eff3 = session.request_own_stats(now + 90_000);
+    ack_writes(&mut session, &eff3, now + 90_000);
+    let mut core3 = ByteWriter::new();
+    core3.u8(RESP_STATS).u8(STATS_TYPE_CORE).u16(3_995).u32(1_290).u16(0).u8(0);
+    let eff_core3 = session.on_frame(&core3.into_bytes(), now + 90_100);
+    ack_writes(&mut session, &eff_core3, now + 90_100);
+
+    let mut radio3 = ByteWriter::new();
+    radio3.u8(RESP_STATS).u8(STATS_TYPE_RADIO).u16((-112i16) as u16).u8((-91i8) as u8).u8(18).u32(16).u32(50);
+    let eff_radio3 = session.on_frame(&radio3.into_bytes(), now + 90_200);
+    ack_writes(&mut session, &eff_radio3, now + 90_200);
+
+    let after_recover = session.snapshot().own_stats;
+    assert_eq!(after_recover.noise_floor, Some(-112));
+    assert_eq!(after_recover.radio_at_ms, now + 90_200);
+    assert_eq!(after_recover.radio_failed_at_ms, 0);
+}

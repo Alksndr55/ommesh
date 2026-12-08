@@ -866,6 +866,14 @@ pub struct OwnStatsRecord {
     pub packets_sent: Option<u32>,
     pub recv_errors: Option<u32>,
     pub at_ms: i64,
+    /// Timestamp of the last `StatsRadio` reply (noise floor, RSSI/SNR, airtime).
+    /// Kept separate from `at_ms` so battery, core, or packet replies never mark noise fresh.
+    #[serde(default)]
+    pub radio_at_ms: i64,
+    /// Timestamp of the latest `GetStatsRadio` attempt that got no `StatsRadio` reply.
+    /// Cleared to `0` as soon as a new `StatsRadio` reply arrives.
+    #[serde(default)]
+    pub radio_failed_at_ms: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1745,7 +1753,10 @@ impl MeshSession {
             discovered_nodes: meta.discovered_nodes,
             who_hears: WhoHearsSnapshot::default(),
             air_packets: meta.air_packets,
-            own_stats: meta.own_stats,
+            own_stats: OwnStatsRecord {
+                radio_failed_at_ms: 0,
+                ..meta.own_stats
+            },
             flood_region: meta.flood_region,
             flood_region_loaded: false,
             channel_regions: meta.channel_regions,
@@ -8594,9 +8605,12 @@ impl MeshSession {
                     self.own_stats.tx_air_secs = Some(tx_air_secs);
                     self.own_stats.rx_air_secs = Some(rx_air_secs);
                     self.own_stats.at_ms = now_ms;
+                    self.own_stats.radio_at_ms = now_ms;
+                    self.own_stats.radio_failed_at_ms = 0;
                     return (true, false);
                 }
-                (false, false)
+                self.own_stats.radio_failed_at_ms = now_ms;
+                (true, false)
             }
             PendingOp::GetStatsPackets => {
                 if let Some(Frame::StatsPackets {
@@ -9296,6 +9310,16 @@ impl MeshSession {
                     s.cursor += 1;
                 }
                 self.ask_next_region_repeater(now_ms, out);
+                (false, false)
+            }
+            PendingOp::GetStatsRadio => {
+                out.push(SessionEffect::Log {
+                    line: format!("radio stats failed: {msg}"),
+                });
+                if !matches!(error, ClientError::TransportClosed { .. }) {
+                    self.own_stats.radio_failed_at_ms = now_ms;
+                    return (true, false);
+                }
                 (false, false)
             }
             _ => {

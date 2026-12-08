@@ -148,10 +148,10 @@ internal fun AirSubPage(
         }
     }
 
-    // Record noise floor points whenever ownStats updates
-    LaunchedEffect(snapshot.ownStats.atMs, snapshot.ownStats.noiseFloor) {
+    // Record noise floor points only when StatsRadio updates
+    LaunchedEffect(snapshot.ownStats.radioAtMs, snapshot.ownStats.noiseFloor) {
         val nf = snapshot.ownStats.noiseFloor ?: return@LaunchedEffect
-        val ts = snapshot.ownStats.atMs.takeIf { it > 0L } ?: System.currentTimeMillis()
+        val ts = snapshot.ownStats.radioAtMs.takeIf { it > 0L } ?: return@LaunchedEffect
         if (noiseSamples.lastOrNull()?.first != ts) {
             noiseSamples = (noiseSamples + (ts to nf.toDouble())).takeLast(36)
         }

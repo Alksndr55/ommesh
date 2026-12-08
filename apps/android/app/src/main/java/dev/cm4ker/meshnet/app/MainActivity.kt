@@ -453,6 +453,7 @@ class MainActivity : ComponentActivity() {
                         "settings_background" -> ParityRoute(req.seq, WorkspaceTab.SETTINGS, settingsSubPage = SettingsSubPage.BACKGROUND)
                         "settings_name" -> ParityRoute(req.seq, WorkspaceTab.SETTINGS, settingsSubPage = SettingsSubPage.NAME)
                         "settings_frequency" -> ParityRoute(req.seq, WorkspaceTab.SETTINGS, settingsSubPage = SettingsSubPage.FREQUENCY)
+                        "settings_readings" -> ParityRoute(req.seq, WorkspaceTab.SETTINGS, settingsSubPage = SettingsSubPage.READINGS)
                         "settings_notifications" -> ParityRoute(req.seq, WorkspaceTab.SETTINGS, settingsSubPage = SettingsSubPage.NOTIFICATIONS)
                         "settings_messages" -> ParityRoute(req.seq, WorkspaceTab.SETTINGS, settingsSubPage = SettingsSubPage.MESSAGES)
                         "settings_log" -> ParityRoute(req.seq, WorkspaceTab.SETTINGS, settingsSubPage = SettingsSubPage.LOG)
