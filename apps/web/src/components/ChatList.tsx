@@ -1,4 +1,4 @@
-import { Fragment, memo, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, memo, useDeferredValue, useEffect, useMemo, useState } from "react";
 import { isFavourite, parseConversation, TxtType, type ChannelRecord, type MessageRecord } from "@meshnet/meshcore";
 import { hasBlocks, isHidden, useBlocks } from "../lib/blocked.js";
 import { chatAccess } from "../lib/channels.js";
@@ -474,16 +474,12 @@ function ChatRow({
     ];
     showMenu(items.filter((x): x is MenuItem => x !== null), { title: row.title, at });
   });
-  const swipe = useSwipe();
   const prefs = useNoticePrefs();
   const own = ownLevel(prefs, row.id);
   const until = prefs.chatUntil[row.id];
   return (
-    <li className="swipe" ref={swipe.ref}>
-      <button type="button" className="swipe-action" tabIndex={-1} onClick={() => { swipe.close(); onDelete(); }}>
-        {staysListed(row) ? t("common.clear") : t("common.delete")}
-      </button>
-      <button type="button" className={["row", selected ? "selected" : ""].join(" ")} onClick={() => (swipe.isOpen() ? swipe.close() : openConversation(row.id))} {...press}>
+    <li>
+      <button type="button" className={["row", selected ? "selected" : ""].join(" ")} onClick={() => openConversation(row.id)} {...press}>
         <Avatar name={row.title} type={row.contact?.type} channel={row.kind === "channel" ? chatAccess(row.id, row.channel) : undefined} size={44} />
         <span className="row-main">
           <span className="row-top">
@@ -531,78 +527,4 @@ function ChatRow({
       </button>
     </li>
   );
-}
-
-const ACTION_W = 88;
-
-/**
- * A row pulled left on a touch screen shows the action behind it. Touch
- * events, not pointer events: the list keeps scrolling vertically, and a
- * horizontal pull is claimed only once it is clearly one.
- */
-function useSwipe() {
-  const ref = useRef<HTMLLIElement>(null);
-  const open = useRef(false);
-  const row = () => ref.current?.querySelector<HTMLElement>(".row") ?? null;
-  const set = (x: number, animate: boolean) => {
-    const el = row();
-    if (!el) return;
-    el.style.transition = animate ? "" : "none";
-    el.style.transform = x ? `translateX(${x}px)` : "";
-  };
-  useEffect(() => {
-    const li = ref.current;
-    if (!li) return;
-    let start: { x: number; y: number } | null = null;
-    let active = false;
-    const base = () => (open.current ? -ACTION_W : 0);
-    const down = (e: TouchEvent) => {
-      const t = e.touches[0];
-      start = t ? { x: t.clientX, y: t.clientY } : null;
-      active = false;
-    };
-    const move = (e: TouchEvent) => {
-      const t = e.touches[0];
-      if (!start || !t) return;
-      const dx = t.clientX - start.x;
-      const dy = t.clientY - start.y;
-      if (!active) {
-        if (Math.abs(dx) < 10 && Math.abs(dy) < 10) return;
-        if (Math.abs(dy) > Math.abs(dx)) {
-          start = null;
-          return;
-        }
-        active = true;
-      }
-      e.preventDefault();
-      set(Math.max(-ACTION_W - 24, Math.min(0, base() + dx)), false);
-    };
-    const up = (e: TouchEvent) => {
-      if (!active || !start) return;
-      const t = e.changedTouches[0];
-      const x = base() + (t ? t.clientX - start.x : 0);
-      open.current = x < -ACTION_W / 2;
-      set(open.current ? -ACTION_W : 0, true);
-      start = null;
-      active = false;
-    };
-    li.addEventListener("touchstart", down, { passive: true });
-    li.addEventListener("touchmove", move, { passive: false });
-    li.addEventListener("touchend", up);
-    li.addEventListener("touchcancel", up);
-    return () => {
-      li.removeEventListener("touchstart", down);
-      li.removeEventListener("touchmove", move);
-      li.removeEventListener("touchend", up);
-      li.removeEventListener("touchcancel", up);
-    };
-  }, []);
-  return {
-    ref,
-    isOpen: () => open.current,
-    close: () => {
-      open.current = false;
-      set(0, true);
-    },
-  };
 }

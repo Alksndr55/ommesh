@@ -384,37 +384,3 @@ mark {
 .list-rows.pinned-end {
   border-bottom: 1px solid var(--border-strong);
 }
-
-/* A row pulled left shows its action behind it. */
-.swipe {
-  position: relative;
-  overflow: hidden;
-}
-.swipe > .row {
-  position: relative;
-  z-index: 1;
-  background: var(--bg);
-  transition: transform 0.2s ease;
-}
-.app.wide .swipe > .row {
-  background: var(--panel);
-}
-@media (hover: hover) {
-  .app.wide .swipe > .row:hover {
-    background: var(--hover);
-  }
-}
-.app.wide .swipe > .row.selected {
-  background: var(--selected);
-}
-.swipe-action {
-  position: absolute;
-  inset: 0 0 0 auto;
-  width: 88px;
-  border: 0;
-  background: var(--danger);
-  color: var(--on-fill);
-  font: inherit;
-  font-weight: 600;
-  cursor: pointer;
-}

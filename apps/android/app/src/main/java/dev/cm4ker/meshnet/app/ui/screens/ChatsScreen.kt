@@ -1,28 +1,22 @@
 package dev.cm4ker.meshnet.app.ui.screens
 
 import android.content.Context
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -46,7 +40,6 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -55,15 +48,12 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.cm4ker.meshnet.app.location.PlaceFormat
@@ -105,12 +95,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import kotlin.math.roundToInt
 
 private const val SEARCH_PAGE_SIZE = 40
 private const val TWO_APPS_WINDOW_MS = 5L * 60_000L
@@ -755,14 +743,13 @@ fun ChatsScreen(
                             ListGroupLabel(i18n("chats.search.chats").uppercase())
                         }
                         items(matchedChats, key = { "sc:${it.conversationId}" }, contentType = { "chat" }) { item ->
-                            SwipeableChatRow(
+                            ChatRow(
                                 item = item,
                                 pinned = item.conversationId in pinnedIds,
                                 quietBadge = isRowQuietBadgeShown(item.conversationId),
                                 draft = drafts[item.conversationId],
                                 onClick = { onOpenConversation(item.conversationId) },
-                                onLongClick = { menuTarget = item },
-                                onSwipeDelete = { deleteTarget = item }
+                                onLongClick = { menuTarget = item }
                             )
                         }
                     }
@@ -938,14 +925,13 @@ fun ChatsScreen(
                             }
                         }
                         items(pinnedRows, key = { it.conversationId }) { item ->
-                            SwipeableChatRow(
+                            ChatRow(
                                 item = item,
                                 pinned = true,
                                 quietBadge = isRowQuietBadgeShown(item.conversationId),
                                 draft = drafts[item.conversationId],
                                 onClick = { onOpenConversation(item.conversationId) },
-                                onLongClick = { menuTarget = item },
-                                onSwipeDelete = { deleteTarget = item }
+                                onLongClick = { menuTarget = item }
                             )
                         }
                         if (regularRows.isNotEmpty() && !showChannelGroupTitles) {
@@ -963,14 +949,13 @@ fun ChatsScreen(
                                 }
                             }
                             items(regularChannels, key = { it.conversationId }) { item ->
-                                SwipeableChatRow(
+                                ChatRow(
                                     item = item,
                                     pinned = false,
                                     quietBadge = isRowQuietBadgeShown(item.conversationId),
                                     draft = drafts[item.conversationId],
                                     onClick = { onOpenConversation(item.conversationId) },
-                                    onLongClick = { menuTarget = item },
-                                    onSwipeDelete = { deleteTarget = item }
+                                    onLongClick = { menuTarget = item }
                                 )
                             }
                         }
@@ -981,27 +966,25 @@ fun ChatsScreen(
                                 }
                             }
                             items(regularDirect, key = { it.conversationId }) { item ->
-                                SwipeableChatRow(
+                                ChatRow(
                                     item = item,
                                     pinned = false,
                                     quietBadge = isRowQuietBadgeShown(item.conversationId),
                                     draft = drafts[item.conversationId],
                                     onClick = { onOpenConversation(item.conversationId) },
-                                    onLongClick = { menuTarget = item },
-                                    onSwipeDelete = { deleteTarget = item }
+                                    onLongClick = { menuTarget = item }
                                 )
                             }
                         }
                     } else {
                         items(regularRows, key = { it.conversationId }) { item ->
-                            SwipeableChatRow(
+                            ChatRow(
                                 item = item,
                                 pinned = false,
                                 quietBadge = isRowQuietBadgeShown(item.conversationId),
                                 draft = drafts[item.conversationId],
                                 onClick = { onOpenConversation(item.conversationId) },
-                                onLongClick = { menuTarget = item },
-                                onSwipeDelete = { deleteTarget = item }
+                                onLongClick = { menuTarget = item }
                             )
                         }
                     }
@@ -1610,101 +1593,6 @@ private fun ChatMenuSheetRow(
             color = if (danger) c.danger else c.text,
             fontSize = 14.sp
         )
-    }
-}
-
-/**
- * Exact `.swipe` / `.swipe-action` from `ChatList.tsx:489-561`:
- * Pulling left reveals an 88dp red Clear / Delete button behind the row.
- */
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-private fun SwipeableChatRow(
-    item: ChatListItem,
-    pinned: Boolean,
-    quietBadge: Boolean,
-    draft: String? = null,
-    onClick: () -> Unit,
-    onLongClick: () -> Unit,
-    onSwipeDelete: () -> Unit
-) {
-    val c = LocalOmmeshColors.current
-    val density = LocalDensity.current
-    val actionWidthPx = with(density) { 88.dp.toPx() }
-    val maxPullPx = with(density) { 112.dp.toPx() }
-    val offsetX = remember(item.conversationId) { Animatable(0f) }
-    val scope = rememberCoroutineScope()
-
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(IntrinsicSize.Min)
-            .background(c.bg)
-    ) {
-        // Revealed red action behind the row
-        if (offsetX.value < -1f) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.CenterEnd)
-                    .width(88.dp)
-                    .fillMaxHeight()
-                    .background(c.danger)
-                    .clickable {
-                        scope.launch { offsetX.animateTo(0f, tween(160)) }
-                        onSwipeDelete()
-                    },
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    text = if (item.staysListed) i18n("common.clear") else i18n("common.delete"),
-                    color = c.onFill,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium
-                )
-            }
-        }
-
-        // Foreground sliding row
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .offset { IntOffset(offsetX.value.roundToInt(), 0) }
-                .background(c.bg)
-                .pointerInput(item.conversationId) {
-                    detectHorizontalDragGestures(
-                        onDragEnd = {
-                            scope.launch {
-                                val target = if (offsetX.value < -actionWidthPx / 2f) -actionWidthPx else 0f
-                                offsetX.animateTo(target, tween(180))
-                            }
-                        },
-                        onDragCancel = {
-                            scope.launch { offsetX.animateTo(0f, tween(180)) }
-                        },
-                        onHorizontalDrag = { _, dragAmount ->
-                            scope.launch {
-                                val next = (offsetX.value + dragAmount).coerceIn(-maxPullPx, 0f)
-                                offsetX.snapTo(next)
-                            }
-                        }
-                    )
-                }
-        ) {
-            ChatRow(
-                item = item,
-                pinned = pinned,
-                quietBadge = quietBadge,
-                draft = draft,
-                onClick = {
-                    if (offsetX.value < -4f) {
-                        scope.launch { offsetX.animateTo(0f, tween(160)) }
-                    } else {
-                        onClick()
-                    }
-                },
-                onLongClick = onLongClick
-            )
-        }
     }
 }
 
