@@ -56,7 +56,7 @@ data class OmmeshAppPrefs(
     val themeId: String = DEFAULT_THEME_ID,
     val followSystemTheme: Boolean = false,
     val textScaleIdx: Int = DEFAULT_TEXT_SCALE_IDX,
-    val followSystemTextSize: Boolean = false,
+    val followSystemTextSize: Boolean = true,
     val largeEmoji: Boolean = true,
     val chatBackground: String = DEFAULT_CHAT_BACKGROUND,
     val bgStrength: Int = DEFAULT_BG_STRENGTH,
@@ -1721,7 +1721,7 @@ object AppSettingsStore {
         val followSystemTheme = sp.getBoolean(KEY_THEME_FOLLOW_SYSTEM, false)
         val textScaleIdx = sp.getInt(KEY_TEXT_SCALE_IDX, OmmeshAppPrefs.DEFAULT_TEXT_SCALE_IDX)
             .coerceIn(0, OmmeshAppPrefs.TEXT_SCALE_STEPS.lastIndex)
-        val followSystemTextSize = sp.getBoolean(KEY_TEXT_FOLLOW_SYSTEM, false)
+        val followSystemTextSize = sp.getBoolean(KEY_TEXT_FOLLOW_SYSTEM, true)
         val largeEmoji = sp.getBoolean(KEY_LARGE_EMOJI, true)
         val chatBackground = when {
             sp.contains(KEY_CHAT_BACKGROUND) -> normalizeBackground(sp.getString(KEY_CHAT_BACKGROUND, null))

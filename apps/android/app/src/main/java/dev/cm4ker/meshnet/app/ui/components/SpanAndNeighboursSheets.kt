@@ -1488,7 +1488,7 @@ private fun NeighbourListItemRow(
                 color = c.text,
                 fontSize = 14.sp,
                 fontWeight = FontWeight.Medium,
-                fontFamily = if (monoName) FontFamily.Monospace else FontFamily.Default,
+                fontFamily = if (monoName) FontFamily.Monospace else null,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )

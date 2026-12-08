@@ -329,9 +329,9 @@ class ConversationFeaturesTest {
         LinkPreviewUiState.open("m2", url)
         assertTrue(LinkPreviewUiState.isShown("m2", url, OmmeshAppPrefs.PREVIEW_TAP))
 
-        assertEquals(52, jumboEmojiFontSp(1))
-        assertEquals(40, jumboEmojiFontSp(2))
-        assertEquals(32, jumboEmojiFontSp(3))
+        assertEquals(72, jumboEmojiFontSp(1))
+        assertEquals(56, jumboEmojiFontSp(2))
+        assertEquals(44, jumboEmojiFontSp(3))
     }
 
     @Test

@@ -217,8 +217,11 @@ import dev.cm4ker.meshnet.app.ui.components.hasValidPosition
 import dev.cm4ker.meshnet.app.ui.components.nodeKindRu
 import dev.cm4ker.meshnet.app.ui.components.routeHopsCount
 import dev.cm4ker.meshnet.app.ui.components.trailingEmoji
+import dev.cm4ker.meshnet.app.R
+import dev.cm4ker.meshnet.app.ui.theme.LCD_FONT_SIZE_ADJUST
 import dev.cm4ker.meshnet.app.ui.theme.LocalOmmeshColors
 import dev.cm4ker.meshnet.app.ui.theme.OmmeshSharedTokens
+import dev.cm4ker.meshnet.app.ui.theme.ThemeLook
 import dev.cm4ker.meshnet.app.ui.theme.avatarBgColor
 import dev.cm4ker.meshnet.app.ui.theme.avatarFgColor
 import kotlinx.coroutines.Job
@@ -5124,12 +5127,31 @@ private fun MeshMapCanvas(
     val accentContrastArgb = c.accentContrast.toArgb()
     val dangerArgb = c.danger.toArgb()
     val onFillArgb = c.onFill.toArgb()
-    val pillTextPaint = remember(density) {
+    val isLcdLook = c.look == ThemeLook.LCD
+    val mapLcdScale = if (isLcdLook) LCD_FONT_SIZE_ADJUST else 1f
+    val mapUiTypeface = remember(context, isLcdLook) {
+        if (isLcdLook) {
+            androidx.core.content.res.ResourcesCompat.getFont(context, R.font.handjet_medium)
+                ?: android.graphics.Typeface.DEFAULT
+        } else {
+            android.graphics.Typeface.create(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.NORMAL)
+        }
+    }
+    val mapUiBoldTypeface = remember(context, isLcdLook) {
+        if (isLcdLook) {
+            androidx.core.content.res.ResourcesCompat.getFont(context, R.font.handjet_bold)
+                ?: android.graphics.Typeface.DEFAULT_BOLD
+        } else {
+            android.graphics.Typeface.DEFAULT_BOLD
+        }
+    }
+    val pillTextPaint = remember(density, mapLcdScale, mapUiBoldTypeface, isLcdLook) {
         android.graphics.Paint().apply {
             isAntiAlias = true
-            textSize = 10.5f * density
+            textSize = 10.5f * density * mapLcdScale
             textAlign = android.graphics.Paint.Align.CENTER
-            isFakeBoldText = true
+            typeface = mapUiBoldTypeface
+            isFakeBoldText = !isLcdLook
         }
     }
     val toneArgbs = remember(c.success, c.warning, c.danger, c.textMuted) {
@@ -5239,13 +5261,14 @@ private fun MeshMapCanvas(
     val shortDashEffect = remember(density) {
         androidx.compose.ui.graphics.PathEffect.dashPathEffect(floatArrayOf(5f * density, 5f * density), 0f)
     }
-    val badgePaint = remember(textArgb, bgArgb, density) {
+    val badgePaint = remember(textArgb, bgArgb, density, mapLcdScale, mapUiBoldTypeface, isLcdLook) {
         android.graphics.Paint().apply {
             isAntiAlias = true
             color = textArgb
-            textSize = 11.5f * density
+            textSize = 11.5f * density * mapLcdScale
             textAlign = android.graphics.Paint.Align.CENTER
-            isFakeBoldText = true
+            typeface = mapUiBoldTypeface
+            isFakeBoldText = !isLcdLook
             setShadowLayer(4f, 0f, 1f, bgArgb)
         }
     }
@@ -5270,42 +5293,44 @@ private fun MeshMapCanvas(
             isFakeBoldText = true
         }
     }
-    val labelStrokePaint = remember(bgArgb, density) {
+    val labelStrokePaint = remember(bgArgb, density, mapLcdScale, mapUiTypeface) {
         android.graphics.Paint().apply {
             isAntiAlias = true
             color = bgArgb
             style = android.graphics.Paint.Style.STROKE
             strokeWidth = 3f * density
             strokeJoin = android.graphics.Paint.Join.ROUND
-            textSize = 11f * density
-            typeface = android.graphics.Typeface.create(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.NORMAL)
+            textSize = 11f * density * mapLcdScale
+            typeface = mapUiTypeface
         }
     }
-    val labelFillPaint = remember(textArgb, density) {
+    val labelFillPaint = remember(textArgb, density, mapLcdScale, mapUiTypeface) {
         android.graphics.Paint().apply {
             isAntiAlias = true
             color = textArgb
             style = android.graphics.Paint.Style.FILL
-            textSize = 11f * density
-            typeface = android.graphics.Typeface.create(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.NORMAL)
+            textSize = 11f * density * mapLcdScale
+            typeface = mapUiTypeface
         }
     }
-    val clusterCountPaint = remember(accentContrastArgb, density) {
+    val clusterCountPaint = remember(accentContrastArgb, density, mapLcdScale, mapUiBoldTypeface, isLcdLook) {
         android.graphics.Paint().apply {
             isAntiAlias = true
             color = accentContrastArgb
-            textSize = 12f * density
+            textSize = 12f * density * mapLcdScale
             textAlign = android.graphics.Paint.Align.CENTER
-            isFakeBoldText = true
+            typeface = mapUiBoldTypeface
+            isFakeBoldText = !isLcdLook
         }
     }
-    val numberPaint = remember(accentContrastArgb, density) {
+    val numberPaint = remember(accentContrastArgb, density, mapLcdScale, mapUiBoldTypeface, isLcdLook) {
         android.graphics.Paint().apply {
             isAntiAlias = true
             color = accentContrastArgb
-            textSize = 10f * density
+            textSize = 10f * density * mapLcdScale
             textAlign = android.graphics.Paint.Align.CENTER
-            isFakeBoldText = true
+            typeface = mapUiBoldTypeface
+            isFakeBoldText = !isLcdLook
         }
     }
     val reusablePath = remember { Path() }
@@ -6265,10 +6290,12 @@ private fun MeshMapCanvas(
                 " · ${if (ago == justNow) OmmeshI18n.t("mesh.map.now") else ago}"
             } else ""
             val answered = lk in heardKeys
-            labelFillPaint.textSize = (if (answered) 12f else 11f) * density
-            labelFillPaint.isFakeBoldText = answered
+            labelFillPaint.textSize = (if (answered) 12f else 11f) * density * mapLcdScale
+            labelFillPaint.typeface = if (answered) mapUiBoldTypeface else mapUiTypeface
+            labelFillPaint.isFakeBoldText = answered && !isLcdLook
             val nameW = labelFillPaint.measureText(name)
-            labelFillPaint.textSize = 11f * density
+            labelFillPaint.textSize = 11f * density * mapLcdScale
+            labelFillPaint.typeface = mapUiTypeface
             labelFillPaint.isFakeBoldText = false
             val whenW = if (whenText.isNotEmpty()) labelFillPaint.measureText(whenText) else 0f
             val hasNum = overlay.numbers.containsKey(lk)
@@ -6285,11 +6312,14 @@ private fun MeshMapCanvas(
             val lk = lbl.contact.publicKey.lowercase(Locale.US)
             val answered = lk in heardKeys
             val aside = heardKeys.isNotEmpty() && !answered && (selLower == null || lk != selLower)
-            val textSize = (if (answered) 12f else 11f) * density
+            val textSize = (if (answered) 12f else 11f) * density * mapLcdScale
+            val labelTf = if (answered) mapUiBoldTypeface else mapUiTypeface
             labelStrokePaint.textSize = textSize
-            labelStrokePaint.isFakeBoldText = answered
+            labelStrokePaint.typeface = labelTf
+            labelStrokePaint.isFakeBoldText = answered && !isLcdLook
             labelFillPaint.textSize = textSize
-            labelFillPaint.isFakeBoldText = answered
+            labelFillPaint.typeface = labelTf
+            labelFillPaint.isFakeBoldText = answered && !isLcdLook
             val fm = labelFillPaint.fontMetrics
             val baseline = lbl.item.y - (fm.ascent + fm.descent) / 2f
             nativeCanvas.drawText(lbl.name, lbl.left, baseline, labelStrokePaint)
@@ -6301,9 +6331,11 @@ private fun MeshMapCanvas(
             }
             nativeCanvas.drawText(lbl.name, lbl.left, baseline, labelFillPaint)
             if (lbl.whenText.isNotEmpty()) {
-                labelStrokePaint.textSize = 11f * density
+                labelStrokePaint.textSize = 11f * density * mapLcdScale
+                labelStrokePaint.typeface = mapUiTypeface
                 labelStrokePaint.isFakeBoldText = false
-                labelFillPaint.textSize = 11f * density
+                labelFillPaint.textSize = 11f * density * mapLcdScale
+                labelFillPaint.typeface = mapUiTypeface
                 labelFillPaint.isFakeBoldText = false
                 labelFillPaint.color = faintArgb
                 nativeCanvas.drawText(lbl.whenText, lbl.left + lbl.nameWidth, baseline, labelStrokePaint)
@@ -6385,9 +6417,11 @@ private fun MeshMapCanvas(
             val showPhoneLabel = mp.y >= minLabelY && (selfPos == null || hypot(mp.x - selfPos.x, mp.y - selfPos.y) > 40f * density)
             if (showPhoneLabel) {
                 val phoneName = OmmeshI18n.t("mesh.map.phone")
-                labelStrokePaint.textSize = 11f * density
+                labelStrokePaint.textSize = 11f * density * mapLcdScale
+                labelStrokePaint.typeface = mapUiTypeface
                 labelStrokePaint.isFakeBoldText = false
-                labelFillPaint.textSize = 11f * density
+                labelFillPaint.textSize = 11f * density * mapLcdScale
+                labelFillPaint.typeface = mapUiTypeface
                 labelFillPaint.isFakeBoldText = false
                 labelFillPaint.color = textArgb
                 val fm = labelFillPaint.fontMetrics
@@ -6412,9 +6446,11 @@ private fun MeshMapCanvas(
             if (selfPos.y >= minLabelY) {
                 val thisRadioLabel = OmmeshI18n.t("mesh.map.thisRadio")
                 val selfName = self?.name?.ifBlank { thisRadioLabel } ?: thisRadioLabel
-                labelStrokePaint.textSize = 11f * density
+                labelStrokePaint.textSize = 11f * density * mapLcdScale
+                labelStrokePaint.typeface = mapUiTypeface
                 labelStrokePaint.isFakeBoldText = false
-                labelFillPaint.textSize = 11f * density
+                labelFillPaint.textSize = 11f * density * mapLcdScale
+                labelFillPaint.typeface = mapUiTypeface
                 labelFillPaint.isFakeBoldText = false
                 labelFillPaint.color = textArgb
                 val fm = labelFillPaint.fontMetrics

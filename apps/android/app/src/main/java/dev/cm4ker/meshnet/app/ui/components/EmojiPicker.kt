@@ -67,6 +67,7 @@ import dev.cm4ker.meshnet.app.session.AppSettingsStore
 import dev.cm4ker.meshnet.app.text.LocalOmmeshLang
 import dev.cm4ker.meshnet.app.text.OmmeshI18n
 import dev.cm4ker.meshnet.app.text.i18n
+import androidx.compose.material3.LocalTextStyle
 import dev.cm4ker.meshnet.app.ui.theme.LocalOmmeshColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -827,7 +828,7 @@ fun OmmeshEmojiPicker(
                                             if (it.isNotEmpty()) onExpandFull()
                                         },
                                         singleLine = true,
-                                        textStyle = TextStyle(color = c.text, fontSize = 14.sp),
+                                        textStyle = LocalTextStyle.current.copy(color = c.text, fontSize = 14.sp),
                                         cursorBrush = SolidColor(c.accent),
                                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                                         keyboardActions = KeyboardActions(

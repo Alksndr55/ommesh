@@ -106,6 +106,7 @@ import dev.cm4ker.meshnet.app.ui.components.SurveyStrip
 import dev.cm4ker.meshnet.app.ui.components.channelAccessOf
 import dev.cm4ker.meshnet.app.ui.components.sheetShape
 import dev.cm4ker.meshnet.app.ui.theme.LocalOmmeshColors
+import dev.cm4ker.meshnet.app.ui.theme.OmmeshChromeScale
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.emptyFlow
@@ -2017,14 +2018,16 @@ private fun NavRailItem(
                     )
                 }
             }
-            Text(
-                text = label,
-                color = tint,
-                fontSize = if (compact) 9.5.sp else 10.5.sp,
-                lineHeight = if (compact) 11.sp else 12.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            OmmeshChromeScale {
+                Text(
+                    text = label,
+                    color = tint,
+                    fontSize = if (compact) 10.sp else 11.sp,
+                    lineHeight = if (compact) 12.sp else 13.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
     }
 }
@@ -2207,13 +2210,15 @@ private fun TabBarItem(
                     )
                 }
             }
-            Text(
-                text = label,
-                color = tint,
-                fontSize = 11.sp,
-                lineHeight = 13.sp,
-                maxLines = 1
-            )
+            OmmeshChromeScale {
+                Text(
+                    text = label,
+                    color = tint,
+                    fontSize = 11.sp,
+                    lineHeight = 13.sp,
+                    maxLines = 1
+                )
+            }
         }
     }
 }

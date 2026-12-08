@@ -123,7 +123,9 @@ import dev.cm4ker.meshnet.app.ui.components.OmmeshIconButton
 import dev.cm4ker.meshnet.app.ui.components.OmmeshIcons
 import dev.cm4ker.meshnet.app.ui.components.OmmeshRowDivider
 import dev.cm4ker.meshnet.app.ui.components.OmmeshScreenHead
+import androidx.compose.material3.LocalTextStyle
 import dev.cm4ker.meshnet.app.ui.theme.LocalOmmeshColors
+import dev.cm4ker.meshnet.app.ui.theme.OmmeshChromeScale
 import dev.cm4ker.meshnet.app.ui.theme.OmmeshColors
 import dev.cm4ker.meshnet.app.ui.theme.ThemeLook
 import dev.cm4ker.meshnet.app.ui.theme.avatarBgColor
@@ -508,14 +510,17 @@ fun MiniAppsScreen(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Text(
-                text = i18n("apps.title"),
-                color = headerTitleColor,
-                fontSize = 22.sp,
-                fontWeight = FontWeight.SemiBold,
-                letterSpacing = (-0.2).sp,
-                modifier = Modifier.weight(1f)
-            )
+            Box(modifier = Modifier.weight(1f)) {
+                OmmeshChromeScale {
+                    Text(
+                        text = i18n("apps.title"),
+                        color = headerTitleColor,
+                        fontSize = 22.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        letterSpacing = (-0.2).sp
+                    )
+                }
+            }
             if (updateCount > 0) {
                 OmmeshBadge(count = updateCount)
             }
@@ -1249,7 +1254,7 @@ private fun InfoMetaRow(label: String, value: String, mono: Boolean = false) {
             text = value,
             color = c.text,
             fontSize = 13.sp,
-            fontFamily = if (mono) FontFamily.Monospace else FontFamily.Default,
+            fontFamily = if (mono) FontFamily.Monospace else null,
             modifier = Modifier.weight(0.55f)
         )
     }
@@ -2556,7 +2561,7 @@ fun MiniAppHostScreen(
                             value = pickerQuery,
                             onValueChange = { pickerQuery = it },
                             singleLine = true,
-                            textStyle = TextStyle(color = c.text, fontSize = 14.sp),
+                            textStyle = LocalTextStyle.current.copy(color = c.text, fontSize = 14.sp),
                             cursorBrush = SolidColor(c.accent),
                             modifier = Modifier.fillMaxWidth()
                         )

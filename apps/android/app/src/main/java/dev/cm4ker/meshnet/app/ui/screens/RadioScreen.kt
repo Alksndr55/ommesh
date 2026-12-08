@@ -85,6 +85,7 @@ import dev.cm4ker.meshnet.app.ui.components.formatNumberRu
 import dev.cm4ker.meshnet.app.ui.components.rememberBatteryChemistry
 import dev.cm4ker.meshnet.app.ui.components.sheetShape
 import dev.cm4ker.meshnet.app.ui.theme.LocalOmmeshColors
+import dev.cm4ker.meshnet.app.ui.theme.OmmeshChromeScale
 import dev.cm4ker.meshnet.app.ui.theme.ThemeLook
 import dev.cm4ker.meshnet.app.ui.theme.findOmmeshTheme
 import dev.cm4ker.meshnet.app.ui.theme.localizedName
@@ -771,13 +772,15 @@ private fun RadioHomeView(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                Text(
-                    text = i18n("radio.home.title"),
-                    color = c.text,
-                    fontSize = 22.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    letterSpacing = (-0.2).sp
-                )
+                OmmeshChromeScale {
+                    Text(
+                        text = i18n("radio.home.title"),
+                        color = c.text,
+                        fontSize = 22.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        letterSpacing = (-0.2).sp
+                    )
+                }
                 Spacer(modifier = Modifier.weight(1f))
                 if (hasConsole) {
                     OmmeshIconButton(

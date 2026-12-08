@@ -317,7 +317,7 @@ fun RegionSheet(
                                     if (raw.length <= 31) pick(raw)
                                 },
                                 singleLine = true,
-                                textStyle = TextStyle(
+                                textStyle = LocalTextStyle.current.copy(
                                     color = c.text,
                                     fontSize = 15.sp
                                 ),

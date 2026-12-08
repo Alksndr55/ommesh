@@ -107,6 +107,7 @@ import dev.cm4ker.meshnet.app.text.LocalOmmeshLang
 import dev.cm4ker.meshnet.app.text.OmmeshI18n
 import dev.cm4ker.meshnet.app.text.SharedDomainText
 import dev.cm4ker.meshnet.app.ui.theme.LocalOmmeshColors
+import dev.cm4ker.meshnet.app.ui.theme.LocalOmmeshTextScale
 import dev.cm4ker.meshnet.app.ui.theme.OmmeshColors
 import dev.cm4ker.meshnet.app.ui.theme.ThemeLook
 import dev.cm4ker.meshnet.app.ui.theme.avatarBgColor
@@ -193,8 +194,8 @@ fun OmmeshConfirmDialog(
             Text(
                 text = title,
                 color = c.text,
-                fontSize = 16.sp,
-                lineHeight = 22.sp,
+                fontSize = 15.sp,
+                lineHeight = 21.sp,
                 fontWeight = FontWeight.SemiBold
             )
         },
@@ -205,7 +206,7 @@ fun OmmeshConfirmDialog(
                         Text(
                             text = body,
                             color = c.textMuted,
-                            fontSize = 13.5.sp,
+                            fontSize = 13.sp,
                             lineHeight = 19.sp
                         )
                     }
@@ -391,7 +392,7 @@ fun OmmeshMarkedSlider(
     val c = LocalOmmeshColors.current
     val localDensity = LocalDensity.current
     val density = localDensity.density
-    val fontScale = localDensity.fontScale
+    val fontScale = LocalOmmeshTextScale.current
     val pair = values.size >= 2
     val clamped = remember(values) {
         if (pair) {
@@ -725,7 +726,11 @@ fun OmmeshButton(
                     color = defaultContentColor,
                     fontSize = defaultFontSize,
                     lineHeight = TextUnit.Unspecified,
-                    fontWeight = if (variant == OmmeshButtonVariant.PRIMARY) FontWeight.Medium else FontWeight.Normal
+                    fontWeight = if (variant == OmmeshButtonVariant.PRIMARY || c.look == ThemeLook.LCD) {
+                        FontWeight.Medium
+                    } else {
+                        FontWeight.Normal
+                    }
                 )
             ) {
                 Row(
@@ -809,7 +814,7 @@ fun OmmeshSearchField(
                 Text(
                     text = placeholder,
                     color = c.textFaint,
-                    fontSize = 13.sp,
+                    fontSize = 14.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -818,9 +823,9 @@ fun OmmeshSearchField(
                 value = value,
                 onValueChange = onValueChange,
                 singleLine = true,
-                textStyle = TextStyle(
+                textStyle = LocalTextStyle.current.copy(
                     color = c.text,
-                    fontSize = 13.sp
+                    fontSize = 14.sp
                 ),
                 cursorBrush = SolidColor(c.accent),
                 modifier = Modifier.fillMaxWidth()
@@ -910,7 +915,7 @@ fun OmmeshTextInput(
     val effectiveMinLines = if (singleLine) 1 else minLines.coerceAtLeast(1)
     val effectiveMaxLines = if (singleLine) 1 else maxLines.coerceAtLeast(effectiveMinLines)
     val minHeight = if (singleLine) 32.dp else (effectiveMinLines * 20 + 16).dp
-    val fontFamily = if (mono) FontFamily.Monospace else FontFamily.Default
+    val fontFamily = if (mono) FontFamily.Monospace else null
     val inputLineHeight = if (singleLine) TextUnit.Unspecified else 19.sp
     Row(
         modifier = modifier
@@ -963,11 +968,11 @@ fun OmmeshTextInput(
                 minLines = effectiveMinLines,
                 maxLines = effectiveMaxLines,
                 visualTransformation = visualTransformation,
-                textStyle = TextStyle(
+                textStyle = LocalTextStyle.current.copy(
                     color = c.text,
                     fontSize = 13.sp,
                     lineHeight = inputLineHeight,
-                    fontFamily = fontFamily
+                    fontFamily = fontFamily ?: LocalTextStyle.current.fontFamily
                 ),
                 cursorBrush = SolidColor(if (isError) c.danger else c.accent),
                 keyboardOptions = keyboardOptions,
@@ -1391,7 +1396,7 @@ fun OmmeshInfoRow(
                 color = c.textMuted,
                 fontSize = if (mono) 13.sp else 14.sp,
                 lineHeight = 18.sp,
-                fontFamily = if (mono) FontFamily.Monospace else FontFamily.Default,
+                fontFamily = if (mono) FontFamily.Monospace else null,
                 textAlign = TextAlign.End,
                 maxLines = maxLines,
                 overflow = TextOverflow.Ellipsis,

@@ -574,22 +574,64 @@ fun OmmeshColors.localizedName(lang: String = OmmeshI18n.currentLang): String {
     return OmmeshI18n.t(key, lang = lang)
 }
 
+/**
+ * Handjet's x-height ratio is `3840 / 8160 ≈ 0.4706`. Web's Olive LCD look sets
+ * `font-size-adjust: 0.62` (`apps/web/src/styles/looks.css:80`), scaling Handjet up by
+ * ~1.3175x so its narrow, short glyphs match the visual height of standard UI text.
+ */
+const val LCD_FONT_SIZE_ADJUST: Float = 0.62f / (3840f / 8160f)
+
+/**
+ * Logical user text scale (`0.90..2.00`, matching Web `--text-scale` in `theme/textSize.ts`)
+ * before any look-specific font-size adjustment (such as [LCD_FONT_SIZE_ADJUST]).
+ */
+val LocalOmmeshTextScale = staticCompositionLocalOf { 1f }
+
 val LocalOmmeshColors = staticCompositionLocalOf { OneDarkColors }
+
+/**
+ * Caps text growth at 150% for frame chrome (list headings, tab bar, rail), matching Web
+ * `--chrome-scale: min(var(--text-scale), 1.5)` (`apps/web/src/styles/base.css:18`).
+ */
+@Composable
+fun OmmeshChromeScale(content: @Composable () -> Unit) {
+    val c = LocalOmmeshColors.current
+    val logicalScale = LocalOmmeshTextScale.current
+    val currentDensity = androidx.compose.ui.platform.LocalDensity.current
+    val lookMultiplier = if (c.look == ThemeLook.LCD) LCD_FONT_SIZE_ADJUST else 1f
+    val chromeFontScale = minOf(logicalScale, 1.5f) * lookMultiplier
+    if (kotlin.math.abs(currentDensity.fontScale - chromeFontScale) < 0.001f) {
+        content()
+    } else {
+        val chromeDensity = androidx.compose.runtime.remember(currentDensity, chromeFontScale) {
+            androidx.compose.ui.unit.Density(
+                density = currentDensity.density,
+                fontScale = chromeFontScale
+            )
+        }
+        CompositionLocalProvider(
+            androidx.compose.ui.platform.LocalDensity provides chromeDensity,
+            content = content
+        )
+    }
+}
 
 @Composable
 fun OmmeshTheme(
     palette: OmmeshColors = OneDarkColors,
     textScale: Float = 1f,
-    followSystemTextSize: Boolean = false,
+    followSystemTextSize: Boolean = true,
     content: @Composable () -> Unit
 ) {
     val view = LocalView.current
     val baseDensity = androidx.compose.ui.platform.LocalDensity.current
-    val effectiveFontScale = if (followSystemTextSize) {
-        baseDensity.fontScale.coerceIn(0.85f, 2.1f)
+    val logicalTextScale = if (followSystemTextSize) {
+        baseDensity.fontScale.coerceIn(0.90f, 2.00f)
     } else {
-        textScale.coerceIn(0.85f, 2.1f)
+        textScale.coerceIn(0.90f, 2.00f)
     }
+    val lookFontMultiplier = if (palette.look == ThemeLook.LCD) LCD_FONT_SIZE_ADJUST else 1f
+    val effectiveFontScale = logicalTextScale * lookFontMultiplier
     val scaledDensity = androidx.compose.runtime.remember(baseDensity, effectiveFontScale) {
         androidx.compose.ui.unit.Density(
             density = baseDensity.density,
@@ -637,6 +679,7 @@ fun OmmeshTheme(
     CompositionLocalProvider(
         LocalOmmeshColors provides palette,
         LocalOmmeshLang provides activeLang,
+        LocalOmmeshTextScale provides logicalTextScale,
         androidx.compose.ui.platform.LocalDensity provides scaledDensity
     ) {
         MaterialTheme(

@@ -257,7 +257,10 @@ import dev.cm4ker.meshnet.app.ui.components.resolveRadioGpsPosition
 import dev.cm4ker.meshnet.app.ui.components.routeLabelRu
 import dev.cm4ker.meshnet.app.ui.components.sharePlainText
 import dev.cm4ker.meshnet.app.ui.components.formatDayLabel
+import androidx.compose.material3.LocalTextStyle
+import dev.cm4ker.meshnet.app.ui.theme.LCD_FONT_SIZE_ADJUST
 import dev.cm4ker.meshnet.app.ui.theme.LocalOmmeshColors
+import dev.cm4ker.meshnet.app.ui.theme.LocalOmmeshTextScale
 import dev.cm4ker.meshnet.app.ui.theme.ThemeLook
 import dev.cm4ker.meshnet.app.ui.theme.senderNameColor
 import kotlinx.coroutines.CoroutineScope
@@ -276,7 +279,7 @@ import kotlin.math.roundToInt
 
 private val BUBBLE_BODY_STYLE = TextStyle(
     fontSize = 14.sp,
-    lineHeight = 19.sp,
+    lineHeight = 20.sp,
     platformStyle = PlatformTextStyle(includeFontPadding = false),
     lineHeightStyle = LineHeightStyle(
         alignment = LineHeightStyle.Alignment.Center,
@@ -377,9 +380,9 @@ private data class PreparedMessageRow(
 
 /** Jumbo emoji sizing matching Web's `.jumbo-1/2/3` (`1 -> 52sp`, `2 -> 40sp`, `3 -> 32sp`). */
 internal fun jumboEmojiFontSp(count: Int): Int = when (count) {
-    1 -> 52
-    2 -> 40
-    3 -> 32
+    1 -> 72
+    2 -> 56
+    3 -> 44
     else -> 14
 }
 
@@ -2380,7 +2383,8 @@ private fun ConversationMessageFeed(
     val listState = derived.listState
     val scope = derived.scope
     val baseDensity = LocalDensity.current
-    val baseScale = baseDensity.fontScale
+    val baseScale = LocalOmmeshTextScale.current
+    val lookFontMultiplier = if (c.look == ThemeLook.LCD) LCD_FONT_SIZE_ADJUST else 1f
     val minSpanPx = with(baseDensity) { ChatZoom.MIN_SPAN_DP.dp.toPx() }
     val slopPx = with(baseDensity) { ChatZoom.SLOP_DP.dp.toPx() }
     val latestBaseScale by rememberUpdatedState(baseScale)
@@ -2413,10 +2417,10 @@ private fun ConversationMessageFeed(
         }
     }
 
-    val effectiveListDensity = remember(baseDensity, ui.chatZoomScale) {
+    val effectiveListDensity = remember(baseDensity, ui.chatZoomScale, lookFontMultiplier) {
         val zoom = ui.chatZoomScale
         if (zoom == null) baseDensity
-        else Density(density = baseDensity.density, fontScale = zoom)
+        else Density(density = baseDensity.density, fontScale = zoom * lookFontMultiplier)
     }
 
     Box(
@@ -3544,7 +3548,7 @@ private fun ConversationComposerSection(
                                             }
                                             callbacks.onDraftChange(cleanDraft)
                                         },
-                                        textStyle = TextStyle(
+                                        textStyle = LocalTextStyle.current.copy(
                                             color = c.text,
                                             fontSize = 16.sp,
                                             lineHeight = 22.sp
@@ -4964,7 +4968,11 @@ private fun MessageRow(
             }
 
             if (jumboCount > 0) {
-                val emojiSp = jumboEmojiFontSp(jumboCount)
+                val emojiBasePx = jumboEmojiFontSp(jumboCount)
+                val densityNow = LocalDensity.current
+                val lookMult = if (c.look == ThemeLook.LCD) LCD_FONT_SIZE_ADJUST else 1f
+                val activeScale = densityNow.fontScale / lookMult
+                val cappedEmojiSp = with(densityNow) { (emojiBasePx * minOf(activeScale, 1.5f)).dp.toSp() }
                 Column(
                     modifier = Modifier
                         .clip(c.shape(16.dp))
@@ -4986,7 +4994,7 @@ private fun MessageRow(
                         Text(
                             text = msg.senderName,
                             color = senderNameColor(msg.senderName, c.isDark),
-                            fontSize = 11.5.sp,
+                            fontSize = 11.sp,
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier
                                 .clip(c.shape(4.dp))
@@ -4995,8 +5003,8 @@ private fun MessageRow(
                     }
                     Text(
                         text = row.displayBody.trim(),
-                        fontSize = emojiSp.sp,
-                        lineHeight = (emojiSp + 6).sp
+                        fontSize = cappedEmojiSp,
+                        lineHeight = cappedEmojiSp
                     )
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -5273,7 +5281,7 @@ private fun MessageBubbleSurface(
                     Text(
                         text = msg.senderName,
                         color = if (picked) c.accentContrast else senderNameColor(msg.senderName, c.bubbleIsDark),
-                        fontSize = 11.5.sp,
+                        fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold,
                         modifier = Modifier
                             .padding(start = 11.dp, end = 11.dp, top = 7.dp, bottom = 4.dp)
@@ -5313,7 +5321,7 @@ private fun MessageBubbleSurface(
                     Text(
                         text = msg.senderName,
                         color = if (picked) c.accentContrast else senderNameColor(msg.senderName, c.bubbleIsDark),
-                        fontSize = 11.5.sp,
+                        fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold,
                         modifier = Modifier
                             .clip(c.shape(4.dp))

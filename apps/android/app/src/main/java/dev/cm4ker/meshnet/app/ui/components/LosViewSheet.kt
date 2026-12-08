@@ -62,6 +62,7 @@ import dev.cm4ker.meshnet.app.text.LocalOmmeshLang
 import dev.cm4ker.meshnet.app.text.OmmeshI18n
 import dev.cm4ker.meshnet.app.text.i18n
 import dev.cm4ker.meshnet.app.ui.theme.LocalOmmeshColors
+import dev.cm4ker.meshnet.app.ui.theme.LocalOmmeshTextScale
 import java.util.Locale
 import kotlin.math.ceil
 import kotlin.math.floor
@@ -484,7 +485,7 @@ private fun LosProfileChart(
     val lang = LocalOmmeshLang.current
     val localDensity = LocalDensity.current
     val density = localDensity.density
-    val fontScale = localDensity.fontScale
+    val fontScale = LocalOmmeshTextScale.current
 
     val topLeftText = "$fromLabel · ${i18n("common.meters", "value" to formatHeightNumber(heightA))}"
     val topRightText = "$toLabel · ${i18n("common.meters", "value" to formatHeightNumber(heightB))}"

@@ -100,6 +100,7 @@ import dev.cm4ker.meshnet.app.ui.components.copyToClipboard
 import dev.cm4ker.meshnet.app.ui.components.formatAgo
 import dev.cm4ker.meshnet.app.ui.components.rememberBatteryChemistry
 import dev.cm4ker.meshnet.app.ui.theme.LocalOmmeshColors
+import dev.cm4ker.meshnet.app.ui.theme.OmmeshChromeScale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
@@ -616,13 +617,15 @@ fun ChatsScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text(
-                    text = i18n("chats.list.title"),
-                    color = c.text,
-                    fontSize = 22.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    letterSpacing = (-0.2).sp
-                )
+                OmmeshChromeScale {
+                    Text(
+                        text = i18n("chats.list.title"),
+                        color = c.text,
+                        fontSize = 22.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        letterSpacing = (-0.2).sp
+                    )
+                }
                 if (quietEnds != null) {
                     val forever = quietEnds >= OmmeshAppPrefs.QUIET_FOREVER
                     val untilLabel = if (forever) null else formatClockAhead(quietEnds, nowMs, locale)
@@ -1748,7 +1751,7 @@ private fun ChatRow(
                     Text(
                         text = item.title,
                         color = c.text,
-                        fontSize = 14.sp,
+                        fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -1787,7 +1790,7 @@ private fun ChatRow(
                             append(draftTrimmed)
                         },
                         color = c.textMuted,
-                        fontSize = 12.5.sp,
+                        fontSize = 12.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
@@ -1796,7 +1799,7 @@ private fun ChatRow(
                     Text(
                         text = item.preview,
                         color = c.textMuted,
-                        fontSize = 12.5.sp,
+                        fontSize = 12.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)

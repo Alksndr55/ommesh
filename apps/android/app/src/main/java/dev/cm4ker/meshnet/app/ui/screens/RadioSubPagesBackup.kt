@@ -89,6 +89,7 @@ import dev.cm4ker.meshnet.app.ui.components.OmmeshSwitchRow
 import dev.cm4ker.meshnet.app.ui.components.formatAgoPhrase
 import dev.cm4ker.meshnet.app.ui.components.formatDayLabel
 import dev.cm4ker.meshnet.app.ui.theme.AllOmmeshThemes
+import dev.cm4ker.meshnet.app.ui.theme.LCD_FONT_SIZE_ADJUST
 import dev.cm4ker.meshnet.app.ui.theme.LocalOmmeshColors
 import dev.cm4ker.meshnet.app.ui.theme.ThemeLook
 import dev.cm4ker.meshnet.app.ui.theme.localizedName
@@ -1440,8 +1441,9 @@ internal fun AppearanceSubPage(
 
     // Group 3: Text size slider (7 Web steps) + Follow system + live chat sample + Large emoji
     val textSteps = OmmeshAppPrefs.TEXT_SCALE_STEPS
-    val phonePct = "${(config.fontScale * 100f).roundToInt()}%"
-    val activeScale = if (prefs.followSystemTextSize) config.fontScale.coerceIn(0.85f, 2.0f) else prefs.textScale()
+    val clampedSystemScale = config.fontScale.coerceIn(0.90f, 2.00f)
+    val phonePct = "${(clampedSystemScale * 100f).roundToInt()}%"
+    val activeScale = if (prefs.followSystemTextSize) clampedSystemScale else prefs.textScale()
     val nearestStepIdx = remember(activeScale, prefs.followSystemTextSize, prefs.textScaleIdx) {
         if (!prefs.followSystemTextSize) {
             prefs.textScaleIdx.coerceIn(0, textSteps.lastIndex)
@@ -1450,9 +1452,11 @@ internal fun AppearanceSubPage(
         }
     }
     val pctText = "${(activeScale * 100f).roundToInt()}%"
-    // Fixed visual sizes for 'A' end-caps regardless of fontScale (Web row-parts.css:75-81)
-    val fixedSmallASp = with(density) { 12.dp.toSp() }
-    val fixedLargeASp = with(density) { 20.dp.toSp() }
+    // Fixed visual sizes for 'A' end-caps regardless of user text scale (Web row-parts.css:75-81),
+    // keeping Olive LCD's `font-size-adjust` multiplier so Handjet's 'A' stays proportional.
+    val lookMult = if (c.look == ThemeLook.LCD) LCD_FONT_SIZE_ADJUST else 1f
+    val fixedSmallASp = with(density) { (12f * lookMult).dp.toSp() }
+    val fixedLargeASp = with(density) { (20f * lookMult).dp.toSp() }
 
     OmmeshGroup(
         title = i18n("radio.appearance.textSize"),

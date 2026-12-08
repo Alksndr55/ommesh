@@ -855,7 +855,7 @@ fun NodeNeighboursScreen(
                                         color = c.text,
                                         fontSize = 14.sp,
                                         fontWeight = FontWeight.Medium,
-                                        fontFamily = if (known == null) FontFamily.Monospace else FontFamily.Default,
+                                        fontFamily = if (known == null) FontFamily.Monospace else null,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.weight(1f, fill = false)
@@ -2098,7 +2098,7 @@ private fun SettingFieldEditor(
                         singleLine = !multiline,
                         minLines = if (multiline) 2 else 1,
                         keyboardOptions = KeyboardOptions(keyboardType = kbType),
-                        textStyle = TextStyle(
+                        textStyle = LocalTextStyle.current.copy(
                             color = c.text,
                             fontSize = 13.sp,
                             lineHeight = if (multiline) 19.sp else androidx.compose.ui.unit.TextUnit.Unspecified
@@ -2320,7 +2320,7 @@ fun NodeAccessScreen(
                                                 color = c.text,
                                                 fontSize = 14.sp,
                                                 fontWeight = FontWeight.Medium,
-                                                fontFamily = if (entryName.isNullOrBlank()) FontFamily.Monospace else FontFamily.Default,
+                                                fontFamily = if (entryName.isNullOrBlank()) FontFamily.Monospace else null,
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis,
                                                 modifier = Modifier.weight(1f, fill = false)
@@ -2333,7 +2333,7 @@ fun NodeAccessScreen(
                                             text = if (!entryName.isNullOrBlank()) pref else i18n("node.notInContacts"),
                                             color = c.textMuted,
                                             fontSize = 12.sp,
-                                            fontFamily = if (!entryName.isNullOrBlank()) FontFamily.Monospace else FontFamily.Default
+                                            fontFamily = if (!entryName.isNullOrBlank()) FontFamily.Monospace else null
                                         )
                                     }
                                 }
