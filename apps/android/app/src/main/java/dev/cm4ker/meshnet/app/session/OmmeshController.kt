@@ -592,6 +592,7 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
         for (k in prevConvKeys) dirtyConversations.add(k)
         unreadByConv.clear()
         pendingNotifyByConv.clear()
+        lastNotifyByConv.clear()
         knownContactKeys.clear()
         lastReadyRadioKey = null
         lastRememberedWifiSig = null
@@ -883,7 +884,7 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
             if (!wasForeground) {
                 val conv = viewedConversation
                 if (conv != null) {
-                    MessageNotifier.withdraw(appContext, conv)
+                    MessageNotifier.withdraw(appContext, cachedMeta.selfInfo?.publicKey.orEmpty(), conv)
                     val unreadNow = unreadByConv[conv] ?: 0
                     executeOnWorker(requireSession().setViewing(conv, viewedAtBottom && unreadNow == 0))
                 }
@@ -1533,7 +1534,7 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
 
     fun focus(conversationId: String?) {
         if (!conversationId.isNullOrBlank()) {
-            MessageNotifier.withdraw(appContext, conversationId)
+            MessageNotifier.withdraw(appContext, _snapshot.value.selfInfo?.publicKey.orEmpty(), conversationId)
         }
         sessionHandler.post {
             viewedConversation = conversationId?.takeIf { it.isNotBlank() }
@@ -1549,7 +1550,7 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
     fun setViewing(conversationId: String?, atBottom: Boolean) {
         val normalized = conversationId?.takeIf { it.isNotBlank() }
         if (normalized != null && _isAppForeground.value) {
-            MessageNotifier.withdraw(appContext, normalized)
+            MessageNotifier.withdraw(appContext, _snapshot.value.selfInfo?.publicKey.orEmpty(), normalized)
         }
         sessionHandler.post {
             viewedConversation = normalized
@@ -1570,7 +1571,7 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
     /** Explicitly clears all unread messages and unread reactions in [conversationId]. */
     fun markRead(conversationId: String) {
         if (conversationId.isBlank()) return
-        MessageNotifier.withdraw(appContext, conversationId)
+        MessageNotifier.withdraw(appContext, _snapshot.value.selfInfo?.publicKey.orEmpty(), conversationId)
         sessionHandler.post {
             executeOnWorker(requireSession().markRead(conversationId))
         }
@@ -3142,7 +3143,7 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
                     if (count <= 0) {
                         unreadByConv.remove(action.conversation)
                         pendingNotifyByConv.remove(action.conversation)
-                        MessageNotifier.withdraw(appContext, action.conversation)
+                        MessageNotifier.withdraw(appContext, cachedMeta.selfInfo?.publicKey.orEmpty(), action.conversation)
                     } else {
                         unreadByConv[action.conversation] = count
                     }
@@ -3591,6 +3592,7 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
                 }
                 MessageNotifier.notifyMessage(
                     context = appContext,
+                    radioKey = next.selfInfo?.publicKey.orEmpty(),
                     conversationId = convId,
                     title = title,
                     body = body,
