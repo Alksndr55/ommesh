@@ -279,11 +279,15 @@ fn send_direct_transitions_sending_sent_delivered() {
     // PUSH_SEND_CONFIRMED
     let mut conf = ByteWriter::new();
     conf.u8(PUSH_SEND_CONFIRMED).u32(0x1234_5678).u32(480);
-    session.on_frame(&conf.into_bytes(), now + 1580);
+    let conf = conf.into_bytes();
+    session.on_frame(&conf, now + 1580);
     let msg = &session.snapshot().messages[&conv][0];
     assert_eq!(msg.status, MessageStatus::Delivered);
     assert_eq!(msg.round_trip_ms, Some(480));
     assert_eq!(msg.direction, MessageDirection::Out);
+    let repeat = session.on_frame(&conf, now + 1600);
+    assert!(!repeat.iter().any(|e| matches!(e, SessionEffect::MessageUpdated { .. })));
+    assert_eq!(session.snapshot().messages[&conv][0].round_trip_ms, Some(480));
 }
 
 #[test]
