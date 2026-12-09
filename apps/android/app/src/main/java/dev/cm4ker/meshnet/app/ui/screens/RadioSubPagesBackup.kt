@@ -107,46 +107,11 @@ import java.util.TimeZone
 import kotlin.math.roundToInt
 
 // =========================================================================
-// MOVED / BLANK RADIO STRIP (used on RadioHome matching BackupPage.tsx)
+// BLANK RADIO STRIP (used on RadioHome matching BackupPage.tsx)
 // =========================================================================
 
-private const val PREF_MOVES_JSON = "ommesh_radio_moves_json"
 private const val PREF_BLANK_SEEN_JSON = "ommesh_blank_seen_json"
 private const val PREF_KEY_SAVED_JSON = "ommesh_key_saved_at_json"
-
-internal fun recordRadioMove(context: Context, key: String, board: String) {
-    if (key.isBlank()) return
-    val sp = context.getSharedPreferences(AppSettingsStore.PREFS_NAME, Context.MODE_PRIVATE)
-    val root = runCatching { JSONObject(sp.getString(PREF_MOVES_JSON, "{}") ?: "{}") }.getOrDefault(JSONObject())
-    root.put(
-        key.lowercase(Locale.ROOT),
-        JSONObject()
-            .put("at", System.currentTimeMillis())
-            .put("board", board)
-    )
-    sp.edit().putString(PREF_MOVES_JSON, root.toString()).apply()
-}
-
-internal fun movedFromAtMs(context: Context, snapshot: SessionSnapshot): Long? {
-    if (snapshot.status != SessionStatus.READY) return null
-    val self = snapshot.selfInfo ?: return null
-    val board = snapshot.deviceInfo?.manufacturer.orEmpty()
-    val sp = context.getSharedPreferences(AppSettingsStore.PREFS_NAME, Context.MODE_PRIVATE)
-    val root = runCatching { JSONObject(sp.getString(PREF_MOVES_JSON, "{}") ?: "{}") }.getOrNull() ?: return null
-    val entry = root.optJSONObject(self.publicKey.lowercase(Locale.ROOT)) ?: return null
-    val movedBoard = entry.optString("board", "")
-    if (movedBoard.isNotEmpty() && board.isNotEmpty() && movedBoard != board) {
-        return entry.optLong("at", 0L).takeIf { it > 0L }
-    }
-    return null
-}
-
-internal fun forgetRadioMove(context: Context, key: String) {
-    val sp = context.getSharedPreferences(AppSettingsStore.PREFS_NAME, Context.MODE_PRIVATE)
-    val root = runCatching { JSONObject(sp.getString(PREF_MOVES_JSON, "{}") ?: "{}") }.getOrDefault(JSONObject())
-    root.remove(key.lowercase(Locale.ROOT))
-    sp.edit().putString(PREF_MOVES_JSON, root.toString()).apply()
-}
 
 internal fun isBlankRadioCandidate(context: Context, snapshot: SessionSnapshot): Boolean {
     if (snapshot.status != SessionStatus.READY) return false
@@ -183,69 +148,17 @@ private fun recordKeySavedAt(context: Context, key: String, atMs: Long = System.
 }
 
 @Composable
-internal fun MovedOrBlankStrip(
+internal fun BlankRadioStrip(
     snapshot: SessionSnapshot,
-    onOpenRestore: () -> Unit,
-    onOpenPower: () -> Unit
+    onOpenRestore: () -> Unit
 ) {
     val c = LocalOmmeshColors.current
     val context = LocalContext.current
     val self = snapshot.selfInfo ?: return
     var dismissedTick by remember { mutableIntStateOf(0) }
 
-    val movedAt = remember(snapshot.selfInfo?.publicKey, snapshot.deviceInfo?.manufacturer, dismissedTick) {
-        movedFromAtMs(context, snapshot)
-    }
-    if (movedAt != null) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp)
-                .clip(c.shape(10.dp))
-                .background(c.warningSubtle)
-                .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Text(
-                text = i18n(
-                    "radio.backup.moved",
-                    "name" to self.name,
-                    "when" to formatAgoPhrase(movedAt)
-                ),
-                color = c.text,
-                fontSize = 13.sp,
-                lineHeight = 18.sp,
-                modifier = Modifier.weight(1f)
-            )
-            Text(
-                text = i18n("radio.backup.resetOld"),
-                color = c.accent,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier
-                    .clip(c.shape(4.dp))
-                    .clickable(onClick = onOpenPower)
-                    .padding(horizontal = 4.dp, vertical = 4.dp)
-            )
-            OmmeshIconButton(
-                onClick = {
-                    forgetRadioMove(context, self.publicKey)
-                    dismissedTick++
-                },
-                size = 28.dp
-            ) {
-                OmmeshIcon(
-                    imageVector = OmmeshIcons.Close,
-                    tint = c.textMuted,
-                    size = 16.dp,
-                    contentDescription = i18n("radio.backup.keepOld")
-                )
-            }
-        }
-        return
-    }
-
+    // Legacy "moved" markers were written before the destination confirmed its key.
+    // They are not evidence that it is safe to reset the source radio.
     val blank = remember(
         snapshot.status, snapshot.selfInfo?.publicKey, snapshot.contacts.size,
         snapshot.channels.size, snapshot.messages.size, dismissedTick
@@ -490,7 +403,7 @@ internal fun BackupSubPage(
 }
 
 // =========================================================================
-// 2. RESTORE SUBPAGE (6-part interactive checklist + RestoreSteps + keyRefused)
+// 2. RESTORE SUBPAGE (interactive checklist; identity changes use the separate key page)
 // =========================================================================
 
 private data class BackupFileMeta(
@@ -542,7 +455,7 @@ private fun parseBackupFileMeta(obj: JSONObject, lang: String): BackupFileMeta {
 internal fun RestoreSubPage(
     snapshot: SessionSnapshot,
     controller: OmmeshController?,
-    onRestoreBackupJson: (String, (Boolean) -> Unit) -> Unit,
+    onOpenKey: () -> Unit,
     onDoneNavigateBack: () -> Unit,
     onShowToast: (String) -> Unit
 ) {
@@ -552,13 +465,12 @@ internal fun RestoreSubPage(
     val self = snapshot.selfInfo
     val online = snapshot.status == SessionStatus.READY
 
-    var pickedJson by remember { mutableStateOf<String?>(null) }
-    var plan by remember { mutableStateOf<RestorePlanSummary?>(null) }
+    var pickedJson by remember(self?.publicKey) { mutableStateOf<String?>(null) }
+    var plan by remember(self?.publicKey) { mutableStateOf<RestorePlanSummary?>(null) }
     var fileMeta by remember { mutableStateOf<BackupFileMeta?>(null) }
     var chosenParts by remember { mutableStateOf<Set<String>>(emptySet()) }
     var restoring by remember { mutableStateOf(false) }
     var restoringParts by remember { mutableStateOf<Set<String>>(emptySet()) }
-    var keyRefusedOpen by remember { mutableStateOf(false) }
     var errorText by remember { mutableStateOf<String?>(null) }
 
     val pickLauncher = rememberLauncherForActivityResult(
@@ -622,11 +534,9 @@ internal fun RestoreSubPage(
     if (restoring) {
         val steps = remember(restoringParts, p.sameRadio) {
             buildList {
-                if ("key" in restoringParts && !p.sameRadio) add("radio.restore.stepKey")
                 if ("settings" in restoringParts) add("radio.restore.stepSettings")
                 if ("channels" in restoringParts) add("radio.restore.stepChannels")
                 if ("contacts" in restoringParts) add("radio.restore.stepContacts")
-                if ("key" in restoringParts && !p.sameRadio) add("radio.restore.stepReboot")
                 if ("chats" in restoringParts || "app" in restoringParts) add("radio.restore.stepChats")
             }
         }
@@ -660,41 +570,26 @@ internal fun RestoreSubPage(
         return
     }
 
-    val canChats = p.sameRadio || ("key" in chosenParts && p.hasPrivateKey)
-    val effectiveParts = remember(chosenParts, canChats) {
-        if (canChats) chosenParts else chosenParts - "chats"
-    }
-
     fun startRestore(partsToRun: Set<String>) {
         val json = pickedJson ?: return
-        val partsList = partsToRun.toList()
+        val expectedKey = self?.publicKey ?: return
+        val live = controller ?: return
         restoringParts = partsToRun
         restoring = true
-        if (controller != null) {
-            controller.restoreBackupParts(json, partsList) { ok ->
-                restoring = false
-                if (ok) {
-                    if ("key" in partsList && !p.sameRadio && p.radioKey.isNotEmpty()) {
-                        recordRadioMove(context, p.radioKey, snapshot.deviceInfo?.manufacturer.orEmpty())
-                    }
-                    onShowToast(
-                        if ("key" in partsList && !p.sameRadio) OmmeshI18n.t("radio.backup.doneKey", "name" to p.radioName)
-                        else OmmeshI18n.t("radio.backup.done")
-                    )
-                    onDoneNavigateBack()
-                } else if ("key" in partsList && !p.sameRadio) {
-                    keyRefusedOpen = true
-                } else {
-                    onShowToast(OmmeshI18n.t("radio.backup.notBackup"))
-                }
-            }
-        } else {
-            onRestoreBackupJson(json) { ok ->
-                restoring = false
-                if (ok) {
-                    onShowToast(OmmeshI18n.t("radio.backup.done"))
-                    onDoneNavigateBack()
-                }
+        live.restoreBackupParts(json, partsToRun.toList(), expectedKey) { ok ->
+            restoring = false
+            if (ok) {
+                val writesRadio = partsToRun.any { it == "settings" || it == "contacts" || it == "channels" }
+                onShowToast(if (writesRadio) OmmeshI18n.tr(
+                    "Команды восстановления отправлены. Проверьте настройки на радио.",
+                    "Restore commands sent. Check the settings on the radio."
+                ) else OmmeshI18n.t("radio.backup.done"))
+                onDoneNavigateBack()
+            } else {
+                onShowToast(OmmeshI18n.tr(
+                    "Восстановление не подтверждено. Проверьте связь и место на телефоне, затем выберите копию снова.",
+                    "Restore not confirmed. Check the connection and free space, then select the backup again."
+                ))
             }
         }
     }
@@ -710,38 +605,24 @@ internal fun RestoreSubPage(
     ) {
         var needDivider = false
 
-        // 1. Key (full-opacity InfoRow when sameRadio; SwitchRow otherwise)
-        if ("key" in p.availableParts || p.sameRadio) {
-            if (needDivider) OmmeshRowDivider()
+        if (p.sameRadio) {
             needDivider = true
-            when {
-                p.sameRadio -> {
-                    OmmeshInfoRow(
-                        label = i18n("radio.restore.same", "name" to p.radioName),
-                        hint = i18n("radio.restore.sameHint"),
-                        value = ""
-                    )
-                }
-                p.hasPrivateKey -> {
-                    OmmeshSwitchRow(
-                        label = i18n("radio.restore.key", "name" to p.radioName),
-                        hint = self?.let { i18n("radio.restore.now", "value" to it.name) },
-                        checked = "key" in chosenParts,
-                        onCheckedChange = { on ->
-                            chosenParts = if (on) chosenParts + "key" else chosenParts - "key"
-                        }
-                    )
-                }
-                else -> {
-                    OmmeshSwitchRow(
-                        label = i18n("radio.restore.noKey"),
-                        hint = self?.let { i18n("radio.restore.noKeyHint", "name" to it.name) },
-                        checked = false,
-                        disabled = true,
-                        onCheckedChange = {}
-                    )
-                }
-            }
+            OmmeshInfoRow(
+                label = i18n("radio.restore.same", "name" to p.radioName),
+                hint = i18n("radio.restore.sameHint"),
+                value = ""
+            )
+        } else if (p.hasPrivateKey) {
+            needDivider = true
+            OmmeshLinkRow(
+                icon = OmmeshIcons.Key,
+                label = i18n("radio.titles.key"),
+                hint = OmmeshI18n.tr(
+                    "Для переноса переписки выберите этот файл на экране ключа. После перезагрузки подключитесь заново и снова откройте копию.",
+                    "To move chats, select this file on the key screen. After reboot, reconnect and open the backup again."
+                ),
+                onClick = onOpenKey
+            )
         }
 
         // 2. Settings (with preset/tx detail & current radio hint)
@@ -817,10 +698,8 @@ internal fun RestoreSubPage(
             needDivider = true
             OmmeshSwitchRow(
                 label = i18n("radio.backup.messages", count = p.messages),
-                hint = if (canChats) i18n("radio.restore.messagesHint", count = p.chats)
-                else i18n("radio.restore.messagesKey"),
-                checked = "chats" in chosenParts && canChats,
-                disabled = !canChats,
+                hint = i18n("radio.restore.messagesHint", count = p.chats),
+                checked = "chats" in chosenParts,
                 onCheckedChange = { on ->
                     chosenParts = if (on) chosenParts + "chats" else chosenParts - "chats"
                 }
@@ -842,25 +721,6 @@ internal fun RestoreSubPage(
         }
     }
 
-    // Old-radio warning as borderless c.warningSubtle strip (matching Web .memory-strip.warn)
-    if (!p.sameRadio && "key" in effectiveParts) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp)
-                .clip(c.shape(10.dp))
-                .background(c.warningSubtle)
-                .padding(horizontal = 12.dp, vertical = 10.dp)
-        ) {
-            Text(
-                text = i18n("radio.restore.oldRadio", "name" to radioLabel),
-                color = c.text,
-                fontSize = 13.sp,
-                lineHeight = 18.sp
-            )
-        }
-    }
-
     // Footer CTA: single PRIMARY LG button with UpIcon(17dp) matching Web .page-actions
     Row(
         modifier = Modifier
@@ -871,51 +731,14 @@ internal fun RestoreSubPage(
         OmmeshButton(
             variant = OmmeshButtonVariant.PRIMARY,
             size = OmmeshButtonSize.LG,
-            enabled = online && effectiveParts.isNotEmpty(),
-            onClick = { startRestore(effectiveParts) }
+            enabled = online && controller != null && chosenParts.isNotEmpty(),
+            onClick = { startRestore(chosenParts) }
         ) {
             OmmeshIcon(OmmeshIcons.Up, tint = c.accentContrast, size = 17.dp)
-            Text(i18n("radio.restore.apply"))
+            Text(if (!p.sameRadio && p.hasPrivateKey) i18n("radio.restore.withoutKey") else i18n("radio.restore.apply"))
         }
     }
 
-    // keyRefused fallback dialog (matches Web BackupPage.tsx:166-185)
-    if (keyRefusedOpen) {
-        OmmeshConfirmDialog(
-            title = i18n("radio.restore.refusedTitle"),
-            confirmLabel = i18n("radio.restore.withoutKey"),
-            confirmVariant = OmmeshButtonVariant.PRIMARY,
-            onDismiss = { keyRefusedOpen = false },
-            onConfirm = {
-                keyRefusedOpen = false
-                val withoutKey = chosenParts - "key" - "chats"
-                chosenParts = withoutKey
-                if (withoutKey.isNotEmpty()) {
-                    startRestore(withoutKey)
-                }
-            },
-            bodyContent = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = i18n("radio.restore.refusedBody"),
-                        color = c.textMuted,
-                        fontSize = 13.5.sp,
-                        lineHeight = 19.sp
-                    )
-                    Text(
-                        text = i18n(
-                            "radio.restore.refusedRest",
-                            "name" to (self?.name ?: ""),
-                            "old" to radioLabel
-                        ),
-                        color = c.textMuted,
-                        fontSize = 13.5.sp,
-                        lineHeight = 19.sp
-                    )
-                }
-            }
-        )
-    }
 }
 
 // =========================================================================

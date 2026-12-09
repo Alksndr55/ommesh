@@ -47,6 +47,18 @@ object RadioDbStore {
         return HEX_64_REGEX.matches(trimmed)
     }
 
+    /** Cached self info alone cannot authorize an identity-scoped restore. */
+    internal fun matchesRestoreTarget(
+        expectedKey: String,
+        liveKey: String?,
+        sessionKey: String?,
+        dbKey: String,
+        demo: Boolean
+    ): Boolean = isRealRadioKey(expectedKey) &&
+        expectedKey.equals(liveKey, ignoreCase = true) &&
+        expectedKey.equals(sessionKey, ignoreCase = true) &&
+        (if (demo) dbKey == DEMO_KEY else dbKey == normalizeRadioKey(expectedKey))
+
     fun radiosDir(filesDir: File): File {
         return File(filesDir, RADIOS_DIR_NAME).apply { mkdirs() }
     }
