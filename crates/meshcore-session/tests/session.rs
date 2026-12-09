@@ -3040,6 +3040,54 @@ fn routing_cancel_edit_clears_draft_via_ping_and_message_ping_tracks_live_retrie
 }
 
 #[test]
+fn offline_channel_queue_requires_current_link_confirmation_of_the_composed_channel() {
+    let now = 1_730_000_500_000;
+    let conv = channel_conversation(0);
+    let mut session = MeshSession::new("Ommesh");
+    complete_handshake(&mut session, now);
+    session.disconnect(None, now + 1);
+    session.send_channel(0, "offline note", now + 2);
+    let saved = session.snapshot();
+    let fingerprint = saved.messages[&conv][0].channel_fingerprint.clone().unwrap();
+    assert_eq!(fingerprint.len(), 64);
+    assert_ne!(fingerprint, "8b".repeat(16));
+
+    // The usual EARLY Ready (clock synced, channels not yet read) isn't a send permit.
+    let mut resumed = MeshSession::new("Ommesh");
+    resumed.restore(saved.clone());
+    let eff = resumed.connect(now + 3);
+    ack_writes(&mut resumed, &eff, now + 3);
+    let eff = resumed.on_frame(&build_self_info("MyRadio", &[0x11; 32]), now + 4);
+    ack_writes(&mut resumed, &eff, now + 4);
+    let eff = resumed.on_frame(&build_device_info(2), now + 5);
+    ack_writes(&mut resumed, &eff, now + 5);
+    resumed.on_frame(&[RESP_OK], now + 6);
+    assert_eq!(resumed.status(), SessionStatus::Ready);
+    assert_eq!(resumed.snapshot().messages[&conv][0].status, MessageStatus::Queued);
+
+    // Registry on the radio confirms the same key; the stored outbox item is released.
+    let mut confirmed = MeshSession::new("Ommesh");
+    confirmed.restore(saved.clone());
+    complete_handshake(&mut confirmed, now + 7);
+    assert_eq!(confirmed.snapshot().messages[&conv][0].status, MessageStatus::Sending);
+
+    for original in [None, Some("a".repeat(64))] {
+        let mut saved = saved.clone();
+        let prior = &mut saved.messages.get_mut(&conv).unwrap()[0];
+        prior.channel_fingerprint = original;
+        let mut held = MeshSession::new("Ommesh");
+        held.restore(saved);
+        complete_handshake(&mut held, now + 8);
+        let snap = held.snapshot();
+        let row = &snap.messages[&conv][0];
+        assert_eq!(row.status, MessageStatus::Queued);
+        assert!(row.error.as_ref().is_some_and(|s| !s.is_empty()));
+        assert_eq!(row.text, "offline note");
+        assert!(sent_frames(&held.retry_message(&conv, &row.id, false, now + 9)).is_empty());
+    }
+}
+
+#[test]
 fn offline_queue_flushes_on_ready_and_discard_queued_removes_message() {
     use meshcore_session::SelfInfoRecord;
 

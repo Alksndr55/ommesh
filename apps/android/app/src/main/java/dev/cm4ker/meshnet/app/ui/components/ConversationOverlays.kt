@@ -916,8 +916,10 @@ fun MessageDetailsSheet(
                 fontWeight = FontWeight.SemiBold
             )
 
-            // Route / Spread / Arrived / Unheard body (1-to-1 with MessageDetails.tsx)
+            // A held outbox item hasn't travelled. Explain the hold instead of showing an empty route.
+            val channelHold = msg.error?.takeIf { isOut && isChannel && msg.status == MessageStatus.QUEUED }
             when {
+                channelHold != null -> Text(channelHold, color = c.textMuted, fontSize = 13.5.sp)
                 isOut && isChannel -> {
                     if (spread.first.isNotEmpty()) {
                         Row(
