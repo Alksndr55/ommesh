@@ -725,6 +725,9 @@ impl Mux {
         let Some(command) = self.queue.pop_front() else {
             return;
         };
+        // Native asynchronous GATT adapters pair a following Written with *this*
+        // physical write. Keep this group adjacent; locally answered commands have
+        // standalone receipts. The Wait separates the next group when write is None.
         self.out.push(Effect::ToRadio {
             frame: command.frame.clone(),
         });
@@ -1697,6 +1700,30 @@ mod tests {
         rig.client_says(Page, &[1, 0, 0, 0, 0, 0, 0, 0, 79])
             .radio_says(&[1, 1]);
         assert_eq!(rig.page, v(&[&[1, 1]]), "not after an error");
+    }
+
+    #[test]
+    fn physical_receipt_follows_its_dispatch_but_local_receipts_are_standalone() {
+        let mut rig = Rig::new();
+        rig.attach(Page).up().radio_says(NO_MORE).clear();
+        rig.mux.from_client(Page, vec![CMD_GET_CONTACTS], Some(120));
+        let (effects, _) = rig.mux.take();
+        assert!(matches!(
+            effects.as_slice(),
+            [
+                Effect::ToRadio { .. },
+                Effect::Written { write: 120 },
+                Effect::Wait { .. }
+            ]
+        ));
+        rig.mux.from_client(Page, SYNC.to_vec(), Some(121));
+        let (local, _) = rig.mux.take();
+        assert!(matches!(local.first(), Some(Effect::Written { write: 121 })));
+        assert!(
+            local
+                .iter()
+                .all(|effect| !matches!(effect, Effect::ToRadio { .. }))
+        );
     }
 
     #[test]
