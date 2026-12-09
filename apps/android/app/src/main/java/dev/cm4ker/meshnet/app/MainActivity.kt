@@ -23,6 +23,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.LaunchedEffect
@@ -274,9 +277,10 @@ class MainActivity : ComponentActivity() {
                 else "connect.permission.allowBluetooth"
             var legacyTcpVersion by remember { mutableIntStateOf(0) }
             var migrationRevision by remember { mutableIntStateOf(0) }
-            var migratingFromCapacitor by remember {
-                mutableStateOf(CapacitorWebViewMigrator.needsMigration(applicationContext))
-            }
+            val migrationStart = remember { CapacitorWebViewMigrator.state(applicationContext) }
+            var migratingFromCapacitor by remember { mutableStateOf(migrationStart == CapacitorWebViewMigrator.State.AUTOMATIC) }
+            var migrationDecision by remember { mutableStateOf(migrationStart == CapacitorWebViewMigrator.State.PAUSED) }
+            var migrationRequest by remember { mutableIntStateOf(0) }
             var parityRoute by remember { mutableStateOf<ParityRoute?>(null) }
 
             val radioKey = snapshot.selfInfo?.publicKey.orEmpty()
@@ -553,11 +557,17 @@ class MainActivity : ComponentActivity() {
                 // One-shot Capacitor WebView migration (runs once when upgrading in place over Capacitor),
                 // followed by cold-start auto-connect: open cached chats immediately via resumeCachedLastRadio(),
                 // falling back to normal auto-connect if no cached snapshot exists yet.
-                LaunchedEffect(Unit) {
+                LaunchedEffect(migrationRequest) {
+                    if (migrationDecision) return@LaunchedEffect
                     if (migratingFromCapacitor) {
-                        CapacitorWebViewMigrator.runMigration(this@MainActivity, controller, prefs)
-                        migrationRevision += 1
+                        val outcome = CapacitorWebViewMigrator.runMigration(this@MainActivity, controller, prefs,
+                            manual = migrationRequest > 0)
                         migratingFromCapacitor = false
+                        if (!outcome.succeeded) {
+                            migrationDecision = true
+                            return@LaunchedEffect
+                        }
+                        migrationRevision += 1
                     }
                     if (parityReq != null) return@LaunchedEffect
                     val currentAutoConnect = AppSettingsStore.current.autoConnect
@@ -571,7 +581,27 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                if (migratingFromCapacitor) {
+                if (migrationDecision) {
+                    fun decide(retry: Boolean) {
+                        migrationDecision = false
+                        migratingFromCapacitor = retry
+                        migrationRequest++
+                    }
+                    AlertDialog(
+                        onDismissRequest = { decide(false) },
+                        title = { Text(OmmeshI18n.tr("Перенос истории не завершён", "History import is incomplete")) },
+                        text = { Text(OmmeshI18n.tr(
+                            "Старые данные не удалены. Повторить перенос сейчас или открыть приложение без переноса?",
+                            "Your original data has not been removed. Retry the import now or continue without it?"
+                        )) },
+                        confirmButton = { TextButton(onClick = { decide(true) }) {
+                            Text(OmmeshI18n.tr("Повторить", "Retry"))
+                        } },
+                        dismissButton = { TextButton(onClick = { decide(false) }) {
+                            Text(OmmeshI18n.tr("Продолжить", "Continue"))
+                        } }
+                    )
+                } else if (migratingFromCapacitor) {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
