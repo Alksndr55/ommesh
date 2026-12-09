@@ -28,6 +28,7 @@ mod ffi;
 mod format;
 pub mod frames;
 mod legacy;
+mod legacy_session_db;
 pub mod mux;
 mod official_db;
 mod session_ffi;

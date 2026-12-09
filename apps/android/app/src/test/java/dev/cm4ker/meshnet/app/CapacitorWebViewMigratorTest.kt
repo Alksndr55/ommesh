@@ -528,8 +528,11 @@ class CapacitorWebViewMigratorTest {
 
             // Re-creating a dummy legacy file must NOT clobber the already-migrated per-radio DB.
             legacyFile.writeBytes(byteArrayOf(1, 2, 3))
-            val secondResult = RadioDbStore.migrateLegacySingleDbIfNeeded(tempRoot, fallbackKey = radioKey) { null }
-            assertEquals(radioKey, secondResult)
+            var deferred: String? = null
+            val secondResult = RadioDbStore.migrateLegacySingleDbIfNeeded(tempRoot, onDeferred = { deferred = it }) { null }
+            assertEquals(RadioDbStore.DEFAULT_KEY, secondResult)
+            assertEquals(RadioDbStore.DEFAULT_KEY, deferred)
+            assertTrue("An unidentified source must remain intact", legacyFile.exists())
             Session(perRadioDb.absolutePath, "Ommesh Android Test").use { reopened ->
                 assertEquals(1, reopened.allMessagesPage(0u, 100u).size)
             }

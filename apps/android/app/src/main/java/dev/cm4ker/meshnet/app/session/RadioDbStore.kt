@@ -1,6 +1,7 @@
 package dev.cm4ker.meshnet.app.session
 
-import dev.cm4ker.meshnet.core.Session
+import dev.cm4ker.meshnet.core.legacySessionOwner
+import dev.cm4ker.meshnet.core.publishLegacySessionCopy
 import org.json.JSONObject
 import java.io.File
 import java.util.Locale
@@ -91,27 +92,18 @@ object RadioDbStore {
         return nested?.takeIf { it.isNotEmpty() }
     }
 
-    /**
-     * Moves a SQLite database together with its optional `-wal` and `-shm` sidecar files.
-     * Must only be called when no connection holds the source database open.
-     */
-    fun moveSqliteBundle(srcDb: File, dstDb: File): Boolean {
-        if (!srcDb.exists()) return false
-        dstDb.parentFile?.mkdirs()
-        val suffixes = arrayOf("", "-wal", "-shm")
-        var movedMain = false
-        for (suffix in suffixes) {
-            val src = File(srcDb.parentFile, srcDb.name + suffix)
-            val dst = File(dstDb.parentFile, dstDb.name + suffix)
-            if (!src.exists()) continue
-            val ok = src.renameTo(dst) || runCatching {
-                src.copyTo(dst, overwrite = true)
-                src.delete()
-                true
-            }.getOrDefault(false)
-            if (suffix.isEmpty()) movedMain = ok
+    /** Publish a complete SQLite snapshot before retiring any file in the source bundle. */
+    private fun moveSqliteBundle(srcDb: File, dstDb: File): Boolean {
+        val dir = dstDb.parentFile ?: return false
+        val stage = runCatching { File.createTempFile(".legacy-session-", ".db", dir) }.getOrNull()
+            ?: return false
+        return try {
+            val ok = publishLegacySessionCopy(srcDb.absolutePath, stage.absolutePath, dstDb.absolutePath)
+            if (ok) deleteSqliteBundle(srcDb)
+            ok
+        } finally {
+            deleteSqliteBundle(stage)
         }
-        return movedMain
     }
 
     /** Deletes a SQLite database together with its `-wal` and `-shm` sidecar files. */
@@ -131,26 +123,26 @@ object RadioDbStore {
      */
     fun migrateLegacySingleDbIfNeeded(
         filesDir: File,
-        fallbackKey: String? = null,
-        selfKeyProbe: (File) -> String? = ::probeSelfKeyFromDb
+        onDeferred: (String) -> Unit = {},
+        selfKeyProbe: (File) -> String? = { legacySessionOwner(it.absolutePath) }
     ): String? {
         val legacy = File(filesDir, LEGACY_DB_NAME)
         if (!legacy.exists() || !legacy.isFile) return null
 
-        val probed = runCatching { selfKeyProbe(legacy) }.getOrNull()?.takeIf { it.isNotBlank() }
-        val ownerKey = normalizeRadioKey(probed ?: fallbackKey)
+        // A remembered transport or the last active radio is not proof of DB ownership.
+        val probed = runCatching { selfKeyProbe(legacy) }.getOrNull()
+        if (!isRealRadioKey(probed)) {
+            onDeferred(DEFAULT_KEY)
+            return DEFAULT_KEY
+        }
+        val ownerKey = normalizeRadioKey(probed)
         val target = dbFile(filesDir, ownerKey)
         if (target.exists() && target.length() > 0L) {
             // Do not clobber an already-populated per-radio DB.
             return ownerKey
         }
-        moveSqliteBundle(legacy, target)
+        if (!moveSqliteBundle(legacy, target)) onDeferred(ownerKey)
         return ownerKey
     }
 
-    private fun probeSelfKeyFromDb(dbFile: File): String? {
-        return Session(dbFile.absolutePath, "Ommesh Android").use { session ->
-            parseSelfPublicKeyFromJson(session.metaSnapshotJson())
-        }
-    }
 }

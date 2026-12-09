@@ -300,6 +300,7 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
     private val sessionHandler = Handler(sessionThread.looper)
     private val controllerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
+    private var deferredLegacyKey: String? = null
     private var activeDbRadioKey: String = RadioDbStore.DEFAULT_KEY
     private var sessionEpoch: Long = 0L
     private var lastPeerHelloFrame: ByteArray? = null
@@ -547,13 +548,15 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
         val prefActiveKey = appPrefs.getString(PREF_ACTIVE_RADIO_KEY, null)?.takeIf { it.isNotBlank() }
         val lastSelfKey = RadioDbStore.parseSelfPublicKeyFromJson(appPrefs.getString(PREF_LAST_SELF_JSON, null))
         val lastTargetKey = loadSavedTargetFromPrefs()?.let { expectedRadioKeyForTarget(it) }
-        val fallbackKey = prefActiveKey ?: lastSelfKey ?: lastTargetKey
         val migratedKey = RadioDbStore.migrateLegacySingleDbIfNeeded(
             filesDir = appContext.filesDir,
-            fallbackKey = fallbackKey
+            onDeferred = {
+                deferredLegacyKey = it
+                Log.w(TAG, "Legacy database migration deferred; keeping the original database")
+            }
         )
         val initialKey = RadioDbStore.normalizeRadioKey(
-            prefActiveKey ?: migratedKey ?: lastSelfKey ?: lastTargetKey
+            deferredLegacyKey ?: prefActiveKey ?: migratedKey ?: lastSelfKey ?: lastTargetKey
         )
         switchSessionDbOnWorker(initialKey, publish = true)
         val restoredCount = messagesByConv.values.sumOf { it.size }
@@ -561,7 +564,11 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
         Log.i(BENCH_TAG, "Session opened in ${elapsed}ms ($restoredCount messages restored, radio=$initialKey)")
     }
 
-    private fun currentDbPath(): String = RadioDbStore.dbPath(appContext.filesDir, activeDbRadioKey)
+    private fun databasePath(key: String): String = if (key == deferredLegacyKey) {
+        File(appContext.filesDir, RadioDbStore.LEGACY_DB_NAME).absolutePath
+    } else RadioDbStore.dbPath(appContext.filesDir, key)
+
+    private fun currentDbPath(): String = databasePath(activeDbRadioKey)
 
     private fun expectedRadioKeyForTarget(target: ConnectTarget): String? = when (target) {
         is ConnectTarget.Demo -> RadioDbStore.DEMO_KEY
@@ -604,7 +611,7 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
             appPrefs.edit().putString(PREF_ACTIVE_RADIO_KEY, normKey).apply()
         }
 
-        val s = Session(RadioDbStore.dbPath(appContext.filesDir, normKey), "Ommesh Android")
+        val s = Session(databasePath(normKey), "Ommesh Android")
         sessionRef = s
         val metaJson = s.metaSnapshotJson()
         val restoredCount = reloadAllMessagesFromSession(s)
@@ -2222,7 +2229,7 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
             var allOk = true
             for ((rawKey, snapJson) in snapshotsByRadioKey) {
                 val normKey = RadioDbStore.normalizeRadioKey(rawKey)
-                val path = RadioDbStore.dbPath(appContext.filesDir, normKey)
+                val path = databasePath(normKey)
                 val ok = runCatching {
                     Session(path, "Ommesh Android").use { tempSession ->
                         val actions = tempSession.restoreBackupJson(snapJson)
