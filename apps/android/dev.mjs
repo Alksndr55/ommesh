@@ -2,7 +2,7 @@
 // Fast local dev loop for apps/android: single-ABI debug Rust, Gradle config cache,
 // optional skip-Rust for UI-only edits, automatic ADB install & launch, and --watch mode.
 
-import { spawn, execFileSync } from "node:child_process";
+import { spawn, spawnSync, execFileSync } from "node:child_process";
 import { existsSync, readdirSync, watch } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -219,7 +219,16 @@ async function runCycle({ adb, serial, abi, skipRust, releaseRust, buildOnly, no
   }
 
   if (!noLaunch) {
-    await runCommand(adb, adbArgs(activeSerial, ["shell", "am", "start", "-n", APP_COMPONENT]), androidDir);
+    const launch = spawnSync(adb, adbArgs(activeSerial, ["shell", "am", "start", "-W", "-n", APP_COMPONENT]), {
+      cwd: androidDir, encoding: "utf8",
+    });
+    if (launch.stdout) process.stdout.write(launch.stdout);
+    if (launch.stderr) process.stderr.write(launch.stderr);
+    // am may return exit 0 even when it reports "Status: timeout".
+    if (launch.error || launch.status !== 0 || !/^Status:\s*ok\s*$/im.test(launch.stdout ?? "")) {
+      console.error(`[android-dev] APK installed on ${activeSerial}, but Activity launch was not confirmed.`);
+      return false;
+    }
   }
 
   const totalSec = ((Date.now() - start) / 1000).toFixed(1);
