@@ -313,7 +313,9 @@ fun ConnectScreen(
     onForgetBle: (String) -> Unit = {},
     onConnectDemoPhone: () -> Unit = onConnectDemo,
     onCloseTarget: () -> Unit = {},
-    locationDisabled: Boolean = false
+    locationDisabled: Boolean = false,
+    onAllowBleConnection: () -> Unit = {},
+    permissionActionKey: String = "connect.permission.allowBluetooth"
 ) {
     val c = LocalOmmeshColors.current
     val lang = LocalOmmeshLang.current
@@ -341,7 +343,7 @@ fun ConnectScreen(
         (status == SessionStatus.CONNECTING || status == SessionStatus.SYNCING))
     val showProgress = busy || isDone
     val effectiveError = error?.takeIf { it.isNotBlank() } ?: linkState.lastError?.takeIf { it.isNotBlank() }
-    val isFailed = !showProgress && (effectiveError != null || linkState.btOff || linkState.needsPairing)
+    val isFailed = !showProgress && (effectiveError != null || linkState.btOff || linkState.needsPairing || linkState.needsBluetoothPermission)
 
     // Determine whether the top card is showing a transient target different from `lastRadio` (RadioCard.tsx:31-42)
     val hasActiveTarget = !activeTargetLabel.isNullOrBlank() && (showProgress || isFailed)
@@ -532,6 +534,7 @@ fun ConnectScreen(
                 }
                 val failedHeadline = when {
                     errHeadline.isNotBlank() -> errHeadline
+                    linkState.needsBluetoothPermission -> i18n("connect.error.blePermission")
                     linkState.btOff -> i18n("connect.error.bluetoothOff")
                     linkState.needsPairing -> i18n("connect.pair.cardTitle")
                     else -> i18n("connect.status.disconnected")
@@ -762,11 +765,11 @@ fun ConnectScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
                                 OmmeshButton(
-                                    onClick = onConnectLast,
+                                    onClick = if (linkState.needsBluetoothPermission) onAllowBleConnection else onConnectLast,
                                     variant = OmmeshButtonVariant.PRIMARY
                                 ) {
                                     Text(
-                                        text = i18n("connect.card.retry"),
+                                        text = i18n(if (linkState.needsBluetoothPermission) permissionActionKey else "connect.card.retry"),
                                         color = c.accentContrast,
                                         fontSize = 13.sp,
                                         fontWeight = FontWeight.Medium
