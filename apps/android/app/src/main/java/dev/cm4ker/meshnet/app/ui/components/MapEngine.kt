@@ -251,7 +251,8 @@ class MapCameraState(
         targetScreenX: Float = viewW / 2f,
         targetScreenY: Float = viewH / 2f,
         durationMs: Int = 260,
-        targetBearing: Double? = null
+        targetBearing: Double? = null,
+        easing: androidx.compose.animation.core.Easing = FastOutSlowInEasing
     ) {
         val z = targetZoom.coerceIn(MIN_ZOOM, MAX_ZOOM)
         val dstBearing = normBearing(targetBearing ?: bearing)
@@ -273,7 +274,7 @@ class MapCameraState(
         if (deltaBearing < -180.0) deltaBearing += 360.0
         animJob = scope.launch {
             val anim = Animatable(0f)
-            anim.animateTo(1f, tween(durationMs, easing = FastOutSlowInEasing)) {
+            anim.animateTo(1f, tween(durationMs, easing = easing)) {
                 val t = value.toDouble()
                 lat = startLat + (dstLat - startLat) * t
                 lon = startLon + (dstLon - startLon) * t
@@ -399,12 +400,13 @@ fun Modifier.mapGestures(
     onTap: ((Offset, Float, Float) -> Unit)? = null,
     onLongPress: ((Offset, Float, Float) -> Unit)? = null,
     onUserMove: (() -> Unit)? = null,
+    onUserPinchZoom: ((Double) -> Unit)? = null,
     tryStartHandleDrag: ((Offset, Float, Float) -> Boolean)? = null,
     onHandleDrag: ((Offset, Float, Float) -> Unit)? = null,
     onHandleDragEnd: ((Offset, Float, Float) -> Unit)? = null,
     onHandleDragCancel: (() -> Unit)? = null
 ): Modifier = this
-    .pointerInput(camera, density, onUserMove, tryStartHandleDrag, onHandleDrag, onHandleDragEnd, onHandleDragCancel) {
+    .pointerInput(camera, density, onUserMove, onUserPinchZoom, tryStartHandleDrag, onHandleDrag, onHandleDragEnd, onHandleDragCancel) {
         val panSlopPx = 5f * density
         awaitEachGesture {
             val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Main)
@@ -454,7 +456,7 @@ fun Modifier.mapGestures(
 
                 val pointerCount = pressed.size
                 if (pointerCount >= 2) {
-                    if (!everPinched) onUserMove?.invoke()
+                    if (!everPinched && onUserPinchZoom == null) onUserMove?.invoke()
                     everPinched = true
                     pastSlop = true
                 }
@@ -480,6 +482,9 @@ fun Modifier.mapGestures(
                         } else 0f
                     } else rawRot
                 } else 0f
+                if (rotApply != 0f) {
+                    onUserMove?.invoke()
+                }
 
                 if (!pastSlop) {
                     totalPan += pan
@@ -501,6 +506,9 @@ fun Modifier.mapGestures(
                             density = density,
                             rotationDeg = rotApply
                         )
+                        if (zoomChange != 1f) {
+                            onUserPinchZoom?.invoke(camera.zoom)
+                        }
                     } else if (pan != Offset.Zero) {
                         camera.applyPan(pan.x, pan.y, density)
                     }
@@ -522,16 +530,18 @@ fun Modifier.mapGestures(
             }
         }
     }
-    .pointerInput(camera, density, onTap, onLongPress) {
+    .pointerInput(camera, density, onTap, onLongPress, onUserPinchZoom) {
         detectTapGestures(
             onDoubleTap = { tapOffset ->
                 val w = size.width.toFloat()
                 val h = size.height.toFloat()
                 val pt = camera.unproject(tapOffset.x, tapOffset.y, w, h, density)
+                val targetZoom = (camera.zoom + 1.25).coerceAtMost(MapCameraState.MAX_ZOOM)
+                onUserPinchZoom?.invoke(targetZoom)
                 camera.easeTo(
                     targetLat = pt.lat,
                     targetLon = pt.lon,
-                    targetZoom = (camera.zoom + 1.25).coerceAtMost(MapCameraState.MAX_ZOOM),
+                    targetZoom = targetZoom,
                     viewW = w,
                     viewH = h,
                     density = density,

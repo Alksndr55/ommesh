@@ -20,6 +20,8 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -29,10 +31,14 @@ import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -58,12 +64,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -1491,8 +1500,11 @@ fun WorkspaceScreen(
             .fillMaxSize()
             .background(c.bg)
     ) {
-        val isWide = maxWidth >= 840.dp
-        val isSideways = !isWide && maxWidth >= 560.dp && maxHeight < 500.dp
+        val cfg = LocalConfiguration.current
+        val widthDpInt = maxWidth.value.toInt()
+        val heightDpInt = maxHeight.value.toInt()
+        val isSideways = isPhoneSideways(widthDpInt, heightDpInt, cfg.smallestScreenWidthDp)
+        val isWide = isWideWorkspace(widthDpInt, heightDpInt, cfg.smallestScreenWidthDp)
 
         val consoleKey = openConsoleKey
         val profileKey = openProfileKey
@@ -1701,147 +1713,153 @@ fun WorkspaceScreen(
                     }
                 }
             }
-        } else if (isSideways) {
-            // ---- SIDEWAYS PHONE LANDSCAPE (560dp..839dp wide & <500dp tall): 58dp Rail + Single Pane ----
-            Row(modifier = Modifier.fillMaxSize()) {
-                if (showBottomTabs) {
-                    WorkspaceNavRail(
-                        width = 58.dp,
-                        compact = true,
-                        selectedTab = tab,
-                        unreadCount = snapshot.totalUnread,
-                        hasUnreadReactions = hasUnreadReactions,
-                        appsBadgeCount = appsBadgeCount,
-                        surveyRunningAway = runningSurvey != null && tab != WorkspaceTab.MESH,
-                        offlineDot = snapshot.status != SessionStatus.READY,
-                        onSelectTab = ::selectTab
-                    )
-                    Box(
-                        modifier = Modifier
-                            .fillMaxHeight()
-                            .width(1.dp)
-                            .background(c.border)
-                    )
-                }
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight()
-                ) {
-                    renderTopBanners()
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth()
-                    ) {
-                        CompositionLocalProvider(LocalTopBannerPresent provides hasTopBanner) {
-                            when {
-                                consoleKey != null -> renderNodeSubPage(consoleKey, false)
-                                isFullProfile && profileKey != null -> renderProfileDetail(profileKey)
-                                chInfoIdx != null -> renderChannelInfoDetail(chInfoIdx)
-                                miniAppId != null -> renderMiniAppDetail(miniAppId)
-                                activeConv != null -> renderConversationDetail(activeConv)
-                                else -> tabSaveableStateHolder.SaveableStateProvider("root:${tab.name}") {
-                                    when (tab) {
-                                        WorkspaceTab.CHATS -> renderChatsRoot()
-                                        WorkspaceTab.MESH -> renderMeshRoot(profileKey)
-                                        WorkspaceTab.APPS -> renderAppsRoot()
-                                        WorkspaceTab.SETTINGS -> renderSettingsRoot()
+        } else {
+            // ---- PHONE (PORTRAIT + SIDEWAYS): Single stable content slot so rotating never unmounts screens ----
+            val sidewaysEndInsets = WindowInsets.navigationBars.union(WindowInsets.displayCutout)
+                .only(WindowInsetsSides.End)
+            Layout(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .let { m -> if (isSideways) m.windowInsetsPadding(sidewaysEndInsets) else m },
+                content = {
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        renderTopBanners()
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                        ) {
+                            CompositionLocalProvider(LocalTopBannerPresent provides hasTopBanner) {
+                                when {
+                                    consoleKey != null -> renderNodeSubPage(consoleKey, showBottomTabs && !isSideways)
+                                    isFullProfile && profileKey != null -> renderProfileDetail(profileKey)
+                                    chInfoIdx != null -> renderChannelInfoDetail(chInfoIdx)
+                                    miniAppId != null -> renderMiniAppDetail(miniAppId)
+                                    activeConv != null -> renderConversationDetail(activeConv)
+                                    else -> tabSaveableStateHolder.SaveableStateProvider("root:${tab.name}") {
+                                        when (tab) {
+                                            WorkspaceTab.CHATS -> renderChatsRoot()
+                                            WorkspaceTab.MESH -> renderMeshRoot(profileKey)
+                                            WorkspaceTab.APPS -> renderAppsRoot()
+                                            WorkspaceTab.SETTINGS -> renderSettingsRoot()
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Box {
+                        if (showBottomTabs) {
+                            if (isSideways) {
+                                Row(modifier = Modifier.fillMaxHeight()) {
+                                    WorkspaceNavRail(
+                                        width = 58.dp,
+                                        compact = true,
+                                        selectedTab = tab,
+                                        unreadCount = snapshot.totalUnread,
+                                        hasUnreadReactions = hasUnreadReactions,
+                                        appsBadgeCount = appsBadgeCount,
+                                        surveyRunningAway = runningSurvey != null && tab != WorkspaceTab.MESH,
+                                        offlineDot = snapshot.status != SessionStatus.READY,
+                                        onSelectTab = ::selectTab
+                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxHeight()
+                                            .width(1.dp)
+                                            .background(c.border)
+                                    )
+                                }
+                            } else {
+                                // Exact Ommesh `.tabbar` (workspace.css: --chrome bg, 1px --border top, 52px border-box total)
+                                Column(modifier = Modifier.fillMaxWidth()) {
+                                    val (cornerBottomPad, cornerHorizPad) = rememberBottomCornerClearance()
+                                    HorizontalDivider(color = c.border, thickness = 1.dp)
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .background(c.chrome)
+                                            .navigationBarsPadding()
+                                            .padding(start = cornerHorizPad, end = cornerHorizPad, bottom = cornerBottomPad)
+                                            .height(51.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        TabBarItem(
+                                            label = i18n(WorkspaceTab.CHATS.titleKey),
+                                            selected = tab == WorkspaceTab.CHATS,
+                                            badgeCount = snapshot.totalUnread,
+                                            showReactionBadge = snapshot.totalUnread == 0 && hasUnreadReactions,
+                                            showErrorDot = false,
+                                            onClick = { selectTab(WorkspaceTab.CHATS) },
+                                            modifier = Modifier.weight(1f)
+                                        ) { tint, selected ->
+                                            OmmeshChatTabIcon(
+                                                tint = tint,
+                                                apexColor = c.success,
+                                                active = selected,
+                                                size = 22.dp
+                                            )
+                                        }
+                                        TabBarItem(
+                                            label = i18n(WorkspaceTab.MESH.titleKey),
+                                            selected = tab == WorkspaceTab.MESH,
+                                            badgeCount = 0,
+                                            showErrorDot = runningSurvey != null && tab != WorkspaceTab.MESH,
+                                            pulsingDot = runningSurvey != null && tab != WorkspaceTab.MESH,
+                                            onClick = { selectTab(WorkspaceTab.MESH) },
+                                            modifier = Modifier.weight(1f)
+                                        ) { tint, _ ->
+                                            OmmeshIcon(OmmeshIcons.Nodes, tint = tint, size = 22.dp)
+                                        }
+                                        TabBarItem(
+                                            label = i18n(WorkspaceTab.APPS.titleKey),
+                                            selected = tab == WorkspaceTab.APPS,
+                                            badgeCount = appsBadgeCount,
+                                            showErrorDot = false,
+                                            onClick = { selectTab(WorkspaceTab.APPS) },
+                                            modifier = Modifier.weight(1f)
+                                        ) { tint, _ ->
+                                            OmmeshIcon(OmmeshIcons.Apps, tint = tint, size = 22.dp)
+                                        }
+                                        TabBarItem(
+                                            label = i18n(WorkspaceTab.SETTINGS.titleKey),
+                                            selected = tab == WorkspaceTab.SETTINGS,
+                                            badgeCount = 0,
+                                            showErrorDot = snapshot.status != SessionStatus.READY,
+                                            onClick = { selectTab(WorkspaceTab.SETTINGS) },
+                                            modifier = Modifier.weight(1f)
+                                        ) { tint, _ ->
+                                            OmmeshIcon(OmmeshIcons.Settings, tint = tint, size = 22.dp)
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 }
-            }
-        } else {
-            // ---- PHONE PORTRAIT: Single Pane + Bottom Tab Bar ----
-            Column(modifier = Modifier.fillMaxSize()) {
-                renderTopBanners()
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                ) {
-                    CompositionLocalProvider(LocalTopBannerPresent provides hasTopBanner) {
-                        when {
-                            consoleKey != null -> renderNodeSubPage(consoleKey, showBottomTabs)
-                            isFullProfile && profileKey != null -> renderProfileDetail(profileKey)
-                            chInfoIdx != null -> renderChannelInfoDetail(chInfoIdx)
-                            miniAppId != null -> renderMiniAppDetail(miniAppId)
-                            activeConv != null -> renderConversationDetail(activeConv)
-                            else -> tabSaveableStateHolder.SaveableStateProvider("root:${tab.name}") {
-                                when (tab) {
-                                    WorkspaceTab.CHATS -> renderChatsRoot()
-                                    WorkspaceTab.MESH -> renderMeshRoot(profileKey)
-                                    WorkspaceTab.APPS -> renderAppsRoot()
-                                    WorkspaceTab.SETTINGS -> renderSettingsRoot()
-                                }
-                            }
-                        }
+            ) { measurables, constraints ->
+                val w = constraints.maxWidth
+                val h = constraints.maxHeight
+                if (isSideways) {
+                    val navPlaceable = measurables[1].measure(
+                        Constraints(minWidth = 0, maxWidth = w, minHeight = h, maxHeight = h)
+                    )
+                    val contentW = (w - navPlaceable.width).coerceAtLeast(0)
+                    val contentPlaceable = measurables[0].measure(Constraints.fixed(contentW, h))
+                    layout(w, h) {
+                        navPlaceable.placeRelative(0, 0)
+                        contentPlaceable.placeRelative(navPlaceable.width, 0)
                     }
-                }
-
-                // Exact Ommesh `.tabbar` (workspace.css: --chrome bg, 1px --border top, 52px border-box total)
-                if (showBottomTabs) {
-                    val (cornerBottomPad, cornerHorizPad) = rememberBottomCornerClearance()
-                    HorizontalDivider(color = c.border, thickness = 1.dp)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(c.chrome)
-                            .navigationBarsPadding()
-                            .padding(start = cornerHorizPad, end = cornerHorizPad, bottom = cornerBottomPad)
-                            .height(51.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        TabBarItem(
-                            label = i18n(WorkspaceTab.CHATS.titleKey),
-                            selected = tab == WorkspaceTab.CHATS,
-                            badgeCount = snapshot.totalUnread,
-                            showReactionBadge = snapshot.totalUnread == 0 && hasUnreadReactions,
-                            showErrorDot = false,
-                            onClick = { selectTab(WorkspaceTab.CHATS) },
-                            modifier = Modifier.weight(1f)
-                        ) { tint, selected ->
-                            OmmeshChatTabIcon(
-                                tint = tint,
-                                apexColor = c.success,
-                                active = selected,
-                                size = 22.dp
-                            )
-                        }
-                        TabBarItem(
-                            label = i18n(WorkspaceTab.MESH.titleKey),
-                            selected = tab == WorkspaceTab.MESH,
-                            badgeCount = 0,
-                            showErrorDot = runningSurvey != null && tab != WorkspaceTab.MESH,
-                            pulsingDot = runningSurvey != null && tab != WorkspaceTab.MESH,
-                            onClick = { selectTab(WorkspaceTab.MESH) },
-                            modifier = Modifier.weight(1f)
-                        ) { tint, _ ->
-                            OmmeshIcon(OmmeshIcons.Nodes, tint = tint, size = 22.dp)
-                        }
-                        TabBarItem(
-                            label = i18n(WorkspaceTab.APPS.titleKey),
-                            selected = tab == WorkspaceTab.APPS,
-                            badgeCount = appsBadgeCount,
-                            showErrorDot = false,
-                            onClick = { selectTab(WorkspaceTab.APPS) },
-                            modifier = Modifier.weight(1f)
-                        ) { tint, _ ->
-                            OmmeshIcon(OmmeshIcons.Apps, tint = tint, size = 22.dp)
-                        }
-                        TabBarItem(
-                            label = i18n(WorkspaceTab.SETTINGS.titleKey),
-                            selected = tab == WorkspaceTab.SETTINGS,
-                            badgeCount = 0,
-                            showErrorDot = snapshot.status != SessionStatus.READY,
-                            onClick = { selectTab(WorkspaceTab.SETTINGS) },
-                            modifier = Modifier.weight(1f)
-                        ) { tint, _ ->
-                            OmmeshIcon(OmmeshIcons.Settings, tint = tint, size = 22.dp)
-                        }
+                } else {
+                    val navPlaceable = measurables[1].measure(
+                        Constraints(minWidth = w, maxWidth = w, minHeight = 0, maxHeight = h)
+                    )
+                    val contentH = (h - navPlaceable.height).coerceAtLeast(0)
+                    val contentPlaceable = measurables[0].measure(Constraints.fixed(w, contentH))
+                    layout(w, h) {
+                        contentPlaceable.placeRelative(0, 0)
+                        navPlaceable.placeRelative(0, contentH)
                     }
                 }
             }
@@ -1966,16 +1984,23 @@ private fun WorkspaceNavRail(
 ) {
     val c = LocalOmmeshColors.current
     val iconSize = if (compact) 20.dp else 22.dp
+    val railInsets = WindowInsets.navigationBars
+        .union(WindowInsets.displayCutout)
+        .union(WindowInsets.statusBars)
+        .only(WindowInsetsSides.Start + WindowInsetsSides.Vertical)
+    Box(
+        modifier = Modifier
+            .fillMaxHeight()
+            .background(c.chrome)
+            .windowInsetsPadding(railInsets)
+    ) {
     Column(
         modifier = Modifier
             .width(width)
             .fillMaxHeight()
-            .background(c.chrome)
-            .statusBarsPadding()
-            .navigationBarsPadding()
             .padding(horizontal = 4.dp, vertical = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(4.dp)
+        verticalArrangement = Arrangement.spacedBy(4.dp, if (compact) Alignment.CenterVertically else Alignment.Top)
     ) {
         NavRailItem(
             label = i18n(WorkspaceTab.CHATS.titleKey),
@@ -2024,6 +2049,7 @@ private fun WorkspaceNavRail(
         ) { tint, _ ->
             OmmeshIcon(OmmeshIcons.Settings, tint = tint, size = iconSize)
         }
+    }
     }
 }
 

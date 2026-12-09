@@ -111,14 +111,26 @@ import kotlin.math.roundToLong
 private const val DRIFT_WORTH_FIXING_S = 30L
 
 /**
+ * A phone held sideways: shorter display side under 600dp (Android's tablet threshold) and landscape.
+ * Modern tall 20:9 phones exceed 840dp in landscape yet stay sideways rather than switching to tablet wide mode
+ * (matches `apps/web/src/lib/layout.ts`).
+ */
+internal fun isPhoneSideways(widthDp: Int, heightDp: Int, smallestScreenWidthDp: Int): Boolean =
+    smallestScreenWidthDp < 600 && widthDp > heightDp && widthDp >= 560
+
+/** Wide tablet or unfolded foldable layout (`>= 840dp` wide and not a phone held sideways). */
+internal fun isWideWorkspace(widthDp: Int, heightDp: Int, smallestScreenWidthDp: Int): Boolean =
+    !isPhoneSideways(widthDp, heightDp, smallestScreenWidthDp) && widthDp >= 840
+
+/**
  * True when `WorkspaceScreen` hosts the portrait bottom tab bar (`WorkspaceTabBar`), which
  * already absorbs Android navigation-bar insets for screens mounted above it.
  */
 @Composable
 internal fun workspaceHasBottomBar(): Boolean {
     val cfg = LocalConfiguration.current
-    val isWide = cfg.screenWidthDp >= 840
-    val isSideways = !isWide && cfg.screenWidthDp >= 560 && cfg.screenHeightDp < 500
+    val isSideways = isPhoneSideways(cfg.screenWidthDp, cfg.screenHeightDp, cfg.smallestScreenWidthDp)
+    val isWide = isWideWorkspace(cfg.screenWidthDp, cfg.screenHeightDp, cfg.smallestScreenWidthDp)
     return !isWide && !isSideways
 }
 

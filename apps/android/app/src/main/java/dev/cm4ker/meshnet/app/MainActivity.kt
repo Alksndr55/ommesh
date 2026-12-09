@@ -5,9 +5,14 @@ import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.graphics.Point
 import android.os.Build
 import android.os.Bundle
 import android.view.Display
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -194,6 +199,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        fitBarsToTurn()
         preferFastestRefresh()
 
         controller = (application as OmmeshApp).controller
@@ -797,9 +803,45 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        fitBarsToTurn()
+    }
+
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        fitBarsToTurn()
         preferFastestRefresh()
+    }
+
+    /**
+     * Hides the status bar when a phone is held sideways so short landscape screens keep full
+     * vertical height for the map and side panel (matching `apps/mobile/android/.../MainActivity.java`).
+     * Tablets (`smallestSide >= 600dp`) always keep their status bar.
+     */
+    private fun fitBarsToTurn() {
+        val sideways = !isLargeScreen() && resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        val bars = WindowCompat.getInsetsController(window, window.decorView)
+        bars.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        if (sideways) bars.hide(WindowInsetsCompat.Type.statusBars())
+        else bars.show(WindowInsetsCompat.Type.statusBars())
+    }
+
+    @Suppress("DEPRECATION")
+    private fun isLargeScreen(): Boolean {
+        val width: Int
+        val height: Int
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = windowManager.maximumWindowMetrics.bounds
+            width = bounds.width()
+            height = bounds.height()
+        } else {
+            val size = Point()
+            windowManager.defaultDisplay.getRealSize(size)
+            width = size.x
+            height = size.y
+        }
+        return minOf(width, height) / resources.displayMetrics.density >= 600f
     }
 
     @Suppress("DEPRECATION")

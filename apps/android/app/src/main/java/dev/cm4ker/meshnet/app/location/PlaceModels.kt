@@ -290,7 +290,10 @@ data class PhoneFix(
     val lat: Double,
     val lon: Double,
     val accuracy: Float,
-    val atMs: Long
+    val atMs: Long,
+    val bearingDeg: Double? = null,
+    val speedMps: Float? = null,
+    val provider: String? = null
 )
 
 enum class LocateProblem { DENIED, OFF, TIMEOUT, UNAVAILABLE }
@@ -305,6 +308,64 @@ fun locateErrorMessageRu(problem: LocateProblem?): String = when (problem) {
     LocateProblem.OFF -> "Геолокация на телефоне выключена."
     LocateProblem.TIMEOUT -> "Телефон не нашёл, где он. Попробуйте под открытым небом."
     else -> "Это устройство не сообщает, где оно"
+}
+
+private const val FIX_STALE_MS = 15_000L
+private const val GPS_HOLD_OVER_FUSED_MS = 8_000L
+private const val MAX_PLAUSIBLE_SPEED_MPS = 85.0
+
+private fun providerRank(provider: String?): Int = when (provider?.lowercase(Locale.ROOT)) {
+    LocationManager.GPS_PROVIDER -> 2
+    LocationManager.FUSED_PROVIDER -> 1
+    LocationManager.NETWORK_PROVIDER -> 0
+    else -> 1
+}
+
+/**
+ * Decides whether a new [candidate] fix should replace [current].
+ * Prevents multi-provider ping-pong (e.g. coarse Wi-Fi/cell network fixes interleaving
+ * between 1 Hz GPS fixes while driving) and drops out-of-order or teleporting spikes.
+ */
+fun shouldAcceptPhoneFix(candidate: PhoneFix, current: PhoneFix?): Boolean {
+    if (!hasValidCoords(candidate.lat, candidate.lon)) return false
+    if (!candidate.accuracy.isFinite() || candidate.accuracy <= 0f) return false
+    if (current == null) return true
+
+    val ageDiffMs = candidate.atMs - current.atMs
+    // Reject out-of-order fixes arriving from a slower provider.
+    if (ageDiffMs < -500L) return false
+    // Once the current fix is stale, take any valid newer fix.
+    if (ageDiffMs > FIX_STALE_MS) return true
+
+    val candRank = providerRank(candidate.provider)
+    val currRank = providerRank(current.provider)
+    val sameProvider = candidate.provider != null && candidate.provider == current.provider
+
+    // Reject impossible cell/Wi-Fi teleport spikes when accuracy is coarse.
+    if (ageDiffMs in 1L..4_999L && candidate.accuracy > 15f) {
+        val distM = geoDistanceMeters(current.lat, current.lon, candidate.lat, candidate.lon)
+        if (distM / (ageDiffMs / 1000.0) > MAX_PLAUSIBLE_SPEED_MPS) return false
+    }
+
+    if (sameProvider) {
+        // Ignore transient accuracy blowups while a recent accurate fix from the same provider exists.
+        if (ageDiffMs < 10_000L && candidate.accuracy > max(current.accuracy * 3f, 60f)) return false
+        return true
+    }
+
+    // Lower-ranked provider (e.g. network vs gps/fused, or fused vs active gps):
+    // do not let it interleave while the higher-ranked provider is actively delivering accurate fixes.
+    if (candRank < currRank) {
+        val holdWindowMs = if (candRank == 0) FIX_STALE_MS else GPS_HOLD_OVER_FUSED_MS
+        if (ageDiffMs < holdWindowMs && current.accuracy <= 35f && candidate.accuracy >= current.accuracy * 0.5f) {
+            return false
+        }
+        return candidate.accuracy <= current.accuracy + 15f || ageDiffMs >= holdWindowMs
+    }
+
+    // Higher-ranked or equal different provider: take it if monotonic and reasonably accurate.
+    if (ageDiffMs < 0L) return false
+    return candidate.accuracy <= max(current.accuracy * 2f, 35f) || ageDiffMs > 6_000L
 }
 
 object PhoneLocationStore {
@@ -337,33 +398,45 @@ object PhoneLocationStore {
         _state.value = _state.value.copy(problem = problem)
     }
 
-    private fun toFix(loc: Location): PhoneFix =
-        PhoneFix(
+    private fun toFix(loc: Location): PhoneFix {
+        val speed = if (loc.hasSpeed() && loc.speed.isFinite() && loc.speed >= 0f) loc.speed else null
+        val bearingTrusted = loc.provider != LocationManager.NETWORK_PROVIDER &&
+            loc.hasBearing() &&
+            loc.bearing.isFinite() &&
+            (speed == null || speed >= 1.5f) &&
+            (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || !loc.hasBearingAccuracy() || loc.bearingAccuracyDegrees <= 45f)
+        val bearing = if (bearingTrusted) ((loc.bearing.toDouble() % 360.0) + 360.0) % 360.0 else null
+        return PhoneFix(
             lat = loc.latitude,
             lon = loc.longitude,
-            accuracy = if (loc.hasAccuracy()) loc.accuracy else 25f,
-            atMs = if (loc.time > 0L) loc.time else System.currentTimeMillis()
+            accuracy = if (loc.hasAccuracy() && loc.accuracy > 0f) loc.accuracy else 25f,
+            atMs = if (loc.time > 0L) loc.time else System.currentTimeMillis(),
+            bearingDeg = bearing,
+            speedMps = speed,
+            provider = loc.provider
         )
+    }
 
     @SuppressLint("MissingPermission")
     fun seedLastKnown(context: Context): PhoneFix? {
         if (!hasPermission(context)) return null
         val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return null
+        val nowMs = System.currentTimeMillis()
         val candidates = listOf(
             LocationManager.FUSED_PROVIDER,
             LocationManager.GPS_PROVIDER,
             LocationManager.NETWORK_PROVIDER
         ).mapNotNull { provider ->
             runCatching { lm.getLastKnownLocation(provider) }.getOrNull()
+        }.map(::toFix).filter { nowMs - it.atMs <= 5 * 60_000L }.sortedBy { it.atMs }
+        var best: PhoneFix? = null
+        for (c in candidates) {
+            if (shouldAcceptPhoneFix(c, best)) best = c
         }
-        val best = candidates.maxByOrNull { it.time } ?: return null
-        val fix = toFix(best)
-        // Only treat lastKnown as immediate fix if reasonably fresh (< 5 min)
-        if (System.currentTimeMillis() - fix.atMs <= 5 * 60_000L) {
-            _state.value = PhoneLocationState(fix = fix, problem = null)
-            return fix
+        if (best != null && shouldAcceptPhoneFix(best, _state.value.fix)) {
+            _state.value = PhoneLocationState(fix = best, problem = null)
         }
-        return null
+        return best
     }
 
     @SuppressLint("MissingPermission")
@@ -426,8 +499,10 @@ object PhoneLocationStore {
         }
         return if (loc != null) {
             val fix = toFix(loc)
-            _state.value = PhoneLocationState(fix = fix, problem = null)
-            Result.success(fix)
+            if (shouldAcceptPhoneFix(fix, _state.value.fix)) {
+                _state.value = PhoneLocationState(fix = fix, problem = null)
+            }
+            Result.success(_state.value.fix ?: fix)
         } else {
             _state.value = _state.value.copy(problem = LocateProblem.TIMEOUT)
             Result.failure(IllegalStateException(LocateProblem.TIMEOUT.name))
@@ -443,7 +518,10 @@ object PhoneLocationStore {
         val lm = context.applicationContext.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return
         val listener = object : LocationListener {
             override fun onLocationChanged(location: Location) {
-                _state.value = PhoneLocationState(fix = toFix(location), problem = null)
+                val fix = toFix(location)
+                if (shouldAcceptPhoneFix(fix, _state.value.fix)) {
+                    _state.value = PhoneLocationState(fix = fix, problem = null)
+                }
             }
             @Suppress("OVERRIDE_DEPRECATION")
             @Deprecated("Deprecated in Java")
@@ -457,8 +535,8 @@ object PhoneLocationStore {
         val minTimeMs = if (highFrequency) 1_000L else 5_000L
         val minDistM = if (highFrequency) 0f else 5f
         val providers = listOfNotNull(
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && lm.allProviders.contains(LocationManager.FUSED_PROVIDER)) LocationManager.FUSED_PROVIDER else null,
             if (lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) LocationManager.GPS_PROVIDER else null,
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && lm.allProviders.contains(LocationManager.FUSED_PROVIDER)) LocationManager.FUSED_PROVIDER else null,
             if (lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) LocationManager.NETWORK_PROVIDER else null
         )
         for (p in providers) {
@@ -546,9 +624,35 @@ data class CourseStep(
     val moving: Boolean
 )
 
+private const val COURSE_MIN_STEP_M = 12.0
+private const val COURSE_MAX_ACCURACY_M = 45.0
+private const val COURSE_DEADBAND_DEG = 2.5
+
 /**
- * Computes heading clockwise from north once the phone moves at least `max(10m, accuracy/2)`
- * at >= 2 m/s; keeps the prior course when stopped so the map never spins at a traffic light.
+ * Shortest-arc circular exponential smoothing for compass bearings in degrees `[0, 360)`.
+ * Damps small GPS jitter with a deadband and gentle weight while still following real turns.
+ */
+fun smoothBearingDeg(previous: Double?, target: Double, alpha: Double? = null): Double {
+    val normTarget = ((target % 360.0) + 360.0) % 360.0
+    if (previous == null || !previous.isFinite()) return normTarget
+    val normPrev = ((previous % 360.0) + 360.0) % 360.0
+    var delta = normTarget - normPrev
+    if (delta > 180.0) delta -= 360.0
+    if (delta < -180.0) delta += 360.0
+    val absDelta = abs(delta)
+    if (absDelta < COURSE_DEADBAND_DEG) return normPrev
+    val weight = (alpha ?: when {
+        absDelta < 25.0 -> 0.28
+        absDelta < 60.0 -> 0.38
+        else -> 0.48
+    }).coerceIn(0.0, 1.0)
+    return (((normPrev + delta * weight) % 360.0) + 360.0) % 360.0
+}
+
+/**
+ * Computes smoothed heading clockwise from north once the phone moves at least
+ * `max(12m, accuracy * 0.8)` at >= 2 m/s (or reports reliable GNSS Doppler speed/bearing);
+ * keeps the prior course when stopped or on rough fixes so the map never spins at a light.
  */
 fun geoCourseStep(
     from: CourseAnchor?,
@@ -557,9 +661,29 @@ fun geoCourseStep(
 ): CourseStep {
     val here = CourseAnchor(fix.lat, fix.lon, fix.atMs)
     if (from == null) return CourseStep(from = here, course = kept, moving = false)
+    if (!fix.accuracy.isFinite() || fix.accuracy > COURSE_MAX_ACCURACY_M) {
+        return CourseStep(
+            from = if (fix.atMs - from.atMs > COURSE_STALE_MS) here else from,
+            course = kept,
+            moving = false
+        )
+    }
     val metres = geoDistanceMeters(from.lat, from.lon, fix.lat, fix.lon)
     val seconds = (fix.atMs - from.atMs) / 1000.0
-    if (metres < max(10.0, fix.accuracy / 2.0)) {
+    val minStepM = max(COURSE_MIN_STEP_M, fix.accuracy.toDouble() * 0.8)
+    val hasHardwareCourse = fix.bearingDeg != null &&
+        fix.speedMps != null &&
+        fix.speedMps >= COURSE_SPEED_MPS &&
+        fix.accuracy <= 25f
+
+    if (metres < minStepM) {
+        if (hasHardwareCourse) {
+            return CourseStep(
+                from = if (fix.atMs - from.atMs > COURSE_STALE_MS) here else from,
+                course = smoothBearingDeg(kept, fix.bearingDeg!!),
+                moving = true
+            )
+        }
         return CourseStep(
             from = if (fix.atMs - from.atMs > COURSE_STALE_MS) here else from,
             course = kept,
@@ -569,9 +693,19 @@ fun geoCourseStep(
     if (seconds <= 0.0 || metres / seconds < COURSE_SPEED_MPS) {
         return CourseStep(from = here, course = kept, moving = false)
     }
+    if (fix.speedMps != null && fix.speedMps < 1.2f && metres < max(25.0, fix.accuracy.toDouble() * 1.5)) {
+        return CourseStep(from = here, course = kept, moving = false)
+    }
+    val geoCourse = geoBearingDeg(from.lat, from.lon, fix.lat, fix.lon)
+    val rawCourse = if (hasHardwareCourse) {
+        // Blend displacement bearing with hardware Doppler bearing so single-fix lateral noise is cancelled.
+        smoothBearingDeg(geoCourse, fix.bearingDeg!!, alpha = 0.5)
+    } else {
+        geoCourse
+    }
     return CourseStep(
         from = here,
-        course = geoBearingDeg(from.lat, from.lon, fix.lat, fix.lon),
+        course = smoothBearingDeg(kept, rawCourse),
         moving = true
     )
 }

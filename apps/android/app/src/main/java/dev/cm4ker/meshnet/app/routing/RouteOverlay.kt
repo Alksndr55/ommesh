@@ -280,7 +280,7 @@ fun hearsOverlay(snapshot: SessionSnapshot): MapOverlay {
 
 /**
  * 1-to-1 port of `apps/web/src/lib/mapOverlay.ts#surveyOverlay`:
- * Draws lines from an inspected survey point to each answering repeater (using its saved
+ * Draws lines from an inspected or live survey point to each answering repeater (using its saved
  * node position + pin when no longer on the map) and highlights their map labels via [MapOverlay.heard].
  */
 fun surveyOverlay(survey: SurveyRecord?, pointIndex: Int?, snapshot: SessionSnapshot): MapOverlay {
@@ -293,9 +293,12 @@ fun surveyOverlay(survey: SurveyRecord?, pointIndex: Int?, snapshot: SessionSnap
     val heard = LinkedHashSet<String>(p.replies.size)
     for (reply in p.replies) {
         val k = reply.key.lowercase()
-        heard.add(k)
         val c = contactsByKey[k]
+            ?: contactsByKey.values.firstOrNull { it.publicKey.lowercase().startsWith(k) }
+        val resolvedKey = c?.publicKey?.lowercase() ?: k
+        heard.add(resolvedKey)
         val node = survey.nodes[k]
+            ?: survey.nodes.entries.firstOrNull { it.key.lowercase().startsWith(k) }?.value
         val tone = when (snrQuality(replyScore(reply))) {
             SignalQuality.GOOD -> LineTone.GOOD
             SignalQuality.FAIR -> LineTone.FAIR
@@ -308,7 +311,7 @@ fun surveyOverlay(survey: SurveyRecord?, pointIndex: Int?, snapshot: SessionSnap
             lines.add(
                 OverlayLine(
                     from = from,
-                    to = LosEnd(name = node.name.ifBlank { k.take(8) }, lat = node.lat, lon = node.lon, key = k, defaultHeightM = 10.0),
+                    to = LosEnd(name = node.name.ifBlank { k.take(8) }, lat = node.lat, lon = node.lon, key = resolvedKey, defaultHeightM = 10.0),
                     tone = tone,
                     tappable = false
                 )

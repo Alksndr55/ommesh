@@ -32,6 +32,8 @@ import dev.cm4ker.meshnet.app.location.readUploadReply
 import dev.cm4ker.meshnet.app.location.replyScore
 import dev.cm4ker.meshnet.app.location.sampleId
 import dev.cm4ker.meshnet.app.location.shortId
+import dev.cm4ker.meshnet.app.location.shouldAcceptPhoneFix
+import dev.cm4ker.meshnet.app.location.smoothBearingDeg
 import dev.cm4ker.meshnet.app.location.surveyCsv
 import dev.cm4ker.meshnet.app.location.surveyFileName
 import dev.cm4ker.meshnet.app.location.surveyGpx
@@ -51,6 +53,8 @@ import dev.cm4ker.meshnet.app.routing.coverageOverlay
 import dev.cm4ker.meshnet.app.routing.surveyOverlay
 import dev.cm4ker.meshnet.app.ui.components.formatSurveyClock
 import dev.cm4ker.meshnet.app.ui.components.formatSurveyDurationRu
+import dev.cm4ker.meshnet.app.ui.screens.isPhoneSideways
+import dev.cm4ker.meshnet.app.ui.screens.isWideWorkspace
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -417,5 +421,117 @@ class SurveyStoreTest {
         // Malformed JSON returns null cleanly
         assertNull(CommunityCoverageStore.parseCoverage("not json"))
         assertNull(CommunityCoverageStore.parseCoverage("{}"))
+    }
+
+    @Test
+    fun phoneFixFilterBlocksProviderPingPongAndSpikes() {
+        val t0 = 1_000_000L
+        val gps1 = PhoneFix(lat = 54.9400, lon = 73.4400, accuracy = 5f, atMs = t0, provider = "gps")
+        assertTrue(shouldAcceptPhoneFix(gps1, null))
+
+        // Coarse network fix 300ms later trying to jump 50m sideways must be rejected while GPS is fresh
+        val netJump = PhoneFix(lat = 54.9400, lon = 73.4408, accuracy = 22f, atMs = t0 + 300L, provider = "network")
+        assertFalse(shouldAcceptPhoneFix(netJump, gps1))
+
+        // Fused fix 500ms later must not ping-pong against active accurate GPS
+        val fused = PhoneFix(lat = 54.9401, lon = 73.4401, accuracy = 8f, atMs = t0 + 500L, provider = "fused")
+        assertFalse(shouldAcceptPhoneFix(fused, gps1))
+
+        // Out-of-order older fix is rejected
+        val older = PhoneFix(lat = 54.9399, lon = 73.4400, accuracy = 5f, atMs = t0 - 1_000L, provider = "gps")
+        assertFalse(shouldAcceptPhoneFix(older, gps1))
+
+        // Continuous 1 Hz GPS stream is accepted
+        val gps2 = PhoneFix(lat = 54.9401, lon = 73.4400, accuracy = 6f, atMs = t0 + 1_000L, provider = "gps")
+        assertTrue(shouldAcceptPhoneFix(gps2, gps1))
+
+        // Impossible coarse teleport spike (~220 m/s) is rejected
+        val spike = PhoneFix(lat = 54.9420, lon = 73.4400, accuracy = 25f, atMs = t0 + 2_000L, provider = "gps")
+        assertFalse(shouldAcceptPhoneFix(spike, gps2))
+
+        // Fused takes over smoothly once GPS has gone quiet for > 8s
+        val fusedFallback = PhoneFix(lat = 54.9405, lon = 73.4400, accuracy = 12f, atMs = t0 + 10_000L, provider = "fused")
+        assertTrue(shouldAcceptPhoneFix(fusedFallback, gps2))
+    }
+
+    @Test
+    fun bearingSmoothingDampsJitterAndWrapsAcrossNorth() {
+        // Deadband suppresses tiny < 2.5 deg GPS wobble
+        assertEquals(10.0, smoothBearingDeg(10.0, 11.8), 0.001)
+        assertEquals(359.0, smoothBearingDeg(359.0, 0.5), 0.001)
+
+        // Wraparound 355 -> 15 moves clockwise across 0 deg rather than swinging through 180 deg
+        val wrapped = smoothBearingDeg(355.0, 15.0)
+        assertTrue("Expected slight clockwise move past north, got $wrapped", wrapped > 355.0 || wrapped < 10.0)
+
+        // Sudden 30 deg lateral jitter is damped instead of snapping immediately
+        val damped = smoothBearingDeg(0.0, 30.0)
+        assertTrue("Expected damped angle < 15 deg, got $damped", damped in 5.0..15.0)
+
+        // Rough fix (> 45m accuracy) keeps prior course instead of spinning map
+        val f0 = PhoneFix(lat = 54.9400, lon = 73.4400, accuracy = 6f, atMs = 1_000L)
+        val anchor = geoCourseStep(null, f0, 0.0).from
+        val rough = PhoneFix(lat = 54.9400, lon = 73.4415, accuracy = 65f, atMs = 3_000L)
+        val roughStep = geoCourseStep(anchor, rough, 0.0)
+        assertFalse(roughStep.moving)
+        assertEquals(0.0, roughStep.course!!, 0.001)
+
+        // Hardware GNSS Doppler bearing keeps arrow active smoothly between displacement steps
+        val hw = PhoneFix(lat = 54.94005, lon = 73.4400, accuracy = 6f, atMs = 2_000L, bearingDeg = 8.0, speedMps = 10f)
+        val hwStep = geoCourseStep(anchor, hw, 0.0)
+        assertTrue(hwStep.moving)
+        assertTrue("Expected smooth bearing toward 8 deg, got ${hwStep.course}", hwStep.course!! in 1.0..6.0)
+    }
+
+    @Test
+    fun sidewaysAndWideBreakpointsHandleModernTallPhonesAndTablets() {
+        // 20:9 phone in landscape (width >= 840dp, short side 412dp < 600dp) stays sideways, NOT tablet wide
+        assertTrue(isPhoneSideways(widthDp = 915, heightDp = 412, smallestScreenWidthDp = 412))
+        assertFalse(isWideWorkspace(widthDp = 915, heightDp = 412, smallestScreenWidthDp = 412))
+
+        // Standard phone in landscape
+        assertTrue(isPhoneSideways(widthDp = 760, heightDp = 360, smallestScreenWidthDp = 360))
+        assertFalse(isWideWorkspace(widthDp = 760, heightDp = 360, smallestScreenWidthDp = 360))
+
+        // Portrait phone
+        assertFalse(isPhoneSideways(widthDp = 412, heightDp = 915, smallestScreenWidthDp = 412))
+        assertFalse(isWideWorkspace(widthDp = 412, heightDp = 915, smallestScreenWidthDp = 412))
+
+        // Tablet in landscape
+        assertFalse(isPhoneSideways(widthDp = 1024, heightDp = 768, smallestScreenWidthDp = 768))
+        assertTrue(isWideWorkspace(widthDp = 1024, heightDp = 768, smallestScreenWidthDp = 768))
+    }
+
+    @Test
+    fun surveyOverlayResolvesPrefixKeysForLiveRepeaterLinks() {
+        val contactA = ContactRecord(
+            publicKey = repA,
+            type = 2,
+            flags = 0,
+            outPathLen = 0,
+            outPath = "",
+            name = "Wan7_KORDNIY",
+            lastAdvert = 0,
+            lat = 55.0258,
+            lon = 73.3385,
+            lastMod = 0
+        )
+        val liveSurvey = SurveyRecord(
+            id = "live",
+            radio = radioKey,
+            startedAt = 1_750_000_000_000L,
+            points = listOf(
+                SurveyPoint(
+                    at = 1_750_000_010_000L,
+                    lat = 54.9400,
+                    lon = 73.4400,
+                    accuracy = 6.0,
+                    replies = listOf(SurveyReply(key = repA.take(16), us = 4.0, them = 6.0))
+                )
+            )
+        )
+        val ov = surveyOverlay(liveSurvey, liveSurvey.points.lastIndex, SessionSnapshot(contacts = listOf(contactA)))
+        assertEquals(1, ov.lines.size)
+        assertTrue(repA in ov.heard)
     }
 }

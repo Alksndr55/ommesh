@@ -107,6 +107,7 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -122,6 +123,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
@@ -132,6 +134,7 @@ import dev.cm4ker.meshnet.app.location.CommunityCoverageStore
 import dev.cm4ker.meshnet.app.location.CourseAnchor
 import dev.cm4ker.meshnet.app.location.CoverageTone
 import dev.cm4ker.meshnet.app.location.LatLon
+import dev.cm4ker.meshnet.app.location.PhoneFix
 import dev.cm4ker.meshnet.app.location.PhoneLocationStore
 import dev.cm4ker.meshnet.app.location.PlaceFormat
 import dev.cm4ker.meshnet.app.location.SurveyHexGrid
@@ -141,6 +144,7 @@ import dev.cm4ker.meshnet.app.location.SurveyStore
 import dev.cm4ker.meshnet.app.location.SurveyToolState
 import dev.cm4ker.meshnet.app.location.SurveyView
 import dev.cm4ker.meshnet.app.location.geoCourseStep
+import dev.cm4ker.meshnet.app.location.geoDistanceMeters
 import dev.cm4ker.meshnet.app.location.geoScaleBar
 import dev.cm4ker.meshnet.app.location.lastAskIndex
 import dev.cm4ker.meshnet.app.location.locateErrorMessageRu
@@ -318,6 +322,11 @@ private class NodesScreenUiState(
     var showPhoneDot by mutableStateOf(false)
     var followPrefCourse by mutableStateOf(initialFollowPrefCourse)
     var followMode by mutableStateOf(SurveyFollowMode.LOOSE)
+    var followZoom by mutableDoubleStateOf(SURVEY_FOLLOW_ZOOM)
+    var lastFollowedFix by mutableStateOf<PhoneFix?>(null)
+    var lastFollowMode by mutableStateOf<SurveyFollowMode?>(null)
+    var lastFollowViewSize by mutableStateOf(0f to 0f)
+    var lastPinchZoomAtMs by mutableStateOf(0L)
     var followPillText by mutableStateOf<String?>(null)
     var followPillAnchor by mutableStateOf(FollowPillAnchor.LOCATE)
     var courseAnchor by mutableStateOf<CourseAnchor?>(null)
@@ -531,7 +540,11 @@ fun NodesScreen(
                     st.pickedCoverageCellId,
                     st.whoHearsOpen,
                     st.camInitialized,
-                    st.showPhoneDot
+                    st.showPhoneDot,
+                    st.followMode.name,
+                    st.followZoom,
+                    st.courseDeg,
+                    st.phoneMoving
                 )
             },
             restore = { list ->
@@ -544,6 +557,12 @@ fun NodesScreen(
                     whoHearsOpen = (list.getOrNull(4) as? Boolean) ?: false
                     camInitialized = (list.getOrNull(5) as? Boolean) ?: false
                     showPhoneDot = (list.getOrNull(6) as? Boolean) ?: false
+                    (list.getOrNull(7) as? String)?.let { name ->
+                        runCatching { SurveyFollowMode.valueOf(name) }.getOrNull()?.let { followMode = it }
+                    }
+                    (list.getOrNull(8) as? Double)?.let { followZoom = it }
+                    courseDeg = list.getOrNull(9) as? Double
+                    phoneMoving = (list.getOrNull(10) as? Boolean) ?: false
                 }
             }
         )
@@ -602,6 +621,14 @@ fun NodesScreen(
     val pickedSurveyPointIdx = if (activeSurveyTool != null && displayedSurvey != null &&
         (activeSurveyTool.id == null || activeSurveyTool.id == displayedSurvey.id)
     ) activeSurveyTool.point else null
+    // Match apps/web/src/components/Mesh.tsx#shownPoint: while a survey runs, draw links from its latest point.
+    val shownSurveyPointIdx = when {
+        pickedSurveyPointIdx != null -> pickedSurveyPointIdx
+        isSurveying && displayedSurvey != null &&
+            (activeSurveyTool == null || activeSurveyTool.view == SurveyView.RUN) &&
+            displayedSurvey.points.isNotEmpty() -> displayedSurvey.points.lastIndex
+        else -> null
+    }
 
     val coverageLayer by CommunityCoverageStore.state.collectAsState()
     LaunchedEffect(Unit) {
@@ -629,19 +656,23 @@ fun NodesScreen(
         routingState,
         activeProfileContact?.publicKey,
         ui.whoHearsOpen,
+        activeSurveyTool,
+        isSurveying,
         displayedSurvey,
-        pickedSurveyPointIdx,
+        shownSurveyPointIdx,
         pickedCell
     ) {
         when {
             activeRoutingTool != null ->
                 routingEngine!!.computeOverlay(activeProfileContact?.publicKey)
-            pickedSurveyPointIdx != null && displayedSurvey != null ->
-                surveyOverlay(displayedSurvey, pickedSurveyPointIdx, snapshot)
+            activeSurveyTool != null && shownSurveyPointIdx != null && displayedSurvey != null ->
+                surveyOverlay(displayedSurvey, shownSurveyPointIdx, snapshot)
             pickedCell != null ->
                 coverageOverlay(pickedCell, snapshot)
             ui.whoHearsOpen ->
                 hearsOverlay(snapshot)
+            activeSurveyTool == null && shownSurveyPointIdx != null && displayedSurvey != null && activeProfileContact == null ->
+                surveyOverlay(displayedSurvey, shownSurveyPointIdx, snapshot)
             routingEngine != null ->
                 routingEngine.computeOverlay(activeProfileContact?.publicKey)
             else -> EMPTY_OVERLAY
@@ -668,11 +699,19 @@ fun NodesScreen(
     LaunchedEffect(isSurveying) {
         if (isSurveying) {
             ui.showPhoneDot = true
-            ui.followMode = if (ui.followPrefCourse) SurveyFollowMode.COURSE else SurveyFollowMode.NORTH
+            ui.followZoom = SURVEY_FOLLOW_ZOOM
+            ui.lastFollowedFix = null
+            ui.lastFollowMode = null
+            if (ui.followMode == SurveyFollowMode.LOOSE) {
+                ui.followMode = if (ui.followPrefCourse) SurveyFollowMode.COURSE else SurveyFollowMode.NORTH
+            }
         } else {
             ui.followMode = SurveyFollowMode.LOOSE
             ui.courseAnchor = null
+            ui.courseDeg = null
             ui.phoneMoving = false
+            ui.lastFollowedFix = null
+            ui.lastFollowMode = null
             if (abs(camera.bearing) >= 0.5) {
                 camera.resetBearingNorth(scope)
             }
@@ -863,10 +902,9 @@ fun NodesScreen(
         }
     }
 
-    fun locatePhone(viewW: Float, viewH: Float) {
+    fun locatePhone(viewW: Float, viewH: Float, coverFrac: Float = if (activeProfileContact != null) profileSheetFracAnim.value else sheetFracAnim.value) {
         if (ui.locating) return
         ui.locating = true
-        val coverFrac = if (activeProfileContact != null) profileSheetFracAnim.value else sheetFracAnim.value
         scope.launch {
             val res = PhoneLocationStore.locateOnce(context)
             ui.locating = false
@@ -1069,12 +1107,11 @@ fun NodesScreen(
         }
     }
 
-    fun fitAllNodes(viewW: Float, viewH: Float) {
+    fun fitAllNodes(viewW: Float, viewH: Float, coverFrac: Float = if (activeProfileContact != null) profileSheetFracAnim.value else sheetFracAnim.value) {
         val pts = buildList {
             if (selfHasPos) add(LatLon(self!!.lat, self.lon))
             filteredNodes.filter { hasValidPosition(it.lat, it.lon) }.forEach { add(LatLon(it.lat, it.lon)) }
         }
-        val coverFrac = if (activeProfileContact != null) profileSheetFracAnim.value else sheetFracAnim.value
         camera.fitPoints(
             pts = pts,
             fallbackLat = baseLat,
@@ -1182,6 +1219,12 @@ fun NodesScreen(
     ) {
         val totalHeightPx = with(density) { maxHeight.toPx() }.coerceAtLeast(1f)
         val totalWidthPx = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
+        // Side-by-side split screen in landscape (matches apps/web/src/styles/sideways.css: map left, 340dp panel right).
+        val isSplitLandscape = maxWidth >= 560.dp && maxWidth > maxHeight
+        val sidePanelWidthDp = minOf(340.dp, maxWidth * 0.44f)
+        val sidePanelTotalPx = if (isSplitLandscape) with(density) { (sidePanelWidthDp + 1.dp).toPx() } else 0f
+        val mapViewWidthPx = (totalWidthPx - sidePanelTotalPx).coerceAtLeast(1f)
+        val mapViewHeightPx = totalHeightPx
         val showDefaultListChrome = !ui.picking && activeRoutingTool == null && ui.groupNodes == null &&
             ui.pickedCoverageCellId == null && !ui.whoHearsOpen && activeSurveyTool == null
         val listHiddenForProfile = activeProfileContact != null && activeRoutingTool == null
@@ -1193,31 +1236,33 @@ fun NodesScreen(
         val profileHalfFrac = 0.56f.coerceAtMost(fullFrac - 0.12f)
         val peekHeightDp = if (showDefaultListChrome && filterChanged) 108.dp else 72.dp
         val peekFrac = (with(density) { peekHeightDp.toPx() } / totalHeightPx).coerceIn(0.08f, halfFrac - 0.08f)
+        val mapCoverFrac = if (isSplitLandscape) 0f else if (listHiddenForProfile) profileSheetFracAnim.value else sheetFracAnim.value
+        val sheetCoverFrac = if (isSplitLandscape) 0f else sheetFracAnim.value
 
         // Center initial view on radio in the visible safe area above the half-open list sheet (once measured)
-        LaunchedEffect(totalWidthPx, totalHeightPx) {
-            if (!ui.camInitialized && totalHeightPx > 100f) {
+        LaunchedEffect(mapViewWidthPx, mapViewHeightPx) {
+            if (!ui.camInitialized && mapViewHeightPx > 100f) {
                 ui.camInitialized = true
-                val center = visibleCenterFor(totalWidthPx, totalHeightPx, sheetFracAnim.value)
-                camera.snapPointTo(baseLat, baseLon, camera.zoom, totalWidthPx, totalHeightPx, density.density, center.x, center.y)
+                val center = visibleCenterFor(mapViewWidthPx, mapViewHeightPx, sheetCoverFrac)
+                camera.snapPointTo(baseLat, baseLon, camera.zoom, mapViewWidthPx, mapViewHeightPx, density.density, center.x, center.y)
             }
         }
 
         // Fly camera when opened from a chat place message ("На карте сети")
-        LaunchedEffect(focusTarget?.first, totalWidthPx, totalHeightPx) {
+        LaunchedEffect(focusTarget?.first, mapViewWidthPx, mapViewHeightPx) {
             val pt = focusTarget?.second ?: return@LaunchedEffect
-            if (totalHeightPx > 100f && hasValidPosition(pt.lat, pt.lon)) {
+            if (mapViewHeightPx > 100f && hasValidPosition(pt.lat, pt.lon)) {
                 ui.camInitialized = true
-                val center = visibleCenterFor(totalWidthPx, totalHeightPx, sheetFracAnim.value)
-                camera.easeTo(pt.lat, pt.lon, max(camera.zoom, 14.5), totalWidthPx, totalHeightPx, density.density, scope, center.x, center.y)
+                val center = visibleCenterFor(mapViewWidthPx, mapViewHeightPx, sheetCoverFrac)
+                camera.easeTo(pt.lat, pt.lon, max(camera.zoom, 14.5), mapViewWidthPx, mapViewHeightPx, density.density, scope, center.x, center.y)
             }
         }
 
         // "Who hears me" asked: go to this radio, then fit every answering repeater once listening finishes (Mesh.tsx:900-914).
         val hearsAt = snapshot.whoHears.atMs
         val hearsListening = snapshot.whoHears.listening
-        LaunchedEffect(ui.whoHearsOpen, hearsAt, hearsListening, isSurveying, totalWidthPx, totalHeightPx) {
-            if (!ui.whoHearsOpen || isSurveying || hearsAt == null || totalHeightPx <= 100f) return@LaunchedEffect
+        LaunchedEffect(ui.whoHearsOpen, hearsAt, hearsListening, isSurveying, mapViewWidthPx, mapViewHeightPx) {
+            if (!ui.whoHearsOpen || isSurveying || hearsAt == null || mapViewHeightPx <= 100f) return@LaunchedEffect
             val fitId = "hears:$hearsAt:${if (hearsListening) "asked" else "answered"}"
             if (fitId == ui.lastHearsFitId) return@LaunchedEffect
             ui.lastHearsFitId = fitId
@@ -1234,17 +1279,17 @@ fun NodesScreen(
                 }
             }
             if (pts.size == 1) {
-                val center = visibleCenterFor(totalWidthPx, totalHeightPx, sheetFracAnim.value)
-                camera.easeTo(pts[0].lat, pts[0].lon, max(camera.zoom, 12.0), totalWidthPx, totalHeightPx, density.density, scope, center.x, center.y)
+                val center = visibleCenterFor(mapViewWidthPx, mapViewHeightPx, sheetCoverFrac)
+                camera.easeTo(pts[0].lat, pts[0].lon, max(camera.zoom, 12.0), mapViewWidthPx, mapViewHeightPx, density.density, scope, center.x, center.y)
             } else if (pts.size >= 2) {
                 camera.fitPoints(
                     pts = pts,
                     fallbackLat = baseLat,
                     fallbackLon = baseLon,
-                    viewW = totalWidthPx,
-                    viewH = totalHeightPx,
+                    viewW = mapViewWidthPx,
+                    viewH = mapViewHeightPx,
                     density = density.density,
-                    coverBottomFrac = sheetFracAnim.value,
+                    coverBottomFrac = sheetCoverFrac,
                     scope = scope,
                     padTopPx = mapPadTopPx,
                     padRightPx = mapPadRightPx
@@ -1252,41 +1297,73 @@ fun NodesScreen(
             }
         }
 
-        // Live survey follow camera (COURSE / NORTH / ALL) matching MapView.tsx
+        // Live survey follow camera (COURSE / NORTH / ALL) matching MapView.tsx:
+        // Only updates course on genuinely new fixes, glides linearly between fixes, and keeps answering repeaters in ALL mode.
         val latestFix = phoneState.fix
-        LaunchedEffect(isSurveying, ui.followMode, latestFix?.atMs, runningSurvey?.points?.size, totalWidthPx, totalHeightPx) {
-            if (!isSurveying || totalHeightPx <= 100f) return@LaunchedEffect
-            if (latestFix != null) {
-                val step = geoCourseStep(ui.courseAnchor, latestFix, ui.courseDeg)
+        LaunchedEffect(isSurveying, ui.followMode, latestFix?.atMs, runningSurvey?.points?.size, mapViewWidthPx, mapViewHeightPx) {
+            if (!isSurveying || mapViewHeightPx <= 100f) return@LaunchedEffect
+            val prevFix = ui.lastFollowedFix
+            val fresh = latestFix != null && latestFix != prevFix
+            if (fresh) {
+                ui.lastFollowedFix = latestFix
+                val step = geoCourseStep(ui.courseAnchor, latestFix!!, ui.courseDeg)
                 ui.courseAnchor = step.from
                 ui.courseDeg = step.course
                 ui.phoneMoving = step.moving
             }
-            val coverFrac = if (activeProfileContact != null) profileSheetFracAnim.value else sheetFracAnim.value
-            val visibleH = max(140f, (1f - coverFrac) * totalHeightPx)
+            val modeChanged = ui.lastFollowMode != ui.followMode
+            ui.lastFollowMode = ui.followMode
+            val sizeChanged = abs(ui.lastFollowViewSize.first - mapViewWidthPx) > 4f ||
+                abs(ui.lastFollowViewSize.second - mapViewHeightPx) > 4f
+            ui.lastFollowViewSize = mapViewWidthPx to mapViewHeightPx
+
+            val visibleH = max(140f, (1f - mapCoverFrac) * mapViewHeightPx)
             val safeTop = (statusBarTopPx + 28f * density.density + badgeExtraTopPx).coerceIn(0f, visibleH * 0.42f)
             when (ui.followMode) {
                 SurveyFollowMode.COURSE, SurveyFollowMode.NORTH -> {
                     val fix = latestFix ?: return@LaunchedEffect
+                    if (!modeChanged && !sizeChanged) {
+                        if (!fresh) return@LaunchedEffect
+                        if (System.currentTimeMillis() - ui.lastPinchZoomAtMs < 1_000L) return@LaunchedEffect
+                        // Suppress sub-3m stationary GPS drift so the map stays rock-steady at traffic lights.
+                        if (!ui.phoneMoving && prevFix != null &&
+                            geoDistanceMeters(prevFix.lat, prevFix.lon, fix.lat, fix.lon) < 3.0
+                        ) {
+                            return@LaunchedEffect
+                        }
+                    }
                     val wantBearing = if (ui.followMode == SurveyFollowMode.COURSE && ui.courseDeg != null) ui.courseDeg!! else 0.0
-                    val targetY = safeTop + (visibleH - safeTop) * (if (ui.followMode == SurveyFollowMode.COURSE && ui.phoneMoving) 0.62f else 0.50f)
+                    val targetY = safeTop + (visibleH - safeTop) * (if (ui.followMode == SurveyFollowMode.COURSE) 0.62f else 0.50f)
+                    val immediate = modeChanged || sizeChanged || prevFix == null
+                    val durationMs = if (immediate) 280 else (fix.atMs - prevFix!!.atMs).coerceIn(300L, 2_500L).toInt()
+                    val easing = if (immediate) FastOutSlowInEasing else LinearEasing
                     camera.easeTo(
                         targetLat = fix.lat,
                         targetLon = fix.lon,
-                        targetZoom = max(camera.zoom, SURVEY_FOLLOW_ZOOM),
-                        viewW = totalWidthPx,
-                        viewH = totalHeightPx,
+                        targetZoom = ui.followZoom,
+                        viewW = mapViewWidthPx,
+                        viewH = mapViewHeightPx,
                         density = density.density,
                         scope = scope,
-                        targetScreenX = totalWidthPx / 2f,
+                        targetScreenX = mapViewWidthPx / 2f,
                         targetScreenY = targetY,
-                        durationMs = 350,
-                        targetBearing = wantBearing
+                        durationMs = durationMs,
+                        targetBearing = wantBearing,
+                        easing = easing
                     )
                 }
                 SurveyFollowMode.ALL -> {
+                    val contactsByKey = snapshot.contacts.associateBy { it.publicKey.lowercase(Locale.US) }
                     val pts = buildList {
                         runningSurvey?.points?.forEach { add(LatLon(it.lat, it.lon)) }
+                        runningSurvey?.nodes?.forEach { (k, node) ->
+                            val ct = contactsByKey[k.lowercase(Locale.US)]
+                            if (ct != null && hasValidPosition(ct.lat, ct.lon)) {
+                                add(LatLon(ct.lat, ct.lon))
+                            } else if (node.lat != null && node.lon != null && hasValidPosition(node.lat, node.lon)) {
+                                add(LatLon(node.lat, node.lon))
+                            }
+                        }
                         latestFix?.let { add(LatLon(it.lat, it.lon)) }
                     }
                     if (pts.isNotEmpty()) {
@@ -1294,10 +1371,10 @@ fun NodesScreen(
                             pts = pts,
                             fallbackLat = baseLat,
                             fallbackLon = baseLon,
-                            viewW = totalWidthPx,
-                            viewH = totalHeightPx,
+                            viewW = mapViewWidthPx,
+                            viewH = mapViewHeightPx,
                             density = density.density,
-                            coverBottomFrac = coverFrac,
+                            coverBottomFrac = mapCoverFrac,
                             scope = scope,
                             maxZoom = SURVEY_FOLLOW_ZOOM,
                             targetBearing = 0.0,
@@ -1311,9 +1388,9 @@ fun NodesScreen(
         }
 
         // Auto-fit a saved survey's points once when opening SummaryView
-        LaunchedEffect(activeSurveyTool?.view, activeSurveyTool?.id, totalWidthPx, totalHeightPx) {
+        LaunchedEffect(activeSurveyTool?.view, activeSurveyTool?.id, mapViewWidthPx, mapViewHeightPx) {
             val tool = activeSurveyTool
-            if (tool == null || tool.view != SurveyView.SUMMARY || tool.id == null || totalHeightPx <= 100f) return@LaunchedEffect
+            if (tool == null || tool.view != SurveyView.SUMMARY || tool.id == null || mapViewHeightPx <= 100f) return@LaunchedEffect
             if (tool.id == ui.lastFittedSurveyId) return@LaunchedEffect
             val s = surveyState.list.firstOrNull { it.id == tool.id } ?: return@LaunchedEffect
             ui.lastFittedSurveyId = tool.id
@@ -1322,10 +1399,10 @@ fun NodesScreen(
                     pts = s.points.map { LatLon(it.lat, it.lon) },
                     fallbackLat = baseLat,
                     fallbackLon = baseLon,
-                    viewW = totalWidthPx,
-                    viewH = totalHeightPx,
+                    viewW = mapViewWidthPx,
+                    viewH = mapViewHeightPx,
                     density = density.density,
-                    coverBottomFrac = sheetFracAnim.value,
+                    coverBottomFrac = sheetCoverFrac,
                     scope = scope,
                     maxZoom = SURVEY_FOLLOW_ZOOM,
                     targetBearing = 0.0,
@@ -1336,17 +1413,17 @@ fun NodesScreen(
         }
 
         // Center picked survey point above sheet when inspecting PointView
-        LaunchedEffect(pickedSurveyPointIdx, displayedSurvey?.id, totalWidthPx, totalHeightPx) {
+        LaunchedEffect(pickedSurveyPointIdx, displayedSurvey?.id, mapViewWidthPx, mapViewHeightPx) {
             val idx = pickedSurveyPointIdx ?: return@LaunchedEffect
             val pt = displayedSurvey?.points?.getOrNull(idx) ?: return@LaunchedEffect
-            if (totalHeightPx <= 100f) return@LaunchedEffect
-            val center = visibleCenterFor(totalWidthPx, totalHeightPx, sheetFracAnim.value)
+            if (mapViewHeightPx <= 100f) return@LaunchedEffect
+            val center = visibleCenterFor(mapViewWidthPx, mapViewHeightPx, sheetCoverFrac)
             camera.easeTo(
                 targetLat = pt.lat,
                 targetLon = pt.lon,
                 targetZoom = max(camera.zoom, 14.0),
-                viewW = totalWidthPx,
-                viewH = totalHeightPx,
+                viewW = mapViewWidthPx,
+                viewH = mapViewHeightPx,
                 density = density.density,
                 scope = scope,
                 targetScreenX = center.x,
@@ -1363,8 +1440,8 @@ fun NodesScreen(
                 val placed = hasValidPosition(contact.lat, contact.lon)
                 val targetDetent = if (placed) profileHalfFrac else fullFrac
                 if (placed) {
-                    val center = visibleCenterFor(totalWidthPx, totalHeightPx, profileHalfFrac)
-                    camera.easeTo(contact.lat, contact.lon, max(camera.zoom, 12.2), totalWidthPx, totalHeightPx, density.density, scope, center.x, center.y)
+                    val center = visibleCenterFor(mapViewWidthPx, mapViewHeightPx, if (isSplitLandscape) 0f else profileHalfFrac)
+                    camera.easeTo(contact.lat, contact.lon, max(camera.zoom, 12.2), mapViewWidthPx, mapViewHeightPx, density.density, scope, center.x, center.y)
                 }
                 profileSheetFracAnim.animateTo(targetDetent, tween(230, easing = FastOutSlowInEasing))
             } else {
@@ -1443,803 +1520,902 @@ fun NodesScreen(
             } else null
         }
         val canTapCoverageCell = activeRoutingTool == null && activeSurveyTool == null && !ui.whoHearsOpen
-        val pauseSelfPulseProvider = remember(listState, profileScrollState) {
+        val pauseSelfPulseProvider = remember(listState, profileScrollState, isSplitLandscape) {
             {
-                sheetFracAnim.value > 0.80f ||
-                    profileSheetFracAnim.value > 0.80f ||
+                (!isSplitLandscape && (sheetFracAnim.value > 0.80f || profileSheetFracAnim.value > 0.80f)) ||
                     listState.isScrollInProgress ||
                     profileScrollState.isScrollInProgress
             }
         }
-        val visibleBottomPxProvider = remember(totalHeightPx, density.density, activeProfileContact, activeRoutingTool) {
+        val visibleBottomPxProvider = remember(mapViewHeightPx, density.density, activeProfileContact, activeRoutingTool, isSplitLandscape) {
             {
-                val coverFrac = if (activeProfileContact != null && activeRoutingTool == null) {
-                    profileSheetFracAnim.value
+                if (isSplitLandscape) {
+                    mapViewHeightPx
                 } else {
-                    sheetFracAnim.value
+                    val coverFrac = if (activeProfileContact != null && activeRoutingTool == null) {
+                        profileSheetFracAnim.value
+                    } else {
+                        sheetFracAnim.value
+                    }
+                    ((1f - coverFrac) * mapViewHeightPx + 20f * density.density).coerceIn(0f, mapViewHeightPx)
                 }
-                ((1f - coverFrac) * totalHeightPx + 20f * density.density).coerceIn(0f, totalHeightPx)
             }
         }
-        Box(modifier = Modifier.fillMaxSize().clipToBounds()) {
-            MeshMapCanvas(
-                snapshot = snapshot,
-                nodes = filteredNodes,
-                selectedNodeKey = when (activeRoutingTool) {
-                    is MeshRoutingTool.Route -> activeRoutingTool.key
-                    is MeshRoutingTool.Span -> activeRoutingTool.to ?: activeRoutingTool.from
-                    is MeshRoutingTool.Neighbours -> activeRoutingTool.link ?: activeRoutingTool.key
-                    null -> activeProfileContact?.publicKey
-                },
-                overlay = activeOverlay,
-                heardKeys = heardMapKeys,
-                communityCoverage = if (coverageLayer.on) coverageLayer.data else null,
-                communityOnlyKey = communityOnlyKey,
-                canTapCoverageCell = canTapCoverageCell,
-                pickedCoverageCellId = ui.pickedCoverageCellId,
-                displayedSurvey = displayedSurvey,
-                surveyOnlyKey = surveyOnlyKey,
-                pickedSurveyPointIdx = pickedSurveyPointIdx,
-                isSurveying = isSurveying,
-                grouping = ui.grouping,
-                phoneFix = if (ui.showPhoneDot || isSurveying) phoneState.fix?.let { LatLon(it.lat, it.lon) } else null,
-                phoneAccuracyM = if (ui.showPhoneDot || isSurveying) phoneState.fix?.accuracy else null,
-                phoneCourseDeg = if (isSurveying) ui.courseDeg else null,
-                phoneMoving = isSurveying && ui.phoneMoving,
-                topSafePx = statusBarTopPx,
-                visibleBottomPxProvider = visibleBottomPxProvider,
-                pauseSelfPulseProvider = pauseSelfPulseProvider,
-                camera = camera,
-                scope = scope,
-                onUserMove = {
-                    if (ui.followMode != SurveyFollowMode.LOOSE) {
-                        ui.followMode = SurveyFollowMode.LOOSE
-                    }
-                },
-                onTapEmpty = {
-                    val tool = activeRoutingTool
-                    when {
-                        tool is MeshRoutingTool.Neighbours && tool.link != null ->
-                            routingEngine?.setNeighbourLink(null)
-                        tool != null -> {}
-                        activeProfileContact != null -> dismissProfileSheet()
-                        ui.pickedCoverageCellId != null -> ui.pickedCoverageCellId = null
-                        ui.groupNodes != null -> ui.groupNodes = null
-                    }
-                },
-                onSelectSurveyPoint = { pointIdx ->
-                    val s = displayedSurvey ?: return@MeshMapCanvas
-                    if (activeProfileContact != null) setActiveProfileKey(null)
-                    ui.groupNodes = null
-                    ui.pickedCoverageCellId = null
-                    ui.whoHearsOpen = false
-                    val isRun = surveyState.run?.id == s.id
-                    setActiveSurveyTool(
-                        SurveyToolState(
-                            view = if (isRun) SurveyView.RUN else SurveyView.SUMMARY,
-                            id = s.id,
-                            point = pointIdx,
-                            only = activeSurveyTool?.only
-                        )
-                    )
-                },
-                onSelectNode = { node ->
-                    val tool = activeRoutingTool
-                    when {
-                        tool is MeshRoutingTool.Route -> {
-                            val nk = node.publicKey.lowercase()
-                            if (nk == tool.key) {
-                                // Destination node itself — tapping it is a no-op
-                            } else if (node.type != 2) {
-                                ui.toastMsg = OmmeshI18n.t("tools.onlyRepeaters", lang = lang)
-                            } else {
-                                val base = tool.draft ?: snapshot.contacts
-                                    .find { it.publicKey.equals(tool.key, ignoreCase = true) }
-                                    ?.let { contactRoute(it) }
-                                    .orEmpty()
-                                val resolvedDraft = base.map { h ->
-                                    snapshot.contacts.find { it.publicKey.equals(h, ignoreCase = true) }?.publicKey?.lowercase()
-                                        ?: relayOf(h, snapshot.contacts, tool.key)?.publicKey?.lowercase()
-                                        ?: h.lowercase()
-                                }
-                                val next = if (nk in resolvedDraft) {
-                                    resolvedDraft.filter { it != nk }
-                                } else {
-                                    resolvedDraft + nk
-                                }
-                                routingEngine?.editRoute(tool.key, next)
+        val activeNestedScroll = remember(isSplitLandscape, sheetNestedScroll) {
+            if (isSplitLandscape) object : NestedScrollConnection {} else sheetNestedScroll
+        }
+        val sheetShape = c.sheetShape()
+        val sheetCornerDp = if (c.look != null) 0.dp else 16.dp
+        Layout(
+            modifier = Modifier.fillMaxSize(),
+            content = {
+                // Slot 0: Map pane (kept mounted across portrait <-> landscape rotation!)
+                Box(modifier = Modifier.fillMaxSize().clipToBounds()) {
+                    MeshMapCanvas(
+                        snapshot = snapshot,
+                        nodes = filteredNodes,
+                        selectedNodeKey = when (activeRoutingTool) {
+                            is MeshRoutingTool.Route -> activeRoutingTool.key
+                            is MeshRoutingTool.Span -> activeRoutingTool.to ?: activeRoutingTool.from
+                            is MeshRoutingTool.Neighbours -> activeRoutingTool.link ?: activeRoutingTool.key
+                            null -> activeProfileContact?.publicKey
+                        },
+                        overlay = activeOverlay,
+                        heardKeys = heardMapKeys,
+                        communityCoverage = if (coverageLayer.on) coverageLayer.data else null,
+                        communityOnlyKey = communityOnlyKey,
+                        canTapCoverageCell = canTapCoverageCell,
+                        pickedCoverageCellId = ui.pickedCoverageCellId,
+                        displayedSurvey = displayedSurvey,
+                        surveyOnlyKey = surveyOnlyKey,
+                        pickedSurveyPointIdx = pickedSurveyPointIdx,
+                        isSurveying = isSurveying,
+                        grouping = ui.grouping,
+                        phoneFix = if (ui.showPhoneDot || isSurveying) phoneState.fix?.let { LatLon(it.lat, it.lon) } else null,
+                        phoneAccuracyM = if (ui.showPhoneDot || isSurveying) phoneState.fix?.accuracy else null,
+                        phoneCourseDeg = if (isSurveying) ui.courseDeg else null,
+                        phoneMoving = isSurveying && ui.phoneMoving,
+                        topSafePx = statusBarTopPx,
+                        visibleBottomPxProvider = visibleBottomPxProvider,
+                        pauseSelfPulseProvider = pauseSelfPulseProvider,
+                        camera = camera,
+                        scope = scope,
+                        onUserMove = {
+                            if (ui.followMode != SurveyFollowMode.LOOSE) {
+                                ui.followMode = SurveyFollowMode.LOOSE
                             }
-                        }
-                        tool is MeshRoutingTool.Span -> {
-                            val nk = node.publicKey.lowercase()
-                            if (node.type != 2) {
-                                ui.toastMsg = OmmeshI18n.t("tools.pickRepeater", lang = lang)
-                            } else if (nk != tool.from) {
-                                routingEngine?.openSpan(tool.from, nk)
+                        },
+                        onUserPinchZoom = if (isSurveying && (ui.followMode == SurveyFollowMode.COURSE || ui.followMode == SurveyFollowMode.NORTH)) {
+                            { nextZoom ->
+                                ui.followZoom = nextZoom
+                                ui.lastPinchZoomAtMs = System.currentTimeMillis()
                             }
-                        }
-                        tool is MeshRoutingTool.Neighbours -> {
-                            val nk = node.publicKey.lowercase()
-                            val isVisibleNeighbour = nk != tool.key && routingEngine?.let { engine ->
-                                engine.neighbourRows(tool.key, engine.state.value.neighbourSort, snapshot.contacts)
-                                    .any { r ->
-                                        r.contact?.publicKey.equals(nk, ignoreCase = true) &&
-                                            passesNeighbourFilter(r, tool.filter)
-                                    }
-                            } == true
-                            if (isVisibleNeighbour) {
-                                routingEngine?.setNeighbourLink(nk)
-                            } else if (tool.link != null) {
-                                routingEngine?.setNeighbourLink(null)
+                        } else null,
+                        onTapEmpty = {
+                            val tool = activeRoutingTool
+                            when {
+                                tool is MeshRoutingTool.Neighbours && tool.link != null ->
+                                    routingEngine?.setNeighbourLink(null)
+                                tool != null -> {}
+                                activeProfileContact != null -> dismissProfileSheet()
+                                ui.pickedCoverageCellId != null -> ui.pickedCoverageCellId = null
+                                ui.groupNodes != null -> ui.groupNodes = null
                             }
-                        }
-                        else -> {
+                        },
+                        onSelectSurveyPoint = { pointIdx ->
+                            val s = displayedSurvey ?: return@MeshMapCanvas
+                            if (activeProfileContact != null) setActiveProfileKey(null)
                             ui.groupNodes = null
                             ui.pickedCoverageCellId = null
                             ui.whoHearsOpen = false
-                            setActiveProfileKey(node.publicKey)
-                        }
-                    }
-                },
-                onSelectOverlayLine = { line ->
-                    val tool = activeRoutingTool
-                    if (tool is MeshRoutingTool.Neighbours && line.neighbourKey != null) {
-                        routingEngine?.setNeighbourLink(line.neighbourKey)
-                    } else if (line.tappable) {
-                        ui.overlayLosPair = Triple(line.from, line.to, line.measured)
-                    }
-                },
-                onDropHandle = { handle, targetRepeater ->
-                    val engine = routingEngine ?: return@MeshMapCanvas
-                    val routeKey = when (val t = activeRoutingTool) {
-                        is MeshRoutingTool.Route -> t.key
-                        else -> activeProfileContact?.publicKey?.lowercase()
-                    } ?: return@MeshMapCanvas
-                    val baseRelays = handle.relays.map { h ->
-                        snapshot.contacts.find { it.publicKey.equals(h, ignoreCase = true) }?.publicKey?.lowercase()
-                            ?: relayOf(h, snapshot.contacts, routeKey)?.publicKey?.lowercase()
-                            ?: h.lowercase()
-                    }.toMutableList()
-                    if (targetRepeater != null) {
-                        val rk = targetRepeater.publicKey.lowercase()
-                        if (rk == routeKey) return@MeshMapCanvas
-                        if (targetRepeater.type != 2) {
-                            ui.toastMsg = OmmeshI18n.t("tools.onlyRepeaters", lang = lang)
-                            return@MeshMapCanvas
-                        }
-                        if (handle.kind == HandleKind.HOP) {
-                            if (handle.index in baseRelays.indices) {
-                                baseRelays.removeAll { it == rk && it != baseRelays[handle.index] }
-                                val idx = handle.index.coerceIn(0, baseRelays.lastIndex)
-                                baseRelays[idx] = rk
-                            }
-                        } else {
-                            if (rk !in baseRelays) {
-                                baseRelays.add(handle.index.coerceIn(0, baseRelays.size), rk)
-                            }
-                        }
-                        if (activeRoutingTool == null && activeProfileContact != null) {
-                            profileActions.onCaptureToolReturnProfile(activeProfileContact.publicKey)
-                        }
-                        setActiveProfileKey(null)
-                        engine.editRoute(routeKey, baseRelays)
-                    } else if (handle.kind == HandleKind.HOP && handle.index in baseRelays.indices) {
-                        // Dragging a hop handle off onto empty space removes it from the route!
-                        baseRelays.removeAt(handle.index)
-                        if (activeRoutingTool == null && activeProfileContact != null) {
-                            profileActions.onCaptureToolReturnProfile(activeProfileContact.publicKey)
-                        }
-                        setActiveProfileKey(null)
-                        engine.editRoute(routeKey, baseRelays)
-                    }
-                },
-                onSelectGroup = { members ->
-                    // Exact web MapView.tsx:43 SAME_SPOT_M = 25m: zoom in if spread > 25m, else show "В одном месте"
-                    val placedMembers = members.filter { hasValidPosition(it.lat, it.lon) }
-                    val spreadM = if (placedMembers.size >= 2) {
-                        var maxKm = 0.0
-                        for (i in placedMembers.indices) {
-                            for (j in i + 1 until placedMembers.size) {
-                                val d = distanceKm(placedMembers[i].lat, placedMembers[i].lon, placedMembers[j].lat, placedMembers[j].lon)
-                                if (d > maxKm) maxKm = d
-                            }
-                        }
-                        maxKm * 1000.0
-                    } else 0.0
-                    if (spreadM > 25.0 && camera.zoom < 17.5) {
-                        val coverFrac = if (activeProfileContact != null) profileSheetFracAnim.value else sheetFracAnim.value
-                        camera.fitPoints(
-                            pts = placedMembers.map { LatLon(it.lat, it.lon) },
-                            fallbackLat = baseLat,
-                            fallbackLon = baseLon,
-                            viewW = totalWidthPx,
-                            viewH = totalHeightPx,
-                            density = density.density,
-                            coverBottomFrac = coverFrac,
-                            scope = scope,
-                            minZoom = max(camera.zoom + 1.5, 11.5),
-                            maxZoom = 17.5,
-                            padTopPx = mapPadTopPx,
-                            padRightPx = mapPadRightPx
-                        )
-                    } else if (activeRoutingTool == null) {
-                        if (activeProfileContact != null) setActiveProfileKey(null)
-                        ui.pickedCoverageCellId = null
-                        ui.whoHearsOpen = false
-                        ui.groupNodes = members
-                        scope.launch { sheetFracAnim.animateTo(halfFrac, tween(210)) }
-                    }
-                },
-                onSelectCoverageCell = { cell ->
-                    if (activeProfileContact != null) setActiveProfileKey(null)
-                    ui.groupNodes = null
-                    ui.whoHearsOpen = false
-                    ui.pickedCoverageCellId = cell.id
-                    scope.launch { sheetFracAnim.animateTo(0.50f.coerceAtMost(fullFrac - 0.10f), tween(210)) }
-                },
-                onLongPressMap = { pt ->
-                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                    ui.spotMenu = pt
-                },
-                modifier = Modifier.fillMaxSize().clipToBounds()
-            )
-
-            // Top status-bar readability gradient scrim over the map (matching map.css:138-146)
-            if (!topBannerPresent && statusBarTopDp > 0.dp) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .fillMaxWidth()
-                        .height(statusBarTopDp + 24.dp)
-                        .background(
-                            Brush.verticalGradient(
-                                listOf(c.bg.copy(alpha = 0.72f), Color.Transparent)
-                            )
-                        )
-                )
-            }
-
-            // OSM attribution (flush top-left inside dark translucent pill; fades/hides at full sheet detent)
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .let { if (!topBannerPresent) it.statusBarsPadding() else it }
-                    .graphicsLayer {
-                        val activeMaxFrac = max(
-                            if (listHiddenForProfile) 0f else sheetFracAnim.value,
-                            if (listHiddenForProfile) profileSheetFracAnim.value else 0f
-                        )
-                        alpha = ((fullFrac - 0.02f - activeMaxFrac) / 0.08f).coerceIn(0f, 1f)
-                    }
-                    .clip(c.shape(4.dp))
-                    .background(c.bg.copy(alpha = 0.80f))
-                    .padding(horizontal = 6.dp, vertical = 2.dp)
-            ) {
-                Text(
-                    text = i18n("mesh.map.attribution", "osm" to "OpenStreetMap").replace("&copy;", "©"),
-                    color = c.textMuted,
-                    fontSize = 10.sp,
-                    lineHeight = 14.sp,
-                    maxLines = 1
-                )
-            }
-
-            // Floating SurveyBadge HUD while surveying (hidden when another routing tool is open, matching Mesh.tsx:928),
-            // or "Put radio here" pill anchored under phone pin when phone fix is shown and far from radio (> 50m).
-            if (showSurveyBadge) {
-                SurveyBadge(
-                    survey = runningSurvey!!,
-                    run = activeRun!!,
-                    phoneFix = phoneState.fix,
-                    onClick = {
-                        onDismissRoutingTools()
-                        ui.pickedCoverageCellId = null
-                        ui.groupNodes = null
-                        ui.whoHearsOpen = false
-                        val idx = lastAskIndex(runningSurvey.points)
-                        setActiveSurveyTool(
-                            SurveyToolState(
-                                view = SurveyView.RUN,
-                                id = runningSurvey.id,
-                                point = idx.takeIf { it >= 0 }
-                            )
-                        )
-                    },
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .let { if (!topBannerPresent) it.statusBarsPadding() else it }
-                        .padding(top = 10.dp)
-                )
-            } else if (!isSurveying) {
-                val pFix = if (ui.showPhoneDot) phoneState.fix else null
-                val followingPhone = appPrefs.followPhone(self?.publicKey.orEmpty())
-                val canMoveRadio = snapshot.status == SessionStatus.READY && !followingPhone
-                val distKm = if (pFix != null && selfHasPos) distanceKm(pFix.lat, pFix.lon, self!!.lat, self.lon) else null
-                if (pFix != null && canMoveRadio && (distKm == null || distKm * 1000.0 > 50.0)) {
-                    val distLabel = distKm?.let { formatDistanceRu(kotlin.math.round(it * 100.0) / 100.0) }
-                    var pillWidthPx by remember { mutableIntStateOf(0) }
-                    Surface(
-                        color = c.bg.copy(alpha = 0.96f),
-                        shape = c.shape(999.dp),
-                        border = BorderStroke(1.dp, c.borderStrong),
-                        shadowElevation = 4.dp,
-                        modifier = Modifier
-                            .align(Alignment.TopStart)
-                            .onSizeChanged { pillWidthPx = it.width }
-                            .graphicsLayer {
-                                val pos = camera.project(pFix.lat, pFix.lon, totalWidthPx, totalHeightPx, density.density)
-                                val visBot = visibleBottomPxProvider().coerceIn(0f, totalHeightPx)
-                                val activeMaxFrac = max(
-                                    if (listHiddenForProfile) 0f else sheetFracAnim.value,
-                                    if (listHiddenForProfile) profileSheetFracAnim.value else 0f
+                            val isRun = surveyState.run?.id == s.id
+                            setActiveSurveyTool(
+                                SurveyToolState(
+                                    view = if (isRun) SurveyView.RUN else SurveyView.SUMMARY,
+                                    id = s.id,
+                                    point = pointIdx,
+                                    only = activeSurveyTool?.only
                                 )
-                                val sheetAlpha = ((fullFrac - 0.04f - activeMaxFrac) / 0.08f).coerceIn(0f, 1f)
-                                val padX = 10f * density.density
-                                val pw = pillWidthPx.toFloat().coerceAtLeast(120f * density.density)
-                                val onMap = pos.x in -40f..(totalWidthPx + 40f) && pos.y in (statusBarTopPx - 10f)..(visBot - 24f * density.density)
-                                if (onMap) {
-                                    translationX = (pos.x - pw / 2f).coerceIn(padX, (totalWidthPx - pw - padX).coerceAtLeast(padX))
-                                    translationY = (pos.y + 16f * density.density).coerceIn(
-                                        statusBarTopPx + 10f * density.density,
-                                        (visBot - 44f * density.density).coerceAtLeast(statusBarTopPx + 10f * density.density)
-                                    )
-                                } else {
-                                    translationX = ((totalWidthPx - pw) / 2f).coerceAtLeast(padX)
-                                    translationY = statusBarTopPx + 10f * density.density
-                                }
-                                alpha = sheetAlpha
-                            }
-                            .clickable {
-                                val prevLat = if (selfHasPos) self!!.lat else null
-                                val prevLon = if (selfHasPos) self!!.lon else null
-                                onSetPosition(pFix.lat, pFix.lon)
-                                val detail = if (self?.advertLocPolicy == 0) {
-                                    OmmeshI18n.t("mesh.spot.notShared", lang = lang)
-                                } else {
-                                    OmmeshI18n.t("mesh.spot.othersSee", lang = lang)
-                                }
-                                ui.showToast(
-                                    msg = OmmeshI18n.t("mesh.spot.movedHere", lang = lang),
-                                    detail = detail,
-                                    actionLabel = if (prevLat != null && prevLon != null) OmmeshI18n.t("common.undo", lang = lang) else null,
-                                    action = if (prevLat != null && prevLon != null) {
-                                        {
-                                            onSetPosition(prevLat, prevLon)
-                                            ui.showSimpleToast(OmmeshI18n.t("mesh.spot.movedBack", lang = lang))
+                            )
+                        },
+                        onSelectNode = { node ->
+                            val tool = activeRoutingTool
+                            when {
+                                tool is MeshRoutingTool.Route -> {
+                                    val nk = node.publicKey.lowercase()
+                                    if (nk == tool.key) {
+                                        // Destination node itself — tapping it is a no-op
+                                    } else if (node.type != 2) {
+                                        ui.toastMsg = OmmeshI18n.t("tools.onlyRepeaters", lang = lang)
+                                    } else {
+                                        val base = tool.draft ?: snapshot.contacts
+                                            .find { it.publicKey.equals(tool.key, ignoreCase = true) }
+                                            ?.let { contactRoute(it) }
+                                            .orEmpty()
+                                        val resolvedDraft = base.map { h ->
+                                            snapshot.contacts.find { it.publicKey.equals(h, ignoreCase = true) }?.publicKey?.lowercase()
+                                                ?: relayOf(h, snapshot.contacts, tool.key)?.publicKey?.lowercase()
+                                                ?: h.lowercase()
                                         }
-                                    } else null
+                                        val next = if (nk in resolvedDraft) {
+                                            resolvedDraft.filter { it != nk }
+                                        } else {
+                                            resolvedDraft + nk
+                                        }
+                                        routingEngine?.editRoute(tool.key, next)
+                                    }
+                                }
+                                tool is MeshRoutingTool.Span -> {
+                                    val nk = node.publicKey.lowercase()
+                                    if (node.type != 2) {
+                                        ui.toastMsg = OmmeshI18n.t("tools.pickRepeater", lang = lang)
+                                    } else if (nk != tool.from) {
+                                        routingEngine?.openSpan(tool.from, nk)
+                                    }
+                                }
+                                tool is MeshRoutingTool.Neighbours -> {
+                                    val nk = node.publicKey.lowercase()
+                                    val isVisibleNeighbour = nk != tool.key && routingEngine?.let { engine ->
+                                        engine.neighbourRows(tool.key, engine.state.value.neighbourSort, snapshot.contacts)
+                                            .any { r ->
+                                                r.contact?.publicKey.equals(nk, ignoreCase = true) &&
+                                                    passesNeighbourFilter(r, tool.filter)
+                                            }
+                                    } == true
+                                    if (isVisibleNeighbour) {
+                                        routingEngine?.setNeighbourLink(nk)
+                                    } else if (tool.link != null) {
+                                        routingEngine?.setNeighbourLink(null)
+                                    }
+                                }
+                                else -> {
+                                    ui.groupNodes = null
+                                    ui.pickedCoverageCellId = null
+                                    ui.whoHearsOpen = false
+                                    setActiveProfileKey(node.publicKey)
+                                }
+                            }
+                        },
+                        onSelectOverlayLine = { line ->
+                            val tool = activeRoutingTool
+                            if (tool is MeshRoutingTool.Neighbours && line.neighbourKey != null) {
+                                routingEngine?.setNeighbourLink(line.neighbourKey)
+                            } else if (line.tappable) {
+                                ui.overlayLosPair = Triple(line.from, line.to, line.measured)
+                            }
+                        },
+                        onDropHandle = { handle, targetRepeater ->
+                            val engine = routingEngine ?: return@MeshMapCanvas
+                            val routeKey = when (val t = activeRoutingTool) {
+                                is MeshRoutingTool.Route -> t.key
+                                else -> activeProfileContact?.publicKey?.lowercase()
+                            } ?: return@MeshMapCanvas
+                            val baseRelays = handle.relays.map { h ->
+                                snapshot.contacts.find { it.publicKey.equals(h, ignoreCase = true) }?.publicKey?.lowercase()
+                                    ?: relayOf(h, snapshot.contacts, routeKey)?.publicKey?.lowercase()
+                                    ?: h.lowercase()
+                            }.toMutableList()
+                            if (targetRepeater != null) {
+                                val rk = targetRepeater.publicKey.lowercase()
+                                if (rk == routeKey) return@MeshMapCanvas
+                                if (targetRepeater.type != 2) {
+                                    ui.toastMsg = OmmeshI18n.t("tools.onlyRepeaters", lang = lang)
+                                    return@MeshMapCanvas
+                                }
+                                if (handle.kind == HandleKind.HOP) {
+                                    if (handle.index in baseRelays.indices) {
+                                        baseRelays.removeAll { it == rk && it != baseRelays[handle.index] }
+                                        val idx = handle.index.coerceIn(0, baseRelays.lastIndex)
+                                        baseRelays[idx] = rk
+                                    }
+                                } else {
+                                    if (rk !in baseRelays) {
+                                        baseRelays.add(handle.index.coerceIn(0, baseRelays.size), rk)
+                                    }
+                                }
+                                if (activeRoutingTool == null && activeProfileContact != null) {
+                                    profileActions.onCaptureToolReturnProfile(activeProfileContact.publicKey)
+                                }
+                                setActiveProfileKey(null)
+                                engine.editRoute(routeKey, baseRelays)
+                            } else if (handle.kind == HandleKind.HOP && handle.index in baseRelays.indices) {
+                                // Dragging a hop handle off onto empty space removes it from the route!
+                                baseRelays.removeAt(handle.index)
+                                if (activeRoutingTool == null && activeProfileContact != null) {
+                                    profileActions.onCaptureToolReturnProfile(activeProfileContact.publicKey)
+                                }
+                                setActiveProfileKey(null)
+                                engine.editRoute(routeKey, baseRelays)
+                            }
+                        },
+                        onSelectGroup = { members ->
+                            // Exact web MapView.tsx:43 SAME_SPOT_M = 25m: zoom in if spread > 25m, else show "В одном месте"
+                            val placedMembers = members.filter { hasValidPosition(it.lat, it.lon) }
+                            val spreadM = if (placedMembers.size >= 2) {
+                                var maxKm = 0.0
+                                for (i in placedMembers.indices) {
+                                    for (j in i + 1 until placedMembers.size) {
+                                        val d = distanceKm(placedMembers[i].lat, placedMembers[i].lon, placedMembers[j].lat, placedMembers[j].lon)
+                                        if (d > maxKm) maxKm = d
+                                    }
+                                }
+                                maxKm * 1000.0
+                            } else 0.0
+                            if (spreadM > 25.0 && camera.zoom < 17.5) {
+                                camera.fitPoints(
+                                    pts = placedMembers.map { LatLon(it.lat, it.lon) },
+                                    fallbackLat = baseLat,
+                                    fallbackLon = baseLon,
+                                    viewW = mapViewWidthPx,
+                                    viewH = mapViewHeightPx,
+                                    density = density.density,
+                                    coverBottomFrac = mapCoverFrac,
+                                    scope = scope,
+                                    minZoom = max(camera.zoom + 1.5, 11.5),
+                                    maxZoom = 17.5,
+                                    padTopPx = mapPadTopPx,
+                                    padRightPx = mapPadRightPx
                                 )
+                            } else if (activeRoutingTool == null) {
+                                if (activeProfileContact != null) setActiveProfileKey(null)
+                                ui.pickedCoverageCellId = null
+                                ui.whoHearsOpen = false
+                                ui.groupNodes = members
+                                if (!isSplitLandscape) scope.launch { sheetFracAnim.animateTo(halfFrac, tween(210)) }
                             }
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(start = 9.dp, end = 12.dp, top = 5.dp, bottom = 5.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp)
-                        ) {
-                            OmmeshIcon(OmmeshIcons.Location, tint = c.accent, size = 15.dp)
-                            Text(i18n("mesh.map.putHere"), color = c.text, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                            if (distLabel != null) {
-                                Text(distLabel, color = c.textFaint, fontSize = 12.sp)
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Bottom-left scale bar ONLY while a survey is actively running (hides at full detent, translucent backing)
-            if (isSurveying) {
-                val scaleBottomPxProvider = remember(totalHeightPx, density.density, listHiddenForProfile) {
-                    {
-                        val frac = if (listHiddenForProfile) profileSheetFracAnim.value else sheetFracAnim.value
-                        frac * totalHeightPx + 10f * density.density
-                    }
-                }
-                val scaleAlphaProvider = remember(fullFrac, listHiddenForProfile) {
-                    {
-                        val frac = if (listHiddenForProfile) profileSheetFracAnim.value else sheetFracAnim.value
-                        ((fullFrac - 0.06f - frac) / 0.10f).coerceIn(0f, 1f)
-                    }
-                }
-                SurveyScaleBar(
-                    camera = camera,
-                    bottomOffsetPxProvider = scaleBottomPxProvider,
-                    alphaProvider = scaleAlphaProvider,
-                    modifier = Modifier.align(Alignment.BottomStart)
-                )
-            }
-
-            // Top-right floating map controls (1-to-1 with MapView.tsx:1475-1534 & map.css:62-93)
-            MeshMapControlsColumn(
-                ui = ui,
-                camera = camera,
-                coverageLayer = coverageLayer,
-                activeSurveyTool = activeSurveyTool,
-                isSurveying = isSurveying,
-                online = snapshot.status == SessionStatus.READY,
-                runningSurvey = runningSurvey,
-                displayedSurvey = displayedSurvey,
-                topBannerPresent = topBannerPresent,
-                totalWidthPx = totalWidthPx,
-                totalHeightPx = totalHeightPx,
-                mapPadTopPx = mapPadTopPx,
-                mapPadRightPx = mapPadRightPx,
-                baseLat = baseLat,
-                baseLon = baseLon,
-                coverFrac = if (activeProfileContact != null) profileSheetFracAnim.value else sheetFracAnim.value,
-                halfFrac = halfFrac,
-                sheetFracAnim = sheetFracAnim,
-                mapPrefs = mapPrefs,
-                lang = lang,
-                scope = scope,
-                onDismissRoutingTools = onDismissRoutingTools,
-                onSetActiveSurveyTool = setActiveSurveyTool,
-                onRequestAndStartSurvey = { requestAndStartSurvey(fromHold = true) },
-                onFitAllNodes = { fitAllNodes(totalWidthPx, totalHeightPx) },
-                onLocatePhone = { locatePhone(totalWidthPx, totalHeightPx) },
-                onRequestLocationPerm = {
-                    ui.pendingLocateSize = totalWidthPx to totalHeightPx
-                    locPermLauncher.launch(
-                        arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+                        },
+                        onSelectCoverageCell = { cell ->
+                            if (activeProfileContact != null) setActiveProfileKey(null)
+                            ui.groupNodes = null
+                            ui.whoHearsOpen = false
+                            ui.pickedCoverageCellId = cell.id
+                            if (!isSplitLandscape) scope.launch { sheetFracAnim.animateTo(0.50f.coerceAtMost(fullFrac - 0.10f), tween(210)) }
+                        },
+                        onLongPressMap = { pt ->
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            ui.spotMenu = pt
+                        },
+                        modifier = Modifier.fillMaxSize().clipToBounds()
                     )
-                },
-                modifier = Modifier.align(Alignment.TopEnd)
-            )
-        }
 
-        // Bottom: GPU-translated 3-detent Pull-Sheet (slides down out of sight while Node Profile PullSheet is open!)
-        // Rounded top cap is on the header only so the scrolling LazyColumn body avoids a full-screen rounded clip mask.
-        val sheetShape = c.sheetShape()
-        val sheetCornerDp = if (c.look != null) 0.dp else 16.dp
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(fullSheetH)
-                .align(Alignment.BottomCenter)
-                .graphicsLayer {
-                    val visPx = if (listHiddenForProfile) 0f else sheetFracAnim.value * totalHeightPx
-                    translationY = if (listHiddenForProfile) fullSheetHPx + 48f else (fullSheetHPx - visPx).coerceAtLeast(0f)
-                }
-                .shadow(14.dp, sheetShape, clip = false)
-        ) {
-            // Entire sheet header (grab handle + search/pick bar) is draggable!
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(c.bg, sheetShape)
-                    .sheetTopBorder(c.border, sheetCornerDp)
-                    .pointerInput(totalHeightPx, peekFrac, halfFrac, fullFrac) {
-                        var lastDy = 0f
-                        detectVerticalDragGestures(
-                            onVerticalDrag = { _, dragAmount ->
-                                if (dragAmount > 0f && ui.searchFocused) {
-                                    focusManager.clearFocus()
-                                }
-                                lastDy = dragAmount
-                                val deltaFrac = -dragAmount / totalHeightPx
-                                scope.launch {
-                                    sheetFracAnim.snapTo((sheetFracAnim.value + deltaFrac).coerceIn(peekFrac, fullFrac))
-                                }
-                            },
-                            onDragEnd = {
-                                settleSheet(lastDy * 60f, peekFrac, halfFrac, fullFrac)
-                            }
+                    // Top status-bar readability gradient scrim over the map (matching map.css:138-146)
+                    if (!topBannerPresent && statusBarTopDp > 0.dp) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .fillMaxWidth()
+                                .height(statusBarTopDp + 24.dp)
+                                .background(
+                                    Brush.verticalGradient(
+                                        listOf(c.bg.copy(alpha = 0.72f), Color.Transparent)
+                                    )
+                                )
                         )
                     }
-            ) {
-                // Grab handle pill (tap cycles peek -> half -> full -> peek, matching Mesh.tsx:1150)
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable {
-                            val next = when {
-                                sheetFracAnim.value < (peekFrac + halfFrac) / 2f -> halfFrac
-                                sheetFracAnim.value < (halfFrac + fullFrac) / 2f -> fullFrac
-                                else -> peekFrac
-                            }
-                            if (next < fullFrac - 0.05f && ui.searchFocused) {
-                                focusManager.clearFocus()
-                            }
-                            scope.launch { sheetFracAnim.animateTo(next, tween(210)) }
-                        }
-                        .padding(top = 10.dp, bottom = 8.dp),
-                    contentAlignment = Alignment.Center
-                ) {
+
+                    // OSM attribution (flush top-left inside dark translucent pill; fades/hides at full sheet detent in portrait)
                     Box(
                         modifier = Modifier
-                            .size(width = 36.dp, height = 4.dp)
-                            .clip(c.shape(999.dp))
-                            .background(c.borderStrong)
-                    )
-                }
-
-                if (ui.picking) {
-                    // Multi-select header (`MeshPickHead` in Mesh.tsx)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            .align(Alignment.TopStart)
+                            .let { if (!topBannerPresent) it.statusBarsPadding() else it }
+                            .graphicsLayer {
+                                alpha = if (isSplitLandscape) {
+                                    1f
+                                } else {
+                                    val activeMaxFrac = max(
+                                        if (listHiddenForProfile) 0f else sheetFracAnim.value,
+                                        if (listHiddenForProfile) profileSheetFracAnim.value else 0f
+                                    )
+                                    ((fullFrac - 0.02f - activeMaxFrac) / 0.08f).coerceIn(0f, 1f)
+                                }
+                            }
+                            .clip(c.shape(4.dp))
+                            .background(c.bg.copy(alpha = 0.80f))
+                            .padding(horizontal = 6.dp, vertical = 2.dp)
                     ) {
-                        OmmeshIconButton(onClick = {
-                            ui.picking = false
-                            ui.pickedKeys = emptySet()
-                        }) {
-                            OmmeshIcon(OmmeshIcons.Close, tint = c.textMuted, size = 18.dp)
-                        }
                         Text(
-                            text = i18n("mesh.pick.count", "count" to visiblePickedKeys.size),
-                            color = c.text,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.weight(1f)
+                            text = i18n("mesh.map.attribution", "osm" to "OpenStreetMap").replace("&copy;", "©"),
+                            color = c.textMuted,
+                            fontSize = 10.sp,
+                            lineHeight = 14.sp,
+                            maxLines = 1
                         )
-                        val allPicked = filteredNodes.isNotEmpty() && visiblePickedKeys.size >= filteredNodes.size
-                        Text(
-                            text = i18n(if (allPicked) "mesh.pick.none" else "mesh.pick.all"),
-                            color = c.accent,
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.Medium,
+                    }
+
+                    // Floating SurveyBadge HUD while surveying (hidden when another routing tool is open, matching Mesh.tsx:928),
+                    // or "Put radio here" pill anchored under phone pin when phone fix is shown and far from radio (> 50m).
+                    if (showSurveyBadge) {
+                        SurveyBadge(
+                            survey = runningSurvey!!,
+                            run = activeRun!!,
+                            phoneFix = phoneState.fix,
+                            onClick = {
+                                onDismissRoutingTools()
+                                ui.pickedCoverageCellId = null
+                                ui.groupNodes = null
+                                ui.whoHearsOpen = false
+                                val idx = lastAskIndex(runningSurvey.points)
+                                setActiveSurveyTool(
+                                    SurveyToolState(
+                                        view = SurveyView.RUN,
+                                        id = runningSurvey.id,
+                                        point = idx.takeIf { it >= 0 }
+                                    )
+                                )
+                            },
                             modifier = Modifier
-                                .clip(c.shape(6.dp))
-                                .clickable {
-                                    ui.pickedKeys = if (allPicked) emptySet() else filteredNodes.map { it.publicKey }.toSet()
-                                }
-                                .padding(horizontal = 8.dp, vertical = 6.dp)
+                                .align(Alignment.TopCenter)
+                                .let { if (!topBannerPresent) it.statusBarsPadding() else it }
+                                .padding(top = if (isSplitLandscape) 8.dp else 10.dp)
                         )
-                    }
-                } else if (activeRoutingTool != null || ui.pickedCoverageCellId != null || ui.whoHearsOpen || activeSurveyTool != null) {
-                    // Tool panels render their own header inside the sheet body
-                } else if (ui.groupNodes != null) {
-                    val members = ui.groupNodes!!
-                    val spotWhere = remember(members, self, selfHasPos, lang) {
-                        val first = members.firstOrNull { hasValidPosition(it.lat, it.lon) }
-                        if (first != null && selfHasPos) {
-                            val km = distanceKm(self!!.lat, self.lon, first.lat, first.lon)
-                            val dir = bearingCompassRu(self.lat, self.lon, first.lat, first.lon)
-                            OmmeshI18n.t("mesh.whereFrom", "distance" to formatDistanceRu(km), "direction" to dir, lang = lang)
-                        } else null
-                    }
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(start = 16.dp, end = 8.dp, bottom = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = i18n("mesh.atOneSpot", count = members.size),
-                                color = c.text,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            if (!spotWhere.isNullOrBlank()) {
-                                Text(
-                                    text = spotWhere,
-                                    color = c.textMuted,
-                                    fontSize = 12.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        }
-                        OmmeshIconButton(onClick = { ui.groupNodes = null }) {
-                            OmmeshIcon(OmmeshIcons.Close, tint = c.textMuted, size = 18.dp)
-                        }
-                    }
-                } else {
-                    // Search + Filter button row (34dp search + 34dp filter; count accent-tinted ONLY when items filtered out!)
-                    val itemsFilteredOut = kindFilter != NodeKindFilter.ALL ||
-                        query.isNotBlank() ||
-                        filteredNodes.size < snapshot.contacts.size
-                    val countNote = when {
-                        snapshot.contacts.isEmpty() -> null
-                        itemsFilteredOut -> i18n("mesh.list.shown", "shown" to filteredNodes.size, "count" to snapshot.contacts.size)
-                        else -> i18n("mesh.list.count", count = snapshot.contacts.size)
-                    }
-                    MeshSearchImeObserver(
-                        searchFocused = ui.searchFocused,
-                        fullFrac = fullFrac,
-                        sheetFracAnim = sheetFracAnim
-                    )
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(start = 12.dp, end = 12.dp, bottom = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        OmmeshSearchField(
-                            value = query,
-                            onValueChange = { next ->
-                                query = next
-                                if (next.isNotEmpty() && sheetFracAnim.value < fullFrac - 0.05f) {
-                                    scope.launch { sheetFracAnim.animateTo(fullFrac, tween(220)) }
-                                }
-                            },
-                            placeholder = i18n("mesh.find"),
-                            trailingNote = countNote,
-                            noteHighlighted = itemsFilteredOut,
-                            onFocusChange = { focused ->
-                                ui.searchFocused = focused
-                                if (focused && sheetFracAnim.value < fullFrac - 0.05f) {
-                                    scope.launch { sheetFracAnim.animateTo(fullFrac, tween(220)) }
-                                }
-                            },
-                            modifier = Modifier.weight(1f)
-                        )
-                        Box {
-                            OmmeshIconButton(
-                                onClick = {
-                                    if (ui.searchFocused) focusManager.clearFocus()
-                                    ui.filterOpen = true
-                                },
-                                active = filterChanged,
-                                size = 34.dp,
+                    } else if (!isSurveying) {
+                        val pFix = if (ui.showPhoneDot) phoneState.fix else null
+                        val followingPhone = appPrefs.followPhone(self?.publicKey.orEmpty())
+                        val canMoveRadio = snapshot.status == SessionStatus.READY && !followingPhone
+                        val distKm = if (pFix != null && selfHasPos) distanceKm(pFix.lat, pFix.lon, self!!.lat, self.lon) else null
+                        if (pFix != null && canMoveRadio && (distKm == null || distKm * 1000.0 > 50.0)) {
+                            val distLabel = distKm?.let { formatDistanceRu(kotlin.math.round(it * 100.0) / 100.0) }
+                            var pillWidthPx by remember { mutableIntStateOf(0) }
+                            Surface(
+                                color = c.bg.copy(alpha = 0.96f),
+                                shape = c.shape(999.dp),
+                                border = BorderStroke(1.dp, c.borderStrong),
+                                shadowElevation = 4.dp,
                                 modifier = Modifier
-                                    .clip(c.shape(8.dp))
-                                    .background(if (filterChanged) c.accentSubtle else c.hover)
+                                    .align(Alignment.TopStart)
+                                    .onSizeChanged { pillWidthPx = it.width }
+                                    .graphicsLayer {
+                                        val pos = camera.project(pFix.lat, pFix.lon, mapViewWidthPx, mapViewHeightPx, density.density)
+                                        val visBot = visibleBottomPxProvider().coerceIn(0f, mapViewHeightPx)
+                                        val sheetAlpha = if (isSplitLandscape) {
+                                            1f
+                                        } else {
+                                            val activeMaxFrac = max(
+                                                if (listHiddenForProfile) 0f else sheetFracAnim.value,
+                                                if (listHiddenForProfile) profileSheetFracAnim.value else 0f
+                                            )
+                                            ((fullFrac - 0.04f - activeMaxFrac) / 0.08f).coerceIn(0f, 1f)
+                                        }
+                                        val padX = 10f * density.density
+                                        val pw = pillWidthPx.toFloat().coerceAtLeast(120f * density.density)
+                                        val onMap = pos.x in -40f..(mapViewWidthPx + 40f) && pos.y in (statusBarTopPx - 10f)..(visBot - 24f * density.density)
+                                        if (onMap) {
+                                            translationX = (pos.x - pw / 2f).coerceIn(padX, (mapViewWidthPx - pw - padX).coerceAtLeast(padX))
+                                            translationY = (pos.y + 16f * density.density).coerceIn(
+                                                statusBarTopPx + 10f * density.density,
+                                                (visBot - 44f * density.density).coerceAtLeast(statusBarTopPx + 10f * density.density)
+                                            )
+                                        } else {
+                                            translationX = ((mapViewWidthPx - pw) / 2f).coerceAtLeast(padX)
+                                            translationY = statusBarTopPx + 10f * density.density
+                                        }
+                                        alpha = sheetAlpha
+                                    }
+                                    .clickable {
+                                        val prevLat = if (selfHasPos) self!!.lat else null
+                                        val prevLon = if (selfHasPos) self!!.lon else null
+                                        onSetPosition(pFix.lat, pFix.lon)
+                                        val detail = if (self?.advertLocPolicy == 0) {
+                                            OmmeshI18n.t("mesh.spot.notShared", lang = lang)
+                                        } else {
+                                            OmmeshI18n.t("mesh.spot.othersSee", lang = lang)
+                                        }
+                                        ui.showToast(
+                                            msg = OmmeshI18n.t("mesh.spot.movedHere", lang = lang),
+                                            detail = detail,
+                                            actionLabel = if (prevLat != null && prevLon != null) OmmeshI18n.t("common.undo", lang = lang) else null,
+                                            action = if (prevLat != null && prevLon != null) {
+                                                {
+                                                    onSetPosition(prevLat, prevLon)
+                                                    ui.showSimpleToast(OmmeshI18n.t("mesh.spot.movedBack", lang = lang))
+                                                }
+                                            } else null
+                                        )
+                                    }
                             ) {
-                                OmmeshIcon(
-                                    OmmeshIcons.Sliders,
-                                    tint = if (filterChanged) c.accent else c.textMuted,
-                                    size = 17.dp
-                                )
-                            }
-                            if (filterChanged) {
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.TopEnd)
-                                        .offset(x = (-4).dp, y = 4.dp)
-                                        .size(7.dp)
-                                        .clip(CircleShape)
-                                        .background(c.accent)
-                                )
+                                Row(
+                                    modifier = Modifier.padding(start = 9.dp, end = 12.dp, top = 5.dp, bottom = 5.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    OmmeshIcon(OmmeshIcons.Location, tint = c.accent, size = 15.dp)
+                                    Text(i18n("mesh.map.putHere"), color = c.text, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                                    if (distLabel != null) {
+                                        Text(distLabel, color = c.textFaint, fontSize = 12.sp)
+                                    }
+                                }
                             }
                         }
                     }
-                }
-            }
 
-            // Active filter chips strip (1-to-1 with `ActiveFilters` in Mesh.tsx: only kind & sort order;
-            // persistent preferences like "Favourites on top" and "Hide silent" are indicated by the filter button dot).
-            val hasActiveChips = kindFilter != NodeKindFilter.ALL || effectiveSort != NodeSortOrder.RECENT
-            if (showDefaultListChrome && hasActiveChips) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(c.bg)
-                        .horizontalScroll(rememberScrollState())
-                        .padding(start = 12.dp, end = 12.dp, bottom = 6.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    if (kindFilter != NodeKindFilter.ALL) {
-                        ActiveFilterClearChip(label = i18n(kindFilter.labelKey)) { updateKindFilter(NodeKindFilter.ALL) }
+                    // Bottom-left scale bar ONLY while a survey is actively running (hides at full detent in portrait, translucent backing)
+                    if (isSurveying) {
+                        val scaleBottomPxProvider = remember(mapViewHeightPx, density.density, listHiddenForProfile, isSplitLandscape) {
+                            {
+                                if (isSplitLandscape) {
+                                    10f * density.density
+                                } else {
+                                    val frac = if (listHiddenForProfile) profileSheetFracAnim.value else sheetFracAnim.value
+                                    frac * mapViewHeightPx + 10f * density.density
+                                }
+                            }
+                        }
+                        val scaleAlphaProvider = remember(fullFrac, listHiddenForProfile, isSplitLandscape) {
+                            {
+                                if (isSplitLandscape) {
+                                    1f
+                                } else {
+                                    val frac = if (listHiddenForProfile) profileSheetFracAnim.value else sheetFracAnim.value
+                                    ((fullFrac - 0.06f - frac) / 0.10f).coerceIn(0f, 1f)
+                                }
+                            }
+                        }
+                        SurveyScaleBar(
+                            camera = camera,
+                            bottomOffsetPxProvider = scaleBottomPxProvider,
+                            alphaProvider = scaleAlphaProvider,
+                            modifier = Modifier.align(Alignment.BottomStart)
+                        )
                     }
-                    if (effectiveSort != NodeSortOrder.RECENT) {
-                        ActiveFilterClearChip(label = i18n(effectiveSort.labelKey)) { updateSortOrder(NodeSortOrder.RECENT) }
-                    }
-                }
-            }
 
-            val memUse = remember(snapshot.contacts.size, snapshot.deviceInfo?.maxContacts) {
-                TidyRuleManager.memoryUse(snapshot)
-            }
-            val memoryTight = TidyRuleManager.isMemoryTight(snapshot, contactsFull)
-
-            // Sheet body: plain rectangular c.bg (no rounded-rect clip mask over LazyColumn/ScrollView!)
-            MeshSheetBody(
-                ui = ui,
-                actions = sheetActions,
-                snapshot = snapshot,
-                controller = controller,
-                routingEngine = routingEngine,
-                activeRoutingTool = activeRoutingTool,
-                pickedCell = pickedCell,
-                coverageLayer = coverageLayer,
-                activeSurveyTool = activeSurveyTool,
-                surveyState = surveyState,
-                runningSurvey = runningSurvey,
-                filteredNodes = filteredNodes,
-                query = query,
-                kindFilter = kindFilter,
-                pinnedFirst = pinnedFirst,
-                silentDays = silentDays,
-                hiddenSilentCount = hiddenSilentCount,
-                showDefaultListChrome = showDefaultListChrome,
-                memoryTight = memoryTight,
-                memUse = memUse,
-                contactsFull = contactsFull,
-                activeProfileKey = activeProfileKey,
-                savedPasswordKeys = savedPasswordKeys,
-                appSharedPrefs = appSharedPrefs,
-                phoneFix = phoneState.fix,
-                self = self,
-                selfHasPos = selfHasPos,
-                listState = listState,
-                sheetNestedScroll = sheetNestedScroll,
-                camera = camera,
-                baseLat = baseLat,
-                baseLon = baseLon,
-                totalWidthPx = totalWidthPx,
-                totalHeightPx = totalHeightPx,
-                mapPadTopPx = mapPadTopPx,
-                mapPadRightPx = mapPadRightPx,
-                sheetFracAnim = sheetFracAnim,
-                scope = scope,
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-            )
-
-            // Multi-select bottom action bar (`MeshPickBar`)
-            if (ui.picking) {
-                HorizontalDivider(color = c.border, thickness = 1.dp)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(c.bg)
-                        .padding(horizontal = 16.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        text = i18n("mesh.list.count", count = visiblePickedKeys.size),
-                        color = c.textMuted,
-                        fontSize = 13.sp
+                    // Top-right floating map controls (1-to-1 with MapView.tsx:1475-1534 & map.css:62-93)
+                    MeshMapControlsColumn(
+                        ui = ui,
+                        camera = camera,
+                        coverageLayer = coverageLayer,
+                        activeSurveyTool = activeSurveyTool,
+                        isSurveying = isSurveying,
+                        online = snapshot.status == SessionStatus.READY,
+                        runningSurvey = runningSurvey,
+                        displayedSurvey = displayedSurvey,
+                        topBannerPresent = topBannerPresent,
+                        totalWidthPx = mapViewWidthPx,
+                        totalHeightPx = mapViewHeightPx,
+                        mapPadTopPx = mapPadTopPx,
+                        mapPadRightPx = mapPadRightPx,
+                        baseLat = baseLat,
+                        baseLon = baseLon,
+                        coverFrac = mapCoverFrac,
+                        halfFrac = halfFrac,
+                        sheetFracAnim = sheetFracAnim,
+                        mapPrefs = mapPrefs,
+                        lang = lang,
+                        scope = scope,
+                        onDismissRoutingTools = onDismissRoutingTools,
+                        onSetActiveSurveyTool = setActiveSurveyTool,
+                        onRequestAndStartSurvey = { requestAndStartSurvey(fromHold = true) },
+                        onFitAllNodes = { fitAllNodes(mapViewWidthPx, mapViewHeightPx, mapCoverFrac) },
+                        onLocatePhone = { locatePhone(mapViewWidthPx, mapViewHeightPx, mapCoverFrac) },
+                        onRequestLocationPerm = {
+                            ui.pendingLocateSize = mapViewWidthPx to mapViewHeightPx
+                            locPermLauncher.launch(
+                                arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+                            )
+                        },
+                        modifier = Modifier.align(Alignment.TopEnd)
                     )
-                    OmmeshButton(
-                        onClick = { if (visiblePickedKeys.isNotEmpty()) ui.confirmBatchDelete = true },
-                        variant = OmmeshButtonVariant.DANGER,
-                        enabled = visiblePickedKeys.isNotEmpty() && snapshot.status == SessionStatus.READY && ui.removingTotal == 0
-                    ) {
-                        Text(
-                            text = i18n("mesh.pick.remove", "count" to visiblePickedKeys.size),
-                            color = c.danger,
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.Medium
+
+                    if (isSplitLandscape) {
+                        OmmeshToastBanner(
+                            text = ui.toastMsg,
+                            detail = ui.toastDetail,
+                            actionLabel = ui.toastActionLabel,
+                            onAction = ui.toastAction,
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(horizontal = 16.dp, vertical = 14.dp)
+                        )
+                    }
+                }
+
+                // Slot 1: Landscape side column (right of map) OR Portrait bottom pull-sheets
+                Box(modifier = Modifier.fillMaxSize()) {
+                    val sheetColumnMod = if (isSplitLandscape) {
+                        Modifier
+                            .fillMaxSize()
+                            .padding(start = 1.dp)
+                            .background(c.bg)
+                            .let { if (!topBannerPresent) it.statusBarsPadding() else it }
+                    } else {
+                        Modifier
+                            .fillMaxWidth()
+                            .height(fullSheetH)
+                            .align(Alignment.BottomCenter)
+                            .graphicsLayer {
+                                val visPx = if (listHiddenForProfile) 0f else sheetFracAnim.value * totalHeightPx
+                                translationY = if (listHiddenForProfile) fullSheetHPx + 48f else (fullSheetHPx - visPx).coerceAtLeast(0f)
+                            }
+                            .shadow(14.dp, sheetShape, clip = false)
+                    }
+
+                    if (isSplitLandscape) {
+                        Box(
+                            modifier = Modifier
+                                .width(1.dp)
+                                .fillMaxHeight()
+                                .align(Alignment.CenterStart)
+                                .background(c.border)
+                        )
+                    }
+
+                    if (!isSplitLandscape || !listHiddenForProfile) {
+                        Column(modifier = sheetColumnMod) {
+                            // Sheet header (draggable with grab pill in portrait; flat fixed top bar in landscape)
+                            val headerMod = if (isSplitLandscape) {
+                                Modifier
+                                    .fillMaxWidth()
+                                    .background(c.bg)
+                                    .padding(top = 8.dp)
+                            } else {
+                                Modifier
+                                    .fillMaxWidth()
+                                    .background(c.bg, sheetShape)
+                                    .sheetTopBorder(c.border, sheetCornerDp)
+                                    .pointerInput(totalHeightPx, peekFrac, halfFrac, fullFrac) {
+                                        var lastDy = 0f
+                                        detectVerticalDragGestures(
+                                            onVerticalDrag = { _, dragAmount ->
+                                                if (dragAmount > 0f && ui.searchFocused) {
+                                                    focusManager.clearFocus()
+                                                }
+                                                lastDy = dragAmount
+                                                val deltaFrac = -dragAmount / totalHeightPx
+                                                scope.launch {
+                                                    sheetFracAnim.snapTo((sheetFracAnim.value + deltaFrac).coerceIn(peekFrac, fullFrac))
+                                                }
+                                            },
+                                            onDragEnd = {
+                                                settleSheet(lastDy * 60f, peekFrac, halfFrac, fullFrac)
+                                            }
+                                        )
+                                    }
+                            }
+                            Column(modifier = headerMod) {
+                                if (!isSplitLandscape) {
+                                    // Grab handle pill (tap cycles peek -> half -> full -> peek, matching Mesh.tsx:1150)
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable {
+                                                val next = when {
+                                                    sheetFracAnim.value < (peekFrac + halfFrac) / 2f -> halfFrac
+                                                    sheetFracAnim.value < (halfFrac + fullFrac) / 2f -> fullFrac
+                                                    else -> peekFrac
+                                                }
+                                                if (next < fullFrac - 0.05f && ui.searchFocused) {
+                                                    focusManager.clearFocus()
+                                                }
+                                                scope.launch { sheetFracAnim.animateTo(next, tween(210)) }
+                                            }
+                                            .padding(top = 10.dp, bottom = 8.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(width = 36.dp, height = 4.dp)
+                                                .clip(c.shape(999.dp))
+                                                .background(c.borderStrong)
+                                        )
+                                    }
+                                }
+
+                                if (ui.picking) {
+                                    // Multi-select header (`MeshPickHead` in Mesh.tsx)
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        OmmeshIconButton(onClick = {
+                                            ui.picking = false
+                                            ui.pickedKeys = emptySet()
+                                        }) {
+                                            OmmeshIcon(OmmeshIcons.Close, tint = c.textMuted, size = 18.dp)
+                                        }
+                                        Text(
+                                            text = i18n("mesh.pick.count", "count" to visiblePickedKeys.size),
+                                            color = c.text,
+                                            fontSize = 15.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        val allPicked = filteredNodes.isNotEmpty() && visiblePickedKeys.size >= filteredNodes.size
+                                        Text(
+                                            text = i18n(if (allPicked) "mesh.pick.none" else "mesh.pick.all"),
+                                            color = c.accent,
+                                            fontSize = 13.5.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            modifier = Modifier
+                                                .clip(c.shape(6.dp))
+                                                .clickable {
+                                                    ui.pickedKeys = if (allPicked) emptySet() else filteredNodes.map { it.publicKey }.toSet()
+                                                }
+                                                .padding(horizontal = 8.dp, vertical = 6.dp)
+                                        )
+                                    }
+                                } else if (activeRoutingTool != null || ui.pickedCoverageCellId != null || ui.whoHearsOpen || activeSurveyTool != null) {
+                                    // Tool panels render their own header inside the sheet body
+                                } else if (ui.groupNodes != null) {
+                                    val members = ui.groupNodes!!
+                                    val spotWhere = remember(members, self, selfHasPos, lang) {
+                                        val first = members.firstOrNull { hasValidPosition(it.lat, it.lon) }
+                                        if (first != null && selfHasPos) {
+                                            val km = distanceKm(self!!.lat, self.lon, first.lat, first.lon)
+                                            val dir = bearingCompassRu(self.lat, self.lon, first.lat, first.lon)
+                                            OmmeshI18n.t("mesh.whereFrom", "distance" to formatDistanceRu(km), "direction" to dir, lang = lang)
+                                        } else null
+                                    }
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(start = 16.dp, end = 8.dp, bottom = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = i18n("mesh.atOneSpot", count = members.size),
+                                                color = c.text,
+                                                fontSize = 15.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            if (!spotWhere.isNullOrBlank()) {
+                                                Text(
+                                                    text = spotWhere,
+                                                    color = c.textMuted,
+                                                    fontSize = 12.sp,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        }
+                                        OmmeshIconButton(onClick = { ui.groupNodes = null }) {
+                                            OmmeshIcon(OmmeshIcons.Close, tint = c.textMuted, size = 18.dp)
+                                        }
+                                    }
+                                } else {
+                                    // Search + Filter button row (34dp search + 34dp filter; count accent-tinted ONLY when items filtered out!)
+                                    val itemsFilteredOut = kindFilter != NodeKindFilter.ALL ||
+                                        query.isNotBlank() ||
+                                        filteredNodes.size < snapshot.contacts.size
+                                    val countNote = when {
+                                        snapshot.contacts.isEmpty() -> null
+                                        itemsFilteredOut -> i18n("mesh.list.shown", "shown" to filteredNodes.size, "count" to snapshot.contacts.size)
+                                        else -> i18n("mesh.list.count", count = snapshot.contacts.size)
+                                    }
+                                    if (!isSplitLandscape) {
+                                        MeshSearchImeObserver(
+                                            searchFocused = ui.searchFocused,
+                                            fullFrac = fullFrac,
+                                            sheetFracAnim = sheetFracAnim
+                                        )
+                                    }
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(start = 12.dp, end = 12.dp, bottom = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        OmmeshSearchField(
+                                            value = query,
+                                            onValueChange = { next ->
+                                                query = next
+                                                if (!isSplitLandscape && next.isNotEmpty() && sheetFracAnim.value < fullFrac - 0.05f) {
+                                                    scope.launch { sheetFracAnim.animateTo(fullFrac, tween(220)) }
+                                                }
+                                            },
+                                            placeholder = i18n("mesh.find"),
+                                            trailingNote = countNote,
+                                            noteHighlighted = itemsFilteredOut,
+                                            onFocusChange = { focused ->
+                                                ui.searchFocused = focused
+                                                if (!isSplitLandscape && focused && sheetFracAnim.value < fullFrac - 0.05f) {
+                                                    scope.launch { sheetFracAnim.animateTo(fullFrac, tween(220)) }
+                                                }
+                                            },
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Box {
+                                            OmmeshIconButton(
+                                                onClick = {
+                                                    if (ui.searchFocused) focusManager.clearFocus()
+                                                    ui.filterOpen = true
+                                                },
+                                                active = filterChanged,
+                                                size = 34.dp,
+                                                modifier = Modifier
+                                                    .clip(c.shape(8.dp))
+                                                    .background(if (filterChanged) c.accentSubtle else c.hover)
+                                            ) {
+                                                OmmeshIcon(
+                                                    OmmeshIcons.Sliders,
+                                                    tint = if (filterChanged) c.accent else c.textMuted,
+                                                    size = 17.dp
+                                                )
+                                            }
+                                            if (filterChanged) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .align(Alignment.TopEnd)
+                                                        .offset(x = (-4).dp, y = 4.dp)
+                                                        .size(7.dp)
+                                                        .clip(CircleShape)
+                                                        .background(c.accent)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Active filter chips strip (1-to-1 with `ActiveFilters` in Mesh.tsx: only kind & sort order;
+                            // persistent preferences like "Favourites on top" and "Hide silent" are indicated by the filter button dot).
+                            val hasActiveChips = kindFilter != NodeKindFilter.ALL || effectiveSort != NodeSortOrder.RECENT
+                            if (showDefaultListChrome && hasActiveChips) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(c.bg)
+                                        .horizontalScroll(rememberScrollState())
+                                        .padding(start = 12.dp, end = 12.dp, bottom = 6.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    if (kindFilter != NodeKindFilter.ALL) {
+                                        ActiveFilterClearChip(label = i18n(kindFilter.labelKey)) { updateKindFilter(NodeKindFilter.ALL) }
+                                    }
+                                    if (effectiveSort != NodeSortOrder.RECENT) {
+                                        ActiveFilterClearChip(label = i18n(effectiveSort.labelKey)) { updateSortOrder(NodeSortOrder.RECENT) }
+                                    }
+                                }
+                            }
+
+                            val memUse = remember(snapshot.contacts.size, snapshot.deviceInfo?.maxContacts) {
+                                TidyRuleManager.memoryUse(snapshot)
+                            }
+                            val memoryTight = TidyRuleManager.isMemoryTight(snapshot, contactsFull)
+
+                            // Sheet body: plain rectangular c.bg (no rounded-rect clip mask over LazyColumn/ScrollView!)
+                            MeshSheetBody(
+                                ui = ui,
+                                actions = sheetActions,
+                                snapshot = snapshot,
+                                controller = controller,
+                                routingEngine = routingEngine,
+                                activeRoutingTool = activeRoutingTool,
+                                pickedCell = pickedCell,
+                                coverageLayer = coverageLayer,
+                                activeSurveyTool = activeSurveyTool,
+                                surveyState = surveyState,
+                                runningSurvey = runningSurvey,
+                                filteredNodes = filteredNodes,
+                                query = query,
+                                kindFilter = kindFilter,
+                                pinnedFirst = pinnedFirst,
+                                silentDays = silentDays,
+                                hiddenSilentCount = hiddenSilentCount,
+                                showDefaultListChrome = showDefaultListChrome,
+                                memoryTight = memoryTight,
+                                memUse = memUse,
+                                contactsFull = contactsFull,
+                                activeProfileKey = activeProfileKey,
+                                savedPasswordKeys = savedPasswordKeys,
+                                appSharedPrefs = appSharedPrefs,
+                                phoneFix = phoneState.fix,
+                                self = self,
+                                selfHasPos = selfHasPos,
+                                listState = listState,
+                                sheetNestedScroll = activeNestedScroll,
+                                camera = camera,
+                                baseLat = baseLat,
+                                baseLon = baseLon,
+                                totalWidthPx = mapViewWidthPx,
+                                totalHeightPx = mapViewHeightPx,
+                                mapPadTopPx = mapPadTopPx,
+                                mapPadRightPx = mapPadRightPx,
+                                coverBottomFrac = sheetCoverFrac,
+                                scope = scope,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxWidth()
+                            )
+
+                            // Multi-select bottom action bar (`MeshPickBar`)
+                            if (ui.picking) {
+                                HorizontalDivider(color = c.border, thickness = 1.dp)
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(c.bg)
+                                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = i18n("mesh.list.count", count = visiblePickedKeys.size),
+                                        color = c.textMuted,
+                                        fontSize = 13.sp
+                                    )
+                                    OmmeshButton(
+                                        onClick = { if (visiblePickedKeys.isNotEmpty()) ui.confirmBatchDelete = true },
+                                        variant = OmmeshButtonVariant.DANGER,
+                                        enabled = visiblePickedKeys.isNotEmpty() && snapshot.status == SessionStatus.READY && ui.removingTotal == 0
+                                    ) {
+                                        Text(
+                                            text = i18n("mesh.pick.remove", "count" to visiblePickedKeys.size),
+                                            color = c.danger,
+                                            fontSize = 13.5.sp,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Web-style Node Profile: right side column in landscape, PullSheet over the map in portrait!
+                    val profileContact = activeProfileContact
+                    if (profileContact != null && activeRoutingTool == null) {
+                        MeshProfilePullSheet(
+                            profileContact = profileContact,
+                            snapshot = snapshot,
+                            controller = controller,
+                            routingEngine = routingEngine,
+                            actions = profileActions,
+                            profileSheetFracAnim = profileSheetFracAnim,
+                            profileScrollState = profileScrollState,
+                            fullSheetH = fullSheetH,
+                            fullSheetHPx = fullSheetHPx,
+                            totalHeightPx = totalHeightPx,
+                            profileHalfFrac = profileHalfFrac,
+                            fullFrac = fullFrac,
+                            sheetCornerDp = sheetCornerDp,
+                            scope = scope,
+                            onDismiss = ::dismissProfileSheet,
+                            onSettle = ::settleProfileSheet,
+                            onSetActiveProfileKey = setActiveProfileKey,
+                            sidePanelMode = isSplitLandscape
+                        )
+                    }
+
+                    if (!isSplitLandscape) {
+                        OmmeshToastBanner(
+                            text = ui.toastMsg,
+                            detail = ui.toastDetail,
+                            actionLabel = ui.toastActionLabel,
+                            onAction = ui.toastAction,
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(horizontal = 16.dp, vertical = 20.dp)
                         )
                     }
                 }
             }
+        ) { measurables, constraints ->
+            val w = constraints.maxWidth
+            val h = constraints.maxHeight
+            if (isSplitLandscape) {
+                val sideW = sidePanelTotalPx.toInt().coerceIn(0, w)
+                val mapW = (w - sideW).coerceAtLeast(0)
+                val mapPlaceable = measurables[0].measure(Constraints.fixed(mapW, h))
+                val sidePlaceable = measurables[1].measure(Constraints.fixed(sideW, h))
+                layout(w, h) {
+                    mapPlaceable.placeRelative(0, 0)
+                    sidePlaceable.placeRelative(mapW, 0)
+                }
+            } else {
+                val mapPlaceable = measurables[0].measure(Constraints.fixed(w, h))
+                val overlayPlaceable = measurables[1].measure(Constraints.fixed(w, h))
+                layout(w, h) {
+                    mapPlaceable.placeRelative(0, 0)
+                    overlayPlaceable.placeRelative(0, 0)
+                }
+            }
         }
-
-        // Web-style Node Profile PullSheet (`PullSheet` in Workspace.tsx:307-318) over the live Mesh map!
-        val profileContact = activeProfileContact
-        if (profileContact != null && activeRoutingTool == null) {
-            MeshProfilePullSheet(
-                profileContact = profileContact,
-                snapshot = snapshot,
-                controller = controller,
-                routingEngine = routingEngine,
-                actions = profileActions,
-                profileSheetFracAnim = profileSheetFracAnim,
-                profileScrollState = profileScrollState,
-                fullSheetH = fullSheetH,
-                fullSheetHPx = fullSheetHPx,
-                totalHeightPx = totalHeightPx,
-                profileHalfFrac = profileHalfFrac,
-                fullFrac = fullFrac,
-                sheetCornerDp = sheetCornerDp,
-                scope = scope,
-                onDismiss = ::dismissProfileSheet,
-                onSettle = ::settleProfileSheet,
-                onSetActiveProfileKey = setActiveProfileKey
-            )
-        }
-
-        OmmeshToastBanner(
-            text = ui.toastMsg,
-            detail = ui.toastDetail,
-            actionLabel = ui.toastActionLabel,
-            onAction = ui.toastAction,
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .padding(horizontal = 16.dp, vertical = 20.dp)
-        )
     }
 
     // Long-press on map spot menu (`openSpotMenu` in Mesh.tsx:717-743)
@@ -2423,12 +2599,18 @@ private fun MeshMapControlsColumn(
     val density = LocalDensity.current
     val haptics = LocalHapticFeedback.current
 
+    val compactHeight = totalHeightPx < 440f * density.density
     Column(
         modifier = modifier
             .let { if (!topBannerPresent) it.statusBarsPadding() else it }
-            .padding(top = 12.dp, end = 12.dp),
+            .verticalScroll(rememberScrollState())
+            .padding(
+                top = if (compactHeight) 8.dp else 12.dp,
+                end = if (compactHeight) 10.dp else 12.dp,
+                bottom = if (compactHeight) 8.dp else 0.dp
+            ),
         horizontalAlignment = Alignment.End,
-        verticalArrangement = Arrangement.spacedBy(6.dp)
+        verticalArrangement = Arrangement.spacedBy(if (compactHeight) 4.dp else 6.dp)
     ) {
         // 0. Compass reset button when map is rotated (red danger needle, isolated leaf composable)
         CompassMapControlButton(
@@ -2665,7 +2847,7 @@ private fun MeshSheetBody(
     totalHeightPx: Float,
     mapPadTopPx: Float,
     mapPadRightPx: Float,
-    sheetFracAnim: Animatable<Float, *>,
+    coverBottomFrac: Float,
     scope: kotlinx.coroutines.CoroutineScope,
     modifier: Modifier = Modifier
 ) {
@@ -2742,7 +2924,7 @@ private fun MeshSheetBody(
                                         viewW = totalWidthPx,
                                         viewH = totalHeightPx,
                                         density = density.density,
-                                        coverBottomFrac = sheetFracAnim.value,
+                                        coverBottomFrac = coverBottomFrac,
                                         scope = scope,
                                         padTopPx = mapPadTopPx,
                                         padRightPx = mapPadRightPx
@@ -3046,11 +3228,12 @@ private fun androidx.compose.foundation.layout.BoxScope.MeshProfilePullSheet(
     scope: kotlinx.coroutines.CoroutineScope,
     onDismiss: () -> Unit,
     onSettle: (Float, Float, Float) -> Unit,
-    onSetActiveProfileKey: (String?) -> Unit
+    onSetActiveProfileKey: (String?) -> Unit,
+    sidePanelMode: Boolean = false
 ) {
     val c = LocalOmmeshColors.current
     val profilePlaced = hasValidPosition(profileContact.lat, profileContact.lon)
-    if (!profilePlaced) {
+    if (!sidePanelMode && !profilePlaced) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -3108,8 +3291,13 @@ private fun androidx.compose.foundation.layout.BoxScope.MeshProfilePullSheet(
     }
 
     val profileSheetShape = c.sheetShape()
-    Column(
-        modifier = Modifier
+    val containerMod = if (sidePanelMode) {
+        Modifier
+            .fillMaxSize()
+            .padding(start = 1.dp)
+            .background(c.bg)
+    } else {
+        Modifier
             .fillMaxWidth()
             .height(fullSheetH)
             .align(Alignment.BottomCenter)
@@ -3118,37 +3306,40 @@ private fun androidx.compose.foundation.layout.BoxScope.MeshProfilePullSheet(
                 translationY = (fullSheetHPx - visPx).coerceAtLeast(0f)
             }
             .shadow(14.dp, profileSheetShape, clip = false)
-    ) {
-        // Grab handle pill (tap toggles half <-> full; drag pulls up/down/dismisses!)
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(c.bg, profileSheetShape)
-                .sheetTopBorder(c.border, sheetCornerDp)
-                .pointerInput(totalHeightPx, profileHalfFrac, fullFrac) {
-                    var lastDy = 0f
-                    detectVerticalDragGestures(
-                        onVerticalDrag = { _, dragAmount ->
-                            lastDy = dragAmount
-                            val next = (profileSheetFracAnim.value - dragAmount / totalHeightPx).coerceIn(0f, fullFrac)
-                            scope.launch { profileSheetFracAnim.snapTo(next) }
-                        },
-                        onDragEnd = { onSettle(lastDy * 60f, profileHalfFrac, fullFrac) }
-                    )
-                }
-                .clickable {
-                    val next = if (profileSheetFracAnim.value < (profileHalfFrac + fullFrac) / 2f) fullFrac else profileHalfFrac
-                    scope.launch { profileSheetFracAnim.animateTo(next, tween(210, easing = FastOutSlowInEasing)) }
-                }
-                .padding(top = 10.dp, bottom = 8.dp),
-            contentAlignment = Alignment.Center
-        ) {
+    }
+    Column(modifier = containerMod) {
+        if (!sidePanelMode) {
+            // Grab handle pill (tap toggles half <-> full; drag pulls up/down/dismisses!)
             Box(
                 modifier = Modifier
-                    .size(width = 36.dp, height = 4.dp)
-                    .clip(c.shape(999.dp))
-                    .background(c.borderStrong)
-            )
+                    .fillMaxWidth()
+                    .background(c.bg, profileSheetShape)
+                    .sheetTopBorder(c.border, sheetCornerDp)
+                    .pointerInput(totalHeightPx, profileHalfFrac, fullFrac) {
+                        var lastDy = 0f
+                        detectVerticalDragGestures(
+                            onVerticalDrag = { _, dragAmount ->
+                                lastDy = dragAmount
+                                val next = (profileSheetFracAnim.value - dragAmount / totalHeightPx).coerceIn(0f, fullFrac)
+                                scope.launch { profileSheetFracAnim.snapTo(next) }
+                            },
+                            onDragEnd = { onSettle(lastDy * 60f, profileHalfFrac, fullFrac) }
+                        )
+                    }
+                    .clickable {
+                        val next = if (profileSheetFracAnim.value < (profileHalfFrac + fullFrac) / 2f) fullFrac else profileHalfFrac
+                        scope.launch { profileSheetFracAnim.animateTo(next, tween(210, easing = FastOutSlowInEasing)) }
+                    }
+                    .padding(top = 10.dp, bottom = 8.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(width = 36.dp, height = 4.dp)
+                        .clip(c.shape(999.dp))
+                        .background(c.borderStrong)
+                )
+            }
         }
 
         Box(modifier = Modifier.weight(1f).fillMaxWidth().background(c.bg)) {
@@ -3160,10 +3351,10 @@ private fun androidx.compose.foundation.layout.BoxScope.MeshProfilePullSheet(
                 login = snapshot.logins[profileContact.publicKey.lowercase()],
                 online = snapshot.status == SessionStatus.READY,
                 muted = profileContact.conversationId in actions.mutedIds,
-                sheetMode = true,
+                sheetMode = !sidePanelMode,
                 mapBeside = true,
                 scrollState = profileScrollState,
-                scrollModifier = Modifier.nestedScroll(profileNestedScroll),
+                scrollModifier = if (sidePanelMode) Modifier else Modifier.nestedScroll(profileNestedScroll),
                 onToggleMute = { actions.onToggleMute(profileContact.conversationId) },
                 onOpenChat = {
                     val convId = profileContact.conversationId
@@ -5182,6 +5373,7 @@ private fun MeshMapCanvas(
     camera: MapCameraState,
     scope: kotlinx.coroutines.CoroutineScope,
     onUserMove: () -> Unit = {},
+    onUserPinchZoom: ((Double) -> Unit)? = null,
     onTapEmpty: () -> Unit,
     onSelectNode: (ContactRecord) -> Unit,
     onSelectGroup: (List<ContactRecord>) -> Unit,
@@ -5330,6 +5522,7 @@ private fun MeshMapCanvas(
     val currentCanTapCoverage by rememberUpdatedState(canTapCoverageCell)
     val currentDisplayedSurvey by rememberUpdatedState(displayedSurvey)
     val currentOnUserMove by rememberUpdatedState(onUserMove)
+    val currentOnUserPinchZoom by rememberUpdatedState(onUserPinchZoom)
     val currentOnTapEmpty by rememberUpdatedState(onTapEmpty)
     val currentOnSelect by rememberUpdatedState(onSelectNode)
     val currentOnSelectGroup by rememberUpdatedState(onSelectGroup)
@@ -5549,6 +5742,9 @@ private fun MeshMapCanvas(
                 density = density,
                 scope = scope,
                 onUserMove = { currentOnUserMove() },
+                onUserPinchZoom = if (onUserPinchZoom != null) {
+                    { z -> currentOnUserPinchZoom?.invoke(z) }
+                } else null,
                 tryStartHandleDrag = { downOffset, w, h ->
                     val handles = currentOverlay.handles
                     if (handles.isEmpty()) {

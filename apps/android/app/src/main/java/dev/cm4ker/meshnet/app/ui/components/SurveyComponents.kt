@@ -667,9 +667,9 @@ private fun SurveyRunView(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 16.dp, end = 8.dp),
+                .padding(start = 12.dp, end = 6.dp),
             verticalAlignment = Alignment.Top,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Box(
                 modifier = Modifier
@@ -691,7 +691,7 @@ private fun SurveyRunView(
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     Text(
                         text = OmmeshI18n.t(
@@ -701,7 +701,7 @@ private fun SurveyRunView(
                             lang = lang
                         ),
                         color = c.text,
-                        fontSize = 15.sp,
+                        fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold,
                         style = TextStyle(fontFeatureSettings = "tnum"),
                         maxLines = 1,
@@ -715,7 +715,7 @@ private fun SurveyRunView(
                             if (next) SurveyCuePlayer.play(context, heard = true)
                         },
                         active = soundEnabled,
-                        size = 34.dp
+                        size = 32.dp
                     ) {
                         OmmeshIcon(
                             if (soundEnabled) OmmeshIcons.Sound else OmmeshIcons.SoundOff,
@@ -731,7 +731,7 @@ private fun SurveyRunView(
                         OmmeshIcon(OmmeshIcons.Stop, tint = c.danger, size = 14.dp)
                         Text(i18n("tools.survey.stop"), color = c.danger, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                     }
-                    OmmeshIconButton(onClick = onCollapse, size = 34.dp) {
+                    OmmeshIconButton(onClick = onCollapse, size = 32.dp) {
                         OmmeshIcon(OmmeshIcons.ChevronDown, tint = c.textMuted, size = 18.dp)
                     }
                 }
