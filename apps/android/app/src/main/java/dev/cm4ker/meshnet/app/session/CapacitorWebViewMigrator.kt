@@ -12,6 +12,10 @@ import android.webkit.WebViewClient
 import dev.cm4ker.meshnet.app.attachments.AttachmentsEngine
 import dev.cm4ker.meshnet.app.text.OmmeshI18n
 import dev.cm4ker.meshnet.app.ui.theme.AllOmmeshThemes
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -473,8 +477,12 @@ object CapacitorMigrationConverter {
             val (snapJson, msgCount, cc) = buildSessionSnapshot(history)
             val contacts = cc.first
             val channels = cc.second
-            if (contacts == 0 && channels == 0 && msgCount == 0) continue
+            if (contacts == 0 && channels == 0 && msgCount == 0) {
+                val snapshot = JSONObject(snapJson)
+                if (snapshot.getJSONObject("logins").length() == 0 && snapshot.getJSONObject("channelRegions").length() == 0) continue
+            }
             val normKey = RadioDbStore.normalizeRadioKey(rawKey)
+            require(normKey !in snapshots) { "Two legacy radios map to one native database" }
             snapshots[normKey] = snapJson
             totalContacts += contacts
             totalChannels += channels
@@ -1266,12 +1274,12 @@ object CapacitorMigrationConverter {
  * One-shot automatic migrator from the legacy Capacitor WebView client (`dev.cm4ker.meshnet`)
  * to the native Android client (`apps/android`).
  *
- * On clean installs (no `app_webview/` directory) or subsequent launches, this marks itself done
- * without ever instantiating Android WebView (0 ms, 0 MB WebView overhead).
+ * A clean install or a previously completed migration never instantiates Android WebView.
+ * A failed attempt leaves the source alone; after repeated failures, an explicit retry is required.
  *
  * When upgrading in place over Capacitor, it spins up a single invisible `WebView` pointed at
  * Capacitor's offline origin (`https://localhost/__ommesh_migrate__`), streams IndexedDB `meshnet`
- * and `localStorage` out via `@JavascriptInterface`, imports them into `ommesh_session.db` and
+ * and `localStorage` out via `@JavascriptInterface`, imports them into per-radio SQLite files and
  * `AppSettingsStore`/`DraftsStore`/`AttachmentsEngine`, and immediately calls `webView.destroy()`.
  */
 object CapacitorWebViewMigrator {
@@ -1285,36 +1293,36 @@ object CapacitorWebViewMigrator {
     private const val MIGRATION_LS_ONLY_URL = "https://localhost/__ommesh_migrate_ls__"
     private const val BRIDGE_NAME = "__ommeshMigrate"
     private const val EXTRACTION_TIMEOUT_MS = 20_000L
-    private const val IMPORT_TIMEOUT_MS = 30_000L
+    private val migrationLock = Mutex()
+    enum class State { NOT_NEEDED, AUTOMATIC, PAUSED }
+
+    internal fun classify(done: Boolean, attempts: Int, hasSource: Boolean): State = when {
+        done || !hasSource -> State.NOT_NEEDED
+        attempts >= MAX_ATTEMPTS -> State.PAUSED
+        else -> State.AUTOMATIC
+    }
 
     /**
      * Fast filesystem-only check (never touches WebView).
-     * Returns `true` only if migration has not finished yet and legacy Capacitor WebView storage exists.
+     * Classifies eligible storage without opening it or marking the migration successful.
      */
-    fun needsMigration(context: Context): Boolean {
+    fun state(context: Context): State {
         val appCtx = context.applicationContext
         val prefs = appCtx.getSharedPreferences(AppSettingsStore.PREFS_NAME, Context.MODE_PRIVATE)
-        if (prefs.getBoolean(KEY_MIGRATED, false)) return false
-        if (prefs.getInt(KEY_ATTEMPTS, 0) >= MAX_ATTEMPTS) {
-            prefs.edit().putBoolean(KEY_MIGRATED, true).apply()
-            return false
+        val attempts = prefs.getInt(KEY_ATTEMPTS, 0)
+        val done = prefs.getBoolean(KEY_MIGRATED, false)
+        // Old v3 also wrote "done" after exhausted extraction. Do not silently
+        // rerun successful migrations: only offer recovery for identifiable failures.
+        if (done && (attempts < MAX_ATTEMPTS || prefs.getBoolean(KEY_MIGRATED_V2, false))) {
+            return State.NOT_NEEDED
         }
-        val dataDir = appCtx.filesDir.parentFile ?: return false
+        val dataDir = appCtx.filesDir.parentFile ?: return classify(false, attempts, true)
         val idbDir = File(dataDir, "app_webview/Default/IndexedDB")
         val lsDir = File(dataDir, "app_webview/Default/Local Storage")
+        // A directory that cannot be listed is not known to be empty.
+        fun mayHaveData(dir: File) = dir.exists() && (dir.listFiles()?.isNotEmpty() != false)
         val alreadyMigratedV2 = prefs.getBoolean(KEY_MIGRATED_V2, false)
-        val hasLsData = lsDir.isDirectory && (lsDir.listFiles()?.isNotEmpty() == true)
-        val hasWebViewData = if (alreadyMigratedV2) {
-            hasLsData
-        } else {
-            (idbDir.isDirectory && (idbDir.listFiles()?.isNotEmpty() == true)) || hasLsData
-        }
-        if (!hasWebViewData) {
-            // Fresh native install (or no localStorage to backfill): mark done immediately so we never touch WebView.
-            prefs.edit().putBoolean(KEY_MIGRATED, true).apply()
-            return false
-        }
-        return true
+        return classify(false, attempts, mayHaveData(lsDir) || (!alreadyMigratedV2 && mayHaveData(idbDir)))
     }
 
     /**
@@ -1324,16 +1332,23 @@ object CapacitorWebViewMigrator {
     suspend fun runMigration(
         context: Context,
         controller: OmmeshController,
-        prefs: SharedPreferences
-    ): CapacitorMigrationResult {
+        prefs: SharedPreferences,
+        manual: Boolean = false
+    ): CapacitorMigrationResult = migrationLock.withLock {
         val appCtx = context.applicationContext
-        if (!needsMigration(appCtx)) {
-            return CapacitorMigrationResult(attempted = false, succeeded = true)
+        val startingState = state(appCtx)
+        if (startingState == State.NOT_NEEDED) {
+            return@withLock CapacitorMigrationResult(attempted = false, succeeded = true)
         }
-
+        if (startingState == State.PAUSED && !manual) {
+            return@withLock CapacitorMigrationResult(false, false, error = "Automatic attempts paused")
+        }
         val alreadyMigratedV2 = prefs.getBoolean(KEY_MIGRATED_V2, false)
-        val attempt = prefs.getInt(KEY_ATTEMPTS, 0) + 1
-        prefs.edit().putInt(KEY_ATTEMPTS, attempt).apply()
+        // A manual retry buys one attempt, not another batch of automatic attempts.
+        val attempt = (prefs.getInt(KEY_ATTEMPTS, 0).coerceIn(0, MAX_ATTEMPTS) + 1).coerceAtMost(MAX_ATTEMPTS)
+        if (!withContext(Dispatchers.IO) { prefs.edit().putInt(KEY_ATTEMPTS, attempt).commit() }) {
+            return@withLock CapacitorMigrationResult(false, false, error = "Unable to save migration progress")
+        }
         Log.i(
             TAG,
             "Starting one-shot Capacitor WebView migration (attempt $attempt/$MAX_ATTEMPTS, lsOnly=$alreadyMigratedV2)"
@@ -1342,99 +1357,79 @@ object CapacitorWebViewMigrator {
         val extracted = extractFromWebView(appCtx, localStorageOnly = alreadyMigratedV2)
         if (extracted == null) {
             Log.w(TAG, "WebView extraction timed out or failed")
-            if (attempt >= MAX_ATTEMPTS) {
-                prefs.edit().putBoolean(KEY_MIGRATED, true).apply()
-            }
-            return CapacitorMigrationResult(
+            return@withLock CapacitorMigrationResult(
                 attempted = true,
                 succeeded = false,
                 error = "WebView extraction failed or timed out"
             )
         }
 
-        val result = withContext(Dispatchers.IO) {
-            if (alreadyMigratedV2) {
-                val perNodeApplied = CapacitorMigrationConverter.applyPerNodeLocalStorage(
-                    localStorage = extracted.localStorage,
-                    prefs = prefs,
-                    context = appCtx
-                )
-                prefs.edit().putBoolean(KEY_MIGRATED, true).apply()
-                Log.i(TAG, "Capacitor v3 per-node settings backfill finished: settings=$perNodeApplied")
-                return@withContext CapacitorMigrationResult(
-                    attempted = true,
-                    succeeded = true,
-                    settingsKeysApplied = perNodeApplied
-                )
-            }
-
-            val alreadyMigratedSettings = prefs.getBoolean(KEY_MIGRATED_V1, false)
-            val (settingsApplied, draftsApplied) = if (alreadyMigratedSettings) {
-                CapacitorMigrationConverter.applyPerNodeLocalStorage(
-                    localStorage = extracted.localStorage,
-                    prefs = prefs,
-                    context = appCtx
-                ) to 0
-            } else {
-                CapacitorMigrationConverter.applyLocalStorage(
-                    localStorage = extracted.localStorage,
-                    prefs = prefs,
-                    context = appCtx
-                )
-            }
-
-            val prepared = CapacitorMigrationConverter.buildAllRadioSnapshots(
-                extracted = extracted.radios,
-                localStorage = extracted.localStorage
-            )
-            var radiosMigrated = 0
-            var restoreOk = true
-
-            if (prepared.snapshotsByRadioKey.isNotEmpty()) {
-                val done = CompletableDeferred<Pair<Int, Boolean>>()
-                controller.importMigratedRadios(
-                    snapshotsByRadioKey = prepared.snapshotsByRadioKey,
-                    primaryRadioKey = prepared.primaryRadioKey
-                ) { count, ok ->
-                    done.complete(count to ok)
+        try {
+            withContext(NonCancellable + Dispatchers.IO) {
+                val prepared = CapacitorMigrationConverter.buildAllRadioSnapshots(extracted.radios, extracted.localStorage)
+                var radiosMigrated = 0
+                if (prepared.snapshotsByRadioKey.isNotEmpty()) {
+                    val done = CompletableDeferred<Pair<Int, Boolean>>()
+                    controller.importMigratedRadios(prepared.snapshotsByRadioKey, prepared.primaryRadioKey) { count, ok ->
+                        done.complete(count to ok)
+                    }
+                    // Do not race a still-running SQLite write with a retry or connection.
+                    val (count, ok) = done.await()
+                    if (!ok || count != prepared.snapshotsByRadioKey.size) {
+                        return@withContext CapacitorMigrationResult(true, false, radiosMigrated = count,
+                            error = "History could not be verified after reopening the database")
+                    }
+                    radiosMigrated = count
                 }
-                val outcome = withTimeoutOrNull(IMPORT_TIMEOUT_MS) { done.await() }
-                if (outcome != null) {
-                    radiosMigrated = outcome.first
-                    restoreOk = outcome.second
+                val alreadyMigratedSettings = prefs.getBoolean(KEY_MIGRATED_V1, false)
+                val (settingsApplied, draftsApplied) = if (alreadyMigratedV2 || alreadyMigratedSettings) {
+                    CapacitorMigrationConverter.applyPerNodeLocalStorage(
+                        localStorage = extracted.localStorage,
+                        prefs = prefs,
+                        context = appCtx
+                    ) to 0
                 } else {
-                    restoreOk = false
+                    CapacitorMigrationConverter.applyLocalStorage(
+                        localStorage = extracted.localStorage,
+                        prefs = prefs,
+                        context = appCtx
+                    )
                 }
-            }
 
-            if (restoreOk) {
-                prefs.edit()
-                    .putBoolean(KEY_MIGRATED_V2, true)
-                    .putBoolean(KEY_MIGRATED, true)
-                    .apply()
+                // The stores use apply() independently. Force a real, synchronous write to
+                // each affected file (even if a previous commit failed after updating RAM).
+                val local = extracted.localStorage
+                val otherStores = buildList {
+                    if ("meshnet.drafts" in local && !alreadyMigratedV2 && !alreadyMigratedSettings) add(DraftsStore.PREFS_NAME)
+                    if ("meshnet.attachments" in local && !alreadyMigratedV2 && !alreadyMigratedSettings) add(AttachmentsEngine.PREFS_NAME)
+                    if ("meshnet.nodeOrder.2" in local || "meshnet.nodeOrder" in local) add("ommesh_map_prefs")
+                }
+                for (name in otherStores) {
+                    val store = appCtx.getSharedPreferences(name, Context.MODE_PRIVATE)
+                    val stamp = "capacitor_import_checkpoint"
+                    check(store.edit().putBoolean(stamp, !store.getBoolean(stamp, false)).commit())
+                }
+                val recorded = recordCompletion(prefs)
+                CapacitorMigrationResult(true, recorded, prepared.primaryRadioKey, radiosMigrated,
+                    prepared.totalContacts, prepared.totalChannels, prepared.totalMessages, settingsApplied, draftsApplied,
+                    error = if (recorded) null else "Unable to save completion marker")
             }
-
-            Log.i(
-                TAG,
-                "Capacitor migration finished: ok=$restoreOk radios=$radiosMigrated/${prepared.snapshotsByRadioKey.size} " +
-                    "primary=${prepared.primaryRadioKey} contacts=${prepared.totalContacts} " +
-                    "channels=${prepared.totalChannels} messages=${prepared.totalMessages} " +
-                    "settings=$settingsApplied drafts=$draftsApplied"
-            )
-            CapacitorMigrationResult(
-                attempted = true,
-                succeeded = restoreOk,
-                radioKey = prepared.primaryRadioKey,
-                radiosMigrated = radiosMigrated,
-                contactsCount = prepared.totalContacts,
-                channelsCount = prepared.totalChannels,
-                messagesCount = prepared.totalMessages,
-                settingsKeysApplied = settingsApplied,
-                draftsApplied = draftsApplied
-            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Import failed; legacy data left in place", e)
+            CapacitorMigrationResult(true, false, error = "Import failed")
         }
+    }
 
-        return result
+    internal fun recordCompletion(prefs: SharedPreferences): Boolean {
+        val priorV2 = prefs.getBoolean(KEY_MIGRATED_V2, false)
+        val priorV3 = prefs.getBoolean(KEY_MIGRATED, false)
+        if (prefs.edit().putBoolean(KEY_MIGRATED_V2, true).putBoolean(KEY_MIGRATED, true).commit()) return true
+        // SharedPreferences modifies RAM even when a disk commit fails. Undo that change
+        // before a same-process manual retry checks the state and mistakenly skips import.
+        prefs.edit().putBoolean(KEY_MIGRATED_V2, priorV2).putBoolean(KEY_MIGRATED, priorV3).apply()
+        return false
     }
 
     private data class WebViewDump(
@@ -1466,7 +1461,7 @@ object CapacitorWebViewMigrator {
                         val k = keys.next()
                         localStorageMap[k] = obj.optString(k, "")
                     }
-                }.onFailure { Log.w(TAG, "Failed to parse localStorage dump", it) }
+                }.onFailure { Log.w(TAG, "Failed to parse localStorage dump", it); finish(false) }
             }
 
             @JavascriptInterface
@@ -1550,11 +1545,13 @@ object CapacitorWebViewMigrator {
                 localStorage = HashMap(localStorageMap),
                 radios = radios
             )
-        } catch (t: Throwable) {
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Exception) {
             Log.e(TAG, "WebView extraction crashed", t)
             return null
         } finally {
-            withContext(Dispatchers.Main) {
+            withContext(NonCancellable + Dispatchers.Main) {
                 runCatching {
                     webView?.let { wv ->
                         wv.stopLoading()
@@ -1581,33 +1578,33 @@ object CapacitorWebViewMigrator {
           try {
             // 1. Export all meshnet.* keys from localStorage
             const ls = {};
-            try {
-              for (let i = 0; i < localStorage.length; i++) {
-                const k = localStorage.key(i);
-                if (k && k.startsWith("meshnet.")) {
-                  const v = localStorage.getItem(k);
-                  if (v !== null) ls[k] = v;
-                }
+            for (let i = 0; i < localStorage.length; i++) {
+              const k = localStorage.key(i);
+              if (k && k.startsWith("meshnet.")) {
+                const v = localStorage.getItem(k);
+                if (v !== null) ls[k] = v;
               }
-            } catch (_) {}
+            }
             bridge.onLocalStorage(JSON.stringify(ls));
 
             // 2. Open IndexedDB("meshnet") read-only if present
             const openReq = indexedDB.open("meshnet");
             let createdFresh = false;
-            openReq.onupgradeneeded = () => {
-              // Database did not exist yet; abort creation so we don't leave an empty DB behind.
-              createdFresh = true;
-              try { openReq.transaction.abort(); } catch (_) {}
-            };
-            const db = await new Promise((resolve) => {
+            const db = await new Promise((resolve, reject) => {
+              openReq.onupgradeneeded = event => {
+                // With no version requested, oldVersion=0 means the DB does not exist.
+                createdFresh = event.oldVersion === 0;
+                try { openReq.transaction.abort(); } catch (err) { reject(err); }
+              };
               openReq.onsuccess = () => resolve(openReq.result);
-              openReq.onerror = () => resolve(null);
+              openReq.onerror = () => (createdFresh && openReq.error && openReq.error.name === "AbortError")
+                ? resolve(null) : reject(openReq.error || new Error("Cannot open history"));
+              openReq.onblocked = () => reject(new Error("History database is busy"));
             });
-            if (!db || createdFresh || !db.objectStoreNames.contains("radios")) {
-              if (db) try { db.close(); } catch (_) {}
-              bridge.onDone();
-              return;
+            if (!db && createdFresh) { bridge.onDone(); return; }
+            if (!db.objectStoreNames.contains("radios")) {
+              db.close();
+              throw new Error("Unrecognized history database");
             }
 
             const readReq = (req) => new Promise((resolve, reject) => {
@@ -1623,7 +1620,10 @@ object CapacitorWebViewMigrator {
             const radioSet = new Set();
             for (const k of allKeys) {
               if (k.startsWith("history:")) radioSet.add(k.slice("history:".length));
-              else if (!k.includes(":")) radioSet.add(k);
+              else if (k.startsWith("messages:")) {
+                const end = k.lastIndexOf(":");
+                if (end > "messages:".length) radioSet.add(k.slice("messages:".length, end));
+              } else if (!k.includes(":")) radioSet.add(k);
             }
 
             for (const rk of radioSet) {
@@ -1635,18 +1635,20 @@ object CapacitorWebViewMigrator {
               ]);
 
               if (head && typeof head === "object") {
-                const parts = typeof head.parts === "number" && head.parts > 0 ? head.parts : 0;
+                const parts = head.parts;
+                if (!Number.isSafeInteger(parts) || parts < 0) throw new Error("Invalid history part count");
                 bridge.onRadioMeta(rk, JSON.stringify(head), false);
                 for (let n = 0; n < parts; n++) {
                   const ptx = db.transaction("radios", "readonly");
                   const partKey = "messages:" + rk + ":" + String(n).padStart(6, "0");
                   const chunk = await readReq(ptx.objectStore("radios").get(partKey));
-                  if (Array.isArray(chunk) && chunk.length > 0) {
-                    bridge.onMessagesChunk(rk, n, JSON.stringify(chunk));
-                  }
+                  if (!Array.isArray(chunk)) throw new Error("History part missing or unreadable");
+                  bridge.onMessagesChunk(rk, n, JSON.stringify(chunk));
                 }
               } else if (whole && typeof whole === "object") {
                 bridge.onRadioMeta(rk, JSON.stringify(whole), true);
+              } else {
+                throw new Error("History record disappeared");
               }
             }
 
@@ -1667,15 +1669,13 @@ object CapacitorWebViewMigrator {
           if (!bridge) return;
           try {
             const ls = {};
-            try {
-              for (let i = 0; i < localStorage.length; i++) {
-                const k = localStorage.key(i);
-                if (k && k.startsWith("meshnet.")) {
-                  const v = localStorage.getItem(k);
-                  if (v !== null) ls[k] = v;
-                }
+            for (let i = 0; i < localStorage.length; i++) {
+              const k = localStorage.key(i);
+              if (k && k.startsWith("meshnet.")) {
+                const v = localStorage.getItem(k);
+                if (v !== null) ls[k] = v;
               }
-            } catch (_) {}
+            }
             bridge.onLocalStorage(JSON.stringify(ls));
             bridge.onDone();
           } catch (err) {

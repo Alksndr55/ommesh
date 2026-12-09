@@ -2203,50 +2203,42 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
         primaryRadioKey: String?,
         onDone: (Int, Boolean) -> Unit = { _, _ -> }
     ) {
-        sessionHandler.post {
-            if (snapshotsByRadioKey.isEmpty()) {
-                if (primaryRadioKey != null) {
-                    switchSessionDbOnWorker(primaryRadioKey, publish = true)
+        val queued = sessionHandler.post {
+            var imported = 0
+            var ok = true
+            var detached = false
+            try {
+                sessionRef?.let { prev ->
+                    // Keep the active session alive if its own pending data cannot be saved.
+                    check(prev.flushDb().none { it is SessionAction.Log })
+                    prev.close()
                 }
-                main.post { onDone(0, true) }
-                return@post
-            }
-
-            sessionRef?.let { prev ->
-                runCatching { prev.flushDb() }
-                runCatching { prev.close() }
-            }
-            sessionRef = null
-
-            var importedCount = 0
-            var allOk = true
-            for ((rawKey, snapJson) in snapshotsByRadioKey) {
-                val normKey = RadioDbStore.normalizeRadioKey(rawKey)
-                val path = RadioDbStore.dbPath(appContext.filesDir, normKey)
-                val ok = runCatching {
-                    Session(path, "Ommesh Android").use { tempSession ->
-                        val actions = tempSession.restoreBackupJson(snapJson)
-                        val restored = actions.any { it is SessionAction.MessagesReloaded }
-                        if (restored) {
-                            tempSession.flushDb()
-                        }
-                        restored
+                sessionRef = null
+                detached = true
+                for ((key, json) in snapshotsByRadioKey) {
+                    val path = RadioDbStore.dbPath(appContext.filesDir, key)
+                    if (!importVerifiedLegacyRadio(path, json)) {
+                        ok = false
+                        break
                     }
-                }.getOrElse { err ->
-                    Log.e(TAG, "Failed importing migrated radio $normKey", err)
-                    false
+                    imported++
                 }
-                if (ok) {
-                    importedCount += 1
-                } else {
-                    allOk = false
+            } catch (e: Exception) {
+                Log.w(TAG, "Legacy history import failed", e)
+                ok = false
+            } finally {
+                if (detached) {
+                    try {
+                        switchSessionDbOnWorker(if (ok) primaryRadioKey ?: activeDbRadioKey else activeDbRadioKey, publish = true)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Could not reopen the active session after migration", e)
+                        ok = false
+                    }
                 }
+                main.post { onDone(imported, ok) }
             }
-
-            val targetKey = primaryRadioKey ?: activeDbRadioKey
-            switchSessionDbOnWorker(targetKey, publish = true)
-            main.post { onDone(importedCount, allOk) }
         }
+        if (!queued) main.post { onDone(0, false) }
     }
 
     fun cancelPeerData(peerPrefixHex: String, appId: Int, replaceKey: String? = null) {

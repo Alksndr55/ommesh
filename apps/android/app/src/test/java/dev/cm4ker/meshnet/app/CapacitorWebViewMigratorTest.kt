@@ -1,8 +1,11 @@
 package dev.cm4ker.meshnet.app
 
+import android.content.SharedPreferences
 import dev.cm4ker.meshnet.app.model.SessionSnapshot
 import dev.cm4ker.meshnet.app.session.AppSettingsStore
 import dev.cm4ker.meshnet.app.session.CapacitorMigrationConverter
+import dev.cm4ker.meshnet.app.session.CapacitorWebViewMigrator
+import dev.cm4ker.meshnet.app.session.importVerifiedLegacyRadio
 import dev.cm4ker.meshnet.app.session.DraftsStore
 import dev.cm4ker.meshnet.app.session.ExtractedRadioHistory
 import dev.cm4ker.meshnet.app.session.OmmeshAppPrefs
@@ -141,11 +144,11 @@ class CapacitorWebViewMigratorTest {
 
         val dbFile = File.createTempFile("ommesh_cap_mig_", ".db")
         try {
-            val session = Session(dbFile.absolutePath, "Ommesh Android Test")
-            val actions = session.restoreBackupJson(snapJson)
-            assertTrue("restoreBackupJson must emit MessagesReloaded", actions.any { it is SessionAction.MessagesReloaded })
-            session.flushDb()
-            session.close()
+            assertTrue(importVerifiedLegacyRadio(dbFile.absolutePath, snapJson))
+            // A retry after partial multi-radio progress must not duplicate records.
+            assertTrue(importVerifiedLegacyRadio(dbFile.absolutePath, snapJson))
+            // SQLite cannot open a child path under a regular file. A RAM-only merge is not a migration.
+            assertFalse(importVerifiedLegacyRadio(File(dbFile, "cannot-open.db").absolutePath, snapJson))
 
             // Reopen SQLite from scratch to verify full on-disk persistence
             val reopened = Session(dbFile.absolutePath, "Ommesh Android Test")
@@ -180,11 +183,57 @@ class CapacitorWebViewMigratorTest {
             assertEquals(2, chMsg.reactions.size)
             assertTrue(chMsg.reactions.any { it.emoji == "🔥" && it.by == "Alice" && it.unread && !it.mine })
             assertTrue(chMsg.reactions.any { it.emoji == "👍" && it.mine && it.relays == 2u })
+            reopened.close()
         } finally {
             dbFile.delete()
             File(dbFile.absolutePath + "-wal").delete()
             File(dbFile.absolutePath + "-shm").delete()
         }
+    }
+
+    @Test
+    fun aLoginOnlyRadioIsNotMistakenForEmptyAndImportedAliasesDoNotOverwrite() {
+        val key = "a".repeat(64)
+        val head = """{"logins":{"peer":{"ok":true,"at":1000}}}"""
+        val entry = ExtractedRadioHistory(key, head, isLegacyWhole = true)
+        val prepared = CapacitorMigrationConverter.buildAllRadioSnapshots(mapOf(key to entry), emptyMap())
+        assertEquals(setOf(key), prepared.snapshotsByRadioKey.keys)
+        val aliases = mapOf(key to entry, key.uppercase() to entry.copy(radioKey = key.uppercase()))
+        assertTrue(runCatching { CapacitorMigrationConverter.buildAllRadioSnapshots(aliases, emptyMap()) }
+            .exceptionOrNull() is IllegalArgumentException)
+    }
+
+    @Test
+    fun failedCompletionCommitCannotLookSuccessfulOnImmediateRetry() {
+        val backing = FakeSharedPreferences()
+        val failing = object : SharedPreferences by backing {
+            override fun edit(): SharedPreferences.Editor {
+                val delegate = backing.edit()
+                return object : SharedPreferences.Editor by delegate {
+                    override fun putBoolean(key: String, value: Boolean): SharedPreferences.Editor {
+                        delegate.putBoolean(key, value)
+                        return this
+                    }
+                    override fun commit(): Boolean {
+                        delegate.apply() // Android updates its memory map even on a failed disk write
+                        return false
+                    }
+                }
+            }
+        }
+        assertFalse(CapacitorWebViewMigrator.recordCompletion(failing))
+        assertFalse(backing.getBoolean("capacitor_migrated_v2", false))
+        assertFalse(backing.getBoolean("capacitor_migrated_v3", false))
+        assertTrue(CapacitorWebViewMigrator.recordCompletion(backing))
+        assertTrue(backing.getBoolean("capacitor_migrated_v3", false))
+    }
+
+    @Test
+    fun automaticRetriesPauseWithoutBeingReportedAsComplete() {
+        assertEquals(CapacitorWebViewMigrator.State.AUTOMATIC, CapacitorWebViewMigrator.classify(false, 2, true))
+        assertEquals(CapacitorWebViewMigrator.State.PAUSED, CapacitorWebViewMigrator.classify(false, 3, true))
+        assertEquals(CapacitorWebViewMigrator.State.NOT_NEEDED, CapacitorWebViewMigrator.classify(true, 3, true))
+        assertEquals(CapacitorWebViewMigrator.State.NOT_NEEDED, CapacitorWebViewMigrator.classify(false, 0, false))
     }
 
     @Test

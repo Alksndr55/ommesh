@@ -91,7 +91,7 @@ object AttachmentsEngine {
     const val MAX_SIDE: Int = 1600
     const val TARGET_BYTES: Int = 400 * 1024
 
-    private const val PREFS_NAME = "ommesh_attachments"
+    internal const val PREFS_NAME = "ommesh_attachments"
     private const val ALGORITHM = "AWS4-HMAC-SHA256"
     private const val SERVICE = "s3"
     private const val EXPIRES_S = 900
