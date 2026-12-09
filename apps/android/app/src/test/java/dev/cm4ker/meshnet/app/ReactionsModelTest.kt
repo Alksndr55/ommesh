@@ -8,6 +8,7 @@ import dev.cm4ker.meshnet.app.model.ReactionRecord
 import dev.cm4ker.meshnet.app.model.SessionSnapshot
 import dev.cm4ker.meshnet.app.model.groupReactions
 import dev.cm4ker.meshnet.app.model.ownReactionEmoji
+import dev.cm4ker.meshnet.app.ui.screens.isMessageFromBlockedSender
 import dev.cm4ker.meshnet.core.FfiMessage
 import dev.cm4ker.meshnet.core.FfiReaction
 import org.junit.Assert.assertEquals
@@ -61,6 +62,7 @@ class ReactionsModelTest {
             id = "m-1",
             conversation = "ch:0",
             isOut = true,
+            roomAuthorPrefix = null,
             text = "hello",
             senderName = null,
             timestamp = 1_730_000_000u,
@@ -112,6 +114,16 @@ class ReactionsModelTest {
         val snap = SessionSnapshot.fromMetaJson(json, mapOf("ch:0" to listOf(MessageRecord.fromFfi(ffiMsg))))
         assertEquals("m-1", snap.unreadReactions["ch:0"])
         val msg = snap.messages["ch:0"]!!.single()
+        assertNull(msg.roomAuthorPrefix)
+        val roomPost = MessageRecord.fromFfi(ffiMsg.copy(
+            conversation = "c:room", isOut = false, senderName = "Alice", roomAuthorPrefix = "aaaaaaaa"
+        ))
+        assertEquals("aaaaaaaa", roomPost.roomAuthorPrefix)
+        assertEquals("Alice", roomPost.senderName)
+        val blocked = setOf("k:aaaaaaaa")
+        assertTrue(isMessageFromBlockedSender(roomPost.conversation, roomPost, blocked, contactType = 3))
+        val legacy = roomPost.copy(senderName = "aaaaaaaa", roomAuthorPrefix = null)
+        assertFalse(isMessageFromBlockedSender(legacy.conversation, legacy, blocked, contactType = 3))
         assertEquals(MessageStatus.UNCONFIRMED, msg.status)
         assertEquals(2, msg.reactions.size)
         assertEquals("❤️", msg.reactions[0].emoji)

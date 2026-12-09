@@ -185,14 +185,14 @@ internal fun isMessageFromBlockedSender(
     contactType: Int = 0
 ): Boolean {
     if (blocked.isEmpty() || msg.direction == MessageDirection.OUT) return false
+    msg.roomAuthorPrefix?.let { return AppSettingsStore.roomBlockId(it) in blocked }
     val sender = msg.senderName?.takeIf { it.isNotBlank() } ?: return false
     if (convId.startsWith("ch:")) {
         val id = AppSettingsStore.channelBlockId(sender) ?: return false
         return id in blocked
     }
     if (contactType == 3) {
-        val keyId = AppSettingsStore.roomBlockId(sender)
-        if (keyId != null && keyId in blocked) return true
+        // Historical rows have no author prefix; don't infer a key from the display name.
         val nameId = AppSettingsStore.channelBlockId(sender)
         if (nameId != null && nameId in blocked) return true
     }

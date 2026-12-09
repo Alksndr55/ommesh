@@ -659,11 +659,13 @@ private fun isSenderBlockedInChat(
     conversationId: String,
     isChannel: Boolean,
     legacyBlockedSenders: Set<String>,
-    senderName: String?
+    senderName: String?,
+    roomAuthorPrefix: String? = null
 ): Boolean {
-    if (senderName.isNullOrBlank()) return false
-    if (AppSettingsStore.isSenderBlocked(appPrefs, conversationId, senderName)) return true
-    return isChannel && senderName in legacyBlockedSenders
+    if (AppSettingsStore.isSenderBlocked(
+            appPrefs, conversationId, senderName, roomAuthorPrefix, isSignedRoomPost = roomAuthorPrefix != null
+        )) return true
+    return isChannel && senderName != null && senderName in legacyBlockedSenders
 }
 
 private fun isReactionBlockedInChat(
@@ -1128,7 +1130,11 @@ private class ConversationActions(
         hideKeyboard()
         val sender = msg.senderName?.ifBlank { null }
         if (sender != null && !ui.selecting) {
-            val found = config.snapshot.contacts.filter { it.name.equals(sender, ignoreCase = true) }
+            val prefix = msg.roomAuthorPrefix
+            val found = config.snapshot.contacts.filter {
+                if (prefix != null) it.publicKey.startsWith(prefix, ignoreCase = true)
+                else it.name.equals(sender, ignoreCase = true)
+            }
             when {
                 found.size == 1 && callbacks.onOpenContactProfile != null ->
                     callbacks.onOpenContactProfile.invoke(found[0].publicKey)
@@ -1389,8 +1395,8 @@ private fun rememberConversationDerived(
         buildChatDisplayItems(
             messages = messages,
             isBlocked = { m ->
-                isChannel && m.direction == MessageDirection.IN &&
-                    isSenderBlockedInChat(appPrefs, conversationId, isChannel, ui.legacyBlockedSenders, m.senderName)
+                m.direction == MessageDirection.IN &&
+                    isSenderBlockedInChat(appPrefs, conversationId, isChannel, ui.legacyBlockedSenders, m.senderName, m.roomAuthorPrefix)
             },
             unfoldedRunIds = ui.unfoldedHiddenRuns
         )
@@ -1769,7 +1775,7 @@ private fun rememberComposerMetrics(
             for (i in derived.messages.lastIndex downTo startIdx) {
                 val s = derived.messages[i].senderName
                 if (!s.isNullOrBlank() && !s.equals(selfN, ignoreCase = true) &&
-                    !isSenderBlockedInChat(appPrefs, config.conversationId, derived.isChannel, ui.legacyBlockedSenders, s)
+                    !isSenderBlockedInChat(appPrefs, config.conversationId, derived.isChannel, ui.legacyBlockedSenders, s, derived.messages[i].roomAuthorPrefix)
                 ) {
                     seen.add(s)
                     if (seen.size >= 64) break

@@ -4804,3 +4804,46 @@ fn last_heard_at_tracks_raw_adverts_reappearing_removed_contacts_acks_and_replie
         Some(now + 10_000)
     );
 }
+
+#[test]
+fn room_author_is_separate_from_conversation_and_only_unique_prefix_gets_a_name() {
+    let now = 1_730_000_500_000;
+    let mut s = MeshSession::new("Android");
+    complete_handshake(&mut s, now);
+    let room = [0xDD; 32];
+    let drain = |s: &mut MeshSession, sender: &[u8], author: Option<[u8; 4]>, at: i64| {
+        let start = s.on_frame(&[PUSH_MSG_WAITING], at);
+        ack_writes(s, &start, at);
+        let mut f = ByteWriter::new();
+        f.u8(RESP_CONTACT_MSG_RECV_V3).i8(20).zeros(2).bytes(sender).u8(0)
+            .u8(if author.is_some() { TXT_TYPE_SIGNED_PLAIN } else { TXT_TYPE_PLAIN })
+            .u32((at / 1000) as u32);
+        if let Some(prefix) = author { f.bytes(&prefix); }
+        f.string("Hello");
+        let actions = s.on_frame(&f.into_bytes(), at + 1);
+        ack_writes(s, &actions, at + 1);
+        s.on_frame(&[RESP_NO_MORE_MESSAGES], at + 2);
+    };
+    drain(&mut s, &[0xAA; 6], None, now + 10);
+    // Learn the room after this post; migration must move the conversation, not rename its author.
+    drain(&mut s, &room[..6], Some([0xAA; 4]), now + 1000);
+    s.on_frame(&build_contact_frame(PUSH_NEW_ADVERT, "Town Hall", &room, ADV_TYPE_ROOM), now + 1010);
+    drain(&mut s, &room[..6], Some([0xCC; 4]), now + 2000);
+    let mut alex = [0xAB; 32];
+    alex[..4].fill(0xAA);
+    s.on_frame(&build_contact_frame(PUSH_NEW_ADVERT, "Alex", &alex, ADV_TYPE_CHAT), now + 2010);
+    drain(&mut s, &room[..6], Some([0xAA; 4]), now + 3000);
+
+    let snap = s.snapshot();
+    let direct = &snap.messages[&contact_conversation(&"aa".repeat(32))][0];
+    assert_eq!(direct.sender_name.as_deref(), Some("Alice"));
+    assert_eq!(direct.room_author_prefix, None);
+    let posts = &snap.messages[&contact_conversation(&"dd".repeat(32))];
+    assert_eq!(posts.len(), 3);
+    for (post, (name, prefix)) in posts.iter().zip([
+        ("Alice", "aaaaaaaa"), ("cccccccc", "cccccccc"), ("aaaaaaaa", "aaaaaaaa"),
+    ]) {
+        assert_eq!(post.sender_name.as_deref(), Some(name));
+        assert_eq!(post.room_author_prefix.as_deref(), Some(prefix));
+    }
+}

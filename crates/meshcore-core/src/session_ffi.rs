@@ -22,7 +22,7 @@ use meshcore_domain::routing::{NeighbourFilter, NeighbourSort, PingWay};
 use meshcore_domain::storage::{
     StorageBuffer, StorageOp, StoredMessageBlob, DEFAULT_BUFFERED_FLUSH_THRESHOLD,
 };
-use meshcore_protocol::codes::{PUB_KEY_PREFIX_SIZE, TXT_TYPE_PLAIN};
+use meshcore_protocol::codes::{PUB_KEY_PREFIX_SIZE, TXT_TYPE_PLAIN, TXT_TYPE_SIGNED_PLAIN};
 use meshcore_protocol::commands::OtherParams;
 use meshcore_protocol::frames::DeviceInfo;
 use meshcore_protocol::push::PushThreshold;
@@ -85,6 +85,7 @@ pub struct FfiMessage {
     pub attempt: u32,
     pub max_attempts: u32,
     pub next_retry_at: Option<i64>,
+    pub room_author_prefix: Option<String>,
 }
 
 impl From<&MessageRecord> for FfiMessage {
@@ -121,6 +122,7 @@ impl From<&MessageRecord> for FfiMessage {
             attempt: u32::from(m.attempt),
             max_attempts: m.max_attempts,
             next_retry_at: m.next_retry_at,
+            room_author_prefix: m.room_author_prefix.clone(),
         }
     }
 }
@@ -758,6 +760,7 @@ fn open_db(path: &str) -> rusqlite::Result<Connection> {
              direction INTEGER NOT NULL,
              text TEXT NOT NULL,
              sender_name TEXT,
+             room_author_prefix TEXT,
              timestamp INTEGER NOT NULL,
              received_at INTEGER NOT NULL,
              snr REAL,
@@ -801,6 +804,7 @@ fn open_db(path: &str) -> rusqlite::Result<Connection> {
         set
     };
     for (col, ddl) in [
+        ("room_author_prefix", "ALTER TABLE messages ADD COLUMN room_author_prefix TEXT"),
         ("reactions_json", "ALTER TABLE messages ADD COLUMN reactions_json TEXT"),
         ("attempt", "ALTER TABLE messages ADD COLUMN attempt INTEGER NOT NULL DEFAULT 0"),
         ("echoes_json", "ALTER TABLE messages ADD COLUMN echoes_json TEXT"),
@@ -930,7 +934,7 @@ fn load_all_messages(conn: &Connection) -> rusqlite::Result<BTreeMap<String, Vec
         "SELECT id, conversation, direction, text, sender_name, timestamp, received_at,
                 snr, hops, status, ack_tag, round_trip_ms, error, reactions_json, attempt,
                 echoes_json, route_hex, flood, original, sent_at, max_attempts, next_retry_at,
-                past_ack_tags_json, past_stamps_json, channel_fingerprint
+                past_ack_tags_json, past_stamps_json, channel_fingerprint, room_author_prefix
          FROM messages
          ORDER BY seq ASC",
     )?;
@@ -964,6 +968,7 @@ fn load_all_messages(conn: &Connection) -> rusqlite::Result<BTreeMap<String, Vec
             },
             text: row.get(3)?,
             sender_name: row.get(4)?,
+            room_author_prefix: row.get("room_author_prefix")?,
             timestamp: ts_u32,
             received_at: row.get(6)?,
             snr: row.get(7)?,
@@ -1063,6 +1068,7 @@ fn upsert_message_row(
         encode_u32_vec_json(&m.past_ack_tags),
         encode_u32_vec_json(&m.past_stamps),
         m.channel_fingerprint,
+        m.room_author_prefix,
     ])?;
     Ok(())
 }
@@ -1071,14 +1077,15 @@ const SQL_UPSERT_MESSAGE: &str = "INSERT INTO messages
      (id, conversation, direction, text, sender_name, timestamp, received_at,
       snr, hops, status, ack_tag, round_trip_ms, error, reactions_json, attempt,
       echoes_json, route_hex, flood, original, sent_at, max_attempts, next_retry_at,
-      past_ack_tags_json, past_stamps_json, channel_fingerprint)
+      past_ack_tags_json, past_stamps_json, channel_fingerprint, room_author_prefix)
      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-             ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)
+             ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)
      ON CONFLICT(id) DO UPDATE SET
        conversation = excluded.conversation,
        direction = excluded.direction,
        text = excluded.text,
        sender_name = excluded.sender_name,
+       room_author_prefix = excluded.room_author_prefix,
        timestamp = excluded.timestamp,
        received_at = excluded.received_at,
        snr = excluded.snr,
@@ -3276,12 +3283,16 @@ fn build_write_history_input(
             },
             text: m.text.clone(),
             sender: m.sender_name.clone(),
-            sender_prefix: None,
+            sender_prefix: m.room_author_prefix.clone(),
             timestamp: m.timestamp,
             received_at: m.received_at,
             snr: m.snr,
             hops: m.hops.map(|h| h.min(63) as u8),
-            txt_type: TXT_TYPE_PLAIN,
+            txt_type: if m.room_author_prefix.is_some() {
+                TXT_TYPE_SIGNED_PLAIN
+            } else {
+                TXT_TYPE_PLAIN
+            },
             status: if m.direction == MessageDirection::Out {
                 Some(match m.status {
                     MessageStatus::Sending => HistoryMessageStatus::Sending,
@@ -3417,6 +3428,7 @@ fn import_history_source(
             };
             let sender_prefix: Option<String> = match m.direction {
                 MessageDirection::Out => Some(target_self.prefix.clone()),
+                MessageDirection::In if m.room_author_prefix.is_some() => m.room_author_prefix.clone(),
                 MessageDirection::In => {
                     if let Some(rest) = m.conversation.strip_prefix("c:") {
                         Some(rest.chars().take(PUB_KEY_PREFIX_SIZE * 2).collect())
@@ -3528,6 +3540,14 @@ fn import_history_source(
             },
             text: m.text,
             sender_name: m.sender,
+            // Only portable history explicitly marked as a room post can carry the author.
+            room_author_prefix: m.sender_prefix.filter(|prefix| {
+                m.direction == HistoryDirection::In
+                    && m.txt_type == TXT_TYPE_SIGNED_PLAIN
+                    && !m.conversation.starts_with("ch:")
+                    && prefix.len() == 8
+                    && prefix.bytes().all(|b| b.is_ascii_hexdigit())
+            }),
             timestamp: m.timestamp,
             received_at: m.received_at,
             snr: m.snr,
@@ -4019,6 +4039,7 @@ mod tests {
             direction: MessageDirection::Out,
             text: text.to_string(),
             sender_name: Some("SelfNode".to_string()),
+            room_author_prefix: None,
             timestamp: ts,
             received_at: i64::from(ts) * 1000,
             snr: None,
@@ -4426,7 +4447,7 @@ mod tests {
     #[test]
     fn export_history_json_and_restore_backup_json_roundtrip() {
         use meshcore_domain::history::{read_history, HISTORY_FORMAT, HISTORY_VERSION};
-        use meshcore_protocol::codes::RESP_CONTACT;
+        use meshcore_protocol::codes::{RESP_CONTACT, RESP_CONTACT_MSG_RECV_V3};
 
         let path_src = crate::store::scratch("session-history-export-src");
         let path_dst = crate::store::scratch("session-history-export-dst");
@@ -4525,6 +4546,17 @@ mod tests {
             sent.u8(RESP_SENT).u8(0).u32(99).u32(2000);
             s.from_radio(sent.into_bytes(), now + 3_002);
 
+            // Room forwarded by an as-yet unknown peer. Its author is Bob, not the room.
+            let wait = s.from_radio(vec![PUSH_MSG_WAITING], now + 4_000);
+            ack_first_write(&s, &wait, now + 4_001);
+            let mut post = ByteWriter::new();
+            post.u8(RESP_CONTACT_MSG_RECV_V3).i8(20).zeros(2).bytes(&[0xDD; 6]).u8(0)
+                .u8(TXT_TYPE_SIGNED_PLAIN).u32((now / 1000) as u32 + 4)
+                .bytes(&bob[..4]).string("room announcement");
+            let received = s.from_radio(post.into_bytes(), now + 4_002);
+            ack_first_write(&s, &received, now + 4_003);
+            s.from_radio(vec![RESP_NO_MORE_MESSAGES], now + 4_004);
+
             let hist = s
                 .export_history_json("Ommesh Test".into(), now + 5_000)
                 .expect("export_history_json must succeed once self_info exists");
@@ -4544,7 +4576,12 @@ mod tests {
         assert_eq!(parsed.channels[0].secret, "11".repeat(16));
         assert_eq!(parsed.contacts.len(), 1);
         assert_eq!(parsed.contacts[0].name.as_deref(), Some("Bob"));
-        assert_eq!(parsed.messages.len(), 3);
+        assert_eq!(parsed.messages.len(), 4);
+        let room_post = parsed.messages.iter().find(|m| m.text == "room announcement").unwrap();
+        assert_eq!(room_post.room_post, Some(true));
+        let author = room_post.from.as_ref().unwrap();
+        assert_eq!(author.name.as_deref(), Some("Bob"));
+        assert_eq!(author.key.as_deref(), Some("bbbbbbbb"));
 
         // Round-trip into a brand-new SQLite-backed Session via restore_backup_json.
         {
@@ -4555,9 +4592,9 @@ mod tests {
                     .iter()
                     .filter(|a| matches!(a, SessionAction::MessageAdded { .. }))
                     .count()
-                    == 3
+                    == 4
             );
-            assert_eq!(s_dst.total_message_count(), 3);
+            assert_eq!(s_dst.total_message_count(), 4);
 
             // Re-importing the exact same history (or wrapped in ommesh-backup) must deduplicate cleanly.
             let wrapped = format!(
@@ -4571,17 +4608,23 @@ mod tests {
                     .count(),
                 0
             );
-            assert_eq!(s_dst.total_message_count(), 3);
+            assert_eq!(s_dst.total_message_count(), 4);
         }
 
         // Reopen destination DB from disk and verify contacts, channels, and messages persisted.
         let s_reopen = Session::new(path_dst, "Ommesh".into());
-        assert_eq!(s_reopen.total_message_count(), 3);
+        assert_eq!(s_reopen.total_message_count(), 4);
         let meta: MetaSnapshot = serde_json::from_str(&s_reopen.meta_snapshot_json()).unwrap();
         assert_eq!(meta.contacts.len(), 1);
         assert_eq!(meta.contacts[0].name, "Bob");
         assert_eq!(meta.channels.len(), 1);
         assert_eq!(meta.channels[0].secret, "11".repeat(16));
+        let reopened_rows = s_reopen.all_messages_page(0, 10);
+        let reopened_post = reopened_rows.iter().find(|m| m.text == "room announcement").unwrap();
+        assert_eq!(reopened_post.conversation, "p:dddddddddddd");
+        assert_eq!(reopened_post.sender_name.as_deref(), Some("Bob"));
+        assert_eq!(reopened_post.room_author_prefix.as_deref(), Some("bbbbbbbb"));
+        assert!(reopened_rows.iter().filter(|m| m.id != reopened_post.id).all(|m| m.room_author_prefix.is_none()));
         let texts: Vec<String> = s_reopen
             .all_messages_page(0, 10)
             .into_iter()
@@ -4627,7 +4670,7 @@ mod tests {
         let s_legacy = Session::new(path_legacy, "Ommesh".into());
         let actions = s_legacy.restore_backup_json(legacy_snapshot_json);
         assert!(actions.iter().any(|a| matches!(a, SessionAction::StateChanged)));
-        assert_eq!(s_legacy.total_message_count(), 3);
+        assert_eq!(s_legacy.total_message_count(), 4);
 
         // Verify domain_history_file_name helper.
         assert_eq!(

@@ -3584,7 +3584,7 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
                 lastNotifyByConv[convId] = now
                 val title = resolveConversationTitle(next, convId)
                 val decodedText = SharedDomainText.decodeLookalikes(lastMsg.text)
-                val body = if (!lastMsg.senderName.isNullOrBlank() && convId.startsWith("ch:")) {
+                val body = if (!lastMsg.senderName.isNullOrBlank() && (convId.startsWith("ch:") || lastMsg.roomAuthorPrefix != null)) {
                     "${lastMsg.senderName}: $decodedText"
                 } else {
                     decodedText
@@ -3595,22 +3595,10 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
                 } else {
                     null
                 }
-                val isSignedRoomPost = contact?.type == 3
-                val isDirect = !convId.startsWith("ch:") && !isSignedRoomPost
+                val roomSenderPrefix = lastMsg.roomAuthorPrefix
+                val isSignedRoomPost = roomSenderPrefix != null
+                val isDirect = !convId.startsWith("ch:") && contact?.type != 3 && !isSignedRoomPost
                 val isFavouriteContact = contact != null && (contact.flags and 1) != 0
-                val roomSenderPrefix = if (isSignedRoomPost) {
-                    val sn = lastMsg.senderName?.trim()
-                    when {
-                        sn != null && sn.length in 8..16 && sn.all { ch ->
-                            ch in '0'..'9' || ch in 'a'..'f' || ch in 'A'..'F'
-                        } -> sn.lowercase(Locale.ROOT)
-                        !sn.isNullOrBlank() -> next.contacts.find { c -> c.name == sn }
-                            ?.publicKey?.take(8)?.lowercase(Locale.ROOT)
-                        else -> null
-                    }
-                } else {
-                    null
-                }
                 MessageNotifier.notifyMessage(
                     context = appContext,
                     conversationId = convId,
