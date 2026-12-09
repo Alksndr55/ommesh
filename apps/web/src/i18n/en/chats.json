@@ -307,6 +307,7 @@
   "attach.tooBig": "{name} is {size}: files go up to {max}.",
   "attach.photoTooBig": "The photo is {size}: up to {max} before squeezing.",  "composer.field": "Message {name}",
   "channel.title": "Channel",
+  "channel.slotHistoryNotice": "This history is grouped by radio slot {slot}. If the slot changed channels, older messages may be from another channel. Check before quoting or forwarding them.",
   "channel.gone": "The radio no longer has this channel.",
   "channel.goneTitle": "This channel is not on the radio.",
   "channel.goneText": "A message from here would go without a key, so you can't write here.",

@@ -2318,6 +2318,12 @@ private suspend fun scrollListToBottom(listState: LazyListState, lastIndex: Int)
     }
 }
 
+/** Slot history is not proof of channel identity. Only active slot histories need this context. */
+internal fun channelHistoryNoticeSlot(conversationId: String, hasMessages: Boolean, slotExists: Boolean): Int? {
+    if (!hasMessages || !slotExists || !conversationId.startsWith("ch:")) return null
+    return conversationId.removePrefix("ch:").toIntOrNull()?.takeIf { it in 0..255 }
+}
+
 @Composable
 private fun ConversationMainContent(
     config: ConversationConfig,
@@ -2344,6 +2350,20 @@ private fun ConversationMainContent(
                 actions = actions,
                 callbacks = callbacks
             )
+
+            channelHistoryNoticeSlot(
+                config.conversationId, derived.messages.isNotEmpty(), derived.channelExists
+            )?.let { slot ->
+                Text(
+                    text = i18n("chats.channel.slotHistoryNotice", "slot" to slot),
+                    modifier = Modifier.fillMaxWidth()
+                        .background(c.warning.copy(alpha = 0.1f))
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    color = c.text,
+                    fontSize = 12.sp,
+                    lineHeight = 16.sp
+                )
+            }
 
             ConversationMessageFeed(
                 config = config,

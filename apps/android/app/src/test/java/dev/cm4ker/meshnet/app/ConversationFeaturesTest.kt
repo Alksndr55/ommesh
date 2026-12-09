@@ -39,6 +39,7 @@ import dev.cm4ker.meshnet.app.ui.components.parseRouteHashes
 import dev.cm4ker.meshnet.app.ui.components.placeBearingDeg
 import dev.cm4ker.meshnet.app.ui.components.placeDistanceKm
 import dev.cm4ker.meshnet.app.ui.components.resolveRadioGpsPosition
+import dev.cm4ker.meshnet.app.ui.screens.channelHistoryNoticeSlot
 import dev.cm4ker.meshnet.app.ui.screens.jumboEmojiFontSp
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -48,6 +49,17 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ConversationFeaturesTest {
+
+    @Test
+    fun slotHistoryNoticeFollowsPopulatedChannelViewOnly() {
+        assertEquals(0, channelHistoryNoticeSlot("ch:0", hasMessages = true, slotExists = true))
+        assertEquals(3, channelHistoryNoticeSlot("ch:3", hasMessages = true, slotExists = true))
+        assertNull(channelHistoryNoticeSlot("ch:3", hasMessages = false, slotExists = true))
+        assertNull(channelHistoryNoticeSlot("ch:3", hasMessages = true, slotExists = false))
+        for (conversation in listOf("c:alice", "p:abcd", "ch:-1", "ch:300")) {
+            assertNull(channelHistoryNoticeSlot(conversation, hasMessages = true, slotExists = true))
+        }
+    }
 
     private fun sampleMsg(
         id: String,
