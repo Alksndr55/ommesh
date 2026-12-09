@@ -493,9 +493,18 @@ impl SessionInner {
         if now_ms > 0 {
             self.pending_ts = now_ms;
         }
-        self.flush_and_ack(now_ms, &mut actions);
+        let flush = self.flush_pending_db();
+        if matches!(flush, Ok(DbFlush::Committed)) {
+            self.append_peer_saved_actions(now_ms, &mut actions);
+        }
         actions.push(SessionAction::MetaChanged);
-        actions.push(SessionAction::MessagesReloaded);
+        match flush {
+            Err(line) => actions.push(SessionAction::Log { line }),
+            Ok(_) => {
+                // Callers use this result to confirm that the replacement survived commit.
+                actions.push(SessionAction::MessagesReloaded);
+            }
+        }
         actions
     }
 
@@ -2608,7 +2617,12 @@ impl Session {
             existing_channel_secrets: &existing_channel_secrets,
             now_ms: ts,
         };
-        let (summary, _) = plan_restore(&file, &target);
+        let (mut summary, _) = plan_restore(&file, &target);
+        // Android stores histories by confirmed public key. Identity changes use the
+        // standalone key workflow; no history is attached to an unconfirmed key.
+        if !summary.same_radio {
+            summary.available_parts.retain(|p| p != "key" && p != "chats");
+        }
         serde_json::to_string(&summary).ok()
     }
 
@@ -2638,12 +2652,10 @@ impl Session {
             .is_some_and(|s| s.public_key.eq_ignore_ascii_case(&file.radio.public_key));
         let mut needs_reboot = false;
 
-        if chosen.contains("key") && !same_radio {
-            if let Some(ref k) = file.key {
-                let effs = inner.session.import_private_key(&k.private_key, ts);
-                actions.extend(inner.apply(effs, ts));
-                needs_reboot = true;
-            }
+        if !same_radio && (chosen.contains("key") || chosen.contains("chats")) {
+            return vec![SessionAction::Log {
+                line: "Restore the key separately, reconnect, then select the backup again".into(),
+            }];
         }
 
         if chosen.contains("settings") {
@@ -2771,19 +2783,13 @@ impl Session {
             }
         }
 
-        if chosen.contains("chats") && (same_radio || (chosen.contains("key") && file.key.is_some()))
-        {
-            let mut source = PlanImportSource::from_history_file(file.history.clone());
-            if !same_radio {
-                // Target radio is adopting the backup's identity via `key` (reboots right after);
-                // allow bringing its chats in immediately so they're persisted before reconnect.
-                source.radio_key = None;
-            }
+        if chosen.contains("chats") && same_radio {
+            let source = PlanImportSource::from_history_file(file.history.clone());
             let (imp_actions, _) = import_history_source(&mut inner, source, ts);
             actions.extend(imp_actions);
         }
 
-        if (chosen.contains("key") && !same_radio) || (same_radio && chosen.contains("settings")) {
+        if same_radio && chosen.contains("settings") {
             if !file.radio.name.is_empty()
                 && meta.self_info.as_ref().map(|s| s.name.as_str())
                     != Some(file.radio.name.as_str())
@@ -5292,65 +5298,39 @@ mod tests {
         assert_eq!(val["radio"]["settings"]["autoAdd"]["maxHops"], 3);
         assert_eq!(val["app"]["settings"]["theme"], "olive-lcd");
 
-        // Radio B1 (different key): without "key", settings apply and another radio's chats must NOT import.
         let other_key = [0x99u8; 32];
-        let path_b1 = crate::store::scratch("session-backup-radio-b1");
-        let s_b1 = Session::new(path_b1, "Ommesh".into());
-        handshake_ffi_session(&s_b1, "RadioB1", &other_key, now + 1_000);
-        let plan_json = s_b1
-            .plan_backup_restore_json(backup_json.clone(), now + 1_100)
-            .expect("restore plan computed");
-        let plan: serde_json::Value = serde_json::from_str(&plan_json).unwrap();
-        assert_eq!(plan["sameRadio"], false);
+        let b = Session::new(path_b.clone(), "Ommesh".into());
+        handshake_ffi_session(&b, "Radio B", &other_key, now + 1_000);
+        let plan: serde_json::Value = serde_json::from_str(
+            &b.plan_backup_restore_json(backup_json.clone(), now + 1_100).unwrap()
+        ).unwrap();
         assert_eq!(plan["hasPrivateKey"], true);
-        assert_eq!(plan["messages"], 1);
+        let parts = plan["availableParts"].as_array().unwrap();
+        assert!(parts.iter().all(|p| p != "key" && p != "chats"));
 
-        let acts_no_key = s_b1.restore_backup_parts(
-            backup_json.clone(),
-            vec!["settings".into(), "chats".into()],
-            now + 1_150,
-        );
-        assert!(
-            acts_no_key.iter().any(
-                |a| matches!(a, SessionAction::SendFrame { frame, .. } if frame[0] == CMD_SET_RADIO_PARAMS)
-            ),
-            "settings restore must emit CMD_SET_RADIO_PARAMS"
-        );
-        assert!(
-            s_b1.all_messages_page(0, 10).is_empty(),
-            "chats must not import onto another radio without also restoring its key"
-        );
-        drop(s_b1);
+        // A stale caller must not begin a partial move: not even the first radio write.
+        for parts in [vec!["key", "settings", "chats"], vec!["chats", "app"]] {
+            let actions = b.restore_backup_parts(
+                backup_json.clone(), parts.into_iter().map(String::from).collect(), now + 1_200
+            );
+            assert!(!actions.iter().any(|a| matches!(a,
+                SessionAction::SendFrame { .. } | SessionAction::MessagesReloaded)));
+            assert!(b.all_messages_page(0, 10).is_empty());
+        }
+        let settings = b.restore_backup_parts(backup_json.clone(), vec!["settings".into()], now + 1_300);
+        assert!(settings.iter().any(|a| matches!(a, SessionAction::SendFrame { .. })));
+        drop(b);
+        assert!(Session::new(path_b, "Ommesh".into()).all_messages_page(0, 10).is_empty());
 
-        // Radio B2 (different key): with "key" + "channels" + "chats", private key is emitted and chats import!
-        let s_b = Session::new(path_b.clone(), "Ommesh".into());
-        handshake_ffi_session(&s_b, "RadioB", &other_key, now + 1_180);
-        let acts = s_b.restore_backup_parts(
-            backup_json,
-            vec!["key".into(), "channels".into(), "chats".into()],
-            now + 1_200,
-        );
-        assert!(
-            acts.iter().any(
-                |a| matches!(a, SessionAction::SendFrame { frame, .. } if frame[0] == CMD_IMPORT_PRIVATE_KEY)
-            ),
-            "key restore must emit CMD_IMPORT_PRIVATE_KEY"
-        );
-        assert!(
-            s_b.all_messages_page(0, 10)
-                .iter()
-                .any(|m| m.text == "backup message #1"),
-            "chats restore must import backup messages when key is restored"
-        );
-        let _ = s_b.flush_db();
-        drop(s_b);
-
-        // Verify imported backup message survived SQLite reopen on Radio B.
-        let s_b2 = Session::new(path_b, "Ommesh".into());
-        assert!(s_b2
-            .all_messages_page(0, 10)
-            .iter()
-            .any(|m| m.text == "backup message #1"));
+        // Stage two: a fresh link identifies as A, and the shell has opened A's database.
+        let confirmed_path = crate::store::scratch("session-backup-adopted-a");
+        let a = Session::new(confirmed_path.clone(), "Ommesh".into());
+        handshake_ffi_session(&a, "Radio A", &pub_key, now + 2_000);
+        let actions = a.restore_backup_parts(backup_json, vec!["chats".into()], now + 2_100);
+        assert!(actions.iter().any(|a| matches!(a, SessionAction::MessagesReloaded)));
+        drop(a);
+        assert!(Session::new(confirmed_path, "Ommesh".into()).all_messages_page(0, 10)
+            .iter().any(|m| m.text == "backup message #1"));
     }
 
     #[test]

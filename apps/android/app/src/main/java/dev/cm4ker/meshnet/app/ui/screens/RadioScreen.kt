@@ -466,7 +466,7 @@ fun RadioScreen(
                             SettingsSubPage.RESTORE -> RestoreSubPage(
                                 snapshot = snapshot,
                                 controller = controller,
-                                onRestoreBackupJson = onRestoreBackupJson,
+                                onOpenKey = { openPage(SettingsSubPage.KEY) },
                                 onDoneNavigateBack = ::goBack,
                                 onShowToast = { showToast(it) }
                             )
@@ -862,11 +862,10 @@ private fun RadioHomeView(
                 onDisconnect = onDisconnect
             )
 
-            // Moved / Blank radio banner
-            MovedOrBlankStrip(
+            // Blank radio banner
+            BlankRadioStrip(
                 snapshot = snapshot,
-                onOpenRestore = { onOpenPage(SettingsSubPage.RESTORE, null) },
-                onOpenPower = { onOpenPage(SettingsSubPage.POWER, null) }
+                onOpenRestore = { onOpenPage(SettingsSubPage.RESTORE, null) }
             )
 
             // ---- THIS RADIO ----

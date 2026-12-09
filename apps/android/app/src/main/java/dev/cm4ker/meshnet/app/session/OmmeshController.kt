@@ -319,6 +319,8 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
     private var currentTryNo = 1
     private var currentMaxTries = ReconnectPolicy.CONNECT_TRIES
     private var currentAttemptDropped = false
+    // Set only by RESP_SELF_INFO on the current transport (never by a cached profile).
+    private var currentLinkPublicKey: String? = null
     private var currentAttemptReachedReady = false
     private var stayInWorkspaceOnDrop = false
     private var openTimeoutRunnable: Runnable? = null
@@ -1136,6 +1138,7 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
         currentTryNo = tryNo
         currentMaxTries = maxTries
         currentAttemptDropped = dropped
+        currentLinkPublicKey = null
         currentAttemptReachedReady = false
 
         teardownForConnectOnWorker()
@@ -1455,9 +1458,6 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
                 lastPeerHelloFrame = frame.clone()
             }
         }
-        if (wantedTarget is ConnectTarget.Demo || expectedTransport is DemoTransport) {
-            return false
-        }
         var incomingKey: String? = null
         for (frame in frames) {
             val pk = RadioDbStore.extractSelfInfoPublicKeyHex(frame)
@@ -1468,6 +1468,8 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
         }
         if (incomingKey == null) return false
         val normIncoming = RadioDbStore.normalizeRadioKey(incomingKey)
+        currentLinkPublicKey = normIncoming
+        if (wantedTarget is ConnectTarget.Demo || expectedTransport is DemoTransport) return false
         if (normIncoming == activeDbRadioKey) return false
 
         Log.i(TAG, "Identified radio $normIncoming on open link (active DB was $activeDbRadioKey); switching DB")
@@ -2155,17 +2157,24 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
     fun restoreBackupParts(
         backupJson: String,
         parts: List<String>,
+        expectedRadioKey: String,
         onDone: (Boolean) -> Unit = {}
     ) {
         sessionHandler.post {
             val nowMs = System.currentTimeMillis()
             val s = requireSession()
-            val valid = s.planBackupRestoreJson(backupJson, nowMs) != null
-            if (!valid) {
+            val lowerParts = parts.map { it.trim().lowercase(Locale.ROOT) }
+            val key = cachedMeta.selfInfo?.publicKey
+            val plan = RestorePlanSummary.fromJson(s.planBackupRestoreJson(backupJson, nowMs))
+            val verifiedTarget = RadioDbStore.matchesRestoreTarget(
+                expectedRadioKey, currentLinkPublicKey, key, activeDbRadioKey, wantedTarget is ConnectTarget.Demo
+            )
+            if (plan == null || !verifiedTarget || !currentAttemptReachedReady || transport == null ||
+                _linkState.value.dropped || cachedMeta.status != SessionStatus.READY ||
+                lowerParts.isEmpty() || lowerParts.any { it !in plan.availableParts }) {
                 main.post { onDone(false) }
                 return@post
             }
-            val lowerParts = parts.map { it.trim().lowercase(Locale.ROOT) }
             if ("app" in lowerParts) {
                 val settingsObj = runCatching {
                     JSONObject(backupJson).optJSONObject("app")?.optJSONObject("settings")
@@ -2179,7 +2188,8 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
             executeOnWorker(actions)
             metaDirty = true
             publishUiNow()
-            main.post { onDone(true) }
+            val ok = "chats" !in lowerParts || actions.any { it is SessionAction.MessagesReloaded }
+            main.post { onDone(ok) }
         }
     }
 
