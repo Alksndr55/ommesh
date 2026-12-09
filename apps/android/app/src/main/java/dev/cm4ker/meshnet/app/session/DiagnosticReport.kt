@@ -404,6 +404,7 @@ object UpdateChecker {
     private const val KEY_CACHED_VERSION = "new_build_cached_version"
     private const val KEY_CACHED_NEWS_JSON = "new_build_cached_news_json"
 
+    private val FEED_VERSION_REGEX = Regex("""\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?""")
     private val SEMVER_CORE_REGEX = Regex("^\\d+\\.\\d+\\.\\d+$")
     private val ISO_DATE_REGEX = Regex("^\\d{4}-\\d{2}-\\d{2}$")
     private val DIGITS_ONLY_REGEX = Regex("^\\d+$")
@@ -569,16 +570,20 @@ object UpdateChecker {
         prefs: SharedPreferences? = null
     ): NewBuildState {
         val obj = runCatching { JSONObject(rawJson) }.getOrNull()
-        val reported = obj?.optString("version", "")?.takeIf { it.isNotBlank() }
-        val newsObj = obj?.optJSONObject("news")
+        val reported = obj?.opt("version") as? String
+        // An incomplete 200 response is not a successful check. Keep any known update and its cache age.
+        if (reported == null || !FEED_VERSION_REGEX.matches(reported)) {
+            return _state.value.copy(checking = false).also { _state.value = it }
+        }
+        val newsObj = obj.optJSONObject("news")
         val effectiveCurrent = currentVersion.removeSuffix("-native")
-        val later = reported?.takeIf { compareVersions(it, effectiveCurrent) > 0 }
+        val later = reported.takeIf { compareVersions(it, effectiveCurrent) > 0 }
         val parsedNews = if (later != null) parseRelease(newsObj) else null
         val freshNews = parsedNews?.takeIf { compareVersions(it.version, baseVersion(currentVersion)) > 0 }
 
         prefs?.edit()?.apply {
             putLong(KEY_CACHED_AT, nowMs)
-            if (reported != null) putString(KEY_CACHED_VERSION, reported) else remove(KEY_CACHED_VERSION)
+            putString(KEY_CACHED_VERSION, reported)
             if (newsObj != null) putString(KEY_CACHED_NEWS_JSON, newsObj.toString()) else remove(KEY_CACHED_NEWS_JSON)
         }?.apply()
 
