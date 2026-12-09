@@ -3975,7 +3975,7 @@ internal fun KeySubPage(
     // Structured `.key-compare` confirm dialog (matching Web KeyPage.tsx:162-195)
     askConfirm?.let { found ->
         val foundShort = shortKeyDisplay(found.publicKeyHex ?: found.privateKeyHex)
-        val selfSavedBefore = self?.let { appPrefs.lastBackupAt(it.publicKey) != null } ?: true
+        val selfSavedBefore = self?.let { readVerifiedFullBackupAt(context, it.publicKey) != null } ?: true
         OmmeshConfirmDialog(
             title = if (found.name != null) {
                 i18n("radio.key.askTitleNamed", "name" to found.name)

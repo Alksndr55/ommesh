@@ -797,7 +797,6 @@ internal fun PowerSubPage(
 ) {
     val c = LocalOmmeshColors.current
     val context = LocalContext.current
-    val prefs by AppSettingsStore.prefs.collectAsState()
     val sp = remember(context) { context.getSharedPreferences(AppSettingsStore.PREFS_NAME, Context.MODE_PRIVATE) }
     val self = snapshot.selfInfo
     val online = snapshot.status == SessionStatus.READY
@@ -892,11 +891,11 @@ internal fun PowerSubPage(
             }
         )
         "reset" -> {
-            val lastSaved = self?.let { prefs.lastBackupAt(it.publicKey) }
+            val lastSaved = self?.let { readVerifiedFullBackupAt(context, it.publicKey) }
             val savedNote = if (lastSaved != null) {
-                i18n("radio.backup.resetSaved", "name" to radioName, "when" to formatAgoPhrase(lastSaved))
+                i18n("radio.backup.androidResetVerified", "name" to radioName, "when" to formatAgoPhrase(lastSaved))
             } else {
-                i18n("radio.backup.resetUnsaved", "name" to radioName)
+                i18n("radio.backup.androidResetUnverified", "name" to radioName)
             }
             OmmeshConfirmDialog(
                 title = i18n("radio.power.resetTitle"),

@@ -2114,17 +2114,15 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
         }
     }
 
-    fun exportFullBackupJson(onResult: (String?) -> Unit) {
+    fun exportFullBackupJson(onResult: (String?, RestorePlanSummary?) -> Unit) {
         sessionHandler.post {
             val nowMs = System.currentTimeMillis()
-            val radioKey = cachedMeta.selfInfo?.publicKey
             sharedSettingsSync.syncScopes()
             val appSettingsJson = sharedSettingsSync.engine.snapshot().toString()
-            val json = requireSession().exportFullBackupJson("Ommesh Android", appSettingsJson, nowMs)
-            if (json != null && !radioKey.isNullOrBlank()) {
-                AppSettingsStore.setLastBackupAt(radioKey, nowMs)
-            }
-            main.post { onResult(json) }
+            val session = requireSession()
+            val json = session.exportFullBackupJson("Ommesh Android", appSettingsJson, nowMs)
+            val plan = json?.let { RestorePlanSummary.fromJson(session.planBackupRestoreJson(it, nowMs)) }
+            main.post { onResult(json, plan) }
         }
     }
 
