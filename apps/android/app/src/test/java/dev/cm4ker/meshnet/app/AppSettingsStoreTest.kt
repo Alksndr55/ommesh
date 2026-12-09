@@ -238,6 +238,23 @@ class AppSettingsStoreTest {
     }
 
     @Test
+    fun resetKeepsInstallMigrationStateWithoutPreservingUnrelatedPrefs() {
+        for (clearPasswords in listOf(false, true)) {
+            prefs.edit().putBoolean("capacitor_migrated_v1", true)
+                .putBoolean("capacitor_migrated_v2", true)
+                .putBoolean("capacitor_migrated_v3", false)
+                .putInt("capacitor_migration_attempts_v3", 2)
+                .putString("capacitor_example_preference", "old").commit()
+            AppSettingsStore.resetAll(prefs, clearNodePasswords = clearPasswords)
+            assertTrue(prefs.getBoolean("capacitor_migrated_v1", false))
+            assertTrue(prefs.getBoolean("capacitor_migrated_v2", false))
+            assertFalse(prefs.getBoolean("capacitor_migrated_v3", true))
+            assertEquals(2, prefs.getInt("capacitor_migration_attempts_v3", 0))
+            assertFalse(prefs.contains("capacitor_example_preference"))
+        }
+    }
+
+    @Test
     fun resetAllWipesEverySettingsKeyWhilePreservingNodePasswords() {
         prefs.edit().putString("node_pwd_deadbeef", "secret123").apply()
         AppSettingsStore.setTheme("olive", followSystem = false)
