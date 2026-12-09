@@ -13206,6 +13206,11 @@ impl MeshSession {
         out
     }
 
+    /// Has this relay handed us anything not yet covered by a durable save?
+    pub fn peer_save_pending(&self) -> bool {
+        self.peer_keeping.as_ref().is_some_and(|k| k.taken > k.told || k.mirrors > k.mirrors_told)
+    }
+
     /// Reports durably saved inbox messages and mirrors to the phone's relay (`PEER_SAVED`),
     /// called right after SQLite commits pending writes.
     pub fn ack_peer_saved(&mut self, now_ms: i64) -> Vec<SessionEffect> {
