@@ -12,18 +12,22 @@ import dev.cm4ker.meshnet.app.model.PeerDataDelivery
 import dev.cm4ker.meshnet.app.model.PeerDataPacket
 import dev.cm4ker.meshnet.app.model.PeerDataSendOptions
 import dev.cm4ker.meshnet.app.model.SessionSnapshot
+import dev.cm4ker.meshnet.app.model.SessionStatus
 import dev.cm4ker.meshnet.app.service.MessageNotifier
 import dev.cm4ker.meshnet.app.session.OmmeshController
 import dev.cm4ker.meshnet.app.text.OmmeshI18n
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -59,6 +63,7 @@ data class MiniAppWorkerOutput(
 )
 
 interface ForegroundMiniAppHost {
+    val radioKey: String
     val appSlug: String
     val appId: Int
     fun onIncomingPacket(packet: PeerDataPacket, peerName: String)
@@ -88,15 +93,6 @@ object MiniAppBackgroundRuntime {
     @Volatile
     private var activeHost: ForegroundMiniAppHost? = null
 
-    @Volatile
-    private var collectorJob: Job? = null
-
-    @Volatile
-    private var activeSnapshotProvider: (() -> SessionSnapshot)? = null
-
-    @Volatile
-    private var activeSendPeerData: ((String, Int, ByteArray, PeerDataSendOptions) -> Unit)? = null
-
     /** Optional hook for JVM unit tests to override headless WebView execution. */
     @Volatile
     internal var workerExecutorOverride: (suspend (MiniAppPackage, JSONObject) -> MiniAppWorkerOutput?)? = null
@@ -110,107 +106,124 @@ object MiniAppBackgroundRuntime {
         }
     }
 
-    /** Convenience overload wiring directly to [OmmeshController]. */
-    fun start(
-        context: Context,
-        scope: CoroutineScope,
-        controller: OmmeshController
-    ): Job = start(
-        context = context,
-        scope = scope,
-        peerDataPackets = controller.peerDataPackets,
-        peerDataDeliveries = controller.peerDataDeliveries,
-        snapshotProvider = { controller.snapshot.value },
-        onSendPeerData = { peerPrefix, appId, payload, options ->
-            controller.sendPeerData(
-                peerPrefixHex = peerPrefix,
-                appId = appId,
-                payload = payload,
-                options = options
-            )
+    /** One subscriber per process/connection owner, never one per Activity. */
+    fun start(context: Context, scope: CoroutineScope, controller: OmmeshController): Job {
+        return start(context, scope, controller.peerDataPackets, controller.peerDataDeliveries, controller.snapshot) {
+            key, peer, id, bytes, options ->
+            val accepted = CompletableDeferred<Boolean>()
+            controller.sendMiniAppReply(key, peer, id, bytes, options) { accepted.complete(it.isSuccess) }
+            withTimeoutOrNull(10_000) { accepted.await() } ?: false
         }
-    )
+    }
 
-    /** Starts collecting MCRS v2 peer-data streams and routing packets to foreground/background mini-apps. */
-    fun start(
-        context: Context,
-        scope: CoroutineScope,
-        peerDataPackets: Flow<PeerDataPacket>,
-        peerDataDeliveries: Flow<PeerDataDelivery> = emptyFlow(),
-        snapshotProvider: () -> SessionSnapshot,
-        onSendPeerData: (String, Int, ByteArray, PeerDataSendOptions) -> Unit = { _, _, _, _ -> }
+    internal fun start(
+        context: Context, scope: CoroutineScope,
+        packets: Flow<PeerDataPacket>, deliveries: Flow<PeerDataDelivery>,
+        snapshots: StateFlow<SessionSnapshot>,
+        onSend: suspend (String, String, Int, ByteArray, PeerDataSendOptions) -> Boolean
     ): Job {
         val appCtx = context.applicationContext
         MiniAppsStore.ensureLoaded(appCtx)
-        stop()
-
-        activeSnapshotProvider = snapshotProvider
-        activeSendPeerData = onSendPeerData
-        _running.value = true
-
-        MiniAppsStore.setPacketReplayHandler { pkg, pending ->
-            packetMutex.withLock {
-                val snap = activeSnapshotProvider?.invoke() ?: SessionSnapshot()
-                val pkt = PeerDataPacket(
-                    senderPrefix = pending.peerPrefix,
-                    appId = pending.appId,
-                    payload = pending.payload,
-                    timestamp = pending.timestamp,
-                    snr = pending.snr,
-                    hops = pending.hops
-                )
-                runWorkerAndApply(
-                    context = appCtx,
-                    pkg = pkg,
-                    packet = pkt,
-                    peerName = pending.peerName,
-                    snapshot = snap,
-                    onSendPeerData = activeSendPeerData ?: { _, _, _, _ -> }
-                )
+        val current = { snapshots.value }
+        val job = scope.launch(Dispatchers.IO) {
+            MiniAppsStore.setPacketReplayHandler { pkg, pending ->
+                replayPacket(appCtx, pkg, pending, current, onSend)
             }
-        }
-
-        val job = scope.launch(Dispatchers.Default) {
-            launch {
-                peerDataPackets.collect { pkt ->
-                    packetMutex.withLock {
-                        runCatching {
-                            handleIncomingPacket(
-                                context = appCtx,
-                                packet = pkt,
-                                snapshot = snapshotProvider(),
-                                onSendPeerData = onSendPeerData
-                            )
+            try {
+                _running.value = true
+                launch {
+                    packets.collect { pkt ->
+                        // The slow WebView worker is serialized separately; never hold its
+                        // lock while accepting later packets into their durable inboxes.
+                        try {
+                            handleIncomingPacket(appCtx, pkt, current(), current)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (failure: Exception) {
+                            android.util.Log.w("MiniAppRuntime", "Could not accept packet", failure)
                         }
                     }
                 }
-            }
-            launch {
-                peerDataDeliveries.collect { upd ->
-                    val host = activeHost
-                    if (host != null && host.appId == upd.appId) {
-                        runCatching { host.onDeliveryUpdate(upd) }
+                launch {
+                    deliveries.collect { upd ->
+                        val host = activeHost
+                        if (host != null && host.appId == upd.appId && host.radioKey == upd.radioKey
+                            && readyRadioKey(current()) == upd.radioKey) {
+                            runCatching { host.onDeliveryUpdate(upd) }
+                        }
                     }
                 }
-            }
-        }
-        job.invokeOnCompletion {
-            if (collectorJob === job) {
-                collectorJob = null
+                var previousKey: String? = null
+                var previousInstall = -1L
+                val paused = mutableMapOf<Int, String>()
+                combine(snapshots.map { miniAppRadioKey(it.selfInfo?.publicKey) to readyRadioKey(it) }.distinctUntilChanged(),
+                        MiniAppsStore.retrySignal) { keys, signal -> Triple(keys.first, keys.second, signal) }
+                    .collect { (visibleKey, readyKey, signal) ->
+                    try {
+                        MiniAppsStore.setActiveRadioKey(appCtx, visibleKey.orEmpty())
+                        if (readyKey != previousKey || signal.installs != previousInstall) paused.clear()
+                        previousKey = readyKey
+                        previousInstall = signal.installs
+                        if (readyKey != null) {
+                            for ((appId, packets) in MiniAppsStore.state.value.pending) {
+                                val pkg = MiniAppsStore.findInstalledByAppId(appId) ?: continue
+                                // One unsuccessful attempt per head record until a manual retry,
+                                // reconnection or installation, not one WebView launch per arrival.
+                                if (paused[appId] == packets.firstOrNull()?.recordId) continue
+                                MiniAppsStore.retryPending(appCtx, pkg)
+                                val head = MiniAppsStore.pendingPackets(appId).firstOrNull()
+                                if (head != null && packets.any { it.recordId == head.recordId }) {
+                                    paused[appId] = head.recordId
+                                } else paused.remove(appId)
+                            }
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        android.util.Log.w("MiniAppRuntime", "Could not reload pending invitations", failure)
+                    }
+                }
+            } finally {
                 _running.value = false
+                MiniAppsStore.setPacketReplayHandler(null)
             }
         }
-        collectorJob = job
         return job
     }
 
-    fun stop() {
-        collectorJob?.cancel()
-        collectorJob = null
-        activeSnapshotProvider = null
-        activeSendPeerData = null
-        _running.value = false
-        MiniAppsStore.setPacketReplayHandler(null)
+    internal suspend fun replayPacket(
+        appCtx: Context, pkg: MiniAppPackage, pending: PendingMiniAppPacket,
+        current: () -> SessionSnapshot,
+        onSend: suspend (String, String, Int, ByteArray, PeerDataSendOptions) -> Boolean
+    ): Boolean = packetMutex.withLock {
+        val snap = current()
+        if (readyRadioKey(snap) != pending.radioKey) return@withLock false
+        try {
+            MiniAppsStore.grantPeer(appCtx, pkg.id, pending.peerPrefix)
+            val packet = PeerDataPacket(pending.peerPrefix, pending.appId, pending.payload,
+                pending.timestamp, pending.snr, pending.hops, pending.radioKey)
+            runWorkerAndApply(appCtx, pkg, packet, pending.peerName, snap, current, onSend)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            android.util.Log.w("MiniAppRuntime", "Invitation remains pending", failure)
+            false
+        }
+    }
+
+    private fun readyRadioKey(snapshot: SessionSnapshot): String? =
+        if (snapshot.status == SessionStatus.READY) miniAppRadioKey(snapshot.selfInfo?.publicKey) else null
+
+    /** Also used if the bounded process channel is full; persist the packet under its originating radio. */
+    internal fun deferPacket(context: Context, packet: PeerDataPacket, peerName: String, requestRetry: Boolean = false) {
+        val key = requireNotNull(miniAppRadioKey(packet.radioKey)) { "Mini-app packet has no radio identity" }
+        val displaced = MiniAppsStore.bufferPendingPacket(context, PendingMiniAppPacket(
+            appId = packet.appId, peerPrefix = packet.senderPrefix.lowercase(Locale.ROOT).take(12),
+            peerName = peerName, payload = packet.payload, timestamp = packet.timestamp, snr = packet.snr,
+            hops = packet.hops, radioKey = key
+        ))
+        if (displaced) android.util.Log.w("MiniAppRuntime", "32-packet inbox full; oldest packet displaced")
+        if (requestRetry) MiniAppsStore.requestRetry()
     }
 
     private fun resolvePeerName(snapshot: SessionSnapshot, peerPrefix: String): String {
@@ -221,33 +234,24 @@ object MiniAppBackgroundRuntime {
         return found?.name?.ifBlank { clean.take(8) } ?: clean.take(8)
     }
 
-    private fun radioKeyOf(snapshot: SessionSnapshot): String =
-        snapshot.selfInfo?.publicKey?.trim()?.lowercase(Locale.US).orEmpty().ifEmpty { "local" }
-
     internal suspend fun handleIncomingPacket(
         context: Context,
         packet: PeerDataPacket,
         snapshot: SessionSnapshot,
-        onSendPeerData: (String, Int, ByteArray, PeerDataSendOptions) -> Unit
+        current: () -> SessionSnapshot
     ) {
         if (packet.appId == 0) return
+        val key = requireNotNull(miniAppRadioKey(packet.radioKey))
+        if (readyRadioKey(snapshot) != key) {
+            deferPacket(context, packet, packet.senderPrefix.take(8))
+            return
+        }
         val peerPrefix = packet.senderPrefix.trim().lowercase(Locale.US).take(12)
         val peerName = resolvePeerName(snapshot, peerPrefix)
         val installed = MiniAppsStore.findInstalledByAppId(packet.appId)
 
         if (installed == null) {
-            MiniAppsStore.bufferPendingPacket(
-                appId = packet.appId,
-                packet = PendingMiniAppPacket(
-                    appId = packet.appId,
-                    peerPrefix = peerPrefix,
-                    peerName = peerName,
-                    payload = packet.payload,
-                    timestamp = packet.timestamp,
-                    snr = packet.snr,
-                    hops = packet.hops
-                )
-            )
+            deferPacket(context, packet, peerName)
             val lang = OmmeshI18n.currentLang
             val catItem = MiniAppsStore.findCatalogByAppId(packet.appId)
             val appName = catItem?.localizedName(lang)
@@ -264,23 +268,15 @@ object MiniAppBackgroundRuntime {
             return
         }
 
-        MiniAppsStore.grantPeer(context, installed.id, peerPrefix)
-
         val host = activeHost
-        if (host != null && (host.appSlug == installed.id || host.appId == installed.appId)) {
+        if (host != null && host.radioKey == key && readyRadioKey(current()) == key && (host.appSlug == installed.id || host.appId == installed.appId)) {
+            MiniAppsStore.grantPeer(context, installed.id, peerPrefix)
             host.onIncomingPacket(packet, peerName)
             return
         }
 
-        if (installed.workerJs.isNullOrBlank()) return
-        runWorkerAndApply(
-            context = context,
-            pkg = installed,
-            packet = packet,
-            peerName = peerName,
-            snapshot = snapshot,
-            onSendPeerData = onSendPeerData
-        )
+        // A background failure must be retryable after process restart. Journal before dispatch.
+        deferPacket(context, packet, peerName, requestRetry = true)
     }
 
     private suspend fun runWorkerAndApply(
@@ -289,21 +285,16 @@ object MiniAppBackgroundRuntime {
         packet: PeerDataPacket,
         peerName: String,
         snapshot: SessionSnapshot,
-        onSendPeerData: (String, Int, ByteArray, PeerDataSendOptions) -> Unit
-    ) {
-        if (pkg.workerJs.isNullOrBlank()) return
-        val radioKey = radioKeyOf(snapshot)
+        current: () -> SessionSnapshot,
+        onSendPeerData: suspend (String, String, Int, ByteArray, PeerDataSendOptions) -> Boolean
+    ): Boolean {
+        if (pkg.workerJs.isNullOrBlank()) return false
+        val radioKey = miniAppRadioKey(packet.radioKey) ?: return false
+        if (readyRadioKey(snapshot) != radioKey || readyRadioKey(current()) != radioKey) return false
         val lang = OmmeshI18n.currentLang
         val canStore = "storage" in pkg.permissions
         val storageObj = if (canStore) {
-            runCatching {
-                MiniAppsStore.kvReadAllParsed(
-                    context = context,
-                    appId = pkg.id,
-                    radioKey = radioKey,
-                    permissions = pkg.permissions
-                )
-            }.getOrElse { JSONObject() }
+            MiniAppsStore.kvReadAllParsed(context, pkg.id, radioKey, pkg.permissions)
         } else {
             JSONObject()
         }
@@ -316,35 +307,12 @@ object MiniAppBackgroundRuntime {
             storage = storageObj
         )
 
-        val out = workerExecutorOverride?.invoke(pkg, inputJson)
-            ?: runHeadlessWebViewWorker(context, pkg, inputJson)
-            ?: return
+        val worker = workerExecutorOverride
+        val out = (if (worker != null) worker(pkg, inputJson) else runHeadlessWebViewWorker(context, pkg, inputJson)) ?: return false
+        // The worker may have suspended while another radio was connected.
+        if (readyRadioKey(current()) != radioKey) return false
 
-        if (canStore) {
-            for ((k, jsonVal) in out.storageSet) {
-                runCatching {
-                    MiniAppsStore.kvSet(
-                        context = context,
-                        appId = pkg.id,
-                        key = k,
-                        value = jsonVal,
-                        radioKey = radioKey,
-                        permissions = pkg.permissions
-                    )
-                }
-            }
-            for (k in out.storageDelete) {
-                runCatching {
-                    MiniAppsStore.kvDelete(
-                        context = context,
-                        appId = pkg.id,
-                        key = k,
-                        radioKey = radioKey,
-                        permissions = pkg.permissions
-                    )
-                }
-            }
-        }
+        if (canStore) MiniAppsStore.applyWorkerStorage(context, pkg, radioKey, out)
 
         out.activities?.let { acts ->
             MiniAppsStore.setActivities(
@@ -381,11 +349,11 @@ object MiniAppBackgroundRuntime {
                     replaceKey = reply.replaceKey,
                     directOnly = reply.directOnly
                 )
-                runCatching {
-                    onSendPeerData(targetPrefix, pkg.appId, reply.payload, opts)
-                }
+                if (readyRadioKey(current()) != radioKey ||
+                    !onSendPeerData(radioKey, targetPrefix, pkg.appId, reply.payload, opts)) return false
             }
         }
+        return true
     }
 
     internal fun buildWorkerInputJson(
@@ -558,7 +526,7 @@ object MiniAppBackgroundRuntime {
               }
               try {
                 if (typeof self.onPacket !== "function") {
-                  window.OmmeshWorkerNative && window.OmmeshWorkerNative.onResult("{}");
+                  window.OmmeshWorkerNative && window.OmmeshWorkerNative.onError("no packet handler");
                   return;
                 }
                 var raw = $safeInput;

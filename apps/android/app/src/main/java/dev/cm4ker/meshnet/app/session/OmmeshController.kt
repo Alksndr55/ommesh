@@ -54,6 +54,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import dev.cm4ker.meshnet.app.miniapps.MiniAppBackgroundRuntime
+import dev.cm4ker.meshnet.app.miniapps.miniAppRadioKey
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -419,8 +423,9 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
     private val _logs = MutableStateFlow<List<LogEntry>>(emptyList())
     val logs: StateFlow<List<LogEntry>> = _logs.asStateFlow()
 
-    private val _peerDataPackets = MutableSharedFlow<PeerDataPacket>(extraBufferCapacity = 64)
-    val peerDataPackets: SharedFlow<PeerDataPacket> = _peerDataPackets.asSharedFlow()
+    // One process-owned consumer. Unlike SharedFlow(replay=0), this buffer also covers startup.
+    private val _peerDataPackets = Channel<PeerDataPacket>(capacity = 64)
+    val peerDataPackets = _peerDataPackets.receiveAsFlow()
 
     private val _peerDataDeliveries = MutableSharedFlow<PeerDataDelivery>(extraBufferCapacity = 64)
     val peerDataDeliveries: SharedFlow<PeerDataDelivery> = _peerDataDeliveries.asSharedFlow()
@@ -2779,8 +2784,25 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
         payload: ByteArray,
         options: PeerDataSendOptions = PeerDataSendOptions(),
         onResult: (Result<PeerDataSendOutcome>) -> Unit = {}
+    ) = dispatchPeerData(null, peerPrefixHex, appId, payload, options, onResult)
+
+    internal fun sendMiniAppReply(
+        expectedRadio: String, peerPrefixHex: String, appId: Int, payload: ByteArray,
+        options: PeerDataSendOptions, onResult: (Result<PeerDataSendOutcome>) -> Unit
+    ) = dispatchPeerData(expectedRadio, peerPrefixHex, appId, payload, options, onResult)
+
+    private fun miniAppRadioOnWorker(): String? = miniAppRadioKey(activeDbRadioKey)
+        ?: if (activeDbRadioKey == RadioDbStore.DEMO_KEY) miniAppRadioKey(cachedMeta.selfInfo?.publicKey) else null
+
+    private fun dispatchPeerData(
+        expectedRadio: String?, peerPrefixHex: String, appId: Int, payload: ByteArray,
+        options: PeerDataSendOptions, onResult: (Result<PeerDataSendOutcome>) -> Unit
     ) {
         sessionHandler.post {
+            if (expectedRadio != null && (miniAppRadioOnWorker() != expectedRadio || cachedMeta.status != SessionStatus.READY)) {
+                main.post { onResult(Result.failure(IllegalStateException("Originating radio is no longer ready"))) }
+                return@post
+            }
             val res = requireSession().sendPeerData(
                 peerPrefixHex = peerPrefixHex,
                 appId = appId.toUShort(),
@@ -3150,20 +3172,24 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
                 }
                 is SessionAction.PeerDataReceived -> {
                     val p = action.packet
-                    _peerDataPackets.tryEmit(
-                        PeerDataPacket(
-                            senderPrefix = p.senderPrefix,
-                            appId = p.appId.toInt(),
-                            payload = p.payload,
-                            timestamp = p.timestamp.toLong(),
-                            snr = p.snr,
-                            hops = p.hops?.toInt()
-                        )
-                    )
+                    val packet = PeerDataPacket(senderPrefix = p.senderPrefix, appId = p.appId.toInt(),
+                        payload = p.payload, timestamp = p.timestamp.toLong(), snr = p.snr, hops = p.hops?.toInt(),
+                        radioKey = miniAppRadioOnWorker())
+                    if (packet.radioKey == null) {
+                        appendLog("Mini-app packet not accepted: radio identity unavailable")
+                    } else if (_peerDataPackets.trySend(packet).isFailure) {
+                        // Backpressure: preserve overflow in the same bounded per-radio inbox rather
+                        // than dispatching it under whatever radio happens to be visible later.
+                        try {
+                            MiniAppBackgroundRuntime.deferPacket(appContext, packet, packet.senderPrefix.take(8), requestRetry = true)
+                        } catch (failure: Exception) {
+                            appendLog("Mini-app inbox write failed: ${failure.message}")
+                        }
+                    }
                 }
                 is SessionAction.PeerDataDelivery -> {
                     val u = action.update
-                    _peerDataDeliveries.tryEmit(
+                    if (!_peerDataDeliveries.tryEmit(
                         PeerDataDelivery(
                             packetId = u.packetId,
                             appId = u.appId.toInt(),
@@ -3175,9 +3201,10 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
                             rttMs = u.rttMs?.toLong(),
                             retryAfterMs = u.retryAfterMs?.toLong(),
                             reason = u.reason,
-                            error = u.error
+                            error = u.error,
+                            radioKey = miniAppRadioOnWorker()
                         )
-                    )
+                    )) appendLog("Mini-app delivery status queue full")
                 }
                 is SessionAction.PeerEntry -> {
                     val list = pendingPeerEntries ?: ArrayList<Pair<String, ByteArray>>(4).also {
