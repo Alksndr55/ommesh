@@ -72,7 +72,9 @@ data class PendingMiniAppPacket(
     val timestamp: Long,
     val snr: Double,
     val hops: Int?,
-    val receivedAt: Long = System.currentTimeMillis()
+    val receivedAt: Long = System.currentTimeMillis(),
+    val radioKey: String,
+    val recordId: String = ""
 )
 
 data class MiniAppCatalogItem(
@@ -188,6 +190,15 @@ object MiniAppsStore {
     private val lock = Any()
     private val _state = MutableStateFlow(MiniAppsState())
     val state: StateFlow<MiniAppsState> = _state.asStateFlow()
+    internal data class ReplaySignal(val arrivals: Long = 0, val installs: Long = 0)
+    private val _retrySignal = MutableStateFlow(ReplaySignal())
+    internal val retrySignal = _retrySignal.asStateFlow()
+    internal fun requestRetry(installed: Boolean = false) = synchronized(lock) {
+        val old = _retrySignal.value
+        _retrySignal.value = if (installed) old.copy(installs = old.installs + 1)
+                             else old.copy(arrivals = old.arrivals + 1)
+    }
+
 
     val availableUpdatesCount: Int get() = _state.value.availableUpdatesCount
     val totalActivitiesCount: Int get() = _state.value.totalActivitiesCount
@@ -208,7 +219,8 @@ object MiniAppsStore {
     private var pendingOpenActivity: Pair<String, String>? = null
 
     @Volatile
-    private var packetReplayHandler: (suspend (MiniAppPackage, PendingMiniAppPacket) -> Unit)? = null
+    private var packetReplayHandler: (suspend (MiniAppPackage, PendingMiniAppPacket) -> Boolean)? = null
+    private var inbox: RadioMiniAppInbox? = null
 
     fun sha256Hex(bytes: ByteArray): String = domainOmappSha256Hex(bytes)
 
@@ -646,10 +658,10 @@ object MiniAppsStore {
     fun ensureLoaded(context: Context) {
         synchronized(lock) {
             if (loaded) return
-            loaded = true
             val appCtx = context.applicationContext
             val rootDir = dir(appCtx)
 
+            inbox = RadioMiniAppInbox(rootDir)
             val builtins = loadBuiltinCatalog(appCtx)
             builtinCatalog = builtins
 
@@ -725,17 +737,19 @@ object MiniAppsStore {
                 activities = activitiesMap,
                 grants = grantsMap
             )
+            loaded = true
         }
     }
 
     fun setActiveRadioKey(context: Context, radioKey: String) {
         ensureLoaded(context)
-        val norm = radioKeyPrefix(radioKey)
+        val norm = miniAppRadioKey(radioKey).orEmpty()
         synchronized(lock) {
             if (activeRadioKey == norm) return
-            activeRadioKey = norm
             val acts = readActivitiesFromDisk(dir(context), norm)
-            _state.value = _state.value.copy(activities = acts)
+            val pending = if (norm.isEmpty()) emptyMap() else inbox!!.listAll(norm)
+            activeRadioKey = norm
+            _state.value = _state.value.copy(activities = acts, pending = pending)
         }
     }
 
@@ -763,7 +777,7 @@ object MiniAppsStore {
         return cur.second
     }
 
-    fun setPacketReplayHandler(handler: (suspend (MiniAppPackage, PendingMiniAppPacket) -> Unit)?) {
+    fun setPacketReplayHandler(handler: (suspend (MiniAppPackage, PendingMiniAppPacket) -> Boolean)?) {
         packetReplayHandler = handler
     }
 
@@ -825,9 +839,11 @@ object MiniAppsStore {
                 }
                 val pkg = verifyAndDecodeCatalogBytes(bytes, item, _state.value.installed)
                 persistInstalledPackage(appCtx, pkg, bytes)
-                replayPendingInternal(appCtx, pkg, packetReplayHandler)
+                // Installation has already succeeded. An unavailable or failed replay is a
+                // separate state; the inbox remains available for an explicit retry.
+                requestRetry(installed = true)
                 pkg
-            }
+            }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
         }
     }
 
@@ -837,6 +853,7 @@ object MiniAppsStore {
             val appCtx = context.applicationContext
             val pkg = validateSideloadPackage(raw, _state.value.installed)
             persistInstalledPackage(appCtx, pkg, raw.toByteArray(Charsets.UTF_8))
+            requestRetry(installed = true)
             pkg
         }
     }
@@ -850,7 +867,7 @@ object MiniAppsStore {
         pkg: MiniAppPackage,
         rawJson: String? = null,
         source: String = pkg.source,
-        replayHandler: (suspend (MiniAppPackage, PendingMiniAppPacket) -> Unit)? = null
+        replayHandler: (suspend (MiniAppPackage, PendingMiniAppPacket) -> Boolean)? = null
     ): List<PendingMiniAppPacket> {
         ensureLoaded(context)
         val appCtx = context.applicationContext
@@ -870,7 +887,7 @@ object MiniAppsStore {
                 _state.value = _state.value.copy(installed = updated)
             }
         }
-        return replayPendingInternal(appCtx, finalPkg, replayHandler ?: packetReplayHandler)
+        return replayPendingInternal(finalPkg, replayHandler ?: packetReplayHandler)
     }
 
     private fun persistInstalledPackage(context: Context, pkg: MiniAppPackage, rawBytes: ByteArray) {
@@ -888,20 +905,23 @@ object MiniAppsStore {
     }
 
     private suspend fun replayPendingInternal(
-        context: Context,
         pkg: MiniAppPackage,
-        handler: (suspend (MiniAppPackage, PendingMiniAppPacket) -> Unit)?
+        handler: (suspend (MiniAppPackage, PendingMiniAppPacket) -> Boolean)?
     ): List<PendingMiniAppPacket> {
-        if (pkg.appId == 0) return emptyList()
-        val pending = takePendingPackets(pkg.appId)
-        for (pkt in pending) {
-            grantPeer(context, pkg.id, pkt.peerPrefix)
-            if (handler != null) {
-                runCatching { handler(pkg, pkt) }
+        if (pkg.appId == 0 || handler == null) return emptyList()
+        val key = miniAppRadioKey(activeRadioKey) ?: return emptyList()
+        val store = synchronized(lock) { inbox } ?: return emptyList()
+        return try {
+            store.replay(key, pkg.appId, { activeRadioKey }) { pkt -> handler(pkg, pkt) }
+        } finally {
+            synchronized(lock) {
+                if (activeRadioKey == key) _state.value = _state.value.copy(pending = store.listAll(key))
             }
         }
-        return pending
     }
+
+    suspend fun retryPending(context: Context, pkg: MiniAppPackage): List<PendingMiniAppPacket> =
+        withContext(Dispatchers.IO) { ensureLoaded(context); replayPendingInternal(pkg, packetReplayHandler) }
 
     fun uninstall(context: Context, id: String) {
         ensureLoaded(context)
@@ -953,8 +973,28 @@ object MiniAppsStore {
 
     // ---- Scoped per-(radioKey, appId) KV storage with permission & 1 MiB quota enforcement ----
 
+    // Existing installs used only six bytes for KV and activities. Migrate an old file only
+    // when the already-known radio databases identify its owner unambiguously.
+    private fun radioFile(dir: File, radioKey: String, name: (String) -> String, global: File? = null): File {
+        val prefix = radioKeyPrefix(radioKey)
+        val key = miniAppRadioKey(radioKey) ?: return File(dir, name(prefix))
+        val full = File(dir, name(key))
+        if (full.exists()) return full
+        val short = File(dir, name(prefix))
+        if (!short.exists() && global?.exists() != true) return full
+        val known = File(dir.parentFile, "radios").listFiles().orEmpty()
+            .filter { it.extension == "db" }.mapNotNull { miniAppRadioKey(it.nameWithoutExtension) }.toSet()
+        val previous = when {
+            short.exists() && known.filter { it.startsWith(prefix) }.toSet() == setOf(key) -> short
+            !short.exists() && global?.exists() == true && known == setOf(key) -> global
+            else -> null
+        }
+        if (previous != null && !previous.renameTo(full)) throw java.io.IOException("Could not migrate mini-app state")
+        return full
+    }
+
     private fun kvFileInDir(rootDir: File, radioKey: String, appId: String): File =
-        File(rootDir, "kv_${radioKeyPrefix(radioKey)}_${safeSlug(appId)}.json")
+        radioFile(rootDir, radioKey, { "kv_${it}_${safeSlug(appId)}.json" }, legacyKvFileInDir(rootDir, appId))
 
     private fun legacyKvFileInDir(rootDir: File, appId: String): File =
         File(rootDir, "kv_${safeSlug(appId)}.json")
@@ -970,10 +1010,10 @@ object MiniAppsStore {
         val scoped = kvFileInDir(rootDir, radioKey, appId)
         val source = when {
             scoped.exists() -> scoped
-            legacyKvFileInDir(rootDir, appId).exists() -> legacyKvFileInDir(rootDir, appId)
+            miniAppRadioKey(radioKey) == null && legacyKvFileInDir(rootDir, appId).exists() -> legacyKvFileInDir(rootDir, appId)
             else -> return JSONObject()
         }
-        return runCatching { JSONObject(source.readText(Charsets.UTF_8)) }.getOrElse { JSONObject() }
+        return JSONObject(source.readText(Charsets.UTF_8))
     }
 
     private fun writeKvObjectInDir(rootDir: File, radioKey: String, appId: String, obj: JSONObject) {
@@ -982,7 +1022,19 @@ object MiniAppsStore {
             throw IllegalStateException("mini-app storage quota exceeded (1 MiB)")
         }
         if (!rootDir.exists()) rootDir.mkdirs()
-        kvFileInDir(rootDir, radioKey, appId).writeBytes(encoded)
+        atomicMiniAppWrite(kvFileInDir(rootDir, radioKey, appId), encoded)
+    }
+
+    internal fun applyWorkerStorage(context: Context, pkg: MiniAppPackage, key: String, output: MiniAppWorkerOutput) {
+        if (output.storageSet.isEmpty() && output.storageDelete.isEmpty()) return
+        checkStoragePermission(pkg.id, pkg.permissions)
+        synchronized(lock) {
+            val rootDir = dir(context)
+            val state = loadKvObjectInDir(rootDir, key, pkg.id)
+            output.storageSet.forEach { (k, v) -> state.put(k, v) }
+            output.storageDelete.forEach { state.remove(it) }
+            writeKvObjectInDir(rootDir, key, pkg.id, state)
+        }
     }
 
     fun kvGetInDir(
@@ -1185,7 +1237,7 @@ object MiniAppsStore {
     // ---- Activities (hub "Needs your action" & tab badge) ----
 
     private fun activitiesFile(rootDir: File, radioKey: String): File =
-        File(rootDir, "activities_${radioKeyPrefix(radioKey)}.json")
+        radioFile(rootDir, radioKey, { "activities_${it}.json" })
 
     fun parseActivitiesJson(raw: String): List<MiniAppActivity> {
         val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
@@ -1280,14 +1332,14 @@ object MiniAppsStore {
             val rootDir = dir(context)
             val file = activitiesFile(rootDir, rk)
             val root = if (file.exists()) {
-                runCatching { JSONObject(file.readText(Charsets.UTF_8)) }.getOrElse { JSONObject() }
+                JSONObject(file.readText(Charsets.UTF_8))
             } else {
                 JSONObject()
             }
             root.put(appId, activitiesToJsonArray(clean))
-            runCatching { file.writeText(root.toString(), Charsets.UTF_8) }
+            atomicMiniAppWrite(file, root.toString().toByteArray(Charsets.UTF_8))
 
-            if (radioKeyPrefix(rk) == radioKeyPrefix(activeRadioKey)) {
+            if (rk == activeRadioKey) {
                 _state.value = _state.value.copy(
                     activities = _state.value.activities + (appId to clean)
                 )
@@ -1297,34 +1349,26 @@ object MiniAppsStore {
 
     // ---- Pending packet inbox for uninstalled/unknown appIds (max 32 per appId) ----
 
-    fun bufferPendingPacket(appId: Int, packet: PendingMiniAppPacket) {
-        if (appId == 0) return
+    fun bufferPendingPacket(context: Context, packet: PendingMiniAppPacket): Boolean {
+        ensureLoaded(context)
         synchronized(lock) {
-            val existing = _state.value.pending[appId].orEmpty()
-            val updated = (existing + packet).takeLast(MAX_PENDING_PER_APP)
-            _state.value = _state.value.copy(
-                pending = _state.value.pending + (appId to updated)
-            )
+            val store = checkNotNull(inbox)
+            val displaced = store.enqueue(packet)
+            if (activeRadioKey == packet.radioKey) {
+                _state.value = _state.value.copy(pending = _state.value.pending +
+                    (packet.appId to store.list(packet.radioKey, packet.appId)))
+            }
+            return displaced
         }
     }
 
     fun pendingPackets(appId: Int): List<PendingMiniAppPacket> =
         _state.value.pending[appId].orEmpty()
 
-    fun takePendingPackets(appId: Int): List<PendingMiniAppPacket> {
-        synchronized(lock) {
-            val list = _state.value.pending[appId]
-            if (list.isNullOrEmpty()) return emptyList()
-            _state.value = _state.value.copy(
-                pending = _state.value.pending - appId
-            )
-            return list
-        }
-    }
-
     internal fun resetForTest() {
         synchronized(lock) {
             loaded = false
+            inbox = null
             activeRadioKey = "local"
             builtinCatalog = emptyList()
             cachedRemoteCatalog = emptyList()

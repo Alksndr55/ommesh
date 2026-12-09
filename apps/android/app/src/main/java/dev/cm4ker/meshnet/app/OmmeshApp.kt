@@ -1,6 +1,10 @@
 package dev.cm4ker.meshnet.app
 
 import android.app.Application
+import dev.cm4ker.meshnet.app.miniapps.MiniAppBackgroundRuntime
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import dev.cm4ker.meshnet.app.location.SurveyStore
 import dev.cm4ker.meshnet.app.service.MessageNotifier
 import dev.cm4ker.meshnet.app.session.AppSettingsStore
@@ -14,8 +18,11 @@ import dev.cm4ker.meshnet.app.text.LinkPreviewStore
  * changes (screen rotation, dark mode toggle, multi-window resize).
  */
 class OmmeshApp : Application() {
+    private val miniAppScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     val controller: OmmeshController by lazy {
         OmmeshController(applicationContext).also { ctrl ->
+            MiniAppBackgroundRuntime.start(applicationContext, miniAppScope, ctrl)
             SurveyStore.attach(applicationContext, ctrl)
         }
     }

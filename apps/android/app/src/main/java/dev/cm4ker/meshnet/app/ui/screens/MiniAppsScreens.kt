@@ -410,6 +410,13 @@ fun MiniAppsScreen(
         }
     }
 
+    fun installStatus(pkg: MiniAppPackage): String {
+        val installed = OmmeshI18n.t("apps.sideloadDone", "name" to pkg.localizedName(lang), lang = lang)
+        val pending = MiniAppsStore.pendingPackets(pkg.appId)
+        val last = pending.lastOrNull() ?: return installed
+        return installed + " · " + OmmeshI18n.t("apps.pendingFrom", "peer" to last.peerName, count = pending.size, lang = lang)
+    }
+
     val sideloadLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -420,14 +427,10 @@ fun MiniAppsScreen(
                     ?.bufferedReader(Charsets.UTF_8)
                     ?.use { it.readText() }
                     ?: error("unreadable file")
-                val pkg = MiniAppsStore.installSideload(context, raw).getOrThrow()
-                if (pkg.appId != 0 && MiniAppsStore.pendingPackets(pkg.appId).isNotEmpty()) {
-                    MiniAppsStore.installAndReplay(context, pkg, raw, MiniAppsStore.SOURCE_SIDELOAD)
-                }
-                pkg
+                MiniAppsStore.installSideload(context, raw).getOrThrow()
             }.onSuccess { pkg ->
                 statusIsError = false
-                statusMsg = OmmeshI18n.t("apps.sideloadDone", "name" to pkg.localizedName(lang), lang = lang)
+                statusMsg = installStatus(pkg)
                 openAppWithActivity(pkg.id, null)
             }.onFailure { err ->
                 statusIsError = true
@@ -608,6 +611,7 @@ fun MiniAppsScreen(
                         val last = pkts.last()
                         val name = catItem?.localizedName(lang) ?: "App 0x${appId.toString(16)}"
                         val isBusy = busyPendingAppId == appId
+                        val installed = state.installed.values.firstOrNull { it.appId == appId }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -643,6 +647,23 @@ fun MiniAppsScreen(
                             }
                             OmmeshButton(
                                 onClick = {
+                                    if (installed != null) {
+                                        busyPendingAppId = appId
+                                        scope.launch {
+                                            try {
+                                                MiniAppsStore.retryPending(context, installed)
+                                                val remains = MiniAppsStore.pendingPackets(appId).isNotEmpty()
+                                                statusIsError = remains
+                                                statusMsg = if (remains) installStatus(installed) else null
+                                            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                                                throw cancelled
+                                            } catch (failure: Exception) {
+                                                statusIsError = true
+                                                statusMsg = failure.message
+                                            } finally { busyPendingAppId = null }
+                                        }
+                                        return@OmmeshButton
+                                    }
                                     if (catItem == null) {
                                         scope.launch { MiniAppsStore.refreshCatalog(context) }
                                         return@OmmeshButton
@@ -653,11 +674,7 @@ fun MiniAppsScreen(
                                         busyPendingAppId = null
                                         res.onSuccess { pkg ->
                                             statusIsError = false
-                                            statusMsg = OmmeshI18n.t(
-                                                "apps.sideloadDone",
-                                                "name" to pkg.localizedName(lang),
-                                                lang = lang
-                                            )
+                                            statusMsg = installStatus(pkg)
                                             openAppWithActivity(pkg.id, null)
                                         }.onFailure { err ->
                                             statusIsError = true
@@ -675,7 +692,9 @@ fun MiniAppsScreen(
                                 busy = isBusy
                             ) {
                                 Text(
-                                    text = i18n(if (isBusy) "apps.installing" else "apps.installAndOpen"),
+                                    text = if (installed != null) {
+                                        i18n("connect.card.retry")
+                                    } else i18n(if (isBusy) "apps.installing" else "apps.installAndOpen"),
                                     color = c.accentContrast,
                                     fontSize = 12.sp
                                 )
@@ -910,11 +929,7 @@ fun MiniAppsScreen(
                                                             lang = lang
                                                         )
                                                     } else {
-                                                        statusMsg = OmmeshI18n.t(
-                                                            "apps.sideloadDone",
-                                                            "name" to pName,
-                                                            lang = lang
-                                                        )
+                                                        statusMsg = installStatus(pkg)
                                                         openAppWithActivity(pkg.id, null)
                                                     }
                                                 }.onFailure { err ->
@@ -1578,9 +1593,9 @@ fun MiniAppHostScreen(
         }
     }
 
-    fun evalJs(script: String) {
+    fun evalJs(script: String, expectedRadio: String? = null) {
         mainHandler.post {
-            webViewRef?.evaluateJavascript(script, null)
+            if (expectedRadio == null || latestRadioKey == expectedRadio) webViewRef?.evaluateJavascript(script, null)
         }
     }
 
@@ -1603,7 +1618,7 @@ fun MiniAppHostScreen(
             if (pkt.hops != null) put("hops", pkt.hops) else put("hops", JSONObject.NULL)
         }
         pushGrantedPeers()
-        evalJs("window.__ommeshHost && window.__ommeshHost.onPacket(${jsSafeJson(obj.toString())});")
+        evalJs("window.__ommeshHost && window.__ommeshHost.onPacket(${jsSafeJson(obj.toString())});", pkt.radioKey)
     }
 
     fun deliverUpdateToWebView(upd: PeerDataDelivery) {
@@ -1622,9 +1637,10 @@ fun MiniAppHostScreen(
     }
 
     // Register as active foreground mini-app so MiniAppBackgroundRuntime routes packets straight here
-    DisposableEffect(pkg.id, pkg.appId) {
+    DisposableEffect(pkg.id, pkg.appId, effectiveRadioKey) {
         val unregister = MiniAppBackgroundRuntime.registerActiveHost(
             object : ForegroundMiniAppHost {
+                override val radioKey = effectiveRadioKey
                 override val appSlug: String = pkg.id
                 override val appId: Int = pkg.appId
                 override fun onIncomingPacket(packet: PeerDataPacket, peerName: String) {
@@ -1696,27 +1712,7 @@ fun MiniAppHostScreen(
         }
     }
 
-    // Fallback direct collectors when MiniAppBackgroundRuntime has not been started at workspace scope
-    val bgRunning by MiniAppBackgroundRuntime.running.collectAsState()
-    LaunchedEffect(pkg.id, pkg.appId, peerDataPackets, bgRunning) {
-        if (pkg.appId == 0 || bgRunning) return@LaunchedEffect
-        peerDataPackets.collect { pkt ->
-            if (pkt.appId != pkg.appId) return@collect
-            val prefix = pkt.senderPrefix.lowercase(Locale.US).take(12)
-            val contact = latestSnapshot.contacts.find { it.publicKey.lowercase(Locale.US).startsWith(prefix) }
-            val peerName = contact?.name?.ifBlank { prefix.take(8) } ?: prefix.take(8)
-            deliverPacketToWebView(pkt, peerName)
-        }
-    }
-
-    LaunchedEffect(pkg.id, pkg.appId, peerDataDeliveries, bgRunning) {
-        if (pkg.appId == 0 || bgRunning) return@LaunchedEffect
-        peerDataDeliveries.collect { upd ->
-            if (upd.appId != pkg.appId) return@collect
-            deliverUpdateToWebView(upd)
-        }
-    }
-
+    // The process-owned receiver is the sole packet consumer, including across screen rotation.
     val selfKeyForLoad = effectiveRadioKey
     val sandboxHtml = remember(pkg.id, pkg.version, pkg.html, selfKeyForLoad, lang) {
         val baseStyle = """

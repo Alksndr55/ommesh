@@ -636,7 +636,8 @@ data class PeerDataPacket(
     val payload: ByteArray,
     val timestamp: Long,
     val snr: Double,
-    val hops: Int?
+    val hops: Int?,
+    val radioKey: String? = null
 )
 
 data class PeerDataDelivery(
@@ -650,7 +651,8 @@ data class PeerDataDelivery(
     val rttMs: Long? = null,
     val retryAfterMs: Long? = null,
     val reason: String? = null,
-    val error: String? = null
+    val error: String? = null,
+    val radioKey: String? = null
 )
 
 data class PeerDataSendOptions(

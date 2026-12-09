@@ -45,8 +45,6 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import android.widget.Toast
 import kotlinx.coroutines.launch
-import dev.cm4ker.meshnet.app.miniapps.MiniAppBackgroundRuntime
-import dev.cm4ker.meshnet.app.miniapps.MiniAppsStore
 import dev.cm4ker.meshnet.app.model.ConnectStage
 import dev.cm4ker.meshnet.app.model.SessionStatus
 import dev.cm4ker.meshnet.app.radio.BleDeviceInfo
@@ -249,7 +247,6 @@ class MainActivity : ComponentActivity() {
         OmmeshI18n.init(prefs)
         locationEnabledFlow.value = BleScanner.isLocationEnabled(this)
 
-        MiniAppBackgroundRuntime.start(applicationContext, lifecycleScope, controller)
         handleIntent(intent)
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -371,11 +368,10 @@ class MainActivity : ComponentActivity() {
                 UpdateChecker.checkForBuild(prefs, BuildConfig.VERSION_NAME, force = false)
             }
 
-            // Keep active radio key synchronized with MiniAppsStore and DraftsStore
+            // Keep active radio key synchronized with the draft editor
             LaunchedEffect(radioKey) {
                 if (radioKey.isNotEmpty()) {
                     DraftsStore.setActiveRadio(radioKey)
-                    MiniAppsStore.setActiveRadioKey(applicationContext, radioKey)
                 }
             }
 
@@ -839,7 +835,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         if (isFinishing) {
-            MiniAppBackgroundRuntime.stop()
             controller.stopBleScan()
         }
         super.onDestroy()

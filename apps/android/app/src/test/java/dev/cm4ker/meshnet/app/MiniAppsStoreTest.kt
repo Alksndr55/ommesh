@@ -6,8 +6,16 @@ import dev.cm4ker.meshnet.app.miniapps.MiniAppCatalogItem
 import dev.cm4ker.meshnet.app.miniapps.MiniAppsState
 import dev.cm4ker.meshnet.app.miniapps.MiniAppsStore
 import dev.cm4ker.meshnet.app.miniapps.PendingMiniAppPacket
+import dev.cm4ker.meshnet.app.miniapps.RadioMiniAppInbox
 import dev.cm4ker.meshnet.app.miniapps.RateLimiter
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.runBlocking
 import dev.cm4ker.meshnet.app.text.OmmeshI18n
+import dev.cm4ker.meshnet.app.miniapps.MiniAppWorkerOutput
+import dev.cm4ker.meshnet.app.model.SelfInfo
+import dev.cm4ker.meshnet.app.model.SessionSnapshot
+import dev.cm4ker.meshnet.app.model.SessionStatus
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -402,42 +410,178 @@ class MiniAppsStoreTest {
     }
 
     @Test
-    fun pendingPacketBufferCapsAt32AndDrainsOnTake() {
-        for (i in 0 until 40) {
-            MiniAppsStore.bufferPendingPacket(
-                appId = 256,
-                packet = PendingMiniAppPacket(
-                    appId = 256,
-                    peerPrefix = "aabbccddeeff",
-                    peerName = "Alice",
-                    payload = byteArrayOf(i.toByte()),
-                    timestamp = 1_000L + i,
-                    snr = 5.0,
-                    hops = 1
-                )
-            )
+    fun pendingPacketBufferCapsAt32IndependentlyForEachFullRadioKey() = runBlocking {
+        val dir = Files.createTempDirectory("mini-app-inbox").toFile()
+        try {
+            val a = "a".repeat(64)
+            val b = a.take(63) + "b" // identical short prefixes
+            val store = RadioMiniAppInbox(dir)
+            for (i in 0 until 40) {
+                val packet = PendingMiniAppPacket(256, "aabbccddeeff", "Alice", byteArrayOf(i.toByte()),
+                    1_000L + i, 5.0, 1, radioKey = a)
+                assertEquals(i >= 32, store.enqueue(packet))
+                if (i == 0) store.enqueue(packet.copy(radioKey = b))
+            }
+            val reopened = RadioMiniAppInbox(dir)
+            val pending = reopened.listAll(a)
+            assertEquals(32, pending.getValue(256).size)
+            assertEquals(8, pending.getValue(256).first().payload[0].toInt())
+            assertEquals(1, MiniAppsState(pending = pending).totalActivitiesCount)
+            assertTrue(reopened.replay(a, 256, { b }) { error("must not execute under radio B") }.isEmpty())
+            assertEquals(1, reopened.list(b, 256).size)
+            assertEquals(32, reopened.replay(a, 256, { a }) { true }.size)
+            assertTrue(RadioMiniAppInbox(dir).listAll(a).isEmpty())
+            assertEquals(1, RadioMiniAppInbox(dir).listAll(b).size)
+        } finally { dir.deleteRecursively() }
+    }
+
+    @Test fun failedOrCancelledWorkerKeepsExactlyTheUnappliedEntriesAfterRestart() = runBlocking {
+        val dir = Files.createTempDirectory("mini-app-replay").toFile()
+        try {
+            val key = "c".repeat(64)
+            val store = RadioMiniAppInbox(dir)
+            val pkt = PendingMiniAppPacket(256, "aabbccddeeff", "Bob", byteArrayOf(1), 123, 1.5, null, radioKey = key)
+            store.enqueue(pkt)
+            store.enqueue(pkt.copy(payload = byteArrayOf(2)))
+            val applied = store.replay(key, 256, { key }) {
+                if (it.payload.first().toInt() == 1) {
+                    store.enqueue(pkt.copy(payload = byteArrayOf(3))) // arrival while worker is suspended
+                    true
+                } else false
+            }
+            assertEquals(1, applied.size)
+            val cancelled = runCatching { store.replay(key, 256, { key }) { throw CancellationException("screen stopped") } }
+            assertTrue(cancelled.exceptionOrNull() is CancellationException)
+            val retry = RadioMiniAppInbox(dir)
+            assertEquals(listOf(2, 3), retry.replay(key, 256, { key }) { true }.map { it.payload.first().toInt() })
+            assertTrue(RadioMiniAppInbox(dir).list(key, 256).isEmpty())
+        } finally { dir.deleteRecursively() }
+    }
+
+    @Test fun installationRetriesOnlyTheOriginatingRadioAndOnlyAfterWorkerSuccess() = runBlocking {
+        val dir = Files.createTempDirectory("mini-app-install-replay").toFile()
+        val context = object : android.content.ContextWrapper(null) {
+            override fun getApplicationContext() = this
+            override fun getFilesDir(): File = dir
         }
-        val buffered = MiniAppsStore.pendingPackets(256)
-        assertEquals(MiniAppsStore.MAX_PENDING_PER_APP, buffered.size)
-        // Retains the newest 32 packets (8..39)
-        assertEquals(8, buffered.first().payload[0].toInt())
-        assertEquals(39, buffered.last().payload[0].toInt())
+        try {
+            val a = "a".repeat(64); val b = a.take(63) + "b"
+            fun snap(key: String) = SessionSnapshot(status = SessionStatus.READY,
+                selfInfo = SelfInfo(1, 0, 0, key, 0.0, 0.0, 0, 0, 7, 5, "Test"))
+            var now = snap(a)
+            MiniAppsStore.setActiveRadioKey(context, a)
+            val pkg = MiniAppsStore.validateSideloadPackage(sampleOmapp(appId = 256, workerJs = "self.onPacket = () => ({})"))
+            val packet = PendingMiniAppPacket(256, "aabbccddeeff", "Alice", byteArrayOf(5), 1, 1.0, null, radioKey = a)
+            MiniAppsStore.bufferPendingPacket(context, packet)
+            MiniAppsStore.setActiveRadioKey(context, b)
+            now = snap(b)
+            var runs = 0
+            MiniAppsStore.setPacketReplayHandler { app, pending ->
+                MiniAppBackgroundRuntime.replayPacket(context, app, pending, { now }) { _, _, _, _, _ -> error("no replies expected") }
+            }
+            MiniAppBackgroundRuntime.workerExecutorOverride = { _, _ ->
+                runs++; MiniAppWorkerOutput(storageSet = mapOf("state" to "true"))
+            }
+            assertTrue(MiniAppsStore.installAndReplay(context, pkg).isEmpty())
+            assertEquals(0, runs)
+            MiniAppsStore.setActiveRadioKey(context, a)
+            now = snap(a)
+            MiniAppBackgroundRuntime.workerExecutorOverride = { _, _ ->
+                now = snap(b) // switch while the worker is computing
+                MiniAppWorkerOutput(storageSet = mapOf("state" to "true"))
+            }
+            assertTrue(MiniAppsStore.retryPending(context, pkg).isEmpty())
+            assertNull(MiniAppsStore.kvGet(context, pkg.id, "state", a, pkg.permissions))
+            assertNull(MiniAppsStore.kvGet(context, pkg.id, "state", b, pkg.permissions))
+            now = snap(a)
+            MiniAppBackgroundRuntime.workerExecutorOverride = { _, _ -> null }
+            assertTrue(MiniAppsStore.retryPending(context, pkg).isEmpty())
+            assertEquals(1, MiniAppsStore.pendingPackets(256).size)
+            MiniAppBackgroundRuntime.workerExecutorOverride = { _, _ -> MiniAppWorkerOutput(storageSet = mapOf("state" to "true")) }
+            assertEquals(1, MiniAppsStore.retryPending(context, pkg).size)
+            assertEquals("true", MiniAppsStore.kvGet(context, pkg.id, "state", a, pkg.permissions))
+            assertNull(MiniAppsStore.kvGet(context, pkg.id, "state", b, pkg.permissions))
+            MiniAppsStore.resetForTest()
+            MiniAppsStore.setActiveRadioKey(context, a)
+            assertTrue(MiniAppsStore.pendingPackets(256).isEmpty())
+        } finally {
+            MiniAppBackgroundRuntime.workerExecutorOverride = null
+            dir.deleteRecursively()
+        }
+    }
 
-        // Badge count counts pending appId + needsAttention activities
-        val stateWithBoth = MiniAppsState(
-            activities = mapOf(
-                "ommesh.chess" to listOf(
-                    MiniAppActivity(id = "g1", title = "Match", subtitle = "Your turn", needsAttention = true),
-                    MiniAppActivity(id = "g2", title = "Match 2", subtitle = "Waiting", needsAttention = false)
-                )
-            ),
-            pending = MiniAppsStore.state.value.pending
-        )
-        assertEquals(2, stateWithBoth.totalActivitiesCount)
+    @Test fun processCollectorSurvivesActivityScopeAndStopsReportingWhenCancelled() = runBlocking {
+        val files = Files.createTempDirectory("mini-app-process").toFile()
+        val context = object : android.content.ContextWrapper(null) {
+            override fun getApplicationContext() = this
+            override fun getFilesDir(): File = files
+        }
+        val process = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob())
+        val screen = kotlinx.coroutines.Job()
+        val key = "a".repeat(64)
+        val snapshot = SessionSnapshot(status = SessionStatus.READY,
+            selfInfo = SelfInfo(1, 0, 0, key, 0.0, 0.0, 0, 0, 7, 5, "Receiver"))
+        val packets = kotlinx.coroutines.channels.Channel<dev.cm4ker.meshnet.app.model.PeerDataPacket>(64)
+        try {
+            MiniAppsStore.setActiveRadioKey(context, key)
+            val pkg = MiniAppsStore.validateSideloadPackage(sampleOmapp(appId = 256, workerJs = "self.onPacket = () => ({})"))
+            MiniAppsStore.installAndReplay(context, pkg)
+            val seen = kotlinx.coroutines.channels.Channel<Unit>(4)
+            MiniAppBackgroundRuntime.workerExecutorOverride = { _, _ ->
+                seen.trySend(Unit)
+                MiniAppWorkerOutput(storageSet = mapOf("checked" to "true"))
+            }
+            val pkt = dev.cm4ker.meshnet.app.model.PeerDataPacket("aabbccddeeff", 256, byteArrayOf(7), 2, 1.0, 1, key)
+            packets.send(pkt) // buffered even before process worker subscribes
+            val collector = MiniAppBackgroundRuntime.start(context, process, packets.receiveAsFlow(),
+                kotlinx.coroutines.flow.emptyFlow(), kotlinx.coroutines.flow.MutableStateFlow(snapshot)) { _, _, _, _, _ -> true }
+            kotlinx.coroutines.withTimeout(5_000) {
+                seen.receive()
+                screen.cancel()
+                assertTrue(MiniAppBackgroundRuntime.isRunning)
+                packets.send(pkt.copy(timestamp = 3))
+                seen.receive()
+                while (MiniAppsStore.pendingPackets(256).isNotEmpty()) kotlinx.coroutines.yield()
+            }
+            // A failed head stays visible. Unrelated later arrivals must not spin up
+            // the same failing worker; a manual retry may process both queued events.
+            MiniAppBackgroundRuntime.workerExecutorOverride = { _, _ -> seen.trySend(Unit); null }
+            packets.send(pkt.copy(timestamp = 4))
+            kotlinx.coroutines.withTimeout(5_000) { seen.receive() }
+            packets.send(pkt.copy(timestamp = 5))
+            kotlinx.coroutines.withTimeout(5_000) {
+                while (MiniAppsStore.pendingPackets(256).size != 2) kotlinx.coroutines.yield()
+            }
+            assertNull(kotlinx.coroutines.withTimeoutOrNull(150) { seen.receive() })
+            MiniAppBackgroundRuntime.workerExecutorOverride = { _, _ -> MiniAppWorkerOutput() }
+            assertEquals(2, MiniAppsStore.retryPending(context, pkg).size)
+            collector.cancel()
+            collector.join()
+            assertFalse(MiniAppBackgroundRuntime.isRunning)
+            assertEquals("true", MiniAppsStore.kvGet(context, pkg.id, "checked", key, pkg.permissions))
+        } finally {
+            process.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+            MiniAppBackgroundRuntime.workerExecutorOverride = null
+            files.deleteRecursively()
+        }
+    }
 
-        val drained = MiniAppsStore.takePendingPackets(256)
-        assertEquals(32, drained.size)
-        assertTrue(MiniAppsStore.pendingPackets(256).isEmpty())
+    @Test fun legacyPrefixIsPreservedButNeverGuessedBetweenTwoKnownRadios() {
+        val root = Files.createTempDirectory("mini-app-scope-migrate").toFile()
+        try {
+            val dir = File(root, "miniapps").also { it.mkdir() }
+            val radios = File(root, "radios").also { it.mkdir() }
+            val a = "a".repeat(64); val b = a.take(63) + "b"
+            File(radios, "$a.db").createNewFile()
+            val old = File(dir, "kv_${a.take(12)}_chess.json")
+            old.writeText("""{"game":"one"}""")
+            assertEquals("one", MiniAppsStore.kvGetInDir(dir, a, "chess", "game", listOf("storage")))
+            assertFalse(old.exists())
+            File(radios, "$b.db").createNewFile()
+            old.writeText("""{"game":"ambiguous"}""")
+            assertNull(MiniAppsStore.kvGetInDir(dir, b, "chess", "game", listOf("storage")))
+            assertTrue(old.exists())
+        } finally { root.deleteRecursively() }
     }
 
     @Test
