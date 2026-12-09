@@ -2,6 +2,23 @@ package dev.cm4ker.meshnet.app.ui.components
 
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.SemanticsPropertyReceiver
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.setProgress
+import androidx.compose.ui.semantics.disabled
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -321,7 +338,7 @@ fun OmmeshAvatar(
 @Composable
 fun OmmeshSwitch(
     checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit,
+    onCheckedChange: ((Boolean) -> Unit)?,
     modifier: Modifier = Modifier,
     enabled: Boolean = true
 ) {
@@ -340,11 +357,13 @@ fun OmmeshSwitch(
             .alpha(if (enabled) 1f else 0.45f)
             .clip(trackShape)
             .background(if (checked) c.success else c.borderStrong)
-            .clickable(
-                enabled = enabled,
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null
-            ) { onCheckedChange(!checked) },
+            .let { track ->
+                if (onCheckedChange == null) track else track.toggleable(
+                    value = checked, enabled = enabled, role = Role.Switch,
+                    interactionSource = remember { MutableInteractionSource() }, indication = null,
+                    onValueChange = onCheckedChange
+                )
+            },
         contentAlignment = Alignment.CenterStart
     ) {
         Box(
@@ -373,6 +392,23 @@ data class OmmeshSliderScaleTick(
 
 private const val SLIDER_MIN_GAP = 0.02f
 
+internal fun sliderThumbRange(values: List<Float>, idx: Int): ClosedFloatingPointRange<Float> = when {
+    values.size == 1 -> 0f..1f
+    idx == 0 -> 0f..(values[1] - SLIDER_MIN_GAP).coerceIn(0f, 1f)
+    else -> (values[0] + SLIDER_MIN_GAP).coerceIn(0f, 1f)..1f
+}
+
+internal fun SemanticsPropertyReceiver.markedThumb(
+    label: String, description: String?, value: Float, bounds: ClosedFloatingPointRange<Float>,
+    enabled: Boolean, change: (Float) -> Boolean
+) {
+    contentDescription = label
+    if (description != null) stateDescription = description
+    progressBarRangeInfo = ProgressBarRangeInfo(value.coerceIn(bounds), bounds)
+    if (enabled) setProgress { requested -> requested.isFinite() && change(requested.coerceIn(bounds)) }
+    else disabled()
+}
+
 /**
  * Reusable custom slider with distribution marks matching `apps/web/src/ui/Slider.tsx`
  * (`MarkedSlider`) and `.slider*` in `apps/web/src/styles/neighbours.css`.
@@ -391,7 +427,9 @@ fun OmmeshMarkedSlider(
     marks: List<OmmeshSliderMark> = emptyList(),
     ticks: List<Float> = emptyList(),
     scale: List<OmmeshSliderScaleTick> = emptyList(),
-    enabled: Boolean = true
+    enabled: Boolean = true,
+    thumbLabels: List<String> = emptyList(),
+    thumbDescriptions: List<String> = emptyList()
 ) {
     if (values.isEmpty()) return
     val c = LocalOmmeshColors.current
@@ -459,7 +497,8 @@ fun OmmeshMarkedSlider(
             }
         }
 
-        // 2. Interactive rail with track, active fill, vertical ticks, and custom ring thumb(s) (28dp)
+        // Keep the touch canvas intact. Separate focus/semantics nodes expose each real thumb.
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
         Canvas(
             modifier = Modifier
                 .fillMaxWidth()
@@ -608,6 +647,39 @@ fun OmmeshMarkedSlider(
                     )
                 }
             }
+        }
+
+        val travel = (maxWidth - thumbDiameterDp).coerceAtLeast(0.dp)
+        for ((idx, value) in clamped.withIndex()) {
+            val bounds = sliderThumbRange(clamped, idx)
+            val label = thumbLabels.getOrNull(idx) ?: when {
+                !pair -> OmmeshI18n.tr("Значение", "Value")
+                idx == 0 -> OmmeshI18n.tr("Минимум", "Minimum")
+                else -> OmmeshI18n.tr("Максимум", "Maximum")
+            }
+            fun change(to: Float): Boolean {
+                val next = to.coerceIn(bounds)
+                if (!enabled || next == value) return false
+                onValueChange(clamped.toMutableList().also { it[idx] = next })
+                onDone?.invoke()
+                return true
+            }
+            Box(Modifier
+                .offset(x = travel * value)
+                .size(width = thumbDiameterDp, height = 28.dp)
+                .semantics { markedThumb(label, thumbDescriptions.getOrNull(idx), value, bounds, enabled, ::change) }
+                .onKeyEvent { e ->
+                    if (!enabled || e.type != KeyEventType.KeyDown) false
+                    else when (e.key) {
+                        Key.DirectionLeft, Key.DirectionDown -> change(value - 0.05f)
+                        Key.DirectionRight, Key.DirectionUp -> change(value + 0.05f)
+                        Key.MoveHome -> change(bounds.start)
+                        Key.MoveEnd -> change(bounds.endInclusive)
+                        else -> false
+                    }
+                }
+                .focusable(enabled))
+        }
         }
 
         // 3. Monospace scale labels underneath (scales with fontScale, ends aligned inside rail edges)
@@ -1343,23 +1415,16 @@ fun OmmeshSwitchRow(
     onCheckedChange: (Boolean) -> Unit,
     icon: ImageVector? = null,
     hint: String? = null,
-    disabled: Boolean = false
+    disabled: Boolean = false,
+    leading: (@Composable () -> Unit)? = null
 ) {
-    OmmeshLinkRow(
-        icon = icon,
-        label = label,
-        hint = hint,
-        showChevron = false,
-        disabled = disabled,
-        onClick = { onCheckedChange(!checked) },
-        trailing = {
-            OmmeshSwitch(
-                checked = checked,
-                onCheckedChange = onCheckedChange,
-                enabled = !disabled
-            )
-        }
-    )
+    // One labelled switch and one action for the whole row. The thumb is only decoration.
+    Box(Modifier.fillMaxWidth().toggleable(checked, enabled = !disabled, role = Role.Switch, onValueChange = onCheckedChange)) {
+        OmmeshLinkRow(
+            icon = icon, label = label, hint = hint, leading = leading, showChevron = false, disabled = disabled,
+            trailing = { OmmeshSwitch(checked = checked, onCheckedChange = null, enabled = !disabled) }
+        )
+    }
 }
 
 /** Exact `ActionRow` from `apps/web/src/ui/List.tsx`: immediate action with optional AirMark or busy spinner. */

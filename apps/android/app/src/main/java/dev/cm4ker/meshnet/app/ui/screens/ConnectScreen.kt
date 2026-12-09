@@ -1,5 +1,7 @@
 package dev.cm4ker.meshnet.app.ui.screens
 
+import androidx.compose.ui.semantics.Role
+import androidx.compose.foundation.selection.toggleable
 import android.content.Context
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.EaseInOut
@@ -816,7 +818,7 @@ fun ConnectScreen(
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .clickable { onAutoConnectChange(!autoConnect) }
+                                        .toggleable(autoConnect, role = Role.Switch, onValueChange = onAutoConnectChange)
                                         .padding(top = 2.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.SpaceBetween
@@ -828,7 +830,7 @@ fun ConnectScreen(
                                     )
                                     OmmeshSwitch(
                                         checked = autoConnect,
-                                        onCheckedChange = onAutoConnectChange
+                                        onCheckedChange = null
                                     )
                                 }
                             }

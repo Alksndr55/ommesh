@@ -1,5 +1,7 @@
 package dev.cm4ker.meshnet.app.ui.components
 
+import androidx.compose.ui.semantics.Role
+import androidx.compose.foundation.selection.toggleable
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.animation.core.Animatable
@@ -1470,8 +1472,8 @@ private fun SendToMapCard(
                         .fillMaxWidth()
                         .heightIn(min = 44.dp)
                         .clip(c.shape(8.dp))
-                        .clickable(enabled = canSign) {
-                            SurveyStore.setSignEnabled(context, !signEnabled)
+                        .toggleable(signing, enabled = canSign, role = Role.Switch) {
+                            SurveyStore.setSignEnabled(context, it)
                         }
                         .padding(vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -1492,7 +1494,7 @@ private fun SendToMapCard(
                     }
                     OmmeshSwitch(
                         checked = signing,
-                        onCheckedChange = { if (canSign) SurveyStore.setSignEnabled(context, !signEnabled) },
+                        onCheckedChange = null,
                         enabled = canSign
                     )
                 }

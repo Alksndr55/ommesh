@@ -108,7 +108,6 @@ import dev.cm4ker.meshnet.app.ui.components.OmmeshSelectOption
 import dev.cm4ker.meshnet.app.ui.components.OmmeshSelectRow
 import dev.cm4ker.meshnet.app.ui.components.OmmeshSheetGrab
 import dev.cm4ker.meshnet.app.ui.components.OmmeshSparkline
-import dev.cm4ker.meshnet.app.ui.components.OmmeshSwitch
 import dev.cm4ker.meshnet.app.ui.components.OmmeshSwitchRow
 import dev.cm4ker.meshnet.app.ui.components.OmmeshTextInput
 import dev.cm4ker.meshnet.app.ui.components.RegionSheet
@@ -3070,19 +3069,12 @@ internal fun TrustedSubPage(
             shown.forEachIndexed { idx, ct ->
                 if (idx > 0) OmmeshRowDivider()
                 val trusted = isContactTrusted(ct.flags)
-                OmmeshLinkRow(
+                OmmeshSwitchRow(
                     leading = { OmmeshAvatar(name = ct.name, size = 28.dp, nodeType = ct.type) },
                     label = ct.name.ifBlank { ct.publicKey.take(10) },
-                    showChevron = false,
+                    checked = trusted,
                     disabled = !online || controller == null,
-                    onClick = { controller?.setTrusted(ct.publicKey, !trusted) },
-                    trailing = {
-                        OmmeshSwitch(
-                            checked = trusted,
-                            enabled = online && controller != null,
-                            onCheckedChange = { controller?.setTrusted(ct.publicKey, it) }
-                        )
-                    }
+                    onCheckedChange = { controller?.setTrusted(ct.publicKey, it) }
                 )
             }
         }
@@ -3170,23 +3162,13 @@ internal fun RemoteSubPage(
                 shown.forEachIndexed { idx, ct ->
                     if (idx > 0) OmmeshRowDivider()
                     val allowed = canRemoteControl(ct.flags)
-                    OmmeshLinkRow(
+                    OmmeshSwitchRow(
                         leading = { OmmeshAvatar(name = ct.name, size = 28.dp, nodeType = ct.type) },
                         label = ct.name.ifBlank { ct.publicKey.take(10) },
-                        showChevron = false,
+                        checked = allowed,
                         disabled = !online || controller == null,
-                        onClick = {
-                            if (allowed) controller?.setRemoteControl(ct.publicKey, false)
-                            else askContact = ct
-                        },
-                        trailing = {
-                            OmmeshSwitch(
-                                checked = allowed,
-                                enabled = online && controller != null,
-                                onCheckedChange = { want ->
-                                    if (want) askContact = ct else controller?.setRemoteControl(ct.publicKey, false)
-                                }
-                            )
+                        onCheckedChange = { want ->
+                            if (want) askContact = ct else controller?.setRemoteControl(ct.publicKey, false)
                         }
                     )
                 }

@@ -1,5 +1,7 @@
 package dev.cm4ker.meshnet.app.ui.screens
 
+import androidx.compose.ui.semantics.Role
+import androidx.compose.foundation.selection.toggleable
 import android.content.Context
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -1977,7 +1979,7 @@ private fun SettingFieldEditor(
         Row(
             modifier = modifier
                 .fillMaxWidth()
-                .clickable { onChange(if (value == "on") "off" else "on") },
+                .toggleable(value == "on", role = Role.Switch) { onChange(if (it) "on" else "off") },
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
@@ -1998,7 +2000,7 @@ private fun SettingFieldEditor(
                     Text(field.hint, color = c.textFaint, fontSize = 12.sp, lineHeight = 16.sp)
                 }
             }
-            OmmeshSwitch(checked = value == "on", onCheckedChange = { onChange(if (it) "on" else "off") })
+            OmmeshSwitch(checked = value == "on", onCheckedChange = null)
         }
         return
     }
