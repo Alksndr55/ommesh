@@ -93,13 +93,14 @@ function releaseByTag(repo, tag, run = gh) {
 }
 
 function feedVersion(repo, run) {
-  try { return JSON.parse(run("release", "download", "dev", "--repo", repo, "--pattern", "latest.json", "--output", "-")).version ?? null; }
-  catch { return null; }
+  const { version } = JSON.parse(run("release", "download", "dev", "--repo", repo, "--pattern", "latest.json", "--output", "-"));
+  if (typeof version !== "string" || !/^\d+\.\d+\.\d+-dev\.\d+\.\d+$/.test(version)) throw new Error("Cannot verify current dev feed version; refusing to promote");
+  return version;
 }
 
 const devBuild = (version) => version.match(/-dev\.(\d+)\.(\d+)$/)?.slice(1).map(Number) ?? null;
 
-/** Whether dev build `version` came after `than`, by run number and then attempt; a feed it cannot read loses. */
+/** Whether dev build `version` came after `than`, by run number and then attempt (validate a published feed before comparing). */
 export function newerBuild(version, than) {
   const [mine, theirs] = [devBuild(version), devBuild(than)];
   if (!mine) return false;
@@ -108,7 +109,7 @@ export function newerBuild(version, than) {
 }
 
 // Every feed points to immutable files. A published tag is never rebuilt in place.
-export function publish(info, directory, env, run = gh, pause = sleep) {
+export function publish(info, directory, env, run = gh, pause = sleep, bootstrap = false) {
   const repo = env.GITHUB_REPOSITORY;
   const manifest = readJson(resolve(directory, "latest.json"));
   if (!info.publish || manifest.version !== info.version) throw new Error("Not a matching release build");
@@ -126,7 +127,7 @@ export function publish(info, directory, env, run = gh, pause = sleep) {
   // Publishing runs one at a time, so the feed read here is still the feed when
   // it is replaced below. It is not enough that master moved on: pushes closer
   // together than a build would then never reach the feed at all.
-  const current = feedVersion(repo, run);
+  const current = bootstrap ? null : feedVersion(repo, run);
   if (current && !newerBuild(info.version, current)) {
     console.log(`Kept the current dev feed: ${current} is not older than ${info.version}.`);
     return;
@@ -189,10 +190,11 @@ export function main(command, directory = "out", env = process.env) {
   } else if (command === "publish") {
     if (!info.publish) throw new Error("Only publishing pushes can create releases");
     // Bootstrap the channel once; existing releases and their files are kept.
-    if (info.channel === "dev") {
-      if (!releaseByTag(env.GITHUB_REPOSITORY, "dev")) gh("release", "create", "dev", "--repo", env.GITHUB_REPOSITORY, "--target", env.GITHUB_SHA, "--prerelease", "--latest=false", "--title", "Dev builds", "--notes", "Development builds of Ommesh.");
+    const bootstrap = info.channel === "dev" && !releaseByTag(env.GITHUB_REPOSITORY, "dev");
+    if (bootstrap) {
+      gh("release", "create", "dev", "--repo", env.GITHUB_REPOSITORY, "--target", env.GITHUB_SHA, "--prerelease", "--latest=false", "--title", "Dev builds", "--notes", "Development builds of Ommesh.");
     }
-    publish(info, directory, env);
+    publish(info, directory, env, gh, sleep, bootstrap);
     if (info.channel === "dev") pruneDevReleases(env.GITHUB_REPOSITORY);
   } else throw new Error("Usage: node scripts/release.mjs prepare|manifest|publish [directory]");
 }
