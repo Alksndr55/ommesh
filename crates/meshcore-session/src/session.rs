@@ -300,6 +300,9 @@ pub struct ReactionRecord {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MessageRecord {
+    /// Four-byte author prefix reported by the radio for a room post, not a verified identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_author_prefix: Option<String>,
     pub id: String,
     pub conversation: String,
     pub direction: MessageDirection,
@@ -2862,6 +2865,7 @@ impl MeshSession {
         };
 
         let record = MessageRecord {
+            room_author_prefix: None,
             id: msg_id.clone(),
             conversation: conversation.clone(),
             direction: MessageDirection::Out,
@@ -2984,6 +2988,7 @@ impl MeshSession {
         };
 
         let record = MessageRecord {
+            room_author_prefix: None,
             id: msg_id.clone(),
             conversation: conversation.clone(),
             direction: MessageDirection::Out,
@@ -7332,6 +7337,7 @@ impl MeshSession {
                         Frame::ContactMessage {
                             txt_type,
                             snr,
+                            signer_prefix,
                             sender_prefix,
                             path_len,
                             timestamp,
@@ -7373,6 +7379,7 @@ impl MeshSession {
                             } else {
                                 let mc = self.ingest_contact_message(
                                     sender_prefix,
+                                    signer_prefix,
                                     text,
                                     timestamp,
                                     snr,
@@ -7659,6 +7666,7 @@ impl MeshSession {
                     Frame::ContactMessage {
                         txt_type,
                         snr,
+                        signer_prefix,
                         sender_prefix,
                         path_len,
                         timestamp,
@@ -7707,6 +7715,7 @@ impl MeshSession {
                         } else {
                             let meta_changed = self.ingest_contact_message(
                                 sender_prefix,
+                                signer_prefix,
                                 text,
                                 timestamp,
                                 snr,
@@ -8867,6 +8876,7 @@ impl MeshSession {
                     Frame::ContactMessage {
                         txt_type,
                         snr,
+                        signer_prefix,
                         sender_prefix,
                         path_len,
                         timestamp,
@@ -8878,6 +8888,7 @@ impl MeshSession {
                         } else {
                             self.ingest_contact_message(
                                 sender_prefix,
+                                signer_prefix,
                                 text,
                                 timestamp,
                                 snr,
@@ -12209,6 +12220,7 @@ impl MeshSession {
     fn ingest_contact_message(
         &mut self,
         sender_prefix: Vec<u8>,
+        signer_prefix: Option<Vec<u8>>,
         text: String,
         timestamp: u32,
         snr: Option<f64>,
@@ -12222,7 +12234,7 @@ impl MeshSession {
             .values()
             .find(|c| c.public_key.starts_with(&prefix_hex))
             .cloned();
-        let (conversation, sender_name) = match matched {
+        let (conversation, peer_name) = match matched {
             Some(c) => {
                 let heard_at = (i64::from(timestamp) * 1000).min(now_ms);
                 self.note_heard_from(&c.public_key, heard_at);
@@ -12230,8 +12242,24 @@ impl MeshSession {
             }
             None => (prefix_conversation(&prefix_hex), Some(prefix_hex.clone())),
         };
+        let room_author_prefix = signer_prefix.map(|prefix| to_hex(&prefix));
+        let sender_name = match room_author_prefix.as_deref() {
+            None => peer_name,
+            Some(prefix) => {
+                // A short prefix is a display hint: never pick one of several contacts.
+                let mut matches = self.contacts.values()
+                    .filter(|c| c.public_key.starts_with(prefix));
+                let first = matches.next();
+                let name = match (first, matches.next()) {
+                    (Some(contact), None) if !contact.name.trim().is_empty() => &contact.name,
+                    _ => prefix,
+                };
+                Some(name.to_string())
+            }
+        };
         let id = self.alloc_msg_id(now_ms);
         let record = MessageRecord {
+            room_author_prefix,
             id: id.clone(),
             conversation: conversation.clone(),
             direction: MessageDirection::In,
@@ -12330,6 +12358,7 @@ impl MeshSession {
         }
         let id = self.alloc_msg_id(now_ms);
         let record = MessageRecord {
+            room_author_prefix: None,
             id: id.clone(),
             conversation: conversation.clone(),
             direction: MessageDirection::In,
@@ -12649,7 +12678,10 @@ impl MeshSession {
             });
             for msg in &mut orphaned {
                 msg.conversation = full_conv.clone();
-                if msg.direction == MessageDirection::In && !name.is_empty() {
+                if msg.direction == MessageDirection::In
+                    && msg.room_author_prefix.is_none()
+                    && !name.is_empty()
+                {
                     msg.sender_name = Some(name.to_string());
                 }
                 out.push(SessionEffect::MessageAdded {
@@ -13854,6 +13886,7 @@ impl MeshSession {
         let id = self.alloc_msg_id(now_ms);
         let sender_name = self.self_info.as_ref().map(|s| s.name.clone());
         let record = MessageRecord {
+            room_author_prefix: None,
             id: id.clone(),
             conversation: conversation.to_string(),
             direction: MessageDirection::Out,

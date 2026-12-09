@@ -401,7 +401,8 @@ data class MessageRecord(
     val sentAt: Long = 0L,
     val attempt: Int = 0,
     val maxAttempts: Int = 0,
-    val nextRetryAt: Long? = null
+    val nextRetryAt: Long? = null,
+    val roomAuthorPrefix: String? = null
 ) {
     companion object {
         fun parseEchoesJson(raw: String?): List<MessageEcho> {
@@ -439,6 +440,7 @@ data class MessageRecord(
             direction = if (m.isOut) MessageDirection.OUT else MessageDirection.IN,
             text = m.text,
             senderName = m.senderName,
+            roomAuthorPrefix = m.roomAuthorPrefix,
             timestamp = m.timestamp.toLong(),
             receivedAt = m.receivedAt,
             snr = m.snr,
