@@ -15,6 +15,7 @@ import dev.cm4ker.meshnet.app.model.SessionSnapshot
 import dev.cm4ker.meshnet.app.service.MessageNotifier
 import dev.cm4ker.meshnet.app.session.OmmeshController
 import dev.cm4ker.meshnet.app.text.OmmeshI18n
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -599,11 +600,11 @@ object MiniAppBackgroundRuntime {
         val workerJs = pkg.workerJs ?: return null
         val html = buildWorkerHarnessHtml(workerJs, inputJson)
         val resultDeferred = CompletableDeferred<MiniAppWorkerOutput?>()
-        var webView: WebView? = null
-
         return try {
-            withContext(Dispatchers.Main) {
-                val wv = WebView(context.applicationContext).apply {
+            withOwnedWorkerResource(
+                dispatcher = Dispatchers.Main.immediate,
+                create = { WebView(context.applicationContext) },
+                initialize = {
                     settings.javaScriptEnabled = true
                     settings.domStorageEnabled = false
                     settings.allowFileAccess = false
@@ -635,25 +636,25 @@ object MiniAppBackgroundRuntime {
                         }
                     }
                     loadDataWithBaseURL(WORKER_BASE_URL, html, "text/html", "utf-8", null)
-                }
-                webView = wv
-            }
-            withTimeoutOrNull(WORKER_TIMEOUT_MS) {
-                resultDeferred.await()
-            }
-        } catch (_: Throwable) {
-            null
-        } finally {
-            withContext(Dispatchers.Main.immediate) {
-                webView?.let { wv ->
-                    runCatching {
-                        wv.stopLoading()
-                        wv.removeJavascriptInterface("OmmeshWorkerNative")
-                        wv.destroy()
+                },
+                release = {
+                    try {
+                        stopLoading()
+                    } finally {
+                        try {
+                            removeJavascriptInterface("OmmeshWorkerNative")
+                        } finally {
+                            destroy()
+                        }
                     }
                 }
-                webView = null
+            ) {
+                withTimeoutOrNull(WORKER_TIMEOUT_MS) { resultDeferred.await() }
             }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
         }
     }
 }
