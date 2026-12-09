@@ -183,12 +183,17 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        if (!BuildConfig.DEBUG) return
+        if (fromHistory || !BuildConfig.DEBUG) return
         val screen = intent.getStringExtra("parity_screen")
         val theme = intent.getStringExtra("parity_theme")
         val stressBurst = intent.getIntExtra("stress_burst", 0)
         val consoleCmd = intent.getStringExtra("console_cmd")
         val lang = intent.getStringExtra("parity_lang")
+        intent.removeExtra("parity_screen")
+        intent.removeExtra("parity_theme")
+        intent.removeExtra("stress_burst")
+        intent.removeExtra("console_cmd")
+        intent.removeExtra("parity_lang")
         if (!lang.isNullOrBlank()) {
             AppSettingsStore.setLanguage(lang)
         }
@@ -449,8 +454,14 @@ class MainActivity : ComponentActivity() {
 
                 var handledBurstSeq by remember { mutableStateOf(0) }
                 var handledConnectSeq by remember { mutableStateOf(0) }
+                var handledDemoConnectSeq by remember { mutableStateOf(0) }
                 LaunchedEffect(parityReq?.seq, connected, connectStage, snapshot.status, snapshot.contacts.size) {
                     val req = parityReq ?: return@LaunchedEffect
+                    fun consumeParityReq() {
+                        if (parityRequests.value?.seq == req.seq) {
+                            parityRequests.value = null
+                        }
+                    }
                     if (req.theme != null && req.theme != appPrefs.themeId) {
                         AppSettingsStore.setTheme(req.theme, followSystem = false)
                     }
@@ -466,18 +477,32 @@ class MainActivity : ComponentActivity() {
                             }
                             parityRoute = null
                         }
+                        consumeParityReq()
                         return@LaunchedEffect
                     }
                     if (!connected && !connecting && !connectStage.isInProgress &&
                         snapshot.status != SessionStatus.CONNECTING &&
                         snapshot.status != SessionStatus.SYNCING
                     ) {
-                        controller.connectDemo()
+                        if (handledDemoConnectSeq != req.seq) {
+                            handledDemoConnectSeq = req.seq
+                            controller.connectDemo()
+                        }
                         return@LaunchedEffect
                     }
                     if (!connected) return@LaunchedEffect
+                    val needsReady = req.stressBurst > 0 ||
+                        !req.consoleCmd.isNullOrBlank() ||
+                        screen in setOf(
+                            "chat_alice",
+                            "console_node",
+                            "repeater_sheet",
+                            "repeater_profile",
+                            "repeater_signed_in",
+                            "repeater_neighbours"
+                        )
+                    if (needsReady && snapshot.status != SessionStatus.READY) return@LaunchedEffect
                     if (req.stressBurst > 0 && handledBurstSeq != req.seq) {
-                        if (snapshot.status != SessionStatus.READY) return@LaunchedEffect
                         if (appPrefs.previewMode != OmmeshAppPrefs.PREVIEW_AUTO) {
                             AppSettingsStore.setPreviewMode(OmmeshAppPrefs.PREVIEW_AUTO)
                         }
@@ -485,7 +510,6 @@ class MainActivity : ComponentActivity() {
                         controller.injectStressBurst(req.stressBurst, channelIndex = 0)
                     }
                     if (!req.consoleCmd.isNullOrBlank() && handledBurstSeq != req.seq) {
-                        if (snapshot.status != SessionStatus.READY) return@LaunchedEffect
                         handledBurstSeq = req.seq
                         if (screen == "console_node") {
                             val rep = snapshot.contacts.firstOrNull { it.type == 2 }
@@ -494,7 +518,10 @@ class MainActivity : ComponentActivity() {
                             controller.runOwnCli(req.consoleCmd)
                         }
                     }
-                    if (screen == null) return@LaunchedEffect
+                    if (screen == null) {
+                        consumeParityReq()
+                        return@LaunchedEffect
+                    }
                     parityRoute = when (screen) {
                         "chats" -> ParityRoute(req.seq, WorkspaceTab.CHATS)
                         "chat_public" -> ParityRoute(req.seq, WorkspaceTab.CHATS, conversation = "ch:0")
@@ -559,6 +586,7 @@ class MainActivity : ComponentActivity() {
                         }
                         else -> ParityRoute(req.seq, WorkspaceTab.CHATS)
                     }
+                    consumeParityReq()
                 }
 
                 // One-shot Capacitor WebView migration (runs once when upgrading in place over Capacitor),
@@ -656,7 +684,11 @@ class MainActivity : ComponentActivity() {
                         },
                         onConnectDemo = { controller.connectDemo() },
                         onConnectLast = { connectToLast(lastRadio) },
-                        onCancelConnect = { controller.disconnect(null) },
+                        onCancelConnect = {
+                            parityRequests.value = null
+                            parityRoute = null
+                            controller.disconnect(null)
+                        },
                         linkState = linkState,
                         onAllowBleConnection = ::allowSavedBleConnection,
                         permissionActionKey = permissionActionKey,
@@ -665,7 +697,11 @@ class MainActivity : ComponentActivity() {
                         rememberedTcpEntries = appPrefs.rememberedTcp,
                         onForgetBle = { addr -> AppSettingsStore.forgetBle(addr) },
                         onConnectDemoPhone = { controller.connectDemo(throughPhone = true) },
-                        onCloseTarget = { controller.disconnect(null) },
+                        onCloseTarget = {
+                            parityRequests.value = null
+                            parityRoute = null
+                            controller.disconnect(null)
+                        },
                         locationDisabled = !locationEnabled
                     )
                 } else {
@@ -806,7 +842,11 @@ class MainActivity : ComponentActivity() {
                         onPeerDataRouteStatus = { peerPrefix ->
                             controller.peerDataRouteStatus(peerPrefix)
                         },
-                        onDisconnect = { controller.disconnect(null) },
+                        onDisconnect = {
+                            parityRequests.value = null
+                            parityRoute = null
+                            controller.disconnect(null)
+                        },
                         parityRoute = parityRoute,
                         openConversationRequest = notifConv,
                         onChatRequestConsumed = { request ->
