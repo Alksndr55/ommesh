@@ -561,6 +561,27 @@ object MessageNotifier {
         }
     }
 
+    data class ChannelVibration(val id: String, val name: String, val vibration: Boolean, val blocked: Boolean)
+    internal fun isMessageChannel(id: String): Boolean = ALL_KINDS.any { kind -> id.startsWith("ommesh_${kind}_") }
+
+    /** Android owns behaviour after creation. Read it; never replace a channel to change vibration. */
+    fun channelVibrations(context: Context): List<ChannelVibration> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return emptyList()
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return emptyList()
+        return manager.notificationChannels.filter { isMessageChannel(it.id) }.map {
+            ChannelVibration(it.id, it.name.toString(), it.shouldVibrate(), it.importance == NotificationManager.IMPORTANCE_NONE)
+        }.sortedWith(compareBy({ it.name }, { it.id }))
+    }
+
+    fun openChannelSettings(context: Context, id: String): Boolean = runCatching {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || !isMessageChannel(id)) return false
+        context.startActivity(Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+            .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+            .putExtra(Settings.EXTRA_CHANNEL_ID, id)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        true
+    }.getOrDefault(false)
+
     /** Opens Android's per-app notification settings screen. */
     fun openSystemNotificationSettings(context: Context): Boolean = runCatching {
         val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)

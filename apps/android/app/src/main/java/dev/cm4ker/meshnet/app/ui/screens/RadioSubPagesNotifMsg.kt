@@ -1,5 +1,9 @@
 package dev.cm4ker.meshnet.app.ui.screens
 
+import android.os.Build
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -101,7 +105,20 @@ internal fun NotificationsSubPage(
         }
     }
 
-    val systemBlocked = remember(context, nowMs) {
+    val androidChannels = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+    val owner = LocalLifecycleOwner.current
+    var channelRevision by remember { mutableLongStateOf(0L) }
+    DisposableEffect(owner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) channelRevision++
+        }
+        owner.lifecycle.addObserver(observer)
+        onDispose { owner.lifecycle.removeObserver(observer) }
+    }
+    val channelSettings = remember(context, channelRevision, nowMs, prefs) {
+        MessageNotifier.channelVibrations(context)
+    }
+    val systemBlocked = remember(context, channelRevision, nowMs) {
         !NotificationManagerCompat.from(context).areNotificationsEnabled()
     }
     if (systemBlocked) {
@@ -271,24 +288,36 @@ internal fun NotificationsSubPage(
         )
         OmmeshRowDivider()
         OmmeshSwitchRow(
-            label = tr("Вибрация", "Vibration"),
+            label = if (androidChannels) tr("Вибрация для новых каналов", "Vibration for new channels")
+                else tr("Вибрация", "Vibration"),
+            hint = if (androidChannels) tr("Для существующих каналов выберите канал ниже.",
+                "Select an existing channel below to change its Android setting.") else null,
             checked = prefs.notifyVibrate,
             onCheckedChange = { on ->
-                val updated = AppSettingsStore.update { it.copy(notifyVibrate = on) }
+                AppSettingsStore.update { it.copy(notifyVibrate = on) }
                 onUpdateSettings(appSettings.copy(notifyVibrate = on))
-                MessageNotifier.syncChannels(context, updated)
             }
         )
+        for (channel in channelSettings) {
+            OmmeshRowDivider()
+            OmmeshLinkRow(label = channel.name,
+                value = when {
+                    systemBlocked || channel.blocked -> tr("Уведомления отключены", "Notifications off")
+                    channel.vibration -> tr("Вибрация включена", "Vibration on")
+                    else -> tr("Без вибрации", "Vibration off")
+                },
+                onClick = {
+                    if (!MessageNotifier.openChannelSettings(context, channel.id))
+                        onShowToast(OmmeshI18n.t("radio.notifications.settingsFailed"))
+                })
+        }
         OmmeshRowDivider()
         Box(modifier = Modifier.settingFlashTarget("notifications.system")) {
             OmmeshLinkRow(
                 label = i18n("radio.notifications.systemSettings"),
                 hint = i18n("radio.notifications.settingsPhoneHint"),
                 onClick = {
-                    val ok = runCatching {
-                        MessageNotifier.openSystemNotificationSettings(context)
-                        true
-                    }.getOrDefault(false)
+                    val ok = MessageNotifier.openSystemNotificationSettings(context)
                     if (!ok) onShowToast(OmmeshI18n.t("radio.notifications.settingsFailed"))
                 }
             )
