@@ -584,6 +584,11 @@ pub struct RegionSurveySnapshot {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MetaSnapshot {
+    /// Live response generations, not saved acknowledgements or device capabilities.
+    #[serde(default, skip_deserializing)]
+    pub radio_self_reads: u64,
+    #[serde(default, skip_deserializing)]
+    pub radio_device_reads: u64,
     pub status: SessionStatus,
     pub self_info: Option<SelfInfoRecord>,
     pub device_info: Option<DeviceInfo>,
@@ -690,6 +695,8 @@ pub struct MetaSnapshot {
 impl Default for MetaSnapshot {
     fn default() -> Self {
         Self {
+            radio_self_reads: 0,
+            radio_device_reads: 0,
             status: SessionStatus::Disconnected,
             self_info: None,
             device_info: None,
@@ -1230,16 +1237,12 @@ enum PendingOp {
     },
     SendAdvert,
     SetAdvertName(String),
-    SetRadioParams {
-        frequency_khz: u32,
-        bandwidth_hz: u32,
-        spreading_factor: u8,
-        coding_rate: u8,
-        repeat: Option<bool>,
-    },
-    SetTxPower(i8),
+    SetRadioParams { has_repeat: bool },
+    SetTxPower,
+    ReadRadioSelf,
+    ReadRadioDevice,
     SetAdvertLatLon { lat: f64, lon: f64 },
-    SetPathHashMode(u8),
+    SetPathHashMode,
     SetOtherParams(commands::OtherParams),
     SetAutoAddConfig { config: u8, max_hops: u8 },
     GetAutoAddConfig,
@@ -1492,6 +1495,8 @@ struct PendingReaction {
 }
 
 pub struct MeshSession {
+    radio_self_reads: u64,
+    radio_device_reads: u64,
     app_name: String,
     client: Option<MeshCoreClient>,
     status: SessionStatus,
@@ -1607,6 +1612,8 @@ pub struct MeshSession {
 impl MeshSession {
     pub fn new(app_name: impl Into<String>) -> Self {
         Self {
+            radio_self_reads: 0,
+            radio_device_reads: 0,
             app_name: app_name.into(),
             client: None,
             status: SessionStatus::Disconnected,
@@ -1980,6 +1987,8 @@ impl MeshSession {
         let channels: Vec<ChannelRecord> = self.channels.values().cloned().collect();
         let (unread_reaction_counts, unread_reaction_msg_ids) = self.compute_unread_reactions();
         MetaSnapshot {
+            radio_self_reads: self.radio_self_reads,
+            radio_device_reads: self.radio_device_reads,
             status: self.status,
             self_info: self.self_info.clone(),
             device_info: self.device_info.clone(),
@@ -3625,15 +3634,36 @@ impl MeshSession {
         self.pending.insert(
             id,
             PendingOp::SetRadioParams {
-                frequency_khz,
-                bandwidth_hz,
-                spreading_factor,
-                coding_rate,
-                repeat,
+                has_repeat: repeat.is_some(),
             },
         );
         self.translate_client_effects(client_effects, now_ms, &mut out);
         out
+    }
+
+    // Send at most one read of each kind for a batch of acknowledged writes. These
+    // are serialized with contact iteration; do not run the full app-start handshake.
+    fn enqueue_radio_readback(
+        &mut self,
+        self_info: bool,
+        device_info: bool,
+        now_ms: i64,
+        out: &mut Vec<SessionEffect>,
+    ) {
+        let Some(client) = self.client.as_mut() else { return };
+        let mut effects = Vec::new();
+        if self_info && !self.pending.values().any(|op| matches!(op, PendingOp::ReadRadioSelf)) {
+            let name = if self.app_name.is_empty() { DEFAULT_APP_NAME } else { &self.app_name };
+            let (id, eff) = client.enqueue_app_start(name);
+            self.pending.insert(id, PendingOp::ReadRadioSelf);
+            effects.extend(eff);
+        }
+        if device_info && !self.pending.values().any(|op| matches!(op, PendingOp::ReadRadioDevice)) {
+            let (id, eff) = client.enqueue_device_query();
+            self.pending.insert(id, PendingOp::ReadRadioDevice);
+            effects.extend(eff);
+        }
+        self.translate_client_effects(effects, now_ms, out);
     }
 
     pub fn set_tx_power(&mut self, dbm: i8, now_ms: i64) -> Vec<SessionEffect> {
@@ -3645,7 +3675,7 @@ impl MeshSession {
             "setRadioTxPower",
             commands::set_radio_tx_power(dbm),
         ));
-        self.pending.insert(id, PendingOp::SetTxPower(dbm));
+        self.pending.insert(id, PendingOp::SetTxPower);
         self.translate_client_effects(client_effects, now_ms, &mut out);
         out
     }
@@ -5791,7 +5821,7 @@ impl MeshSession {
             "setPathHashMode",
             commands::set_path_hash_mode(mode),
         ));
-        self.pending.insert(id, PendingOp::SetPathHashMode(mode));
+        self.pending.insert(id, PendingOp::SetPathHashMode);
         self.translate_client_effects(effs, now_ms, &mut out);
         out
     }
@@ -7941,35 +7971,45 @@ impl MeshSession {
                 });
                 (true, true)
             }
-            PendingOp::SetRadioParams {
-                frequency_khz,
-                bandwidth_hz,
-                spreading_factor,
-                coding_rate,
-                repeat,
-            } => {
-                if let Some(info) = self.self_info.as_mut() {
-                    info.frequency_khz = frequency_khz;
-                    info.bandwidth_hz = bandwidth_hz;
-                    info.spreading_factor = spreading_factor;
-                    info.coding_rate = coding_rate;
-                }
-                if let (Some(rep), Some(dev)) = (repeat, self.device_info.as_mut()) {
-                    dev.repeat_enabled = Some(rep);
-                }
-                out.push(SessionEffect::Log {
-                    line: format!("radio params updated: {frequency_khz} kHz SF{spreading_factor}"),
-                });
-                (true, true)
+            // A bare OK acknowledges the command, not the values the radio kept.
+            PendingOp::SetRadioParams { has_repeat } => {
+                self.enqueue_radio_readback(true, has_repeat, now_ms, out);
+                (false, false)
             }
-            PendingOp::SetTxPower(dbm) => {
-                if let Some(info) = self.self_info.as_mut() {
-                    info.tx_power = dbm;
+            PendingOp::SetTxPower => {
+                self.enqueue_radio_readback(true, false, now_ms, out);
+                (false, false)
+            }
+            PendingOp::SetPathHashMode => {
+                self.enqueue_radio_readback(false, true, now_ms, out);
+                (false, false)
+            }
+            PendingOp::ReadRadioSelf => {
+                if let (Some(Frame::SelfInfo { info }), Some(current)) =
+                    (frames.into_iter().next(), self.self_info.as_mut())
+                {
+                    if current.public_key == to_hex(&info.public_key) {
+                        current.frequency_khz = info.frequency_khz;
+                        current.bandwidth_hz = info.bandwidth_hz;
+                        current.spreading_factor = info.spreading_factor;
+                        current.coding_rate = info.coding_rate;
+                        current.tx_power = info.tx_power;
+                        self.radio_self_reads += 1;
+                        return (true, true);
+                    }
                 }
-                out.push(SessionEffect::Log {
-                    line: format!("tx power updated: {dbm} dBm"),
-                });
-                (true, true)
+                (false, false)
+            }
+            PendingOp::ReadRadioDevice => {
+                if let (Some(Frame::DeviceInfo { info }), Some(current)) =
+                    (frames.into_iter().next(), self.device_info.as_mut())
+                {
+                    current.repeat_enabled = info.repeat_enabled;
+                    current.path_hash_mode = info.path_hash_mode;
+                    self.radio_device_reads += 1;
+                    return (true, true);
+                }
+                (false, false)
             }
             PendingOp::SetAdvertLatLon { lat, lon } => {
                 if let Some(info) = self.self_info.as_mut() {
@@ -7978,15 +8018,6 @@ impl MeshSession {
                 }
                 out.push(SessionEffect::Log {
                     line: format!("position updated: {lat:.4}, {lon:.4}"),
-                });
-                (true, true)
-            }
-            PendingOp::SetPathHashMode(mode) => {
-                if let Some(dev) = self.device_info.as_mut() {
-                    dev.path_hash_mode = Some(mode);
-                }
-                out.push(SessionEffect::Log {
-                    line: format!("path hash mode updated: {mode}"),
                 });
                 (true, true)
             }

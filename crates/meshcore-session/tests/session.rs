@@ -2887,6 +2887,10 @@ fn build_device_info_v(max_channels: u8, firmware_ver_code: u8) -> Vec<u8> {
 }
 
 fn complete_handshake_v18(session: &mut MeshSession, now_ms: i64) {
+    complete_handshake_with_device_info(session, now_ms, &build_device_info_v(2, 14));
+}
+
+fn complete_handshake_with_device_info(session: &mut MeshSession, now_ms: i64, device_info: &[u8]) {
     let self_key = [0x11u8; 32];
     let alice_key = [0xAAu8; 32];
 
@@ -2896,7 +2900,7 @@ fn complete_handshake_v18(session: &mut MeshSession, now_ms: i64) {
     let eff = session.on_frame(&build_self_info("MyRadio", &self_key), now_ms);
     ack_writes(session, &eff, now_ms);
 
-    let eff = session.on_frame(&build_device_info_v(2, 14), now_ms);
+    let eff = session.on_frame(device_info, now_ms);
     ack_writes(session, &eff, now_ms);
 
     let eff = session.on_frame(&[RESP_OK], now_ms);
@@ -3368,6 +3372,78 @@ fn channel_echoes_unheard_and_reaction_echoes_unread_read_retry() {
         .reactions
         .iter()
         .all(|r| !r.unread));
+}
+
+#[test]
+fn frequency_page_reads_back_radio_power_repeat_and_hash_after_ok() {
+    let now = 1_730_000_500_000;
+    let mut session = MeshSession::new("Ommesh");
+    // All three writes go through the public session methods used by the Android screen.
+    let mut device_info = build_device_info_v(2, 14);
+    device_info.extend([0, 0]); // repeat and hash controls available, both initially off/zero
+    complete_handshake_with_device_info(&mut session, now, &device_info);
+    let params = session.set_radio_params_ext(869_525, 250_000, 10, 5, Some(true), now);
+    assert_eq!(sent_frames(&params)[0].1[0], CMD_SET_RADIO_PARAMS);
+    ack_writes(&mut session, &params, now);
+    assert!(sent_frames(&session.set_tx_power(15, now)).is_empty());
+    assert!(sent_frames(&session.set_path_hash_mode(2, now)).is_empty());
+
+    for next in [CMD_SET_RADIO_TX_POWER, CMD_SET_PATH_HASH_MODE, CMD_APP_START] {
+        let eff = session.on_frame(&[RESP_OK], now);
+        // OK is not a report of what changed, even for radios that implement every setter.
+        let meta = session.meta_snapshot();
+        assert_eq!((meta.radio_self_reads, meta.radio_device_reads), (0, 0));
+        let radio = meta.self_info.unwrap();
+        assert_eq!((radio.spreading_factor, radio.tx_power), (11, 20));
+        let device = meta.device_info.unwrap();
+        assert_eq!((device.repeat_enabled, device.path_hash_mode), (Some(false), Some(0)));
+        assert_eq!(sent_frames(&eff)[0].1[0], next);
+        ack_writes(&mut session, &eff, now);
+    }
+
+    // The device kept SF10 but clamped transmit power to 14 and did not enable repeat.
+    let mut reported = build_self_info("MyRadio", &[0x11; 32]);
+    reported[2] = 14; // tx power
+    reported[56] = 10; // spreading factor after frequency and bandwidth
+    let eff = session.on_frame(&reported, now);
+    assert_eq!(sent_frames(&eff)[0].1[0], CMD_DEVICE_QUERY);
+    ack_writes(&mut session, &eff, now);
+    let partial = session.meta_snapshot();
+    assert_eq!((partial.radio_self_reads, partial.radio_device_reads), (1, 0));
+    let mut info = build_device_info_v(2, 14);
+    info.extend([0, 2]);
+    assert!(sent_frames(&session.on_frame(&info, now)).is_empty());
+    let meta = session.meta_snapshot();
+    let radio = meta.self_info.unwrap();
+    assert_eq!((radio.spreading_factor, radio.tx_power), (10, 14));
+    let device = meta.device_info.unwrap();
+    assert_eq!((device.repeat_enabled, device.path_hash_mode), (Some(false), Some(2)));
+    assert_eq!((meta.radio_self_reads, meta.radio_device_reads), (1, 1));
+    assert_eq!(meta.status, SessionStatus::Ready);
+}
+
+#[test]
+fn frequency_page_old_radio_tx_only_reads_self_and_offline_keeps_last_report() {
+    let now = 1_730_000_500_000;
+    let mut session = MeshSession::new("Ommesh");
+    complete_handshake(&mut session, now);
+    let set = session.set_tx_power(17, now);
+    ack_writes(&mut session, &set, now);
+    let eff = session.on_frame(&[RESP_OK], now);
+    assert_eq!(session.meta_snapshot().self_info.unwrap().tx_power, 20);
+    assert_eq!(sent_frames(&eff)[0].1[0], CMD_APP_START);
+    ack_writes(&mut session, &eff, now);
+    let mut reported = build_self_info("MyRadio", &[0x11; 32]);
+    reported[2] = 17;
+    assert!(sent_frames(&session.on_frame(&reported, now)).is_empty());
+    assert_eq!(session.meta_snapshot().self_info.unwrap().tx_power, 17);
+
+    let set = session.set_tx_power(12, now);
+    ack_writes(&mut session, &set, now);
+    let eff = session.on_frame(&[RESP_OK], now);
+    ack_writes(&mut session, &eff, now);
+    session.disconnect(None, now);
+    assert_eq!(session.meta_snapshot().self_info.unwrap().tx_power, 17);
 }
 
 #[test]

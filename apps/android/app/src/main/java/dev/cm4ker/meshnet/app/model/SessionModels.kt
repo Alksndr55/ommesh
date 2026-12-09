@@ -1005,7 +1005,9 @@ data class SessionSnapshot(
     val unreadReactionCounts: Map<String, Int> = emptyMap(),
     val unreadReactionMsgIds: Map<String, List<String>> = emptyMap(),
     val contactsCursor: Int = 0,
-    val peer: String? = null
+    val peer: String? = null,
+    val radioSelfReads: Long = 0,
+    val radioDeviceReads: Long = 0
 ) {
     val totalUnread: Int get() = unread.values.sum()
     val supportsMiniApps: Boolean get() = mcrs != null && mcrs.version >= 2 && mcrs.supportsPeerData
@@ -1913,6 +1915,8 @@ data class SessionSnapshot(
                 airPackets = airPackets,
                 exportedPrivateKey = exportedPrivateKey,
                 autoAddConfig = autoAddConfig,
+                radioSelfReads = root.optLong("radioSelfReads"),
+                radioDeviceReads = root.optLong("radioDeviceReads"),
                 allowedRepeatFreqs = allowedRepeatFreqs,
                 customVars = customVars,
                 tuning = tuning,
