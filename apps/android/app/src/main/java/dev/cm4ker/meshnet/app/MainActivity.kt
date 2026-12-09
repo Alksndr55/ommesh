@@ -214,6 +214,7 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val appPrefs by AppSettingsStore.prefs.collectAsState()
+            val activeLang by OmmeshI18n.activeLangFlow.collectAsState()
             val snapshot by controller.snapshot.collectAsState()
             val transportLabel by controller.transportLabel.collectAsState()
             val activeTargetLabel by controller.activeTargetLabel.collectAsState()
@@ -328,7 +329,7 @@ class MainActivity : ComponentActivity() {
 
             // Re-sync Android O+ notification channels whenever sound, vibrate, or language changes
             LaunchedEffect(
-                appPrefs.language,
+                activeLang,
                 appPrefs.notifyVibrate,
                 appPrefs.soundDirect,
                 appPrefs.soundChats,

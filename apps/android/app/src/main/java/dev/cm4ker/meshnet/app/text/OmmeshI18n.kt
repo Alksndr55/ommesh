@@ -116,7 +116,7 @@ object OmmeshI18n {
     /** Display value for the Appearance › Language row. */
     fun preferenceDisplayLabel(pref: String = currentPreference, lang: String = currentLang): String =
         if (pref == PREF_SYSTEM) {
-            t("common.systemLanguage", "language" to languageName(lang), lang = lang)
+            t("common.systemLanguage", "language" to languageName(if (currentPreference == PREF_SYSTEM) currentLang else systemLanguage()), lang = lang)
         } else {
             languageName(pref)
         }
