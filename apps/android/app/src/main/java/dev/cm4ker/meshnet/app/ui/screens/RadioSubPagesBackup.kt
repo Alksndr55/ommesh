@@ -609,11 +609,14 @@ internal fun RestoreSubPage(
         val live = controller ?: return
         restoringParts = partsToRun
         restoring = true
-        live.restoreBackupParts(json, partsToRun.toList(), expectedKey) { ok ->
+        live.restoreBackupParts(json, partsToRun.toList(), expectedKey) { ok, skippedScoped ->
             restoring = false
             if (ok) {
                 val writesRadio = partsToRun.any { it == "settings" || it == "contacts" || it == "channels" }
-                onShowToast(if (writesRadio) OmmeshI18n.tr(
+                onShowToast(if (skippedScoped) OmmeshI18n.tr(
+                    "Часть настроек профиля пропущена. После чтения каналов откройте копию под её исходным ключом и выберите только настройки приложения.",
+                    "Some profile settings were skipped. Once channels are loaded, reopen the backup under its original identity and select app settings only."
+                ) else if (writesRadio) OmmeshI18n.tr(
                     "Команды восстановления отправлены. Проверьте настройки на радио.",
                     "Restore commands sent. Check the settings on the radio."
                 ) else OmmeshI18n.t("radio.backup.done"))

@@ -2769,12 +2769,27 @@ impl Session {
             let (summary, planned_contacts) = plan_restore(&file, &target);
             let limit = summary.room.unwrap_or(planned_contacts.len());
             for c in planned_contacts.into_iter().take(limit) {
-                let effs = inner.session.add_contact_by_key(&c.key, &c.name, c.kind, ts);
+                let rec = ContactRecord {
+                    public_key: c.key, kind: c.kind, flags: c.flags, name: c.name,
+                    last_advert: c.last_advert, last_mod: c.last_mod, lat: c.lat, lon: c.lon,
+                    // Learned paths and local receive times belong to the originating radio.
+                    out_path_len: if same_radio { c.out_path_len } else { 0xff },
+                    out_path: if same_radio { c.out_path } else { String::new() },
+                    path_since: if same_radio { c.path_since } else { None },
+                    last_heard_at: if same_radio { c.last_heard_at } else { None },
+                };
+                let effs = inner.session.restore_missing_contact(rec, ts);
                 actions.extend(inner.apply(effs, ts));
             }
         }
 
-        if chosen.contains("app") {
+        if chosen.contains("app") && same_radio {
+            if let Some(policy) = file.app.routing.as_ref()
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+            {
+                let effs = inner.session.adopt_backup_routing(policy);
+                actions.extend(inner.apply(effs, ts));
+            }
             if let Some(ref regions) = file.app.channel_regions {
                 let mut snap = SessionSnapshot::default();
                 snap.channel_regions = regions.clone();
@@ -2785,7 +2800,7 @@ impl Session {
 
         if chosen.contains("chats") && same_radio {
             let source = PlanImportSource::from_history_file(file.history.clone());
-            let (imp_actions, _) = import_history_source(&mut inner, source, ts);
+            let (imp_actions, _) = import_history_source(&mut inner, source, ts, false);
             actions.extend(imp_actions);
         }
 
@@ -2828,7 +2843,7 @@ impl Session {
             body: parsed.body,
             console: parsed.console_skipped,
         };
-        let (_, counts) = import_history_source(&mut inner, source, ts);
+        let (_, counts) = import_history_source(&mut inner, source, ts, true);
         serde_json::json!({
             "ok": true,
             "radioKey": parsed.radio_key,
@@ -2850,7 +2865,7 @@ impl Session {
                     now_epoch_ms()
                 };
                 let source = PlanImportSource::from_history_file(history_file);
-                let (actions, _) = import_history_source(&mut inner, source, now_ms);
+                let (actions, _) = import_history_source(&mut inner, source, now_ms, true);
                 actions
             }
             Err(err) if err.kind != HistoryErrorKind::NotHistory => {
@@ -3351,6 +3366,7 @@ fn import_history_source(
     inner: &mut SessionInner,
     source: PlanImportSource,
     now_ms: i64,
+    include_contacts: bool,
 ) -> (Vec<SessionAction>, ImportCounts) {
     let meta = inner.session.meta_snapshot();
     let target_self = if let Some(ref si) = meta.self_info {
@@ -3466,6 +3482,7 @@ fn import_history_source(
         .history
         .contacts
         .into_iter()
+        .filter(|_| include_contacts)
         .map(|c| ContactRecord {
             public_key: c.key,
             kind: c.kind,
@@ -5242,6 +5259,51 @@ mod tests {
         assert_eq!(persisted.len(), 1);
         assert_eq!(persisted[0].status, 4);
         assert_eq!(persisted[0].text, "offline queued dm");
+    }
+
+    #[test]
+    fn backup_preserves_contact_metadata_and_scopes_routing_to_its_identity() {
+        let now = 1_730_000_500_000;
+        let key = [0x33; 32];
+        let peer = "aa".repeat(32);
+        let source = Session::new(":memory:".into(), "fixture".into());
+        handshake_ffi_session(&source, "Source", &key, now);
+        let mut file: serde_json::Value = serde_json::from_str(&source
+            .export_full_backup_json("test".into(), "{}".into(), now + 10).unwrap()).unwrap();
+        file["app"]["routing"] = serde_json::json!({"resetAfterMin":60,"nodesToo":true,"contacts":{
+            (peer.clone()):{"manual":"1:b9"}
+        }});
+        file["history"]["contacts"] = serde_json::json!([{
+            "name":"Relay", "kind":"repeater", "key":peer, "flags":1, "lat":45.25, "lon":12.5,
+            "lastAdvert":"2024-01-03T00:00:00Z", "route":["b9"]
+        }]);
+        for same in [false, true] {
+            let path = crate::store::scratch(if same { "same-restore-metadata" } else { "other-restore-metadata" });
+            let s = Session::new(path.clone(), "target".into());
+            let other = [0x55; 32];
+            handshake_ffi_session(&s, "Target", if same { &key } else { &other }, now + 100);
+            let mut parts = vec!["app".into(), "contacts".into()];
+            if same { parts.push("chats".into()); }
+            let acts = s.restore_backup_parts(file.to_string(), parts, now + 200);
+            let write = acts.iter().find_map(|a| match a {
+                SessionAction::SendFrame { frame, .. } if frame.first() == Some(&meshcore_protocol::codes::CMD_ADD_UPDATE_CONTACT) => Some(frame),
+                _ => None,
+            }).expect("one contact written");
+            assert_eq!(write[34], 1); // favourite
+            assert_eq!(write[35], if same { 1 } else { 0xff });
+            assert!(s.lock().session.meta_snapshot().contacts.iter().all(|c| c.public_key != peer));
+            ack_first_write(&s, &acts, now + 201);
+            s.from_radio(vec![RESP_OK], now + 202);
+            drop(s);
+            let reopened = Session::new(path, "target".into());
+            let meta = reopened.lock().session.meta_snapshot();
+            let c = meta.contacts.iter().find(|c| c.public_key == peer).unwrap();
+            assert_eq!((c.flags, c.lat, c.lon), (1, 45.25, 12.5));
+            assert_eq!(c.last_advert, 1_704_240_000);
+            assert_eq!(meta.routing.nodes_too, same);
+            assert_eq!(meta.routing.contacts.contains_key(&peer), same);
+            assert_eq!(meta.routing.reset_after_min, if same { Some(60) } else { None });
+        }
     }
 
     #[test]

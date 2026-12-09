@@ -2158,7 +2158,7 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
         backupJson: String,
         parts: List<String>,
         expectedRadioKey: String,
-        onDone: (Boolean) -> Unit = {}
+        onDone: (Boolean, Boolean) -> Unit
     ) {
         sessionHandler.post {
             val nowMs = System.currentTimeMillis()
@@ -2172,16 +2172,21 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
             if (plan == null || !verifiedTarget || !currentAttemptReachedReady || transport == null ||
                 _linkState.value.dropped || cachedMeta.status != SessionStatus.READY ||
                 lowerParts.isEmpty() || lowerParts.any { it !in plan.availableParts }) {
-                main.post { onDone(false) }
+                main.post { onDone(false, false) }
                 return@post
             }
+            var skippedScoped = false
             if ("app" in lowerParts) {
-                val settingsObj = runCatching {
-                    JSONObject(backupJson).optJSONObject("app")?.optJSONObject("settings")
-                }.getOrNull()
-                if (settingsObj != null) {
+                val root = JSONObject(backupJson)
+                root.optJSONObject("app")?.optJSONObject("settings")?.let { settings ->
+                    val mapped = mapBackupSettings(settings,
+                        root.optJSONObject("radio")?.optJSONArray("channels"), cachedMeta.channels, plan.sameRadio)
                     sharedSettingsSync.syncScopes()
-                    sharedSettingsSync.engine.adopt(settingsObj)
+                    sharedSettingsSync.engine.adopt(mapped.values)
+                    skippedScoped = mapped.skippedScoped
+                }
+                if (!plan.sameRadio && root.optJSONObject("app")?.optJSONObject("routing") != null) {
+                    skippedScoped = true
                 }
             }
             val actions = s.restoreBackupParts(backupJson, lowerParts, nowMs)
@@ -2189,7 +2194,7 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
             metaDirty = true
             publishUiNow()
             val ok = "chats" !in lowerParts || actions.any { it is SessionAction.MessagesReloaded }
-            main.post { onDone(ok) }
+            main.post { onDone(ok, skippedScoped) }
         }
     }
 

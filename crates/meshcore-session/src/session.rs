@@ -5277,7 +5277,31 @@ impl MeshSession {
         }
     }
 
+    /// Restore the policy carried by this identity's backup, without dropping policies
+    /// already held for other peers or issuing unrequested radio writes.
+    pub fn adopt_backup_routing(&mut self, policy: RoutingConfigRecord) -> Vec<SessionEffect> {
+        self.routing.reset_after_min = policy.reset_after_min.filter(|m| *m > 0);
+        self.routing.nodes_too = policy.nodes_too;
+        for (key, p) in policy.contacts {
+            if key.len() == 64 && key.bytes().all(|c| c.is_ascii_hexdigit()) {
+                self.routing.contacts.insert(key.to_ascii_lowercase(), p);
+            }
+        }
+        vec![SessionEffect::PersistRequired, SessionEffect::MetaChanged, SessionEffect::StateChanged]
+    }
+
+    /// The radio owns its contact list. Do not mark an imported contact saved
+    /// until AddUpdateContact's existing OK handler has confirmed it.
+    pub fn restore_missing_contact(&mut self, rec: ContactRecord, now_ms: i64) -> Vec<SessionEffect> {
+        if self.contacts.contains_key(&rec.public_key) { return Vec::new(); }
+        self.send_contact_record(rec, now_ms, false)
+    }
+
     fn push_contact_record(&mut self, rec: ContactRecord, now_ms: i64) -> Vec<SessionEffect> {
+        self.send_contact_record(rec, now_ms, true)
+    }
+
+    fn send_contact_record(&mut self, rec: ContactRecord, now_ms: i64, eager: bool) -> Vec<SessionEffect> {
         let mut out = Vec::new();
         let Ok(pk_bytes) = from_hex(&rec.public_key) else {
             return out;
@@ -5303,6 +5327,7 @@ impl MeshSession {
             self.pending.insert(id, PendingOp::AddUpdateContact(rec.clone()));
             self.translate_client_effects(effs, now_ms, &mut out);
         }
+        if !eager { return out; }
         self.upsert_contact(rec, &mut out);
         out.push(SessionEffect::PersistRequired);
         out.push(SessionEffect::MetaChanged);
