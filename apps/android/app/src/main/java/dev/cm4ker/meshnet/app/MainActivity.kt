@@ -805,6 +805,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        if (!newConfig.locales.isEmpty) OmmeshI18n.onSystemLocaleChanged(newConfig.locales[0])
         fitBarsToTurn()
     }
 

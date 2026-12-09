@@ -62,9 +62,14 @@ object OmmeshI18n {
         }
     }
 
-    fun systemLanguage(): String {
-        val sys = Locale.getDefault().language.lowercase(Locale.US)
+    fun systemLanguage(locale: Locale = Locale.getDefault()): String {
+        val sys = locale.language.lowercase(Locale.US)
         return if (sys == LANG_RU) LANG_RU else LANG_EN
+    }
+
+    /** Activity handles locale changes itself; never override a language the user pinned. */
+    fun onSystemLocaleChanged(locale: Locale) {
+        if (currentPreference == PREF_SYSTEM) _activeLang.value = systemLanguage(locale)
     }
 
     fun resolve(preference: String): String = when (preference.trim().lowercase(Locale.US)) {
@@ -111,7 +116,7 @@ object OmmeshI18n {
     /** Display value for the Appearance › Language row. */
     fun preferenceDisplayLabel(pref: String = currentPreference, lang: String = currentLang): String =
         if (pref == PREF_SYSTEM) {
-            t("common.systemLanguage", "language" to languageName(systemLanguage()), lang = lang)
+            t("common.systemLanguage", "language" to languageName(lang), lang = lang)
         } else {
             languageName(pref)
         }
