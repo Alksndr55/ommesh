@@ -35,7 +35,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
+import android.widget.Toast
+import kotlinx.coroutines.launch
 import dev.cm4ker.meshnet.app.miniapps.MiniAppBackgroundRuntime
 import dev.cm4ker.meshnet.app.miniapps.MiniAppsStore
 import dev.cm4ker.meshnet.app.model.ConnectStage
@@ -211,6 +215,16 @@ class MainActivity : ComponentActivity() {
 
         MiniAppBackgroundRuntime.start(applicationContext, lifecycleScope, controller)
         handleIntent(intent)
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                MeshRelayService.foregroundWarning.collect { key ->
+                    if (key != null) {
+                        Toast.makeText(this@MainActivity, OmmeshI18n.t(key), Toast.LENGTH_LONG).show()
+                        MeshRelayService.acknowledgeWarning(key)
+                    }
+                }
+            }
+        }
 
         setContent {
             val appPrefs by AppSettingsStore.prefs.collectAsState()

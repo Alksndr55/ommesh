@@ -10,6 +10,9 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.util.Log
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import dev.cm4ker.meshnet.app.MainActivity
@@ -30,6 +33,21 @@ class MeshRelayService : Service() {
         const val EXTRA_OPEN_RUNNING_SURVEY = "open_running_survey"
         const val SHARING_WAITING = "waiting"
         const val SHARING_CONNECTED = "connected"
+
+        @Volatile private var promoted = false
+        private val warning = MutableStateFlow<String?>(null)
+        internal val foregroundWarning = warning.asStateFlow()
+        internal fun acknowledgeWarning(key: String) { warning.compareAndSet(key, null) }
+
+        private fun requestStart(context: Context, intent: Intent) {
+            try {
+                ContextCompat.startForegroundService(context, intent)
+            } catch (e: RuntimeException) {
+                Log.w("MeshRelayService", "Foreground start refused", e)
+                warning.value = if (promoted && intent.getBooleanExtra(EXTRA_SURVEY_ACTIVE, false))
+                    "notices.android.noBackgroundSurvey" else "notices.android.noBackgroundRadio"
+            }
+        }
 
         private const val NOTIFICATION_ID = 1001
         private const val EXTRA_LABEL = "radio_label"
@@ -76,9 +94,7 @@ class MeshRelayService : Service() {
                 putExtra(EXTRA_SURVEY_LINE, surveyLine)
                 putExtra(EXTRA_SURVEY_STARTED_AT, surveyStartedAtMs)
             }
-            runCatching {
-                ContextCompat.startForegroundService(context, intent)
-            }
+            requestStart(context, intent)
         }
 
         /**
@@ -94,6 +110,8 @@ class MeshRelayService : Service() {
             if (radioLabel != null) lastRadioLabel = radioLabel.trim()
             lastReconnecting = reconnecting
             lastSharingState = sharingState
+            // Do not publish a live-service notice if promotion never succeeded.
+            if (!promoted) return
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && !nm.areNotificationsEnabled()) return
             ensureChannels(context)
@@ -131,9 +149,7 @@ class MeshRelayService : Service() {
                 putExtra(EXTRA_SURVEY_LINE, line)
                 putExtra(EXTRA_SURVEY_STARTED_AT, startedAtMs)
             }
-            runCatching {
-                ContextCompat.startForegroundService(context, intent)
-            }
+            requestStart(context, intent)
         }
 
         fun clearSurvey(context: Context, radioLabel: String?, radioConnected: Boolean) {
@@ -150,6 +166,8 @@ class MeshRelayService : Service() {
         }
 
         fun stop(context: Context) {
+            promoted = false
+            warning.value = null
             surveyActive = false
             lastReconnecting = false
             lastSharingState = null
@@ -321,36 +339,29 @@ class MeshRelayService : Service() {
         } else {
             buildRadioNotification(this, label, reconnecting, sharingState)
         }
-        if (!startForegroundSafe(notification, withLocation = isSurvey)) {
-            stopSelf()
+        val mode = promoteRelay(isSurvey && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) { withLocation ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val type = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
+                    (if (withLocation) ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION else 0)
+                startForeground(NOTIFICATION_ID, notification, type)
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
         }
-        // Not restarted by Android after the process dies: the radio link went with it.
+        promoted = mode != RelayForegroundMode.UNAVAILABLE
+        warning.value = when {
+            !promoted -> "notices.android.noBackgroundRadio"
+            isSurvey && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && mode != RelayForegroundMode.SURVEY ->
+                "notices.android.noBackgroundSurvey"
+            else -> null
+        }
+        if (!promoted) stopSelf(startId)
+        // The socket/GATT session dies with its process.
         return START_NOT_STICKY
     }
 
-    private fun startForegroundSafe(notification: Notification, withLocation: Boolean): Boolean {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val wanted = if (withLocation) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
-            } else {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
-            }
-            val started = runCatching {
-                startForeground(NOTIFICATION_ID, notification, wanted)
-            }.isSuccess
-            if (started) return true
-            if (withLocation) {
-                return runCatching {
-                    startForeground(
-                        NOTIFICATION_ID,
-                        notification,
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
-                    )
-                }.isSuccess
-            }
-            return false
-        }
-        return runCatching { startForeground(NOTIFICATION_ID, notification) }.isSuccess
+    override fun onDestroy() {
+        promoted = false
+        super.onDestroy()
     }
 }

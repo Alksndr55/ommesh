@@ -55,6 +55,8 @@
   "android.relayComputer": "Компьютер подключён",
   "android.relayWaitingComputer": "Ждём компьютер",
   "android.relayConnected": "Подключено к {name}",
+  "android.noBackgroundRadio": "Связь с радио работает только при открытом приложении. Чтобы включить фоновый режим, повторите подключение на экране приложения.",
+  "android.noBackgroundSurvey": "Связь с радио активна, но Android не разрешил определять местоположение для съёмки в фоне.",
   "android.relayAppClosed": "Сообщения приходят и при закрытом приложении",
   "android.relaySurvey": "Идёт замер покрытия",
   "android.channelSurvey": "Замер покрытия",
