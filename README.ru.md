@@ -234,14 +234,14 @@ Ommesh делают те, кто пишет код, и те, кто провер
 <table>
   <tr>
     <td align="center" valign="top" width="120"><img src="https://avatars.githubusercontent.com/u/5909124?v=4&s=128" width="64" height="64" alt="" /><br /><b>cm4ker</b></td>
+    <td align="center" valign="top" width="120"><img src="https://avatars.githubusercontent.com/u/333634127?v=4&s=128" width="64" height="64" alt="" /><br /><b>Alksndr55</b></td>
     <td align="center" valign="top" width="120"><img src="https://avatars.githubusercontent.com/u/149152329?v=4&s=128" width="64" height="64" alt="" /><br /><b>DyGygg</b></td>
     <td align="center" valign="top" width="120"><img src="https://avatars.githubusercontent.com/u/320853239?v=4&s=128" width="64" height="64" alt="" /><br /><b>Wandering79</b></td>
     <td align="center" valign="top" width="120"><img src="https://avatars.githubusercontent.com/u/265430841?v=4&s=128" width="64" height="64" alt="" /><br /><b>AVA55</b></td>
     <td align="center" valign="top" width="120"><img src="https://avatars.githubusercontent.com/u/265543021?v=4&s=128" width="64" height="64" alt="" /><br /><b>vadyamba46</b></td>
-    <td align="center" valign="top" width="120"><img src="https://avatars.githubusercontent.com/u/177604026?v=4&s=128" width="64" height="64" alt="" /><br /><b>Scripton55</b></td>
   </tr>
   <tr>
-    <td align="center" valign="top" width="120"><img src="https://avatars.githubusercontent.com/u/333634127?v=4&s=128" width="64" height="64" alt="" /><br /><b>Alksndr55</b></td>
+    <td align="center" valign="top" width="120"><img src="https://avatars.githubusercontent.com/u/177604026?v=4&s=128" width="64" height="64" alt="" /><br /><b>Scripton55</b></td>
     <td align="center" valign="top" width="120"><img src="https://avatars.githubusercontent.com/u/158148571?v=4&s=128" width="64" height="64" alt="" /><br /><b>eugenyk74</b></td>
     <td align="center" valign="top" width="120"><img src="https://avatars.githubusercontent.com/u/119757495?v=4&s=128" width="64" height="64" alt="" /><br /><b>LekSPS</b></td>
     <td align="center" valign="top" width="120"><img src="https://avatars.githubusercontent.com/u/319381555?v=4&s=128" width="64" height="64" alt="" /><br /><b>YaziAranea</b></td>
