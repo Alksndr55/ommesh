@@ -413,6 +413,15 @@ class BleTransport(
     }
 
     private val retryWrite = Runnable { pumpWrites() }
+    // A missing GATT callback leaves Android's single-write slot indeterminate.
+    // Tear down the old link; never replay a possibly-applied command.
+    private val writeTimeout = Runnable {
+        if (!closed && writing != null) {
+            failWith(TransportTimeoutException(OmmeshI18n.t(
+                "connect.error.noAnswer", "what" to deviceName, "seconds" to WRITE_TIMEOUT_MS / 1000L
+            )))
+        }
+    }
 
     private data class PendingWrite(val data: ByteArray, val cb: (Boolean, String?) -> Unit)
     private val writeQueue = ArrayDeque<PendingWrite>()
@@ -750,6 +759,8 @@ class BleTransport(
             g.writeCharacteristic(rx)
         }
         if (started) {
+            main.removeCallbacks(writeTimeout)
+            main.postDelayed(writeTimeout, WRITE_TIMEOUT_MS)
             writeRetries = 0
         } else if (++writeRetries < MAX_WRITE_RETRIES) {
             writing = null
@@ -893,6 +904,7 @@ class BleTransport(
         ) {
             main.post {
                 if (g !== gatt) return@post
+                main.removeCallbacks(writeTimeout)
                 val done = writing
                 writing = null
                 if (done != null) {
@@ -961,6 +973,7 @@ class BleTransport(
         main.removeCallbacks(subscribeTimeout)
         main.removeCallbacks(easePriorityRunnable)
         main.removeCallbacks(retryWrite)
+        main.removeCallbacks(writeTimeout)
         cleanupBonding()
         unregisterAdapterReceiver?.invoke()
         unregisterAdapterReceiver = null
@@ -985,6 +998,8 @@ class BleTransport(
     }
 
     companion object {
+        // Longer than the explicit pairing window; do not time out a usable link during a PIN dialog.
+        private const val WRITE_TIMEOUT_MS = 45_000L
         const val PAIR_TIMEOUT_MS = 40_000L
         const val BOND_POLL_MS = 1_000L
         const val MTU_TIMEOUT_MS = 2_000L

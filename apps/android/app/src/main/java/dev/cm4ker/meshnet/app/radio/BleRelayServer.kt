@@ -71,7 +71,7 @@ class BleRelayServer {
     private var radioAddress: String? = null
     private var radioName: String = ""
 
-    private var onSendToRadioCb: ((ByteArray) -> Unit)? = null
+    private var onSendToRadioCb: ((ByteArray, (Boolean, String?) -> Unit) -> Unit)? = null
     private var onPageFrameCb: ((ByteArray) -> Unit)? = null
     private var onPageWriteDoneCb: ((Long, Boolean, String?) -> Unit)? = null
 
@@ -89,7 +89,9 @@ class BleRelayServer {
     private var notifying = false
     private var notifyTries = 0
     private val prepared = ByteArrayOutputStream()
-    private val pendingPageWrites = LinkedHashSet<Long>()
+    private val pageReceipts = RelayWriteReceipts { id, ok, why ->
+        onPageWriteDoneCb?.invoke(id, ok, why)
+    }
     private var unregisterAdapterReceiver: (() -> Unit)? = null
 
     /**
@@ -103,7 +105,7 @@ class BleRelayServer {
         radioAddress: String,
         radioName: String,
         share: Boolean,
-        onSendToRadio: (ByteArray) -> Unit,
+        onSendToRadio: (ByteArray, (Boolean, String?) -> Unit) -> Unit,
         onPageFrame: (ByteArray) -> Unit,
         onPageWriteDone: (writeId: Long, ok: Boolean, error: String?) -> Unit
     ) {
@@ -125,7 +127,7 @@ class BleRelayServer {
                     runCatching { r.detach(Client.PAGE) }
                 }
             }
-            failPendingPageWrites("Link restarted")
+            pageReceipts.failAll("Link restarted")
 
             this.radioAddress = radioAddress
             if (radioName.isNotBlank()) this.radioName = radioName
@@ -211,7 +213,7 @@ class BleRelayServer {
             radioAttached = false
             onSendToRadioCb = null
             onPageFrameCb = null
-            failPendingPageWrites("Link dropped")
+            pageReceipts.failAll("Link dropped")
             onPageWriteDoneCb = null
             core?.let { r ->
                 runEffects(r.detach(Client.PAGE))
@@ -236,7 +238,7 @@ class BleRelayServer {
             unregisterAdapterReceiver = null
             unpublish()
             dropComputerInternal(resumeAdvertising = false)
-            failPendingPageWrites("Disconnected")
+            pageReceipts.failAll("Disconnected")
             core?.let { r ->
                 runCatching { r.detach(Client.COMPUTER) }
                 runCatching { r.detach(Client.PAGE) }
@@ -265,8 +267,8 @@ class BleRelayServer {
 
     /**
      * Routes an outbound frame from the phone's [dev.cm4ker.meshnet.core.Session] through the
-     * Rust mux (`Client.PAGE`). Calls `onPageWriteDone(writeId, ok, err)` once the mux dispatches
-     * the command to the radio (or answers it locally from inbox / peer queue).
+     * Rust mux (`Client.PAGE`). Calls `onPageWriteDone(writeId, ok, err)` once Android completes
+     * the physical GATT write (or answers it locally from inbox / peer queue).
      */
     fun sendPageFrame(frame: ByteArray, writeId: Long) {
         if (frame.isEmpty()) {
@@ -280,7 +282,7 @@ class BleRelayServer {
                 onPageWriteDoneCb?.invoke(writeId, false, "Radio relay not attached")
                 return@runOnMain
             }
-            pendingPageWrites.add(writeId)
+            pageReceipts.register(writeId)
             runEffects(r.fromClient(Client.PAGE, copy, writeId))
         }
     }
@@ -315,16 +317,6 @@ class BleRelayServer {
         _state.value = RelayServerState.OFF
     }
 
-    private fun failPendingPageWrites(reason: String) {
-        if (pendingPageWrites.isEmpty()) return
-        val cb = onPageWriteDoneCb
-        val copy = pendingPageWrites.toList()
-        pendingPageWrites.clear()
-        for (id in copy) {
-            cb?.invoke(id, false, reason)
-        }
-    }
-
     private fun runOnMain(block: () -> Unit) {
         if (Looper.myLooper() == Looper.getMainLooper()) {
             block()
@@ -346,20 +338,17 @@ class BleRelayServer {
     }
 
     private fun runEffects(effects: List<Effect>) {
-        for (effect in effects) {
+        pageReceipts.dispatch(effects, send = { frame, complete ->
+            val send = onSendToRadioCb
+            if (send == null) complete(false, "Radio relay not attached") else send(frame, complete)
+        }) { effect ->
             when (effect) {
-                is Effect.ToRadio -> {
-                    onSendToRadioCb?.invoke(effect.frame)
-                }
+                is Effect.ToRadio, is Effect.Written -> error("write effects already handled")
                 is Effect.ToClient -> {
                     when (effect.client) {
                         Client.COMPUTER -> toComputer(effect.frame)
                         Client.PAGE -> onPageFrameCb?.invoke(effect.frame)
                     }
-                }
-                is Effect.Written -> {
-                    pendingPageWrites.remove(effect.write)
-                    onPageWriteDoneCb?.invoke(effect.write, true, null)
                 }
                 is Effect.Wait -> {
                     val delay = effect.millis.coerceAtLeast(0L)

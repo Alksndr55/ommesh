@@ -1223,9 +1223,7 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
                         radioAddress = target.address,
                         radioName = target.name.removePrefix("MeshCore-").ifBlank { target.name },
                         share = wantShare,
-                        onSendToRadio = { radioFrame ->
-                            next.writeFrame(radioFrame) { _, _ -> }
-                        },
+                        onSendToRadio = next::writeFrame,
                         onPageFrame = { pageFrame ->
                             if (muxedBleTransport === next) {
                                 enqueueInboundFrame(next, pageFrame)
