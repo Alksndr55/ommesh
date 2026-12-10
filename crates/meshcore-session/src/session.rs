@@ -1494,6 +1494,53 @@ struct PendingReaction {
     at_ms: i64,
 }
 
+// A radio confirmation contains only a short tag, not a contact or message ID.
+// None is a known ambiguity, not an available tag. Keep delivered owners while
+// their history is retained so a duplicate/late ACK cannot confirm another text.
+type AckOwners = HashMap<u32, Option<(String, String)>>;
+
+fn record_ack_owner(owners: &mut AckOwners, tag: u32, conv: &str, id: &str) {
+    use std::collections::hash_map::Entry;
+    if tag == 0 { return; }
+    match owners.entry(tag) {
+        Entry::Vacant(slot) => { slot.insert(Some((conv.into(), id.into()))); }
+        Entry::Occupied(mut slot) => {
+            if slot.get().as_ref().is_some_and(|(c, i)| c != conv || i != id) {
+                slot.insert(None);
+            }
+        }
+    }
+}
+
+fn index_message_acks(owners: &mut AckOwners, conv: &str, msg: &MessageRecord) {
+    if msg.direction == MessageDirection::Out {
+        for tag in msg.ack_tag.into_iter().chain(msg.past_ack_tags.iter().copied()) {
+            record_ack_owner(owners, tag, conv, &msg.id);
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum AckRecipient {
+    Message(String, String),
+    PeerData,
+    Ignore,
+}
+
+fn claim_ack(owners: &mut AckOwners, tag: u32, active_peer_matches: usize) -> AckRecipient {
+    if tag == 0 { return AckRecipient::Ignore; }
+    if active_peer_matches > 1 || (active_peer_matches != 0 && owners.contains_key(&tag)) {
+        // Once ambiguous, a later retry/timeout cannot establish which recipient answered.
+        owners.insert(tag, None);
+        return AckRecipient::Ignore;
+    }
+    match (owners.get(&tag), active_peer_matches) {
+        (Some(Some((conv, id))), 0) => AckRecipient::Message(conv.clone(), id.clone()),
+        (None, 1) => AckRecipient::PeerData,
+        _ => AckRecipient::Ignore,
+    }
+}
+
 pub struct MeshSession {
     app_name: String,
     client: Option<MeshCoreClient>,
@@ -1578,7 +1625,7 @@ pub struct MeshSession {
     focused_at_bottom: bool,
     error: Option<String>,
     pending: HashMap<RequestId, PendingOp>,
-    pending_acks: HashMap<u32, (String, String)>,
+    ack_owners: AckOwners,
     peer_data_guard: PeerDataGuard,
     peer_data_in_flight: HashMap<String, OutboundPeerData>,
     peer_data_queues: HashMap<String, VecDeque<OutboundPeerData>>,
@@ -1694,7 +1741,7 @@ impl MeshSession {
             focused_at_bottom: false,
             error: None,
             pending: HashMap::new(),
-            pending_acks: HashMap::new(),
+            ack_owners: AckOwners::new(),
             peer_data_guard: PeerDataGuard::default(),
             peer_data_in_flight: HashMap::new(),
             peer_data_queues: HashMap::new(),
@@ -1811,7 +1858,7 @@ impl MeshSession {
             self.channels.insert(ch.index, ch);
         }
         self.messages = snapshot.messages;
-        self.pending_acks.clear();
+        self.ack_owners.clear();
         for (conv, list) in self.messages.iter_mut() {
             for msg in list.iter_mut() {
                 if msg.status == MessageStatus::Sending {
@@ -1819,16 +1866,8 @@ impl MeshSession {
                     if msg.error.is_none() {
                         msg.error = Some("Interrupted before send completed".into());
                     }
-                } else if msg.direction == MessageDirection::Out
-                    && matches!(msg.status, MessageStatus::Sent | MessageStatus::Unconfirmed)
-                {
-                    if let Some(tag) = msg.ack_tag {
-                        self.pending_acks.insert(tag, (conv.clone(), msg.id.clone()));
-                    }
-                    for &ptag in &msg.past_ack_tags {
-                        self.pending_acks.insert(ptag, (conv.clone(), msg.id.clone()));
-                    }
                 }
+                index_message_acks(&mut self.ack_owners, conv, msg);
                 msg.next_retry_at = None;
             }
         }
@@ -1914,10 +1953,11 @@ impl MeshSession {
             self.channels.entry(ch.index).or_insert(ch);
         }
         for (conv, msgs) in snapshot.messages {
-            let dst = self.messages.entry(conv).or_default();
+            let dst = self.messages.entry(conv.clone()).or_default();
             for m in msgs {
                 if !dst.iter().any(|existing| existing.id == m.id) {
                     out.push(SessionEffect::MessageAdded { message: m.clone() });
+                    index_message_acks(&mut self.ack_owners, &conv, &m);
                     dst.push(m);
                 }
             }
@@ -2355,7 +2395,7 @@ impl MeshSession {
         self.claimed_heard.clear();
         self.reaction_watch.clear();
         self.reaction_watch_order.clear();
-        self.pending_acks.clear();
+        self.ack_owners.clear();
         self.pending_reactions.clear();
         self.focused = None;
         self.error = None;
@@ -3848,7 +3888,7 @@ impl MeshSession {
             self.cancel_timer_id(tid, &mut out);
         }
         if removed_msgs {
-            self.pending_acks.retain(|_, (conv, _)| conv != conversation);
+            self.ack_owners.retain(|_, owner| !matches!(owner, Some((conv, _)) if conv == conversation));
             out.push(SessionEffect::ConversationCleared {
                 conversation: conversation.to_string(),
             });
@@ -4488,8 +4528,7 @@ impl MeshSession {
         let before = list.len();
         list.retain(|m| m.id != message_id);
         if list.len() != before {
-            self.pending_acks
-                .retain(|_, (conv, id)| !(conv == conversation && id == message_id));
+            self.ack_owners.retain(|_, owner| !matches!(owner, Some((conv, id)) if conv == conversation && id == message_id));
             out.push(SessionEffect::MessageDeleted {
                 conversation: conversation.to_string(),
                 message_id: message_id.to_string(),
@@ -7860,8 +7899,7 @@ impl MeshSession {
                             msg.route_hex = if flood { None } else { route_hex };
                             if ack_tag != 0 {
                                 msg.ack_tag = Some(ack_tag);
-                                self.pending_acks
-                                    .insert(ack_tag, (conversation.clone(), message_id.clone()));
+                                record_ack_owner(&mut self.ack_owners, ack_tag, &conversation, &message_id);
                                 armed_wait =
                                     Some(((est_timeout_ms.max(4_000) as f64) * 1.5).round() as u64);
                             } else {
@@ -9446,80 +9484,46 @@ impl MeshSession {
                 ack_tag,
                 round_trip_ms,
             } => {
-                if self.confirm_peer_data_ack(ack_tag, round_trip_ms, now_ms, out) {
+                let peer_matches = self.peer_data_in_flight.values()
+                    .filter(|entry| entry.ack_tags.contains(&ack_tag)).take(2).count();
+                let (conv, msg_id) = match claim_ack(&mut self.ack_owners, ack_tag, peer_matches) {
+                    AckRecipient::Ignore => return (false, false),
+                    AckRecipient::PeerData => {
+                        self.confirm_peer_data_ack(ack_tag, round_trip_ms, now_ms, out);
+                        return (false, false);
+                    }
+                    AckRecipient::Message(conv, id) => (conv, id),
+                };
+                let Some(msg) = self.messages.get_mut(&conv)
+                    .and_then(|list| list.iter_mut().rev().find(|m| m.id == msg_id)) else {
                     return (false, false);
+                };
+                if msg.status == MessageStatus::Delivered { return (false, false); }
+                msg.status = MessageStatus::Delivered;
+                msg.round_trip_ms = Some(round_trip_ms);
+                msg.next_retry_at = None;
+                out.push(SessionEffect::MessageUpdated { message: msg.clone() });
+                out.push(SessionEffect::StateChanged);
+                let ack_heard = conv
+                    .strip_prefix("c:")
+                    .is_some_and(|key| self.note_heard_from(key, now_ms));
+                if let Some(tid) = self.msg_ack_timers.remove(&msg_id) {
+                    self.cancel_timer_id(tid, out);
                 }
-                let mut delivered: Option<(String, String)> = None;
-                if let Some((conv, msg_id)) = self.pending_acks.remove(&ack_tag) {
-                    if let Some(list) = self.messages.get_mut(&conv) {
-                        if let Some(msg) = list.iter_mut().rev().find(|m| m.id == msg_id) {
-                            msg.status = MessageStatus::Delivered;
-                            msg.round_trip_ms = Some(round_trip_ms);
-                            msg.next_retry_at = None;
-                            let tags_to_drop: Vec<u32> = msg
-                                .ack_tag
-                                .into_iter()
-                                .chain(msg.past_ack_tags.iter().copied())
-                                .collect();
-                            let updated = msg.clone();
-                            for t in tags_to_drop {
-                                self.pending_acks.remove(&t);
-                            }
-                            out.push(SessionEffect::MessageUpdated { message: updated });
-                            out.push(SessionEffect::StateChanged);
-                            delivered = Some((conv, msg_id));
-                        }
-                    }
+                if let Some(tid) = self.msg_retry_timers.remove(&msg_id) {
+                    self.cancel_timer_id(tid, out);
                 }
-                if delivered.is_none() {
-                    for list in self.messages.values_mut() {
-                        if let Some(msg) = list.iter_mut().rev().take(64).find(|m| {
-                            m.direction == MessageDirection::Out
-                                && (m.ack_tag == Some(ack_tag)
-                                    || m.past_ack_tags.contains(&ack_tag))
-                        }) {
-                            msg.status = MessageStatus::Delivered;
-                            msg.round_trip_ms = Some(round_trip_ms);
-                            msg.next_retry_at = None;
-                            let tags_to_drop: Vec<u32> = msg
-                                .ack_tag
-                                .into_iter()
-                                .chain(msg.past_ack_tags.iter().copied())
-                                .collect();
-                            let updated = msg.clone();
-                            for t in tags_to_drop {
-                                self.pending_acks.remove(&t);
-                            }
-                            delivered = Some((updated.conversation.clone(), updated.id.clone()));
-                            out.push(SessionEffect::MessageUpdated { message: updated });
-                            out.push(SessionEffect::StateChanged);
-                            break;
-                        }
-                    }
-                }
-                if let Some((conv, msg_id)) = delivered {
-                    let ack_heard = conv
-                        .strip_prefix("c:")
-                        .is_some_and(|key| self.note_heard_from(key, now_ms));
-                    if let Some(tid) = self.msg_ack_timers.remove(&msg_id) {
-                        self.cancel_timer_id(tid, out);
-                    }
-                    if let Some(tid) = self.msg_retry_timers.remove(&msg_id) {
-                        self.cancel_timer_id(tid, out);
-                    }
-                    let mut rcmds = Vec::new();
-                    self.routing_engine.on_message_status(
-                        &conv,
-                        &msg_id,
-                        MessageStatus::Delivered,
-                        false,
-                        now_ms,
-                        &mut rcmds,
-                    );
-                    self.apply_routing_cmds(rcmds, now_ms, out);
-                    return (ack_heard, ack_heard);
-                }
-                (false, false)
+                let mut rcmds = Vec::new();
+                self.routing_engine.on_message_status(
+                    &conv,
+                    &msg_id,
+                    MessageStatus::Delivered,
+                    false,
+                    now_ms,
+                    &mut rcmds,
+                );
+                self.apply_routing_cmds(rcmds, now_ms, out);
+                (ack_heard, ack_heard)
             }
             Frame::NewAdvert { contact } => {
                 let mut rec = ContactRecord::from(&contact);
@@ -13763,8 +13767,7 @@ impl MeshSession {
                                 msg.route_hex = if flood { None } else { route_hex };
                                 if ack_tag != 0 {
                                     msg.ack_tag = Some(ack_tag);
-                                    self.pending_acks
-                                        .insert(ack_tag, (conv.clone(), msg_id.clone()));
+                                    record_ack_owner(&mut self.ack_owners, ack_tag, &conv, &msg_id);
                                     armed_wait = Some(
                                         ((est_timeout_ms.max(4_000) as f64) * 1.5).round() as u64,
                                     );
@@ -14053,5 +14056,29 @@ fn extract_cli_value(reply: &str) -> String {
         rest.trim().to_string()
     } else {
         trimmed.to_string()
+    }
+}
+
+#[cfg(test)]
+mod ack_ownership_tests {
+    use super::{claim_ack, record_ack_owner, AckOwners, AckRecipient};
+
+    #[test]
+    fn only_a_single_known_owner_can_receive_credit() {
+        let mut owners = AckOwners::new();
+        assert_eq!(claim_ack(&mut owners, 17, 0), AckRecipient::Ignore);
+        record_ack_owner(&mut owners, 17, "local-chat", "first");
+        record_ack_owner(&mut owners, 17, "local-chat", "first");
+        assert_eq!(claim_ack(&mut owners, 17, 0), AckRecipient::Message("local-chat".into(), "first".into()));
+        record_ack_owner(&mut owners, 17, "local-chat", "second");
+        assert_eq!(claim_ack(&mut owners, 17, 0), AckRecipient::Ignore);
+        assert_eq!(claim_ack(&mut owners, 17, 1), AckRecipient::Ignore);
+        record_ack_owner(&mut owners, 29, "local-chat", "first");
+        assert_eq!(claim_ack(&mut owners, 29, 1), AckRecipient::Ignore);
+        assert_eq!(claim_ack(&mut owners, 29, 0), AckRecipient::Ignore);
+        assert_eq!(claim_ack(&mut owners, 31, 1), AckRecipient::PeerData);
+        assert_eq!(claim_ack(&mut owners, 31, 2), AckRecipient::Ignore);
+        assert_eq!(claim_ack(&mut owners, 31, 1), AckRecipient::Ignore);
+        assert_eq!(claim_ack(&mut owners, 0, 1), AckRecipient::Ignore);
     }
 }
