@@ -58,6 +58,7 @@ object MessageNotifier {
     const val KIND_APPS = "apps"
     const val CHANNEL_DND = "ommesh_dnd"
 
+    const val EXTRA_NOTIFICATION_RADIO = "notification_radio"
     const val EXTRA_OPEN_CONVERSATION = "open_conversation"
     const val EXTRA_OPEN_PROFILE = "open_profile"
     const val EXTRA_OPEN_MINIAPP = "open_miniapp"
@@ -84,7 +85,7 @@ object MessageNotifier {
     fun channelId(kind: String, sound: String): String =
         "ommesh_${normalizeKind(kind)}_${normalizeSound(sound)}"
 
-    fun conversationTag(conversationId: String): String = "c:$conversationId"
+    fun conversationTag(radioKey: String, conversationId: String): String = "c:${radioKey.lowercase(Locale.ROOT)}:$conversationId"
 
     fun nodeTag(publicKey: String): String = "n:${publicKey.trim().lowercase(Locale.ROOT)}"
 
@@ -260,6 +261,7 @@ object MessageNotifier {
      */
     fun notifyMessage(
         context: Context,
+        radioKey: String,
         conversationId: String,
         title: String,
         body: String,
@@ -302,10 +304,12 @@ object MessageNotifier {
             ensureKindChannel(context, nm, kind, sound, extraSoundLabel = null, vibrate = prefs.notifyVibrate, rename = false)
         }
 
-        val tag = conversationTag(conversationId)
+        val tag = conversationTag(radioKey, conversationId)
         val id = notificationIdForTag(tag)
         val openIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            data = Uri.fromParts("ommesh-chat", tag, null) // extras do not distinguish PendingIntents
+            putExtra(EXTRA_NOTIFICATION_RADIO, radioKey)
             putExtra(EXTRA_OPEN_CONVERSATION, conversationId)
         }
         val pi = PendingIntent.getActivity(
@@ -456,9 +460,9 @@ object MessageNotifier {
     }
 
     /** Withdraws an active notification for [conversationId] when the chat is opened or read. */
-    fun withdraw(context: Context, conversationId: String) {
+    fun withdraw(context: Context, radioKey: String, conversationId: String) {
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-        val tag = conversationTag(conversationId)
+        val tag = conversationTag(radioKey, conversationId)
         runCatching {
             nm.cancel(tag, notificationIdForTag(tag))
             // Also clear any notification posted by older builds without a tag.

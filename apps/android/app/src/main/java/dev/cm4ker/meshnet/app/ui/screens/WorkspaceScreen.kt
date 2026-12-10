@@ -1,5 +1,6 @@
 package dev.cm4ker.meshnet.app.ui.screens
 
+import dev.cm4ker.meshnet.app.service.RadioChatRequest
 import android.app.Activity
 import android.content.Context
 import android.os.Build
@@ -395,7 +396,8 @@ fun WorkspaceScreen(
     onPeerDataRouteStatus: (String) -> PeerDataRouteStatus? = { null },
     onDisconnect: () -> Unit,
     parityRoute: ParityRoute? = null,
-    openConversationRequest: Pair<Int, String>? = null,
+    openConversationRequest: RadioChatRequest? = null,
+    onChatRequestConsumed: (RadioChatRequest) -> Unit = {},
     incomingShare: Pair<Int, String>? = null,
     onConsumeIncomingShare: () -> Unit = {},
     linkState: LinkReconnectState = LinkReconnectState(),
@@ -686,16 +688,25 @@ fun WorkspaceScreen(
         }
     }
 
-    LaunchedEffect(openConversationRequest?.first) {
-        val conv = openConversationRequest?.second
-        if (!conv.isNullOrBlank()) {
+    LaunchedEffect(openConversationRequest?.seq, radioKey) {
+        val request = openConversationRequest ?: return@LaunchedEffect
+        when (request.route(radioKey)) {
+            RadioChatRequest.Route.WAIT -> return@LaunchedEffect
+            RadioChatRequest.Route.WRONG_RADIO -> android.widget.Toast.makeText(wsContext, OmmeshI18n.tr(
+                "Подключите радио, на которое пришло сообщение, и откройте чат.",
+                "Connect the radio that received this message, then open its chat."
+            ), android.widget.Toast.LENGTH_LONG).show()
+            RadioChatRequest.Route.OPEN -> {
+            val conv = request.conversation
             if (tab != WorkspaceTab.CHATS) {
                 savedTabStates[tab] = snapshotCurrentTabNav()
             }
             applyTabNav(TabNavState(activeConversation = conv))
             tab = WorkspaceTab.CHATS
             convReloadSeq += 1
+            }
         }
+        onChatRequestConsumed(request)
     }
 
     LaunchedEffect(deepLinkProfile?.first) {

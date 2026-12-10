@@ -1,5 +1,6 @@
 package dev.cm4ker.meshnet.app
 
+import dev.cm4ker.meshnet.app.service.RadioChatRequest
 import android.Manifest
 import android.content.Context
 import android.content.Intent
@@ -93,7 +94,8 @@ private data class ParityRequest(
 class MainActivity : ComponentActivity() {
     private lateinit var controller: OmmeshController
     private val parityRequests = MutableStateFlow<ParityRequest?>(null)
-    private val deepLinkConversation = MutableStateFlow<Pair<Int, String>?>(null)
+    private val deepLinkConversation = MutableStateFlow<RadioChatRequest?>(null)
+    private var consumedLaunchChat = false
     private val deepLinkProfile = MutableStateFlow<Pair<Int, String>?>(null)
     private val deepLinkMiniApp = MutableStateFlow<Triple<Int, String, String?>?>(null)
     private val openRunningSurveyReq = MutableStateFlow(0)
@@ -160,9 +162,11 @@ class MainActivity : ComponentActivity() {
             } else {
                 val openConv = intent.getStringExtra(MessageNotifier.EXTRA_OPEN_CONVERSATION)
                     ?: DirectShareManager.extractTargetConversation(intent)
-                if (!openConv.isNullOrBlank()) {
+                if (!consumedLaunchChat && !openConv.isNullOrBlank()) {
                     paritySeq += 1
-                    deepLinkConversation.value = paritySeq to openConv
+                    val radio = if (intent.hasExtra(MessageNotifier.EXTRA_OPEN_CONVERSATION))
+                        intent.getStringExtra(MessageNotifier.EXTRA_NOTIFICATION_RADIO).orEmpty() else null
+                    deepLinkConversation.value = RadioChatRequest(paritySeq, openConv, radio)
                 }
 
                 val openProfile = intent.getStringExtra(MessageNotifier.EXTRA_OPEN_PROFILE)
@@ -196,8 +200,14 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean("consumed_launch_chat", consumedLaunchChat)
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        consumedLaunchChat = false
         setIntent(intent)
         handleIntent(intent)
     }
@@ -228,6 +238,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        consumedLaunchChat = savedInstanceState?.getBoolean("consumed_launch_chat") == true
         fitBarsToTurn()
         preferFastestRefresh()
 
@@ -391,7 +402,7 @@ class MainActivity : ComponentActivity() {
                 val next = if (cur.isEmpty()) sharedText else "$cur $sharedText"
                 DraftsStore.set(radioKey, targetConv, next)
                 paritySeq += 1
-                deepLinkConversation.value = paritySeq to targetConv
+                deepLinkConversation.value = RadioChatRequest(paritySeq, targetConv, null)
                 pendingDirectShare.value = null
             }
 
@@ -802,6 +813,9 @@ class MainActivity : ComponentActivity() {
                         onDisconnect = { controller.disconnect(null) },
                         parityRoute = parityRoute,
                         openConversationRequest = notifConv,
+                        onChatRequestConsumed = { request ->
+                            if (deepLinkConversation.compareAndSet(request, null)) consumedLaunchChat = true
+                        },
                         incomingShare = incomingShareText.collectAsState().value,
                         onConsumeIncomingShare = { incomingShareText.value = null },
                         linkState = linkState,
