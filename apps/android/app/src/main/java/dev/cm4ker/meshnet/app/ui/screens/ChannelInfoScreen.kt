@@ -1,5 +1,7 @@
 package dev.cm4ker.meshnet.app.ui.screens
 
+import androidx.compose.ui.semantics.Role
+import androidx.compose.foundation.selection.toggleable
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -575,7 +577,7 @@ fun RemoveChannelConfirmDialog(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable { dropMessages = !dropMessages }
+                        .toggleable(dropMessages, role = Role.Switch) { dropMessages = it }
                         .padding(vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -588,7 +590,7 @@ fun RemoveChannelConfirmDialog(
                     )
                     OmmeshSwitch(
                         checked = dropMessages,
-                        onCheckedChange = { dropMessages = it }
+                        onCheckedChange = null
                     )
                 }
             }

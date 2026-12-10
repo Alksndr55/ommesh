@@ -1,5 +1,7 @@
 package dev.cm4ker.meshnet.app.ui.screens
 
+import androidx.compose.ui.semantics.Role
+import androidx.compose.foundation.selection.toggleable
 import android.content.Context
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -311,7 +313,7 @@ fun NodeSignInSheet(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable { rememberPwd = !rememberPwd }
+                        .toggleable(rememberPwd, role = Role.Switch) { rememberPwd = it }
                         .padding(vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
@@ -320,7 +322,7 @@ fun NodeSignInSheet(
                         Text(i18n("node.signIn.remember"), color = c.text, fontSize = 14.sp)
                         Text(i18n("connect.passwordKept.phone"), color = c.textFaint, fontSize = 12.sp)
                     }
-                    OmmeshSwitch(checked = rememberPwd, onCheckedChange = { rememberPwd = it })
+                    OmmeshSwitch(checked = rememberPwd, onCheckedChange = null)
                 }
 
                 if (!lastLoginNote.isNullOrBlank()) {

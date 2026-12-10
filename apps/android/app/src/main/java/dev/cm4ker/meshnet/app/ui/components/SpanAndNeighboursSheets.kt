@@ -1,5 +1,7 @@
 package dev.cm4ker.meshnet.app.ui.components
 
+import androidx.compose.ui.semantics.Role
+import androidx.compose.foundation.selection.toggleable
 import android.content.Context
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -927,6 +929,8 @@ private fun NeighbourFilterPanel(
         }
         OmmeshMarkedSlider(
             values = listOf(snrPlace(filter.minSnr ?: SNR_LOW)),
+            thumbLabels = listOf(i18n("tools.nb.minSnr")),
+            thumbDescriptions = listOf(if (filter.minSnr == null) i18n("tools.nb.anySignal") else dbText(filter.minSnr, lang)),
             onValueChange = { vals ->
                 val snr = snrAt(vals[0])
                 onChange(filter.copy(minSnr = if (snr <= SNR_LOW) null else snr))
@@ -971,6 +975,10 @@ private fun NeighbourFilterPanel(
                 )
             }
             OmmeshMarkedSlider(
+                thumbLabels = listOf(OmmeshI18n.tr("Минимальное расстояние", "Minimum distance", lang),
+                    OmmeshI18n.tr("Максимальное расстояние", "Maximum distance", lang)),
+                thumbDescriptions = listOf(formatRoundDistance(filter.fromKm, lang = lang),
+                    filter.toKm?.let { formatRoundDistance(it, lang = lang) } ?: OmmeshI18n.tr("Без ограничения", "Unlimited", lang)),
                 values = listOf(
                     kmToPlace(filter.fromKm, maxKm),
                     if (filter.toKm == null) 1f else kmToPlace(filter.toKm, maxKm)
@@ -996,7 +1004,7 @@ private fun NeighbourFilterPanel(
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 40.dp)
-                    .clickable { onChange(filter.copy(recent = !filter.recent)) },
+                    .toggleable(filter.recent, role = Role.Switch) { onChange(filter.copy(recent = it)) },
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
@@ -1008,7 +1016,7 @@ private fun NeighbourFilterPanel(
                     fontSize = 12.5.sp,
                     modifier = Modifier.weight(1f)
                 )
-                OmmeshSwitch(checked = filter.recent, onCheckedChange = { onChange(filter.copy(recent = it)) })
+                OmmeshSwitch(checked = filter.recent, onCheckedChange = null)
             }
         }
 

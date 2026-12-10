@@ -1,5 +1,7 @@
 package dev.cm4ker.meshnet.app.ui.screens
 
+import androidx.compose.ui.semantics.Role
+import androidx.compose.foundation.selection.toggleable
 import android.content.Context
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -1111,8 +1113,8 @@ fun ChatsScreen(
                         .clip(cardShape)
                         .background(c.panel)
                         .border(1.dp, c.border, cardShape)
-                        .clickable {
-                            AppSettingsStore.update { it.copy(chatChannelsFirst = !it.chatChannelsFirst) }
+                        .toggleable(channelsFirst, role = Role.Switch) { next ->
+                            AppSettingsStore.update { it.copy(chatChannelsFirst = next) }
                         }
                         .padding(horizontal = 16.dp, vertical = 13.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -1140,9 +1142,7 @@ fun ChatsScreen(
                     }
                     OmmeshSwitch(
                         checked = channelsFirst,
-                        onCheckedChange = { next ->
-                            AppSettingsStore.update { it.copy(chatChannelsFirst = next) }
-                        }
+                        onCheckedChange = null
                     )
                 }
             }
