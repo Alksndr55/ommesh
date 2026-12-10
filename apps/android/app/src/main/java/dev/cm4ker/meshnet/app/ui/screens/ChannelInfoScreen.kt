@@ -338,6 +338,7 @@ fun ChannelInfoScreen(
                         convId = convId,
                         displayName = displayTitle,
                         kind = "channel",
+                        radioKey = snapshot.selfInfo?.publicKey,
                         mutedFallback = muted,
                         onSyncLegacyMute = { nextMuted ->
                             if (nextMuted != muted) onToggleMute()

@@ -216,5 +216,18 @@
   "passwordKept.windows": "Kept in Windows Credential Manager.",
   "passwordKept.keychain": "Kept in the system keychain.",
   "passwordKept.phone": "Kept in the phone's secure storage.",
-  "passwordKept.browser": "Kept in this browser's storage."
+  "passwordKept.browser": "Kept in this browser's storage.",
+  "multi.title": "Connected radios",
+  "multi.addTitle": "Add radio",
+  "multi.addAnother": "Add another radio",
+  "multi.addHint": "Keep several radios connected at once",
+  "multi.activeNow": "On screen",
+  "multi.inBackground": "In background",
+  "multi.disconnectShort": "Drop",
+  "multi.connectedBadge": "Connected",
+  "multi.stayConnected": "{names} stays connected in the background",
+  "multi.holdHint": "Long-press the radio name in the header to switch quickly",
+  "multi.limitReached": "Up to {max} radios at once",
+  "multi.alreadyConnected": "{name} is already connected",
+  "multi.handover": "Already connected — switched to {link}"
 }

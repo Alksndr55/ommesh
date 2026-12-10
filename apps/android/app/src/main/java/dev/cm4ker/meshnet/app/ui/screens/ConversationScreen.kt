@@ -1342,8 +1342,9 @@ private fun rememberConversationDerived(
     val previewsAllowed = previewMode != OmmeshAppPrefs.PREVIEW_OFF
     val previewsAutoLoad = previewMode == OmmeshAppPrefs.PREVIEW_AUTO
 
-    val effectiveBackground = remember(appPrefs.chatBackgroundOverrides, appPrefs.chatBackground, conversationId, config.backdropEnabled, prefs) {
-        val override = appPrefs.chatBackgroundOverrides[conversationId]
+    val convRadioKey = snapshot.selfInfo?.publicKey
+    val effectiveBackground = remember(appPrefs.chatBackgroundOverrides, appPrefs.chatBackground, conversationId, convRadioKey, config.backdropEnabled, prefs) {
+        val override = appPrefs.chatBackgroundOverrideFor(conversationId, convRadioKey)
         when {
             override != null -> override
             prefs.contains("chat_background") || appPrefs.chatBackground != OmmeshAppPrefs.DEFAULT_CHAT_BACKGROUND ->

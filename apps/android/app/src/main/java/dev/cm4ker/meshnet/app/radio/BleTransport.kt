@@ -370,6 +370,7 @@ class BleTransport(
     private var bondingInProgress = false
     private var bondReceiver: BroadcastReceiver? = null
     private var unregisterAdapterReceiver: (() -> Unit)? = null
+    private var releaseConnectPermit: (() -> Unit)? = null
 
     private var lastHighPriorityAtMs = 0L
 
@@ -469,7 +470,14 @@ class BleTransport(
             }
         }
 
-        connectGattInternal(device)
+        releaseConnectPermit = BleConnectQueue.shared.enqueue {
+            if (!closed) {
+                connectGattInternal(device)
+            } else {
+                releaseConnectPermit?.invoke()
+                releaseConnectPermit = null
+            }
+        }
     }
 
     private fun connectGattInternal(device: BluetoothDevice) {
@@ -505,6 +513,8 @@ class BleTransport(
             closed = true
             ready = false
             clearTimersAndReceivers()
+            releaseConnectPermit?.invoke()
+            releaseConnectPermit = null
             failPendingWrites(OmmeshI18n.t("connect.error.connectionClosed"))
             runCatching { gatt?.disconnect() }
             runCatching { gatt?.close() }
@@ -732,6 +742,8 @@ class BleTransport(
         main.removeCallbacks(subscribeTimeout)
         subscribeRetries = 0
         ready = true
+        releaseConnectPermit?.invoke()
+        releaseConnectPermit = null
         quickenPriority(g)
         onConnectedCb?.invoke()
     }
@@ -994,6 +1006,8 @@ class BleTransport(
         closed = true
         ready = false
         clearTimersAndReceivers()
+        releaseConnectPermit?.invoke()
+        releaseConnectPermit = null
         failPendingWrites(msg)
         runCatching { gatt?.disconnect() }
         runCatching { gatt?.close() }

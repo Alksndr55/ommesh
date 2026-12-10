@@ -13,6 +13,7 @@ import dev.cm4ker.meshnet.app.model.SessionSnapshot
 import dev.cm4ker.meshnet.app.model.SessionStatus
 import dev.cm4ker.meshnet.app.service.MeshRelayService
 import dev.cm4ker.meshnet.app.session.OmmeshController
+import dev.cm4ker.meshnet.app.session.RadioSessionManager
 import dev.cm4ker.meshnet.app.session.SurveyAskOutcome
 import dev.cm4ker.meshnet.app.session.SurveyCheckOutcome
 import dev.cm4ker.meshnet.app.text.OmmeshI18n
@@ -22,10 +23,12 @@ import kotlin.math.cos
 import kotlin.math.pow
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
@@ -560,6 +563,86 @@ object SurveyStore {
         val lon: Double,
         val accuracy: Double
     )
+
+    /**
+     * Multi-radio attachment: tracks the active radio for browsing past surveys while keeping
+     * any running coverage survey bound to its originating radio slot even if the user views
+     * another connected radio.
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun attachManager(context: Context, manager: RadioSessionManager) {
+        val ctx = context.applicationContext
+        appContext = ctx
+        controller = manager.currentController
+        ensurePrefs(ctx)
+        if (attached) return
+        attached = true
+
+        scope.launch {
+            manager.activeController.collect { activeCtrl ->
+                val running = runningSurvey()
+                // Only retarget SurveyStore.controller when no survey is actively running,
+                // or when the user is viewing the survey's own radio.
+                if (running == null || activeCtrl.currentRadioKey()?.equals(running.radio, ignoreCase = true) == true) {
+                    controller = activeCtrl
+                }
+            }
+        }
+        scope.launch {
+            manager.activeController.flatMapLatest { ctrl ->
+                ctrl.snapshot
+            }.collect { snap ->
+                val radio = snap.selfInfo?.publicKey?.lowercase()
+                val running = runningSurvey()
+                if (!radio.isNullOrBlank() && (running == null || running.radio == radio)) {
+                    loadForRadio(ctx, radio)
+                }
+                if (running != null) {
+                    val ownerSlot = manager.slotForRadioKey(running.radio)
+                    if (ownerSlot == null) {
+                        stopSurvey(ctx, controller)
+                    } else {
+                        controller = ownerSlot
+                        val ownerSnap = ownerSlot.snapshot.value
+                        if (ownerSnap.status != SessionStatus.READY) {
+                            updateRunPhase(SurveyPhase.OFFLINE)
+                            syncNotification(ctx, ownerSnap)
+                        }
+                    }
+                }
+            }
+        }
+        scope.launch {
+            manager.activeController.flatMapLatest { ctrl ->
+                ctrl.surveyAskResults.let { flow ->
+                    kotlinx.coroutines.flow.flow {
+                        flow.collect { emit(ctrl to it) }
+                    }
+                }
+            }.collect { (ctrl, outcome) ->
+                val running = runningSurvey()
+                val owner = running?.let { manager.slotForRadioKey(it.radio) } ?: ctrl
+                if (owner === ctrl) {
+                    onAskOutcome(ctx, owner, outcome)
+                }
+            }
+        }
+        scope.launch {
+            manager.activeController.flatMapLatest { ctrl ->
+                ctrl.surveyCheckResults.let { flow ->
+                    kotlinx.coroutines.flow.flow {
+                        flow.collect { emit(ctrl to it) }
+                    }
+                }
+            }.collect { (ctrl, outcome) ->
+                val running = runningSurvey()
+                val owner = running?.let { manager.slotForRadioKey(it.radio) } ?: ctrl
+                if (owner === ctrl) {
+                    onCheckOutcome(ctx, owner, outcome)
+                }
+            }
+        }
+    }
 
     fun attach(context: Context, ctrl: OmmeshController) {
         val ctx = context.applicationContext

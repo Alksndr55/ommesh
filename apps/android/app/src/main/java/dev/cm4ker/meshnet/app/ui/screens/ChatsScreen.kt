@@ -436,7 +436,12 @@ fun ChatsScreen(
     onDismissUpdate: () -> Unit = {},
     blockedSenders: Set<String> = emptySet(),
     showBlankRadioStrip: Boolean = false,
-    onDismissBlankRadio: () -> Unit = {}
+    onDismissBlankRadio: () -> Unit = {},
+    radioMultiCount: Int = 1,
+    backgroundUnread: Int = 0,
+    reconnecting: Boolean = false,
+    onRadioTagClick: (() -> Unit)? = null,
+    onRadioTagLongClick: (() -> Unit)? = null
 ) {
     val c = LocalOmmeshColors.current
     val lang = LocalOmmeshLang.current
@@ -570,20 +575,22 @@ fun ChatsScreen(
         if (allMatchedMessages.size > searchLimit) allMatchedMessages.subList(0, searchLimit) else allMatchedMessages
     }
 
+    val radioKey = snapshot.selfInfo?.publicKey.orEmpty()
+
     fun isRowQuietBadgeShown(convId: String): Boolean {
-        val until = appPrefs.muteUntil[convId]
-        val timedActive = until == null || until <= 0L || until > nowMs
-        val own = if (timedActive) appPrefs.perChatNoticeLevel[convId] else null
-        return (convId in mutedIds && timedActive) ||
+        val until = appPrefs.muteUntilFor(convId, radioKey)
+        val timedActive = until <= 0L || until > nowMs
+        val own = if (timedActive) appPrefs.chatNoticeLevelFor(convId, radioKey) else null
+        return appPrefs.isChatMutedAt(convId, nowMs, radioKey) ||
             own == OmmeshAppPrefs.LEVEL_OFF ||
             own == OmmeshAppPrefs.LEVEL_MENTIONS
     }
 
     fun isRowMuted(convId: String): Boolean {
-        val until = appPrefs.muteUntil[convId]
-        val timedActive = until == null || until <= 0L || until > nowMs
-        val own = if (timedActive) appPrefs.perChatNoticeLevel[convId] else null
-        return (convId in mutedIds && timedActive) || own == OmmeshAppPrefs.LEVEL_OFF
+        val until = appPrefs.muteUntilFor(convId, radioKey)
+        val timedActive = until <= 0L || until > nowMs
+        val own = if (timedActive) appPrefs.chatNoticeLevelFor(convId, radioKey) else null
+        return appPrefs.isChatMutedAt(convId, nowMs, radioKey) || own == OmmeshAppPrefs.LEVEL_OFF
     }
 
     val quietEnds = remember(appPrefs, nowMs) { appPrefs.quietEndsAt(nowMs) }
@@ -647,7 +654,11 @@ fun ChatsScreen(
                         name = snapshot.selfInfo.name.ifBlank { i18n("connect.rail.theRadio") },
                         batteryPercent = snapshot.battery?.percent(batteryChem),
                         online = snapshot.status == SessionStatus.READY,
-                        onClick = onOpenSettings
+                        onClick = onRadioTagClick ?: onOpenSettings,
+                        multiCount = radioMultiCount,
+                        backgroundUnread = backgroundUnread,
+                        reconnecting = reconnecting,
+                        onLongClick = onRadioTagLongClick
                     )
                 }
                 OmmeshIconButton(onClick = { newChatOpen = true }) {
@@ -1194,7 +1205,7 @@ fun ChatsScreen(
                     onClick = {
                         menuTarget = null
                         if (isMuted) {
-                            AppSettingsStore.unmuteChat(target.conversationId)
+                            AppSettingsStore.unmuteChat(target.conversationId, radioKey = radioKey)
                             if (target.conversationId in mutedIds) onToggleMute(target.conversationId)
                             toastMsg = OmmeshI18n.t("chats.row.unmute", lang = lang)
                         } else {
@@ -1323,7 +1334,8 @@ fun ChatsScreen(
                             AppSettingsStore.setPerChatNoticeLevel(
                                 mTarget.conversationId,
                                 OmmeshAppPrefs.LEVEL_OFF,
-                                until
+                                until,
+                                radioKey = radioKey
                             )
                             if (mTarget.conversationId !in mutedIds) {
                                 onToggleMute(mTarget.conversationId)

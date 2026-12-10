@@ -15,17 +15,20 @@ import dev.cm4ker.meshnet.app.model.SessionSnapshot
 import dev.cm4ker.meshnet.app.model.SessionStatus
 import dev.cm4ker.meshnet.app.service.MessageNotifier
 import dev.cm4ker.meshnet.app.session.OmmeshController
+import dev.cm4ker.meshnet.app.session.RadioSessionManager
 import dev.cm4ker.meshnet.app.text.OmmeshI18n
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
@@ -113,6 +116,91 @@ object MiniAppBackgroundRuntime {
             val accepted = CompletableDeferred<Boolean>()
             controller.sendMiniAppReply(key, peer, id, bytes, options) { accepted.complete(it.isSuccess) }
             withTimeoutOrNull(10_000) { accepted.await() } ?: false
+        }
+    }
+
+    /** Multi-radio subscriber routing packets/deliveries from every connected slot to its owning radio. */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun start(context: Context, scope: CoroutineScope, manager: RadioSessionManager): Job {
+        val appCtx = context.applicationContext
+        MiniAppsStore.ensureLoaded(appCtx)
+        val onSend: suspend (String, String, Int, ByteArray, PeerDataSendOptions) -> Boolean =
+            { key, peer, id, bytes, options ->
+                val accepted = CompletableDeferred<Boolean>()
+                manager.sendMiniAppReply(key, peer, id, bytes, options) { accepted.complete(it.isSuccess) }
+                withTimeoutOrNull(10_000) { accepted.await() } ?: false
+            }
+        val snapshotFor: (String) -> SessionSnapshot = { rk ->
+            manager.slotForRadioKey(rk)?.snapshot?.value ?: manager.currentController.snapshot.value
+        }
+        return scope.launch(Dispatchers.IO) {
+            MiniAppsStore.setPacketReplayHandler { pkg, pending ->
+                replayPacket(appCtx, pkg, pending, { snapshotFor(pending.radioKey) }, onSend)
+            }
+            try {
+                _running.value = true
+                launch {
+                    manager.scopedPeerPackets.collect { scoped ->
+                        try {
+                            handleIncomingPacket(
+                                context = appCtx,
+                                packet = scoped.packet,
+                                snapshot = scoped.snapshot,
+                                current = { snapshotFor(scoped.radioKey) }
+                            )
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (failure: Exception) {
+                            android.util.Log.w("MiniAppRuntime", "Could not accept packet", failure)
+                        }
+                    }
+                }
+                launch {
+                    manager.scopedPeerDeliveries.collect { scoped ->
+                        val host = activeHost
+                        val snap = snapshotFor(scoped.radioKey)
+                        if (host != null && host.appId == scoped.delivery.appId && host.radioKey == scoped.delivery.radioKey &&
+                            readyRadioKey(snap) == scoped.delivery.radioKey
+                        ) {
+                            runCatching { host.onDeliveryUpdate(scoped.delivery) }
+                        }
+                    }
+                }
+                val activeSnapshots = manager.activeController.flatMapLatest { it.snapshot }
+                var previousKey: String? = null
+                var previousInstall = -1L
+                val paused = mutableMapOf<Int, String>()
+                combine(
+                    activeSnapshots.map { miniAppRadioKey(it.selfInfo?.publicKey) to readyRadioKey(it) }.distinctUntilChanged(),
+                    MiniAppsStore.retrySignal
+                ) { keys, signal -> Triple(keys.first, keys.second, signal) }
+                    .collect { (visibleKey, readyKey, signal) ->
+                        try {
+                            MiniAppsStore.setActiveRadioKey(appCtx, visibleKey.orEmpty())
+                            if (readyKey != previousKey || signal.installs != previousInstall) paused.clear()
+                            previousKey = readyKey
+                            previousInstall = signal.installs
+                            if (readyKey != null) {
+                                for ((appId, packets) in MiniAppsStore.state.value.pending) {
+                                    val pkg = MiniAppsStore.findInstalledByAppId(appId) ?: continue
+                                    if (paused[appId] == packets.firstOrNull()?.recordId) continue
+                                    MiniAppsStore.retryPending(appCtx, pkg)
+                                    val head = MiniAppsStore.pendingPackets(appId).firstOrNull()
+                                    if (head != null && packets.any { it.recordId == head.recordId }) {
+                                        paused[appId] = head.recordId
+                                    } else paused.remove(appId)
+                                }
+                            }
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (failure: Exception) {
+                            android.util.Log.w("MiniAppRuntime", "Could not reload pending invitations", failure)
+                        }
+                    }
+            } finally {
+                _running.value = false
+                MiniAppsStore.setPacketReplayHandler(null)
+            }
         }
     }
 

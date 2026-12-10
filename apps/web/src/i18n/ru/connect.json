@@ -216,5 +216,18 @@
   "passwordKept.windows": "Хранится в диспетчере учётных данных Windows.",
   "passwordKept.keychain": "Хранится в системной связке ключей.",
   "passwordKept.phone": "Хранится в защищённом хранилище телефона.",
-  "passwordKept.browser": "Хранится в памяти этого браузера."
+  "passwordKept.browser": "Хранится в памяти этого браузера.",
+  "multi.title": "Подключённые радио",
+  "multi.addTitle": "Добавить радио",
+  "multi.addAnother": "Подключить ещё радио",
+  "multi.addHint": "Держать несколько радио на связи одновременно",
+  "multi.activeNow": "На экране",
+  "multi.inBackground": "На связи в фоне",
+  "multi.disconnectShort": "Откл.",
+  "multi.connectedBadge": "Подключено",
+  "multi.stayConnected": "{names} остаётся на связи в фоне",
+  "multi.holdHint": "Удерживайте имя радио в шапке для быстрого переключения",
+  "multi.limitReached": "Не больше {max} радио одновременно",
+  "multi.alreadyConnected": "{name} уже подключено",
+  "multi.handover": "Радио уже подключено — переключено на {link}"
 }

@@ -13,6 +13,7 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -99,6 +100,8 @@ import dev.cm4ker.meshnet.app.session.DraftsStore
 import dev.cm4ker.meshnet.app.session.UpdateChecker
 import dev.cm4ker.meshnet.app.session.LogEntry
 import dev.cm4ker.meshnet.app.session.OmmeshController
+import dev.cm4ker.meshnet.app.session.RadioSessionManager
+import dev.cm4ker.meshnet.app.session.RadioSlotSummary
 import dev.cm4ker.meshnet.app.text.LocalOmmeshLang
 import dev.cm4ker.meshnet.app.text.OmmeshI18n
 import dev.cm4ker.meshnet.app.text.i18n
@@ -114,11 +117,15 @@ import dev.cm4ker.meshnet.app.ui.components.OmmeshIcons
 import dev.cm4ker.meshnet.app.ui.components.OmmeshReactionBadge
 import dev.cm4ker.meshnet.app.ui.components.OmmeshSheetGrab
 import dev.cm4ker.meshnet.app.ui.components.OmmeshSpinner
+import dev.cm4ker.meshnet.app.ui.components.RadioSwitcherSheet
 import dev.cm4ker.meshnet.app.ui.components.SurveyStrip
 import dev.cm4ker.meshnet.app.ui.components.channelAccessOf
+import dev.cm4ker.meshnet.app.ui.components.initials
 import dev.cm4ker.meshnet.app.ui.components.sheetShape
 import dev.cm4ker.meshnet.app.ui.theme.LocalOmmeshColors
 import dev.cm4ker.meshnet.app.ui.theme.OmmeshChromeScale
+import dev.cm4ker.meshnet.app.ui.theme.avatarBgColor
+import dev.cm4ker.meshnet.app.ui.theme.avatarFgColor
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.emptyFlow
@@ -408,7 +415,13 @@ fun WorkspaceScreen(
     onDismissNews: () -> Unit = {},
     onDismissUpdate: () -> Unit = {},
     deepLinkProfile: Pair<Int, String>? = null,
-    deepLinkMiniApp: Triple<Int, String, String?>? = null
+    deepLinkMiniApp: Triple<Int, String, String?>? = null,
+    radioSlots: List<RadioSlotSummary> = emptyList(),
+    activeSlotId: String = "slot-1",
+    onSelectRadioSlot: (String) -> Unit = {},
+    onQuickSwitchRadio: () -> Unit = {},
+    onDisconnectRadioSlot: (String) -> Unit = {},
+    onStartAddRadio: () -> Unit = {}
 ) {
     val c = LocalOmmeshColors.current
     val lang = LocalOmmeshLang.current
@@ -485,6 +498,15 @@ fun WorkspaceScreen(
     val activeRoutingTool = routingState?.activeTool
     var prevActiveRoutingTool by remember { mutableStateOf(activeRoutingTool) }
     var suppressNextAutoReturn by remember { mutableStateOf(false) }
+    var radioSwitcherOpen by remember { mutableStateOf(false) }
+    var lastMountedSlotId by rememberSaveable { mutableStateOf(activeSlotId) }
+    val perSlotNav = remember { mutableMapOf<String, Pair<WorkspaceTab, TabNavState>>() }
+    val backgroundUnread = remember(radioSlots) {
+        radioSlots.filter { !it.isActive }.sumOf { it.unread }
+    }
+    val liveOtherRadio = remember(radioSlots) {
+        radioSlots.firstOrNull { !it.isActive && it.online }
+    }
 
     fun snapshotCurrentTabNav() = TabNavState(
         activeConversation = activeConversation,
@@ -508,6 +530,25 @@ fun WorkspaceScreen(
         openNodeSubPage = state.openNodeSubPage
         openMiniAppId = state.openMiniAppId
         openMiniAppActivityId = state.openMiniAppActivityId
+    }
+
+    // Isolate navigation overlays per connected radio so switching slots never leaks
+    // another radio's open chat, profile, or console onto the new radio's workspace.
+    LaunchedEffect(activeSlotId) {
+        if (activeSlotId != lastMountedSlotId) {
+            perSlotNav[lastMountedSlotId] = tab to snapshotCurrentTabNav()
+            savedTabStates.clear()
+            val restored = perSlotNav[activeSlotId]
+            if (restored != null) {
+                tab = restored.first
+                applyTabNav(restored.second)
+            } else {
+                tab = WorkspaceTab.CHATS
+                applyTabNav(TabNavState())
+            }
+            toolReturnTarget = null
+            lastMountedSlotId = activeSlotId
+        }
     }
 
     fun openSettingsSubPage(page: SettingsSubPage) {
@@ -1363,6 +1404,17 @@ fun WorkspaceScreen(
                     dismissedBlankRadios = next
                     sp.edit().putStringSet(PREF_BLANK_RADIO_DISMISSED, next).apply()
                 }
+            },
+            radioMultiCount = radioSlots.size.coerceAtLeast(1),
+            backgroundUnread = backgroundUnread,
+            reconnecting = linkState.reconnecting,
+            onRadioTagClick = {
+                if (radioSlots.size >= 2) radioSwitcherOpen = true
+                else selectTab(WorkspaceTab.SETTINGS)
+            },
+            onRadioTagLongClick = {
+                if (radioSlots.size >= 2) onQuickSwitchRadio()
+                else radioSwitcherOpen = true
             }
         )
     }
@@ -1482,7 +1534,11 @@ fun WorkspaceScreen(
             paritySubPage = if (internalSubPageReq != null) internalSubPageReq?.second else parityRoute?.settingsSubPage,
             paritySeq = (parityRoute?.seq ?: 0) * 1000 + (internalSubPageReq?.first ?: 0),
             controller = controller,
-            onOpenSection = ::handleOpenSection
+            onOpenSection = ::handleOpenSection,
+            radioSlots = radioSlots,
+            onOpenRadioSwitcher = { radioSwitcherOpen = true },
+            onQuickSwitchRadio = onQuickSwitchRadio,
+            onAddAnotherRadio = onStartAddRadio
         )
     }
 
@@ -1494,7 +1550,9 @@ fun WorkspaceScreen(
                 linkState = linkState,
                 onTryNow = { if (linkState.needsBluetoothPermission) onAllowBleConnection() else controller?.reconnectNow() },
                 permissionActionKey = permissionActionKey,
-                onDisconnect = onDisconnect
+                onDisconnect = onDisconnect,
+                switchLiveRadioName = liveOtherRadio?.name,
+                onSwitchLiveRadio = liveOtherRadio?.let { other -> { onSelectRadioSlot(other.slotId) } }
             )
             HorizontalDivider(color = c.border, thickness = 1.dp)
         }
@@ -1546,7 +1604,10 @@ fun WorkspaceScreen(
                     appsBadgeCount = appsBadgeCount,
                     surveyRunningAway = runningSurvey != null && tab != WorkspaceTab.MESH,
                     offlineDot = snapshot.status != SessionStatus.READY,
-                    onSelectTab = ::selectTab
+                    onSelectTab = ::selectTab,
+                    radioSlots = radioSlots,
+                    onSelectRadioSlot = onSelectRadioSlot,
+                    onStartAddRadio = onStartAddRadio
                 )
                 Box(
                     modifier = Modifier
@@ -1573,7 +1634,7 @@ fun WorkspaceScreen(
                                         .width(360.dp)
                                         .fillMaxHeight()
                                 ) {
-                                    tabSaveableStateHolder.SaveableStateProvider("root:CHATS") {
+                                    tabSaveableStateHolder.SaveableStateProvider("$activeSlotId:root:CHATS") {
                                         renderChatsRoot()
                                     }
                                 }
@@ -1617,7 +1678,7 @@ fun WorkspaceScreen(
                                                 .width(360.dp)
                                                 .fillMaxHeight()
                                         ) {
-                                            tabSaveableStateHolder.SaveableStateProvider("root:MESH") {
+                                            tabSaveableStateHolder.SaveableStateProvider("$activeSlotId:root:MESH") {
                                                 renderMeshRoot(null)
                                             }
                                         }
@@ -1641,7 +1702,7 @@ fun WorkspaceScreen(
                                         }
                                     }
                                 } else {
-                                    tabSaveableStateHolder.SaveableStateProvider("root:MESH") {
+                                    tabSaveableStateHolder.SaveableStateProvider("$activeSlotId:root:MESH") {
                                         renderMeshRoot(null)
                                     }
                                 }
@@ -1652,7 +1713,7 @@ fun WorkspaceScreen(
                                         .width(360.dp)
                                         .fillMaxHeight()
                                 ) {
-                                    tabSaveableStateHolder.SaveableStateProvider("root:APPS") {
+                                    tabSaveableStateHolder.SaveableStateProvider("$activeSlotId:root:APPS") {
                                         renderAppsRoot()
                                     }
                                 }
@@ -1693,7 +1754,7 @@ fun WorkspaceScreen(
                                                 .width(360.dp)
                                                 .fillMaxHeight()
                                         ) {
-                                            tabSaveableStateHolder.SaveableStateProvider("root:SETTINGS") {
+                                            tabSaveableStateHolder.SaveableStateProvider("$activeSlotId:root:SETTINGS") {
                                                 renderSettingsRoot()
                                             }
                                         }
@@ -1717,7 +1778,7 @@ fun WorkspaceScreen(
                                         }
                                     }
                                 } else {
-                                    tabSaveableStateHolder.SaveableStateProvider("root:SETTINGS") {
+                                    tabSaveableStateHolder.SaveableStateProvider("$activeSlotId:root:SETTINGS") {
                                         renderSettingsRoot()
                                     }
                                 }
@@ -1750,7 +1811,7 @@ fun WorkspaceScreen(
                                     chInfoIdx != null -> renderChannelInfoDetail(chInfoIdx)
                                     miniAppId != null -> renderMiniAppDetail(miniAppId)
                                     activeConv != null -> renderConversationDetail(activeConv)
-                                    else -> tabSaveableStateHolder.SaveableStateProvider("root:${tab.name}") {
+                                    else -> tabSaveableStateHolder.SaveableStateProvider("$activeSlotId:root:${tab.name}") {
                                         when (tab) {
                                             WorkspaceTab.CHATS -> renderChatsRoot()
                                             WorkspaceTab.MESH -> renderMeshRoot(profileKey)
@@ -1776,7 +1837,10 @@ fun WorkspaceScreen(
                                         appsBadgeCount = appsBadgeCount,
                                         surveyRunningAway = runningSurvey != null && tab != WorkspaceTab.MESH,
                                         offlineDot = snapshot.status != SessionStatus.READY,
-                                        onSelectTab = ::selectTab
+                                        onSelectTab = ::selectTab,
+                                        radioSlots = radioSlots,
+                                        onSelectRadioSlot = onSelectRadioSlot,
+                                        onStartAddRadio = onStartAddRadio
                                     )
                                     Box(
                                         modifier = Modifier
@@ -1880,6 +1944,19 @@ fun WorkspaceScreen(
         }
     }
 
+    if (radioSwitcherOpen) {
+        RadioSwitcherSheet(
+            slots = radioSlots,
+            onSelectSlot = onSelectRadioSlot,
+            onDisconnectSlot = { slotId ->
+                if (radioSlots.size <= 1) radioSwitcherOpen = false
+                onDisconnectRadioSlot(slotId)
+            },
+            onAddRadio = onStartAddRadio,
+            onDismiss = { radioSwitcherOpen = false }
+        )
+    }
+
     // Incoming Android ACTION_SEND text/coords target chat picker
     val shareReq = incomingShare
     if (shareReq != null) {
@@ -1908,7 +1985,9 @@ private fun OfflineReconnectBanner(
     linkState: LinkReconnectState,
     onTryNow: () -> Unit,
     permissionActionKey: String,
-    onDisconnect: () -> Unit
+    onDisconnect: () -> Unit,
+    switchLiveRadioName: String? = null,
+    onSwitchLiveRadio: (() -> Unit)? = null
 ) {
     val c = LocalOmmeshColors.current
     val statusText = when {
@@ -1972,6 +2051,21 @@ private fun OfflineReconnectBanner(
                 maxLines = 1
             )
         }
+        if (!switchLiveRadioName.isNullOrBlank() && onSwitchLiveRadio != null) {
+            OmmeshButton(
+                onClick = onSwitchLiveRadio,
+                size = OmmeshButtonSize.SM
+            ) {
+                Text(
+                    text = switchLiveRadioName,
+                    color = c.accent,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
         OmmeshButton(
             onClick = onDisconnect,
             variant = OmmeshButtonVariant.DANGER,
@@ -1998,7 +2092,10 @@ private fun WorkspaceNavRail(
     appsBadgeCount: Int,
     surveyRunningAway: Boolean,
     offlineDot: Boolean,
-    onSelectTab: (WorkspaceTab) -> Unit
+    onSelectTab: (WorkspaceTab) -> Unit,
+    radioSlots: List<RadioSlotSummary> = emptyList(),
+    onSelectRadioSlot: (String) -> Unit = {},
+    onStartAddRadio: () -> Unit = {}
 ) {
     val c = LocalOmmeshColors.current
     val iconSize = if (compact) 20.dp else 22.dp
@@ -2018,8 +2115,90 @@ private fun WorkspaceNavRail(
             .fillMaxHeight()
             .padding(horizontal = 4.dp, vertical = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(4.dp, if (compact) Alignment.CenterVertically else Alignment.Top)
+        verticalArrangement = Arrangement.spacedBy(
+            4.dp,
+            if (compact && radioSlots.size < 2) Alignment.CenterVertically else Alignment.Top
+        )
     ) {
+        if (radioSlots.size >= 2) {
+            val avSize = if (compact) 34.dp else 40.dp
+            val avShape = c.shape(if (compact) 10.dp else 12.dp)
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.padding(top = 2.dp, bottom = 4.dp)
+            ) {
+                radioSlots.forEach { slot ->
+                    val statusColor = when {
+                        slot.online -> c.success
+                        slot.reconnecting || slot.connecting -> c.warning
+                        else -> c.danger
+                    }
+                    Box(modifier = Modifier.size(avSize)) {
+                        Box(
+                            modifier = Modifier
+                                .size(avSize)
+                                .then(
+                                    if (slot.isActive) Modifier.border(2.dp, c.accent, avShape)
+                                    else Modifier
+                                )
+                                .padding(if (slot.isActive) 2.dp else 0.dp)
+                                .clip(avShape)
+                                .background(avatarBgColor(slot.name))
+                                .clickable { onSelectRadioSlot(slot.slotId) },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = initials(slot.name),
+                                color = avatarFgColor(slot.name),
+                                fontSize = if (compact) 11.sp else 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .size(10.dp)
+                                .clip(c.shape(999.dp))
+                                .background(c.chrome)
+                                .padding(1.5.dp)
+                                .clip(c.shape(999.dp))
+                                .background(statusColor)
+                        )
+                        if (!slot.isActive && slot.unread > 0) {
+                            OmmeshBadge(
+                                count = slot.unread,
+                                compact = true,
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .offset(x = 4.dp, y = (-4).dp)
+                            )
+                        }
+                    }
+                }
+                if (radioSlots.size < RadioSessionManager.MAX_RADIOS) {
+                    val addSize = if (compact) 30.dp else 34.dp
+                    val addShape = c.shape(9.dp)
+                    Box(
+                        modifier = Modifier
+                            .size(addSize)
+                            .clip(addShape)
+                            .border(1.dp, c.borderStrong, addShape)
+                            .clickable(onClick = onStartAddRadio),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        OmmeshIcon(OmmeshIcons.Plus, tint = c.textMuted, size = 15.dp)
+                    }
+                }
+            }
+            HorizontalDivider(
+                color = c.borderStrong,
+                modifier = Modifier
+                    .width(32.dp)
+                    .padding(vertical = 4.dp)
+            )
+        }
         NavRailItem(
             label = i18n(WorkspaceTab.CHATS.titleKey),
             selected = selectedTab == WorkspaceTab.CHATS,

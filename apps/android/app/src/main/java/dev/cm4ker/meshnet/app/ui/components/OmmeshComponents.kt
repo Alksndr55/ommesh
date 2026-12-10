@@ -24,6 +24,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -1869,31 +1870,63 @@ fun OmmeshReactionBadge(modifier: Modifier = Modifier) {
 }
 
 /**
- * Exact `RadioTag` from `apps/web/src/components/RadioTag.tsx` (including AlertIcon on low charge).
+ * Exact `RadioTag` from `apps/web/src/components/RadioTag.tsx` (including AlertIcon on low charge),
+ * enhanced as a compact pill switcher with status dot, chevron, and background unread badge when
+ * multiple radios are connected simultaneously.
  */
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 fun OmmeshRadioTag(
     name: String,
     batteryPercent: Int?,
     online: Boolean,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    multiCount: Int = 1,
+    backgroundUnread: Int = 0,
+    reconnecting: Boolean = false,
+    onLongClick: (() -> Unit)? = null
 ) {
     val c = LocalOmmeshColors.current
+    val isMulti = multiCount >= 2
+    val pillShape = if (isMulti) c.shape(999.dp) else c.shape(4.dp)
+    val dotColor = when {
+        online -> c.success
+        reconnecting -> c.warning
+        else -> c.danger
+    }
+    val clickMod = if (onLongClick != null) {
+        Modifier.combinedClickable(onClick = onClick, onLongClick = onLongClick)
+    } else {
+        Modifier.clickable(onClick = onClick)
+    }
     Row(
         modifier = Modifier
             .height(32.dp)
-            .clip(c.shape(4.dp))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 4.dp),
+            .clip(pillShape)
+            .then(
+                if (isMulti) {
+                    Modifier
+                        .background(c.panel)
+                        .border(
+                            width = 1.dp,
+                            color = if (!online) c.danger.copy(alpha = 0.55f) else c.borderStrong,
+                            shape = pillShape
+                        )
+                } else {
+                    Modifier
+                }
+            )
+            .then(clickMod)
+            .padding(horizontal = if (isMulti) 9.dp else 4.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(7.dp)
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        if (!online) {
+        if (!online || isMulti) {
             Box(
                 modifier = Modifier
                     .size(8.dp)
                     .clip(c.shape(999.dp))
-                    .background(c.danger)
+                    .background(dotColor)
             )
         }
         Text(
@@ -1903,7 +1936,7 @@ fun OmmeshRadioTag(
             fontWeight = FontWeight.Medium,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.widthIn(max = 130.dp)
+            modifier = Modifier.widthIn(max = if (isMulti) 110.dp else 130.dp)
         )
         if (online && batteryPercent != null) {
             val low = batteryPercent <= 20
@@ -1923,6 +1956,16 @@ fun OmmeshRadioTag(
                     color = if (low) c.warning else c.textMuted,
                     fontSize = 12.sp
                 )
+            }
+        }
+        if (isMulti) {
+            OmmeshIcon(
+                imageVector = OmmeshIcons.ChevronDown,
+                tint = c.textFaint,
+                size = 12.dp
+            )
+            if (backgroundUnread > 0) {
+                OmmeshBadge(count = backgroundUnread, compact = true)
             }
         }
     }

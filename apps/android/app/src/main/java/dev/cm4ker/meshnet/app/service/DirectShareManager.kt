@@ -73,16 +73,34 @@ object DirectShareManager {
 
     /**
      * Extracts the target conversation ID from an incoming `ACTION_SEND` (Direct Share) or
-     * `ACTION_VIEW` (launcher shortcut) intent, if present.
+     * `ACTION_VIEW` (launcher shortcut) intent, if present. Supports both plain `convId` and
+     * multi-radio `"<radioKey>|<convId>"` shortcut IDs.
      */
     fun extractTargetConversation(intent: Intent?): String? {
         if (intent == null) return null
         if ((intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return null
-        return when (intent.action) {
+        val raw = when (intent.action) {
             Intent.ACTION_SEND -> intent.getStringExtra(ShortcutManagerCompat.EXTRA_SHORTCUT_ID)?.takeIf { it.isNotBlank() }
             Intent.ACTION_VIEW -> intent.getStringExtra(EXTRA_CHAT)?.takeIf { it.isNotBlank() }
             else -> null
-        }
+        } ?: return null
+        val sep = raw.indexOf('|')
+        return if (sep > 0) raw.substring(sep + 1).takeIf { it.isNotBlank() } else raw
+    }
+
+    /** Extracts the originating radio key encoded in a Direct Share / shortcut intent, if present. */
+    fun extractTargetRadio(intent: Intent?): String? {
+        if (intent == null) return null
+        if ((intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return null
+        val explicit = intent.getStringExtra(MessageNotifier.EXTRA_NOTIFICATION_RADIO)?.takeIf { it.isNotBlank() }
+        if (explicit != null) return explicit
+        val raw = when (intent.action) {
+            Intent.ACTION_SEND -> intent.getStringExtra(ShortcutManagerCompat.EXTRA_SHORTCUT_ID)?.takeIf { it.isNotBlank() }
+            Intent.ACTION_VIEW -> intent.getStringExtra(EXTRA_CHAT)?.takeIf { it.isNotBlank() }
+            else -> null
+        } ?: return null
+        val sep = raw.indexOf('|')
+        return if (sep > 0) raw.substring(0, sep).takeIf { it.isNotBlank() } else null
     }
 
     /**
@@ -185,28 +203,39 @@ object DirectShareManager {
         )
         val sig = "$radioKey|${targets.joinToString("|") { "${it.id}=${it.title}" }}"
         if (sig == lastSignature) return targets
-        if (publishTargets(context, targets)) {
+        if (publishTargets(context, targets, radioKey = radioKey)) {
             lastSignature = sig
         }
         return targets
     }
 
     /** Publishes [targets] directly via [ShortcutManagerCompat.setDynamicShortcuts]. */
-    fun publishTargets(context: Context, targets: List<DirectShareTarget>): Boolean {
+    fun publishTargets(
+        context: Context,
+        targets: List<DirectShareTarget>,
+        radioKey: String? = null
+    ): Boolean {
         val appCtx = context.applicationContext
+        val normRadio = radioKey?.trim()?.lowercase(Locale.ROOT).orEmpty()
         return runCatching {
             val shortcuts = targets.take(MAX_TARGETS).mapIndexed { rank, target ->
                 val title = target.title.trim().ifBlank { target.id }
+                val shortcutId = if (normRadio.isNotEmpty()) "$normRadio|${target.id}" else target.id
                 val openIntent = Intent(Intent.ACTION_VIEW, null, appCtx, MainActivity::class.java)
                     .putExtra(EXTRA_CHAT, target.id)
+                    .apply {
+                        if (normRadio.isNotEmpty()) {
+                            putExtra(MessageNotifier.EXTRA_NOTIFICATION_RADIO, normRadio)
+                        }
+                    }
                 val avatarBmp = renderAvatarBitmap(target, AVATAR_SIZE_PX)
-                ShortcutInfoCompat.Builder(appCtx, target.id)
+                ShortcutInfoCompat.Builder(appCtx, shortcutId)
                     .setShortLabel(title)
                     .setLongLived(true)
                     .setRank(rank)
                     .setIntent(openIntent)
                     .setCategories(setOf(CATEGORY_TEXT_SHARE_TARGET))
-                    .setPerson(Person.Builder().setName(title).setKey(target.id).build())
+                    .setPerson(Person.Builder().setName(title).setKey(shortcutId).build())
                     .setIcon(IconCompat.createWithAdaptiveBitmap(avatarBmp))
                     .build()
             }

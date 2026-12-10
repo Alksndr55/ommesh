@@ -65,6 +65,8 @@ import dev.cm4ker.meshnet.app.radio.BleRelayServer
 import dev.cm4ker.meshnet.app.session.AppSettingsStore
 import dev.cm4ker.meshnet.app.session.OmmeshAppPrefs
 import dev.cm4ker.meshnet.app.session.OmmeshController
+import dev.cm4ker.meshnet.app.session.RadioSessionManager
+import dev.cm4ker.meshnet.app.session.RadioSlotSummary
 import dev.cm4ker.meshnet.app.text.LocalOmmeshLang
 import dev.cm4ker.meshnet.app.text.OmmeshI18n
 import dev.cm4ker.meshnet.app.text.i18n
@@ -1816,7 +1818,10 @@ internal fun ConnectionSubPage(
     onOpenWifi: () -> Unit,
     onResync: () -> Unit,
     onDisconnect: () -> Unit,
-    onShowToast: (String) -> Unit
+    onShowToast: (String) -> Unit,
+    radioSlots: List<RadioSlotSummary> = emptyList(),
+    onOpenRadioSwitcher: (() -> Unit)? = null,
+    onAddAnotherRadio: (() -> Unit)? = null
 ) {
     val c = LocalOmmeshColors.current
     val context = LocalContext.current
@@ -1831,6 +1836,9 @@ internal fun ConnectionSubPage(
     val linkState by (controller?.linkState?.collectAsState() ?: remember { mutableStateOf(null) })
     val relayStatus by (controller?.relayShareStatus?.collectAsState() ?: remember { mutableStateOf(RelayShareStatus.OFF) })
     val relayError by (controller?.relayShareError?.collectAsState() ?: remember { mutableStateOf<String?>(null) })
+    val relayOwnerSlotId by BleRelayServer.shared.ownerSlotIdFlow.collectAsState()
+    val relayOwnerName by BleRelayServer.shared.ownerRadioName.collectAsState()
+    val sharedByOtherSlot = controller != null && relayOwnerSlotId != null && relayOwnerSlotId != controller.slotId && prefs.shareRadioEnabled
     val canAdvertise = remember(context) { BleRelayServer.isAdvertisingSupported(context) }
     val isThroughPhone = snapshot.peer == "computer"
 
@@ -1937,9 +1945,39 @@ internal fun ConnectionSubPage(
         }
     }
 
+    // Multi-radio management row
+    if (onOpenRadioSwitcher != null || onAddAnotherRadio != null) {
+        val canAddMore = radioSlots.size < RadioSessionManager.MAX_RADIOS
+        OmmeshGroup {
+            if (radioSlots.size >= 2 && onOpenRadioSwitcher != null) {
+                OmmeshLinkRow(
+                    icon = OmmeshIcons.Radio,
+                    label = i18n("connect.multi.title"),
+                    value = radioSlots.size.toString(),
+                    onClick = onOpenRadioSwitcher
+                )
+                if (canAddMore && onAddAnotherRadio != null) {
+                    OmmeshRowDivider()
+                }
+            }
+            if (canAddMore && onAddAnotherRadio != null) {
+                OmmeshActionRow(
+                    icon = OmmeshIcons.Plus,
+                    label = i18n("connect.multi.addAnother"),
+                    hint = i18n("connect.multi.addHint"),
+                    onClick = onAddAnotherRadio
+                )
+            }
+        }
+    }
+
     // Group 3: Share radio with a computer (direct BLE radio link only; Shared settings shown when Share is ON)
     if (canAdvertise && controller != null && isBleLink && !isThroughPhone) {
         val shareHint = when {
+            sharedByOtherSlot -> i18n(
+                "radio.connection.sharedByOther",
+                "name" to (relayOwnerName?.takeIf { it.isNotBlank() } ?: i18n("connect.rail.theRadio"))
+            )
             !relayError.isNullOrBlank() -> relayError
             !prefs.shareRadioEnabled -> null
             relayStatus == RelayShareStatus.CONNECTED -> i18n("radio.connection.computerConnected")
@@ -1951,8 +1989,8 @@ internal fun ConnectionSubPage(
                 OmmeshSwitchRow(
                     label = i18n("radio.connection.share"),
                     hint = shareHint,
-                    checked = prefs.shareRadioEnabled,
-                    disabled = !online,
+                    checked = !sharedByOtherSlot && prefs.shareRadioEnabled,
+                    disabled = !online || sharedByOtherSlot,
                     onCheckedChange = { want ->
                         if (!want) {
                             controller.setShareRadioEnabled(false)

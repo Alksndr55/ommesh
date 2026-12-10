@@ -636,6 +636,7 @@ fun NodeProfileScreen(
                         convId = contact.conversationId,
                         displayName = displayName,
                         kind = if (contact.type == 3) "room" else "direct",
+                        radioKey = snapshot?.selfInfo?.publicKey,
                         mutedFallback = muted,
                         onSyncLegacyMute = { nextMuted ->
                             if (nextMuted != muted) onToggleMute()
@@ -1732,6 +1733,7 @@ internal fun ChatNoticesGroup(
     convId: String,
     displayName: String,
     kind: String, // "direct" | "room" | "channel"
+    radioKey: String? = null,
     mutedFallback: Boolean = false,
     onSyncLegacyMute: ((Boolean) -> Unit)? = null
 ) {
@@ -1754,10 +1756,10 @@ internal fun ChatNoticesGroup(
     val globalBg = appPrefs.chatBackground
 
     val nowMs = System.currentTimeMillis()
-    val rawUntil = appPrefs.muteUntil[convId] ?: 0L
+    val rawUntil = appPrefs.muteUntilFor(convId, radioKey)
     val timedActive = rawUntil > nowMs && rawUntil < Long.MAX_VALUE / 2
-    val storedMuted = convId in appPrefs.mutedChats || (mutedFallback && convId !in appPrefs.perChatNoticeLevel)
-    val overrideLevel = appPrefs.perChatNoticeLevel[convId]
+    val overrideLevel = appPrefs.chatNoticeLevelFor(convId, radioKey)
+    val storedMuted = appPrefs.isChatMutedAt(convId, nowMs, radioKey) || (mutedFallback && overrideLevel == null)
     val effectiveLevel = when {
         timedActive -> OmmeshAppPrefs.LEVEL_OFF
         overrideLevel != null -> overrideLevel
@@ -1799,14 +1801,14 @@ internal fun ChatNoticesGroup(
         else -> null
     }
 
-    val overrideSound = appPrefs.perChatSound[convId]
+    val overrideSound = appPrefs.chatSoundFor(convId, radioKey)
     val soundValue = if (overrideSound != null) {
         signalLabel(overrideSound)
     } else {
         i18n("chats.notices.soundDefault", "sound" to signalLabel(globalSound))
     }
 
-    val overrideBg = appPrefs.chatBackgroundOverrides[convId]
+    val overrideBg = appPrefs.chatBackgroundOverrideFor(convId, radioKey)
     val bgValue = if (overrideBg != null) {
         bgLabel(overrideBg)
     } else {
@@ -1872,8 +1874,8 @@ internal fun ChatNoticesGroup(
                         label = i18n("chats.notices.default", "level" to levelLabel(globalLevel)),
                         checked = isDefault,
                         onSelect = {
-                            AppSettingsStore.setPerChatNoticeLevel(convId, null)
-                            AppSettingsStore.unmuteChat(convId)
+                            AppSettingsStore.setPerChatNoticeLevel(convId, null, radioKey = radioKey)
+                            AppSettingsStore.unmuteChat(convId, radioKey = radioKey)
                             onSyncLegacyMute?.invoke(false)
                             MessageNotifier.syncChannels(context)
                             noticesSheetOpen = false
@@ -1884,7 +1886,7 @@ internal fun ChatNoticesGroup(
                         label = i18n("chats.notices.all"),
                         checked = !timedActive && overrideLevel == OmmeshAppPrefs.LEVEL_ALL,
                         onSelect = {
-                            AppSettingsStore.setPerChatNoticeLevel(convId, OmmeshAppPrefs.LEVEL_ALL)
+                            AppSettingsStore.setPerChatNoticeLevel(convId, OmmeshAppPrefs.LEVEL_ALL, radioKey = radioKey)
                             onSyncLegacyMute?.invoke(false)
                             MessageNotifier.syncChannels(context)
                             noticesSheetOpen = false
@@ -1897,7 +1899,7 @@ internal fun ChatNoticesGroup(
                             hint = i18n("chats.notices.mentionsHint"),
                             checked = !timedActive && overrideLevel == OmmeshAppPrefs.LEVEL_MENTIONS,
                             onSelect = {
-                                AppSettingsStore.setPerChatNoticeLevel(convId, OmmeshAppPrefs.LEVEL_MENTIONS)
+                                AppSettingsStore.setPerChatNoticeLevel(convId, OmmeshAppPrefs.LEVEL_MENTIONS, radioKey = radioKey)
                                 onSyncLegacyMute?.invoke(false)
                                 MessageNotifier.syncChannels(context)
                                 noticesSheetOpen = false
@@ -1909,7 +1911,7 @@ internal fun ChatNoticesGroup(
                         label = i18n("common.off"),
                         checked = !timedActive && (overrideLevel == OmmeshAppPrefs.LEVEL_OFF || (overrideLevel == null && storedMuted)),
                         onSelect = {
-                            AppSettingsStore.setPerChatNoticeLevel(convId, OmmeshAppPrefs.LEVEL_OFF)
+                            AppSettingsStore.setPerChatNoticeLevel(convId, OmmeshAppPrefs.LEVEL_OFF, radioKey = radioKey)
                             onSyncLegacyMute?.invoke(true)
                             MessageNotifier.syncChannels(context)
                             noticesSheetOpen = false
@@ -1929,8 +1931,8 @@ internal fun ChatNoticesGroup(
                             label = label,
                             onClick = {
                                 val until = System.currentTimeMillis() + durMs
-                                AppSettingsStore.setPerChatNoticeLevel(convId, OmmeshAppPrefs.LEVEL_OFF, untilMs = until)
-                                AppSettingsStore.muteChat(convId, untilMs = until)
+                                AppSettingsStore.setPerChatNoticeLevel(convId, OmmeshAppPrefs.LEVEL_OFF, untilMs = until, radioKey = radioKey)
+                                AppSettingsStore.muteChat(convId, untilMs = until, radioKey = radioKey)
                                 onSyncLegacyMute?.invoke(true)
                                 MessageNotifier.syncChannels(context)
                                 noticesSheetOpen = false
@@ -1971,7 +1973,7 @@ internal fun ChatNoticesGroup(
                         label = i18n("chats.notices.soundDefault", "sound" to signalLabel(globalSound)),
                         checked = overrideSound == null,
                         onSelect = {
-                            AppSettingsStore.setPerChatSound(convId, null)
+                            AppSettingsStore.setPerChatSound(convId, null, radioKey = radioKey)
                             MessageNotifier.syncChannels(context)
                             MessageNotifier.previewSignal(context, globalSound)
                             soundSheetOpen = false
@@ -1984,7 +1986,7 @@ internal fun ChatNoticesGroup(
                             hint = signalHint(sig),
                             checked = overrideSound != null && MessageNotifier.normalizeSound(overrideSound) == sig,
                             onSelect = {
-                                AppSettingsStore.setPerChatSound(convId, sig)
+                                AppSettingsStore.setPerChatSound(convId, sig, radioKey = radioKey)
                                 MessageNotifier.syncChannels(context)
                                 MessageNotifier.previewSignal(context, sig)
                                 soundSheetOpen = false
@@ -2025,7 +2027,7 @@ internal fun ChatNoticesGroup(
                         label = i18n("chats.backgroundDefault", "background" to bgLabel(globalBg)),
                         checked = overrideBg == null,
                         onSelect = {
-                            AppSettingsStore.setChatBackgroundOverride(convId, null)
+                            AppSettingsStore.setChatBackgroundOverride(convId, null, radioKey = radioKey)
                             bgSheetOpen = false
                         }
                     )
@@ -2035,7 +2037,7 @@ internal fun ChatNoticesGroup(
                             label = bgLabel(bg),
                             checked = overrideBg == bg,
                             onSelect = {
-                                AppSettingsStore.setChatBackgroundOverride(convId, bg)
+                                AppSettingsStore.setChatBackgroundOverride(convId, bg, radioKey = radioKey)
                                 bgSheetOpen = false
                             }
                         )

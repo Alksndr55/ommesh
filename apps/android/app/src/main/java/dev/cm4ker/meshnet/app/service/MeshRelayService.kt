@@ -27,6 +27,12 @@ import dev.cm4ker.meshnet.app.text.OmmeshI18n
  * coverage survey is running.
  */
 class MeshRelayService : Service() {
+    data class SlotRelayInfo(
+        val label: String,
+        val reconnecting: Boolean,
+        val sharingState: String? = null
+    )
+
     companion object {
         const val CHANNEL_ID = "ommesh_relay"
         const val SURVEY_CHANNEL_ID = "ommesh_survey"
@@ -35,6 +41,7 @@ class MeshRelayService : Service() {
         const val SHARING_CONNECTED = "connected"
 
         @Volatile private var promoted = false
+        @Volatile private var activeSlots: List<SlotRelayInfo> = emptyList()
         private val warning = MutableStateFlow<String?>(null)
         internal val foregroundWarning = warning.asStateFlow()
         internal fun acknowledgeWarning(key: String) { warning.compareAndSet(key, null) }
@@ -171,8 +178,31 @@ class MeshRelayService : Service() {
             surveyActive = false
             lastReconnecting = false
             lastSharingState = null
+            activeSlots = emptyList()
             runCatching {
                 context.stopService(Intent(context, MeshRelayService::class.java))
+            }
+        }
+
+        /**
+         * Keeps one unified foreground-service notification synchronized across all active
+         * radio slots. Starts the service when [slots] becomes non-empty, updates in-place
+         * while already promoted, and stops it when [slots] is empty (unless a survey runs).
+         */
+        fun syncSlots(context: Context, slots: List<SlotRelayInfo>) {
+            activeSlots = slots
+            if (slots.isEmpty()) {
+                if (!surveyActive) stop(context)
+                return
+            }
+            val first = slots.first()
+            lastRadioLabel = first.label.trim()
+            lastReconnecting = slots.all { it.reconnecting }
+            lastSharingState = slots.firstNotNullOfOrNull { it.sharingState }
+            if (!promoted) {
+                start(context, lastRadioLabel, lastReconnecting, lastSharingState)
+            } else {
+                update(context, lastRadioLabel, lastReconnecting, lastSharingState)
             }
         }
 
@@ -230,6 +260,30 @@ class MeshRelayService : Service() {
             }
         }
 
+        internal fun formatMultiRadioNotificationText(
+            slots: List<SlotRelayInfo>
+        ): Pair<String, String> {
+            if (slots.size <= 1) {
+                val single = slots.firstOrNull()
+                return formatRadioNotificationText(
+                    label = single?.label.orEmpty(),
+                    reconnecting = single?.reconnecting == true,
+                    sharingState = single?.sharingState
+                )
+            }
+            val title = OmmeshI18n.t("notices.android.relayConnectedCount", count = slots.size)
+            val anyReconnecting = slots.any { it.reconnecting }
+            val parts = slots.map { slot ->
+                val name = slot.label.trim().ifBlank { defaultRadioName() }
+                when {
+                    slot.reconnecting -> OmmeshI18n.t("notices.android.relaySlotReconnecting", "name" to name)
+                    anyReconnecting -> OmmeshI18n.t("notices.android.relaySlotOnline", "name" to name)
+                    else -> name
+                }
+            }
+            return title to parts.joinToString(" · ")
+        }
+
         private fun buildRadioNotification(
             context: Context,
             label: String,
@@ -254,7 +308,17 @@ class MeshRelayService : Service() {
                 disconnectIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
-            val (title, body) = formatRadioNotificationText(label, reconnecting, sharingState)
+            val slots = activeSlots
+            val (title, body) = if (slots.size >= 2) {
+                formatMultiRadioNotificationText(slots)
+            } else {
+                formatRadioNotificationText(label, reconnecting, sharingState)
+            }
+            val actionLabel = if (slots.size >= 2) {
+                OmmeshI18n.t("radio.connection.disconnectAll")
+            } else {
+                OmmeshI18n.t("radio.connection.disconnect")
+            }
             return NotificationCompat.Builder(context, CHANNEL_ID)
                 .setSmallIcon(R.mipmap.ic_launcher)
                 .setContentTitle(title)
@@ -265,7 +329,7 @@ class MeshRelayService : Service() {
                 .setCategory(NotificationCompat.CATEGORY_SERVICE)
                 .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
                 .setContentIntent(openPi)
-                .addAction(0, OmmeshI18n.t("radio.connection.disconnect"), disconnectPi)
+                .addAction(0, actionLabel, disconnectPi)
                 .build()
         }
 
@@ -312,7 +376,8 @@ class MeshRelayService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_DISCONNECT) {
-            (application as? OmmeshApp)?.controller?.disconnect(null)
+            (application as? OmmeshApp)?.radioManager?.disconnectAll()
+                ?: (application as? OmmeshApp)?.controller?.disconnect(null)
             stopSelf()
             return START_NOT_STICKY
         }

@@ -61,6 +61,7 @@ import dev.cm4ker.meshnet.app.session.AppSettingsStore
 import dev.cm4ker.meshnet.app.session.LogEntry
 import dev.cm4ker.meshnet.app.session.OmmeshAppPrefs
 import dev.cm4ker.meshnet.app.session.OmmeshController
+import dev.cm4ker.meshnet.app.session.RadioSlotSummary
 import dev.cm4ker.meshnet.app.session.TidyRuleManager
 import dev.cm4ker.meshnet.app.text.LocalOmmeshLang
 import dev.cm4ker.meshnet.app.text.OmmeshI18n
@@ -77,6 +78,7 @@ import dev.cm4ker.meshnet.app.ui.components.OmmeshIcon
 import dev.cm4ker.meshnet.app.ui.components.OmmeshIconButton
 import dev.cm4ker.meshnet.app.ui.components.OmmeshIcons
 import dev.cm4ker.meshnet.app.ui.components.OmmeshLinkRow
+import dev.cm4ker.meshnet.app.ui.components.OmmeshRadioTag
 import dev.cm4ker.meshnet.app.ui.components.OmmeshRowDivider
 import dev.cm4ker.meshnet.app.ui.components.OmmeshScreenHead
 import dev.cm4ker.meshnet.app.ui.components.OmmeshSearchField
@@ -209,7 +211,11 @@ fun RadioScreen(
     paritySubPage: SettingsSubPage? = null,
     paritySeq: Int = 0,
     controller: OmmeshController? = null,
-    onOpenSection: ((String) -> Unit)? = null
+    onOpenSection: ((String) -> Unit)? = null,
+    radioSlots: List<RadioSlotSummary> = emptyList(),
+    onOpenRadioSwitcher: (() -> Unit)? = null,
+    onQuickSwitchRadio: (() -> Unit)? = null,
+    onAddAnotherRadio: (() -> Unit)? = null
 ) {
     val c = LocalOmmeshColors.current
     val lang = LocalOmmeshLang.current
@@ -495,7 +501,10 @@ fun RadioScreen(
                                 onOpenWifi = { openPage(SettingsSubPage.WIFI) },
                                 onResync = onResync,
                                 onDisconnect = onDisconnect,
-                                onShowToast = { showToast(it) }
+                                onShowToast = { showToast(it) },
+                                radioSlots = radioSlots,
+                                onOpenRadioSwitcher = onOpenRadioSwitcher,
+                                onAddAnotherRadio = onAddAnotherRadio
                             )
                             SettingsSubPage.AIR -> AirSubPage(
                                 snapshot = snapshot,
@@ -568,7 +577,11 @@ fun RadioScreen(
                         navHistory = emptyList()
                         subPage = page
                         flashState.trigger(flashId)
-                    }
+                    },
+                    radioSlots = radioSlots,
+                    onOpenRadioSwitcher = onOpenRadioSwitcher,
+                    onQuickSwitchRadio = onQuickSwitchRadio,
+                    onAddAnotherRadio = onAddAnotherRadio
                 )
             }
 
@@ -669,7 +682,11 @@ private fun RadioHomeView(
     onResync: () -> Unit,
     onDisconnect: () -> Unit,
     onOpenAdvertSheet: () -> Unit,
-    onOpenPage: (SettingsSubPage, String?) -> Unit
+    onOpenPage: (SettingsSubPage, String?) -> Unit,
+    radioSlots: List<RadioSlotSummary> = emptyList(),
+    onOpenRadioSwitcher: (() -> Unit)? = null,
+    onQuickSwitchRadio: (() -> Unit)? = null,
+    onAddAnotherRadio: (() -> Unit)? = null
 ) {
     val c = LocalOmmeshColors.current
     val lang = LocalOmmeshLang.current
@@ -793,6 +810,21 @@ private fun RadioHomeView(
                     )
                 }
                 Spacer(modifier = Modifier.weight(1f))
+                if (radioSlots.size >= 2 && self != null && onOpenRadioSwitcher != null) {
+                    val bgUnread = remember(radioSlots) {
+                        radioSlots.filter { !it.isActive }.sumOf { it.unread }
+                    }
+                    OmmeshRadioTag(
+                        name = self.name.ifBlank { i18n("connect.rail.theRadio") },
+                        batteryPercent = null,
+                        online = online,
+                        onClick = onOpenRadioSwitcher,
+                        multiCount = radioSlots.size,
+                        backgroundUnread = bgUnread,
+                        reconnecting = linkState?.reconnecting == true,
+                        onLongClick = onQuickSwitchRadio
+                    )
+                }
                 if (hasConsole) {
                     OmmeshIconButton(
                         enabled = online,
@@ -1017,6 +1049,21 @@ private fun RadioHomeView(
                     value = connectionValue,
                     onClick = { onOpenPage(SettingsSubPage.CONNECTION, null) }
                 )
+                if (onOpenRadioSwitcher != null || onAddAnotherRadio != null) {
+                    OmmeshRowDivider()
+                    OmmeshLinkRow(
+                        icon = OmmeshIcons.Radio,
+                        label = if (radioSlots.size >= 2) i18n("connect.multi.title") else i18n("connect.multi.addAnother"),
+                        value = if (radioSlots.size >= 2) radioSlots.size.toString() else null,
+                        onClick = {
+                            if (radioSlots.size >= 2 && onOpenRadioSwitcher != null) {
+                                onOpenRadioSwitcher()
+                            } else {
+                                onAddAnotherRadio?.invoke()
+                            }
+                        }
+                    )
+                }
             }
 
             // ---- DIAGNOSTICS, POWER & ABOUT ----

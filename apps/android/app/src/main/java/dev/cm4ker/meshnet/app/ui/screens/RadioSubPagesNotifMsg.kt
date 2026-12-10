@@ -555,9 +555,13 @@ internal fun SoundSubPage(
     }
 
     // Chats with their own sound overrides — uniform OmmeshSelectRow matching Web ChatSoundRow
-    if (prefs.perChatSound.isNotEmpty()) {
-        val entries = remember(prefs.perChatSound, snapshot.channels, snapshot.contacts, lang) {
-            prefs.perChatSound.entries.map { (convId, soundId) ->
+    val soundRadioKey = snapshot.selfInfo?.publicKey
+    val radioSounds = remember(prefs.perChatSound, soundRadioKey) {
+        prefs.perChatSoundsForRadio(soundRadioKey)
+    }
+    if (radioSounds.isNotEmpty()) {
+        val entries = remember(radioSounds, snapshot.channels, snapshot.contacts, lang) {
+            radioSounds.entries.map { (convId, soundId) ->
                 val title = resolveConvLabel(snapshot, convId, lang)
                 Triple(convId, title, soundId)
             }.sortedBy { it.second.lowercase(Locale.ROOT) }
@@ -594,7 +598,7 @@ internal fun SoundSubPage(
                         } else {
                             MessageNotifier.stopPreview()
                         }
-                        val updated = AppSettingsStore.setPerChatSound(convId, picked)
+                        val updated = AppSettingsStore.setPerChatSound(convId, picked, radioKey = soundRadioKey)
                         MessageNotifier.syncChannels(context, updated)
                     }
                 )

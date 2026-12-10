@@ -59,6 +59,7 @@ import dev.cm4ker.meshnet.app.session.CapacitorWebViewMigrator
 import dev.cm4ker.meshnet.app.session.DraftsStore
 import dev.cm4ker.meshnet.app.session.OmmeshAppPrefs
 import dev.cm4ker.meshnet.app.session.OmmeshController
+import dev.cm4ker.meshnet.app.session.RadioSessionManager
 import dev.cm4ker.meshnet.app.session.ReleaseInfo
 import dev.cm4ker.meshnet.app.session.UpdateChecker
 import dev.cm4ker.meshnet.app.text.OmmeshI18n
@@ -90,7 +91,8 @@ private data class ParityRequest(
 )
 
 class MainActivity : ComponentActivity() {
-    private lateinit var controller: OmmeshController
+    private lateinit var radioManager: RadioSessionManager
+    private val controller: OmmeshController get() = radioManager.currentController
     private val parityRequests = MutableStateFlow<ParityRequest?>(null)
     private val deepLinkConversation = MutableStateFlow<RadioChatRequest?>(null)
     private var consumedLaunchChat = false
@@ -106,7 +108,7 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.RequestMultiplePermissions()
     ) { granted ->
         if (granted.values.all { it }) {
-            controller.startBleScan()
+            radioManager.startBleScan()
         }
     }
 
@@ -116,12 +118,12 @@ class MainActivity : ComponentActivity() {
     ) { granted ->
         openBluetoothSettings = !granted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
             !shouldShowRequestPermissionRationale(Manifest.permission.BLUETOOTH_CONNECT)
-        if (granted) controller.resumeAfterBlePermission()
+        if (granted) radioManager.resumeAfterBlePermission()
     }
 
     private fun allowSavedBleConnection() {
         // This is invoked only by a user action, never by startup or a background retry.
-        if (mayConnectBle(this)) controller.resumeAfterBlePermission()
+        if (mayConnectBle(this)) radioManager.resumeAfterBlePermission()
         else if (openBluetoothSettings) {
             startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)))
         } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -138,6 +140,11 @@ class MainActivity : ComponentActivity() {
         val fromHistory = (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
 
         if (!fromHistory) {
+            val intentRadio = DirectShareManager.extractTargetRadio(intent)
+                ?: intent.getStringExtra(MessageNotifier.EXTRA_NOTIFICATION_RADIO)?.takeIf { it.isNotBlank() }
+            if (!intentRadio.isNullOrBlank() && ::radioManager.isInitialized) {
+                radioManager.selectRadioByKey(intentRadio)
+            }
             if (intent.getBooleanExtra(MeshRelayService.EXTRA_OPEN_RUNNING_SURVEY, false)) {
                 paritySeq += 1
                 openRunningSurveyReq.value = paritySeq
@@ -217,8 +224,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        if (::controller.isInitialized) {
-            controller.onAppForeground()
+        if (::radioManager.isInitialized) {
+            radioManager.onAppForeground()
         }
     }
 
@@ -226,14 +233,14 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         if (mayConnectBle(this)) openBluetoothSettings = false
         locationEnabledFlow.value = BleScanner.isLocationEnabled(this)
-        if (::controller.isInitialized) {
-            controller.onAppForeground()
+        if (::radioManager.isInitialized) {
+            radioManager.onAppForeground()
         }
     }
 
     override fun onStop() {
-        if (::controller.isInitialized) {
-            controller.onAppBackground()
+        if (::radioManager.isInitialized) {
+            radioManager.onAppBackground()
         }
         super.onStop()
     }
@@ -245,7 +252,7 @@ class MainActivity : ComponentActivity() {
         fitBarsToTurn()
         preferFastestRefresh()
 
-        controller = (application as OmmeshApp).controller
+        radioManager = (application as OmmeshApp).radioManager
         val prefs = getSharedPreferences(AppSettingsStore.PREFS_NAME, Context.MODE_PRIVATE)
         AppSettingsStore.init(this)
         DraftsStore.init(this)
@@ -267,17 +274,29 @@ class MainActivity : ComponentActivity() {
         setContent {
             val appPrefs by AppSettingsStore.prefs.collectAsState()
             val activeLang by OmmeshI18n.activeLangFlow.collectAsState()
-            val snapshot by controller.snapshot.collectAsState()
-            val transportLabel by controller.transportLabel.collectAsState()
-            val activeTargetLabel by controller.activeTargetLabel.collectAsState()
-            val connecting by controller.connecting.collectAsState()
-            val connectStage by controller.connectStage.collectAsState()
-            val linkState by controller.linkState.collectAsState()
-            val bleDevices by controller.bleDevices.collectAsState()
-            val scanning by controller.scanning.collectAsState()
-            val bleError by controller.bleError.collectAsState()
-            val logs by controller.logs.collectAsState()
+            val activeCtrl by radioManager.activeController.collectAsState()
+            val activeSlotId by radioManager.activeSlotId.collectAsState()
+            val radioSlots by radioManager.slotSummaries.collectAsState()
+            val addSlot by radioManager.addSlot.collectAsState()
+            val multiToast by radioManager.toast.collectAsState()
+
+            val snapshot by activeCtrl.snapshot.collectAsState()
+            val transportLabel by activeCtrl.transportLabel.collectAsState()
+            val activeTargetLabel by activeCtrl.activeTargetLabel.collectAsState()
+            val connecting by activeCtrl.connecting.collectAsState()
+            val connectStage by activeCtrl.connectStage.collectAsState()
+            val linkState by activeCtrl.linkState.collectAsState()
+            val bleDevices by radioManager.bleDevices.collectAsState()
+            val scanning by radioManager.scanning.collectAsState()
+            val bleError by radioManager.bleError.collectAsState()
+            val logs by radioManager.logs.collectAsState()
             val parityReq by parityRequests.collectAsState()
+
+            LaunchedEffect(multiToast?.seq) {
+                val t = multiToast ?: return@LaunchedEffect
+                Toast.makeText(this@MainActivity, t.text, Toast.LENGTH_SHORT).show()
+                radioManager.consumeToast(t.seq)
+            }
             val notifConv by deepLinkConversation.collectAsState()
             val notifProfile by deepLinkProfile.collectAsState()
             val notifMiniApp by deepLinkMiniApp.collectAsState()
@@ -608,9 +627,9 @@ class MainActivity : ComponentActivity() {
                     val currentAutoConnect = AppSettingsStore.current.autoConnect
                     val currentLastRadio = loadLastRadio(prefs)
                     if (currentAutoConnect && !connected && !connecting && !connectStage.isInProgress &&
-                        !linkState.dropped && controller.claimStartupAutoConnect()) {
-                        val resumedCached = controller.resumeCachedLastRadio()
-                        if (!resumedCached && currentLastRadio != null) {
+                        !linkState.dropped) {
+                        val restored = radioManager.restoreSavedRadiosOnStartup()
+                        if (!restored && currentLastRadio != null && activeCtrl.claimStartupAutoConnect()) {
                             connectToLast(currentLastRadio)
                         }
                     }
@@ -645,6 +664,73 @@ class MainActivity : ComponentActivity() {
                     ) {
                         CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
                     }
+                } else if (addSlot != null) {
+                    val addCtrl = addSlot!!
+                    val addSnapshot by addCtrl.snapshot.collectAsState()
+                    val addConnecting by addCtrl.connecting.collectAsState()
+                    val addStage by addCtrl.connectStage.collectAsState()
+                    val addLinkState by addCtrl.linkState.collectAsState()
+                    val addTargetLabel by addCtrl.activeTargetLabel.collectAsState()
+                    val addStatus = if ((addConnecting || addStage.isInProgress) && addSnapshot.status == SessionStatus.DISCONNECTED) {
+                        SessionStatus.CONNECTING
+                    } else {
+                        addSnapshot.status
+                    }
+                    val addAnsweredName = if (addStage == ConnectStage.HISTORY || addStage == ConnectStage.DONE) {
+                        addSnapshot.selfInfo?.name?.ifBlank { null }
+                    } else null
+                    val connectedNames = remember(radioSlots) {
+                        radioSlots.joinToString(", ") { it.name }
+                    }
+                    ConnectScreen(
+                        status = addStatus,
+                        connectStage = addStage,
+                        answeredName = addAnsweredName,
+                        error = addSnapshot.error,
+                        bleDevices = bleDevices,
+                        scanning = scanning,
+                        bleError = bleError,
+                        lastRadio = null,
+                        rememberedTcp = legacyRememberedTcp,
+                        autoConnect = appPrefs.autoConnect,
+                        onAutoConnectChange = { on ->
+                            AppSettingsStore.update { it.copy(autoConnect = on) }
+                        },
+                        onStartBleScan = { requestBleAndScan() },
+                        onStopBleScan = { radioManager.stopBleScan() },
+                        onConnectBle = { dev -> radioManager.connectBleInAddMode(dev) },
+                        onConnectTcp = { host, port -> radioManager.connectTcpInAddMode(host, port) },
+                        onForgetTcp = { entry ->
+                            AppSettingsStore.forgetTcp(entry)
+                            val legacy = prefs.getStringSet("remembered_tcp", null)
+                            if (legacy != null && entry in legacy) {
+                                prefs.edit().putStringSet("remembered_tcp", legacy - entry).apply()
+                                legacyTcpVersion += 1
+                            }
+                        },
+                        onConnectDemo = { radioManager.connectDemoInAddMode() },
+                        onConnectLast = {},
+                        onCancelConnect = { addCtrl.disconnect(null) },
+                        linkState = addLinkState,
+                        onAllowBleConnection = ::allowSavedBleConnection,
+                        permissionActionKey = permissionActionKey,
+                        activeTargetLabel = addTargetLabel,
+                        rememberedBle = appPrefs.rememberedBle,
+                        rememberedTcpEntries = appPrefs.rememberedTcp,
+                        onForgetBle = { addr -> AppSettingsStore.forgetBle(addr) },
+                        onConnectDemoPhone = { radioManager.connectDemoInAddMode(throughPhone = true) },
+                        onCloseTarget = { addCtrl.disconnect(null) },
+                        locationDisabled = !locationEnabled,
+                        addMode = true,
+                        onCancelAdd = {
+                            radioManager.stopBleScan()
+                            radioManager.cancelAddRadio()
+                        },
+                        connectedBleAddresses = radioManager.connectedBleAddresses(),
+                        connectedTcpIds = radioManager.connectedTcpIds(),
+                        connectedDemo = radioSlots.any { it.isDemo },
+                        connectedRadiosSummary = connectedNames
+                    )
                 } else if (!showWorkspace) {
                     val effectiveStatus = if ((connecting || connectStage.isInProgress) && snapshot.status == SessionStatus.DISCONNECTED) {
                         SessionStatus.CONNECTING
@@ -671,9 +757,9 @@ class MainActivity : ComponentActivity() {
                             AppSettingsStore.update { it.copy(autoConnect = on) }
                         },
                         onStartBleScan = { requestBleAndScan() },
-                        onStopBleScan = { controller.stopBleScan() },
-                        onConnectBle = { dev -> controller.connectBle(dev) },
-                        onConnectTcp = { host, port -> controller.connectTcp(host, port) },
+                        onStopBleScan = { radioManager.stopBleScan() },
+                        onConnectBle = { dev -> activeCtrl.connectBle(dev) },
+                        onConnectTcp = { host, port -> activeCtrl.connectTcp(host, port) },
                         onForgetTcp = { entry ->
                             AppSettingsStore.forgetTcp(entry)
                             val legacy = prefs.getStringSet("remembered_tcp", null)
@@ -682,12 +768,12 @@ class MainActivity : ComponentActivity() {
                                 legacyTcpVersion += 1
                             }
                         },
-                        onConnectDemo = { controller.connectDemo() },
+                        onConnectDemo = { activeCtrl.connectDemo() },
                         onConnectLast = { connectToLast(lastRadio) },
                         onCancelConnect = {
                             parityRequests.value = null
                             parityRoute = null
-                            controller.disconnect(null)
+                            radioManager.disconnectActive(null)
                         },
                         linkState = linkState,
                         onAllowBleConnection = ::allowSavedBleConnection,
@@ -696,26 +782,26 @@ class MainActivity : ComponentActivity() {
                         rememberedBle = appPrefs.rememberedBle,
                         rememberedTcpEntries = appPrefs.rememberedTcp,
                         onForgetBle = { addr -> AppSettingsStore.forgetBle(addr) },
-                        onConnectDemoPhone = { controller.connectDemo(throughPhone = true) },
+                        onConnectDemoPhone = { activeCtrl.connectDemo(throughPhone = true) },
                         onCloseTarget = {
                             parityRequests.value = null
                             parityRoute = null
-                            controller.disconnect(null)
+                            radioManager.disconnectActive(null)
                         },
                         locationDisabled = !locationEnabled
                     )
                 } else {
-                    LaunchedEffect(snapshot.status) {
+                    LaunchedEffect(activeSlotId, snapshot.status) {
                         while (snapshot.status == SessionStatus.READY) {
                             delay(30_000L)
-                            controller.sweepStaleRoutes()
+                            activeCtrl.sweepStaleRoutes()
                         }
                     }
                     WorkspaceScreen(
                         snapshot = snapshot,
-                        controller = controller,
-                        messagesFlowProvider = { convId -> controller.messagesFlow(convId) },
-                        routingEngine = controller.routing,
+                        controller = activeCtrl,
+                        messagesFlowProvider = { convId -> activeCtrl.messagesFlow(convId) },
+                        routingEngine = activeCtrl.routing,
                         openRunningSurveyRequest = openSurveySeq,
                         transportLabel = transportLabel,
                         themeId = themeId,
@@ -734,10 +820,10 @@ class MainActivity : ComponentActivity() {
                             }
                         },
                         onToggleMute = { id ->
-                            if (AppSettingsStore.current.isChatMutedAt(id)) {
-                                AppSettingsStore.unmuteChat(id)
+                            if (AppSettingsStore.current.isChatMutedAt(id, radioKey = radioKey)) {
+                                AppSettingsStore.unmuteChat(id, radioKey = radioKey)
                             } else {
-                                AppSettingsStore.muteChat(id)
+                                AppSettingsStore.muteChat(id, radioKey = radioKey)
                             }
                         },
                         onSelectTheme = { id ->
@@ -772,7 +858,7 @@ class MainActivity : ComponentActivity() {
                                 )
                             }
                         },
-                        onClearLogs = { controller.clearLogs() },
+                        onClearLogs = { radioManager.clearLogs() },
                         onResetAppSettings = { AppSettingsStore.resetAll(prefs) },
                         onFocusConversation = { controller.focus(it) },
                         onSendDirect = { key, text -> controller.sendDirect(key, text) },
@@ -831,8 +917,8 @@ class MainActivity : ComponentActivity() {
                         onRebootRadio = { controller.rebootRadio() },
                         onExportHistoryJson = { cb -> controller.exportHistoryJson(cb) },
                         onRestoreBackupJson = { json, cb -> controller.restoreBackupJson(json, cb) },
-                        peerDataPackets = controller.peerDataPackets,
-                        peerDataDeliveries = controller.peerDataDeliveries,
+                        peerDataPackets = activeCtrl.peerDataPackets,
+                        peerDataDeliveries = activeCtrl.peerDataDeliveries,
                         onSendPeerData = { peerPrefix, appId, payload, options, onResult ->
                             controller.sendPeerData(peerPrefix, appId, payload, options, onResult)
                         },
@@ -845,7 +931,7 @@ class MainActivity : ComponentActivity() {
                         onDisconnect = {
                             parityRequests.value = null
                             parityRoute = null
-                            controller.disconnect(null)
+                            radioManager.disconnectActive(null)
                         },
                         parityRoute = parityRoute,
                         openConversationRequest = notifConv,
@@ -866,7 +952,13 @@ class MainActivity : ComponentActivity() {
                             UpdateChecker.hideStrip(prefs)
                         },
                         deepLinkProfile = notifProfile,
-                        deepLinkMiniApp = notifMiniApp
+                        deepLinkMiniApp = notifMiniApp,
+                        radioSlots = radioSlots,
+                        activeSlotId = activeSlotId,
+                        onSelectRadioSlot = { radioManager.selectSlot(it) },
+                        onQuickSwitchRadio = { radioManager.switchToNextSlot() },
+                        onDisconnectRadioSlot = { radioManager.disconnectSlot(it) },
+                        onStartAddRadio = { radioManager.startAddRadio() }
                     )
                 }
             }
@@ -875,7 +967,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         if (isFinishing) {
-            controller.stopBleScan()
+            radioManager.stopBleScan()
         }
         super.onDestroy()
     }
@@ -915,7 +1007,7 @@ class MainActivity : ComponentActivity() {
             ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
         }
         if (missing.isEmpty()) {
-            controller.startBleScan()
+            radioManager.startBleScan()
         } else {
             blePermissionLauncher.launch(missing.toTypedArray())
         }

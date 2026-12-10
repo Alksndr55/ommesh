@@ -1,5 +1,6 @@
 package dev.cm4ker.meshnet.app.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.selection.toggleable
 import android.content.Context
@@ -87,6 +88,7 @@ import dev.cm4ker.meshnet.app.ui.components.OmmeshButton
 import dev.cm4ker.meshnet.app.ui.components.OmmeshButtonSize
 import dev.cm4ker.meshnet.app.ui.components.OmmeshButtonVariant
 import dev.cm4ker.meshnet.app.ui.components.OmmeshIcon
+import dev.cm4ker.meshnet.app.ui.components.OmmeshIconButton
 import dev.cm4ker.meshnet.app.ui.components.OmmeshIcons
 import dev.cm4ker.meshnet.app.ui.components.OmmeshSegmentedControl
 import dev.cm4ker.meshnet.app.ui.components.OmmeshSwitch
@@ -317,8 +319,17 @@ fun ConnectScreen(
     onCloseTarget: () -> Unit = {},
     locationDisabled: Boolean = false,
     onAllowBleConnection: () -> Unit = {},
-    permissionActionKey: String = "connect.permission.allowBluetooth"
+    permissionActionKey: String = "connect.permission.allowBluetooth",
+    addMode: Boolean = false,
+    onCancelAdd: (() -> Unit)? = null,
+    connectedBleAddresses: Set<String> = emptySet(),
+    connectedTcpIds: Set<String> = emptySet(),
+    connectedDemo: Boolean = false,
+    connectedRadiosSummary: String? = null
 ) {
+    if (addMode && onCancelAdd != null) {
+        BackHandler(onBack = onCancelAdd)
+    }
     val c = LocalOmmeshColors.current
     val lang = LocalOmmeshLang.current
     val context = LocalContext.current
@@ -431,7 +442,7 @@ fun ConnectScreen(
         )
     }
 
-    val showCard = lastRadio != null || showProgress || isFailed
+    val showCard = (!addMode && lastRadio != null) || showProgress || isFailed
     val cardBleAddress = if (!isTransientTarget && lastRadio?.kind == "ble") lastRadio.address else null
     val cardBleRssi = remember(cardBleAddress, bleDevices) {
         if (cardBleAddress != null) {
@@ -462,18 +473,68 @@ fun ConnectScreen(
                 .padding(horizontal = 16.dp, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(24.dp)
         ) {
-            // .connect-brand
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                OmmeshAppIcon(size = 28.dp)
-                Text(
-                    text = "Ommesh",
-                    color = c.text,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
+            // .connect-brand (or Add Radio back header)
+            if (addMode) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OmmeshIconButton(onClick = { onCancelAdd?.invoke() }) {
+                        OmmeshIcon(
+                            imageVector = OmmeshIcons.Back,
+                            tint = c.text,
+                            size = 20.dp,
+                            contentDescription = i18n("common.back")
+                        )
+                    }
+                    Text(
+                        text = i18n("connect.multi.addTitle"),
+                        color = c.text,
+                        fontSize = 19.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                if (!connectedRadiosSummary.isNullOrBlank()) {
+                    val stripShape = c.shape(10.dp)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(stripShape)
+                            .background(c.accentSubtle)
+                            .border(1.dp, c.accent.copy(alpha = 0.30f), stripShape)
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(c.shape(999.dp))
+                                .background(c.success)
+                        )
+                        Text(
+                            text = i18n("connect.multi.stayConnected", "names" to connectedRadiosSummary),
+                            color = c.text,
+                            fontSize = 12.5.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            } else {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OmmeshAppIcon(size = 28.dp)
+                    Text(
+                        text = "Ommesh",
+                        color = c.text,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
             }
 
             // .connect-card (RadioCard.tsx)
@@ -939,12 +1000,14 @@ fun ConnectScreen(
                                         dev.address
                                     }
                                     val canForget = item.remembered && !dev.bonded
+                                    val isAlreadyConnected = dev.address.trim().uppercase() in connectedBleAddresses
                                     DeviceListRow(
                                         icon = OmmeshIcons.Bluetooth,
                                         name = displayBleName(dev.name),
                                         detail = detail,
                                         bars = if (item.heard) dev.rssi?.let { rssiToBars(it) } else null,
-                                        faint = !item.heard,
+                                        faint = !item.heard && !isAlreadyConnected,
+                                        connectedBadge = isAlreadyConnected,
                                         onClick = { onConnectBle(dev) },
                                         onLongClick = if (canForget) { { forgetBleTarget = dev } } else null
                                     )
@@ -1084,11 +1147,13 @@ fun ConnectScreen(
                             ) {
                                 visibleTcp.forEachIndexed { idx, entry ->
                                     if (idx > 0) HorizontalDivider(color = c.border, thickness = 1.dp)
+                                    val isAlreadyConnected = entry.id.lowercase() in connectedTcpIds
                                     DeviceListRow(
                                         icon = OmmeshIcons.Wifi,
                                         name = entry.title,
                                         detail = entry.subtitle,
                                         bars = null,
+                                        connectedBadge = isAlreadyConnected,
                                         onClick = { onConnectTcp(entry.host, entry.port) },
                                         onLongClick = { forgetTcpTarget = entry }
                                     )
@@ -1163,6 +1228,7 @@ fun ConnectScreen(
                                         name = "MeshCore-demo",
                                         detail = i18n("connect.device.noHardware"),
                                         bars = rssiToBars(-42),
+                                        connectedBadge = connectedDemo,
                                         onClick = onConnectDemo
                                     )
                                 }
@@ -1462,6 +1528,7 @@ private fun DeviceListRow(
     bars: Int?,
     faint: Boolean = false,
     nested: Boolean = false,
+    connectedBadge: Boolean = false,
     onClick: () -> Unit,
     onLongClick: (() -> Unit)? = null
 ) {
@@ -1512,7 +1579,22 @@ private fun DeviceListRow(
                 )
             }
         }
-        if (bars != null && !faint) {
+        if (connectedBadge) {
+            val badgeShape = c.shape(999.dp)
+            Surface(
+                color = c.successSubtle,
+                shape = badgeShape,
+                border = BorderStroke(1.dp, c.success.copy(alpha = 0.4f))
+            ) {
+                Text(
+                    text = i18n("connect.multi.connectedBadge"),
+                    color = c.success,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                )
+            }
+        } else if (bars != null && !faint) {
             SignalBars(bars = bars)
         }
     }

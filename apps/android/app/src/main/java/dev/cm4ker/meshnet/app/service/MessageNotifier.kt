@@ -87,10 +87,17 @@ object MessageNotifier {
 
     fun conversationTag(radioKey: String, conversationId: String): String = "c:${radioKey.lowercase(Locale.ROOT)}:$conversationId"
 
-    fun nodeTag(publicKey: String): String = "n:${publicKey.trim().lowercase(Locale.ROOT)}"
+    fun nodeTag(publicKey: String, radioKey: String = ""): String {
+        val pk = publicKey.trim().lowercase(Locale.ROOT)
+        val rk = radioKey.trim().lowercase(Locale.ROOT)
+        return if (rk.isEmpty()) "n:$pk" else "n:$rk:$pk"
+    }
 
-    fun appTag(appId: String, activityId: String? = null): String =
-        if (activityId.isNullOrBlank()) "app:$appId" else "app:$appId:$activityId"
+    fun appTag(appId: String, activityId: String? = null, radioKey: String = ""): String {
+        val rk = radioKey.trim().lowercase(Locale.ROOT)
+        val prefix = if (rk.isEmpty()) "app" else "app:$rk"
+        return if (activityId.isNullOrBlank()) "$prefix:$appId" else "$prefix:$appId:$activityId"
+    }
 
     /** Deterministic positive notification ID >= 1000 (avoids foreground service IDs 1..99). */
     fun notificationIdForTag(tag: String): Int =
@@ -139,13 +146,14 @@ object MessageNotifier {
         isFavouriteContact: Boolean = false,
         nowMs: Long = System.currentTimeMillis(),
         timeZone: TimeZone = TimeZone.getDefault(),
-        decodeLookalikes: (String) -> String = ::safeDecodeLookalikes
+        decodeLookalikes: (String) -> String = ::safeDecodeLookalikes,
+        radioKey: String? = null
     ): NoticeDelivery {
         if (!prefs.notificationsEnabled) return NoticeDelivery.SUPPRESS
         if (AppSettingsStore.isSenderBlocked(prefs, conversationId, senderName, senderPrefix, isSignedRoomPost)) {
             return NoticeDelivery.SUPPRESS
         }
-        val level = prefs.effectiveChatNoticeLevel(conversationId, isDirect, nowMs)
+        val level = prefs.effectiveChatNoticeLevel(conversationId, isDirect, nowMs, radioKey = radioKey)
         if (level == OmmeshAppPrefs.LEVEL_OFF) return NoticeDelivery.SUPPRESS
         val mentioned = mentionsMe(body, selfName, decodeLookalikes)
         if (level == OmmeshAppPrefs.LEVEL_MENTIONS && !mentioned) return NoticeDelivery.SUPPRESS
@@ -220,7 +228,8 @@ object MessageNotifier {
         }
 
         // 2. Additional per-chat sound channels
-        for ((convId, rawSound) in prefs.perChatSound) {
+        for ((slotKey, rawSound) in prefs.perChatSound) {
+            val convId = AppSettingsStore.stripChatSlot(slotKey).second
             val kind = if (convId.startsWith("ch:")) KIND_CHATS else KIND_DIRECT
             val sound = normalizeSound(rawSound)
             val id = channelId(kind, sound)
@@ -272,7 +281,8 @@ object MessageNotifier {
         isDirect: Boolean = !conversationId.startsWith("ch:"),
         isFavouriteContact: Boolean = false,
         silent: Boolean = false,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        radioSubText: String? = null
     ) {
         AppSettingsStore.currentOrLoad(context)
         AppSettingsStore.expireMutes(nowMs)
@@ -288,14 +298,15 @@ object MessageNotifier {
             isSignedRoomPost = isSignedRoomPost,
             isDirect = isDirect,
             isFavouriteContact = isFavouriteContact,
-            nowMs = nowMs
+            nowMs = nowMs,
+            radioKey = radioKey
         )
         if (delivery == NoticeDelivery.SUPPRESS) return
         if (!canPostNotifications(context)) return
 
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
         val kind = if (isDirect) KIND_DIRECT else KIND_CHATS
-        val sound = normalizeSound(prefs.effectiveSound(kind, convId = conversationId))
+        val sound = normalizeSound(prefs.effectiveSound(kind, convId = conversationId, radioKey = radioKey))
         val quiet = delivery == NoticeDelivery.QUIET_DND
         val chId = if (quiet) {
             ensureDndChannel(nm, rename = false)
@@ -330,6 +341,9 @@ object MessageNotifier {
             .setAutoCancel(true)
             .setContentIntent(pi)
             .setPriority(if (quiet) NotificationCompat.PRIORITY_LOW else NotificationCompat.PRIORITY_HIGH)
+        if (!radioSubText.isNullOrBlank()) {
+            builder.setSubText(radioSubText)
+        }
 
         applyLegacySoundAndSilence(context, builder, sound, prefs.notifyVibrate, quiet || silent)
         runCatching { nm.notify(tag, id, builder.build()) }
@@ -346,7 +360,9 @@ object MessageNotifier {
         nodeType: Int,
         distanceText: String? = null,
         directionText: String? = null,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        radioKey: String = "",
+        radioSubText: String? = null
     ) {
         val prefs = AppSettingsStore.currentOrLoad(context)
         val delivery = evaluateNodeNotice(prefs, nodeType, nowMs)
@@ -372,10 +388,12 @@ object MessageNotifier {
             OmmeshI18n.t("notices.heardFirst")
         }
 
-        val tag = nodeTag(publicKey)
+        val tag = nodeTag(publicKey, radioKey)
         val id = notificationIdForTag(tag)
         val openIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            data = Uri.fromParts("ommesh-node", tag, null)
+            if (radioKey.isNotBlank()) putExtra(EXTRA_NOTIFICATION_RADIO, radioKey)
             putExtra(EXTRA_OPEN_PROFILE, publicKey)
         }
         val pi = PendingIntent.getActivity(
@@ -395,6 +413,9 @@ object MessageNotifier {
             .setAutoCancel(true)
             .setContentIntent(pi)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
+        if (!radioSubText.isNullOrBlank()) {
+            builder.setSubText(radioSubText)
+        }
 
         applyLegacySoundAndSilence(context, builder, sound, prefs.notifyVibrate, silent = false)
         runCatching { nm.notify(tag, id, builder.build()) }
@@ -410,7 +431,9 @@ object MessageNotifier {
         activityId: String? = null,
         title: String,
         body: String,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        radioKey: String = "",
+        radioSubText: String? = null
     ) {
         val prefs = AppSettingsStore.currentOrLoad(context)
         val delivery = evaluateAppNotice(prefs, appId, nowMs)
@@ -427,10 +450,12 @@ object MessageNotifier {
             ensureKindChannel(context, nm, KIND_APPS, sound, extraSoundLabel = null, vibrate = prefs.notifyVibrate, rename = false)
         }
 
-        val tag = appTag(appId, activityId)
+        val tag = appTag(appId, activityId, radioKey)
         val id = notificationIdForTag(tag)
         val openIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            data = Uri.fromParts("ommesh-app", tag, null)
+            if (radioKey.isNotBlank()) putExtra(EXTRA_NOTIFICATION_RADIO, radioKey)
             putExtra(EXTRA_OPEN_MINIAPP, appId)
             if (!activityId.isNullOrBlank()) {
                 putExtra(EXTRA_OPEN_MINIAPP_ACTIVITY, activityId)
@@ -454,6 +479,9 @@ object MessageNotifier {
             .setAutoCancel(true)
             .setContentIntent(pi)
             .setPriority(if (quiet) NotificationCompat.PRIORITY_LOW else NotificationCompat.PRIORITY_HIGH)
+        if (!radioSubText.isNullOrBlank()) {
+            builder.setSubText(radioSubText)
+        }
 
         applyLegacySoundAndSilence(context, builder, sound, prefs.notifyVibrate, silent = quiet)
         runCatching { nm.notify(tag, id, builder.build()) }

@@ -200,8 +200,14 @@ data class OmmeshAppPrefs(
 
     fun textScale(): Float = TEXT_SCALE_STEPS[textScaleIdx.coerceIn(0, TEXT_SCALE_STEPS.lastIndex)]
 
-    fun effectiveBackground(convId: String?): String =
-        convId?.let { chatBackgroundOverrides[it] } ?: chatBackground
+    fun chatBackgroundOverrideFor(convId: String?, radioKey: String? = null): String? {
+        if (convId.isNullOrBlank()) return null
+        val scoped = AppSettingsStore.chatSlot(radioKey, convId)
+        return chatBackgroundOverrides[scoped] ?: chatBackgroundOverrides[convId]
+    }
+
+    fun effectiveBackground(convId: String?, radioKey: String? = null): String =
+        chatBackgroundOverrideFor(convId, radioKey) ?: chatBackground
 
     fun pinnedChats(radioKey: String): Set<String> {
         val map = pinnedByRadio[radioKey] ?: return setOf("ch:0")
@@ -221,22 +227,68 @@ data class OmmeshAppPrefs(
     fun lastBackupAt(radioKey: String): Long? =
         lastBackupAtByRadio[radioKey]?.takeIf { it > 0L }
 
-    fun isChatMutedAt(convId: String, nowMs: Long = System.currentTimeMillis()): Boolean {
-        if (convId !in mutedChats) return false
-        val until = muteUntil[convId] ?: 0L
+    fun muteUntilFor(convId: String, radioKey: String? = null): Long {
+        val scoped = AppSettingsStore.chatSlot(radioKey, convId)
+        return muteUntil[scoped] ?: muteUntil[convId] ?: 0L
+    }
+
+    fun chatNoticeLevelFor(convId: String, radioKey: String? = null): String? {
+        val scoped = AppSettingsStore.chatSlot(radioKey, convId)
+        return perChatNoticeLevel[scoped] ?: perChatNoticeLevel[convId]
+    }
+
+    fun chatSoundFor(convId: String, radioKey: String? = null): String? {
+        val scoped = AppSettingsStore.chatSlot(radioKey, convId)
+        return perChatSound[scoped] ?: perChatSound[convId]
+    }
+
+    fun perChatSoundsForRadio(radioKey: String?): Map<String, String> {
+        val norm = radioKey?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        val out = LinkedHashMap<String, String>()
+        for ((k, v) in perChatSound) {
+            val (owner, conv) = AppSettingsStore.stripChatSlot(k)
+            if (owner == null) {
+                out.putIfAbsent(conv, v)
+            } else if (norm.isNotEmpty() && owner == norm) {
+                out[conv] = v
+            }
+        }
+        return out
+    }
+
+    fun isChatMutedAt(
+        convId: String,
+        nowMs: Long = System.currentTimeMillis(),
+        radioKey: String? = null
+    ): Boolean {
+        val scoped = AppSettingsStore.chatSlot(radioKey, convId)
+        val matchedKey = when {
+            scoped in mutedChats -> scoped
+            scoped in perChatNoticeLevel -> return false
+            convId in mutedChats -> convId
+            else -> return false
+        }
+        val until = muteUntil[matchedKey] ?: 0L
         return until <= 0L || until > nowMs
     }
 
     fun effectiveChatNoticeLevel(
         convId: String,
         isDirect: Boolean,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        radioKey: String? = null
     ): String {
-        if (isChatMutedAt(convId, nowMs)) return LEVEL_OFF
-        val own = perChatNoticeLevel[convId]
-        if (own != null) {
-            val until = muteUntil[convId]
-            if (until == null || until <= 0L || until > nowMs) return own
+        if (isChatMutedAt(convId, nowMs, radioKey)) return LEVEL_OFF
+        val scoped = AppSettingsStore.chatSlot(radioKey, convId)
+        val matchedKey = when {
+            scoped in perChatNoticeLevel -> scoped
+            convId in perChatNoticeLevel -> convId
+            else -> null
+        }
+        if (matchedKey != null) {
+            val own = perChatNoticeLevel[matchedKey]
+            val until = muteUntil[matchedKey]
+            if (own != null && (until == null || until <= 0L || until > nowMs)) return own
         }
         return if (isDirect) {
             if (directEnabled) LEVEL_ALL else LEVEL_OFF
@@ -251,12 +303,17 @@ data class OmmeshAppPrefs(
         return if (appsEnabled) APP_LEVEL_ALL else APP_LEVEL_OFF
     }
 
-    fun effectiveSound(kind: String, convId: String? = null, appId: String? = null): String {
+    fun effectiveSound(
+        kind: String,
+        convId: String? = null,
+        appId: String? = null,
+        radioKey: String? = null
+    ): String {
         if (!appId.isNullOrBlank()) {
             perAppSound[appId]?.let { return it }
         }
         if (!convId.isNullOrBlank()) {
-            perChatSound[convId]?.let { return it }
+            chatSoundFor(convId, radioKey)?.let { return it }
         }
         return when (kind) {
             "direct" -> soundDirect
@@ -836,11 +893,33 @@ object AppSettingsStore {
     fun setBgScale(scale: Int): OmmeshAppPrefs =
         update { it.copy(bgScale = scale.coerceIn(80, 160)) }
 
-    fun setChatBackgroundOverride(convId: String, background: String?): OmmeshAppPrefs =
+    /** Qualifies a per-chat preference key with [radioKey] so channel indices never collide across radios. */
+    fun chatSlot(radioKey: String?, convId: String): String {
+        if (convId.contains('/')) return convId
+        val norm = radioKey?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        return if (norm.isEmpty()) convId else "$norm/$convId"
+    }
+
+    /** Splits a possibly radio-scoped chat slot into `(radioKeyOrNull, convId)`. */
+    fun stripChatSlot(key: String): Pair<String?, String> {
+        val slash = key.indexOf('/')
+        return if (slash > 0) key.substring(0, slash) to key.substring(slash + 1) else null to key
+    }
+
+    fun setChatBackgroundOverride(
+        convId: String,
+        background: String?,
+        radioKey: String? = null
+    ): OmmeshAppPrefs =
         update {
+            val slot = chatSlot(radioKey, convId)
             val map = it.chatBackgroundOverrides.toMutableMap()
-            if (background == null || background == "default") map.remove(convId)
-            else map[convId] = normalizeBackground(background)
+            if (background == null || background == "default") {
+                map.remove(slot)
+                map.remove(convId)
+            } else {
+                map[slot] = normalizeBackground(background)
+            }
             it.copy(chatBackgroundOverrides = map)
         }
 
@@ -924,33 +1003,51 @@ object AppSettingsStore {
         }
     }
 
-    fun setPerChatNoticeLevel(convId: String, level: String?, untilMs: Long? = null): OmmeshAppPrefs =
+    fun setPerChatNoticeLevel(
+        convId: String,
+        level: String?,
+        untilMs: Long? = null,
+        radioKey: String? = null
+    ): OmmeshAppPrefs =
         update {
+            val slot = chatSlot(radioKey, convId)
             val levels = it.perChatNoticeLevel.toMutableMap()
             val untils = it.muteUntil.toMutableMap()
             val muted = it.mutedChats.toMutableSet()
             if (level == null || level == "default") {
+                levels.remove(slot)
+                untils.remove(slot)
+                muted.remove(slot)
                 levels.remove(convId)
                 untils.remove(convId)
                 muted.remove(convId)
             } else {
                 val norm = normalizeChatLevel(level)
-                levels[convId] = norm
+                levels[slot] = norm
                 if (norm == OmmeshAppPrefs.LEVEL_OFF) {
-                    muted.add(convId)
+                    muted.add(slot)
                 } else {
-                    muted.remove(convId)
+                    muted.remove(slot)
                 }
-                if (untilMs != null && untilMs > 0L) untils[convId] = untilMs else untils.remove(convId)
+                if (untilMs != null && untilMs > 0L) untils[slot] = untilMs else untils.remove(slot)
             }
             it.copy(perChatNoticeLevel = levels, muteUntil = untils, mutedChats = muted)
         }
 
-    fun setPerChatSound(convId: String, sound: String?): OmmeshAppPrefs =
+    fun setPerChatSound(
+        convId: String,
+        sound: String?,
+        radioKey: String? = null
+    ): OmmeshAppPrefs =
         update {
+            val slot = chatSlot(radioKey, convId)
             val map = it.perChatSound.toMutableMap()
-            if (sound == null || sound == "default") map.remove(convId)
-            else map[convId] = normalizeSignal(sound)
+            if (sound == null || sound == "default") {
+                map.remove(slot)
+                map.remove(convId)
+            } else {
+                map[slot] = normalizeSignal(sound)
+            }
             it.copy(perChatSound = map)
         }
 
@@ -971,25 +1068,28 @@ object AppSettingsStore {
             it.copy(perAppSound = map)
         }
 
-    fun muteChat(convId: String, untilMs: Long = 0L): OmmeshAppPrefs =
+    fun muteChat(convId: String, untilMs: Long = 0L, radioKey: String? = null): OmmeshAppPrefs =
         update {
-            val muted = it.mutedChats + convId
+            val slot = chatSlot(radioKey, convId)
+            val muted = it.mutedChats + slot
             val untils = it.muteUntil.toMutableMap()
             if (untilMs > 0L && untilMs < Long.MAX_VALUE / 2) {
-                untils[convId] = untilMs
+                untils[slot] = untilMs
             } else {
-                untils.remove(convId)
+                untils.remove(slot)
             }
             it.copy(mutedChats = muted, muteUntil = untils)
         }
 
-    fun unmuteChat(convId: String): OmmeshAppPrefs =
+    fun unmuteChat(convId: String, radioKey: String? = null): OmmeshAppPrefs =
         update {
+            val slot = chatSlot(radioKey, convId)
             val levels = it.perChatNoticeLevel.toMutableMap()
+            if (levels[slot] == OmmeshAppPrefs.LEVEL_OFF) levels.remove(slot)
             if (levels[convId] == OmmeshAppPrefs.LEVEL_OFF) levels.remove(convId)
             it.copy(
-                mutedChats = it.mutedChats - convId,
-                muteUntil = it.muteUntil - convId,
+                mutedChats = it.mutedChats - slot - convId,
+                muteUntil = it.muteUntil - slot - convId,
                 perChatNoticeLevel = levels
             )
         }

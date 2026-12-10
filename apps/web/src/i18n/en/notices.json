@@ -47,6 +47,12 @@
   "android.relayComputer": "A computer is connected",
   "android.relayWaitingComputer": "Waiting for a computer",
   "android.relayConnected": "Connected to {name}",
+  "android.relayConnectedCount": {
+    "one": "{count} radio connected",
+    "other": "{count} radios connected"
+  },
+  "android.relaySlotOnline": "{name} — online",
+  "android.relaySlotReconnecting": "{name} — reconnecting…",
   "android.noBackgroundRadio": "This radio link can run only while the app is open. Reconnect with the app on screen to try background mode again.",
   "android.noBackgroundSurvey": "The radio link is active, but Android did not allow background location for this survey.",
   "android.relayAppClosed": "Messages arrive with the app closed",

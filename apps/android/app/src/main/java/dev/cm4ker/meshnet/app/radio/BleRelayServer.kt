@@ -66,6 +66,19 @@ class BleRelayServer {
     private val _errorMessage = MutableStateFlow<String?>(null)
     val errorMessage: StateFlow<String?> = _errorMessage.asStateFlow()
 
+    private val _ownerSlotId = MutableStateFlow<String?>(null)
+    val ownerSlotIdFlow: StateFlow<String?> = _ownerSlotId.asStateFlow()
+
+    private val _ownerRadioName = MutableStateFlow<String?>(null)
+    val ownerRadioName: StateFlow<String?> = _ownerRadioName.asStateFlow()
+
+    @Volatile private var ownerSlot: String? = null
+    private var activeDbName: String? = null
+
+    fun isOwnedBy(slotId: String): Boolean = ownerSlot == slotId
+
+    fun canAttachSlot(slotId: String): Boolean = ownerSlot == null || ownerSlot == slotId
+
     private val main = Handler(Looper.getMainLooper())
     private var appContext: Context? = null
     private var radioAddress: String? = null
@@ -107,7 +120,8 @@ class BleRelayServer {
         share: Boolean,
         onSendToRadio: (ByteArray, (Boolean, String?) -> Unit) -> Unit,
         onPageFrame: (ByteArray) -> Unit,
-        onPageWriteDone: (writeId: Long, ok: Boolean, error: String?) -> Unit
+        onPageWriteDone: (writeId: Long, ok: Boolean, error: String?) -> Unit,
+        slotId: String = DEFAULT_SLOT_ID
     ) {
         val ctx = context.applicationContext
         runOnMain {
@@ -120,7 +134,10 @@ class BleRelayServer {
                     runCatching { r.detach(Client.COMPUTER) }
                     runCatching { r.detach(Client.PAGE) }
                     runCatching { r.radioDown() }
+                    runCatching { r.close() }
                 }
+                core = null
+                activeDbName = null
             } else {
                 // Reconnecting to the same radio: hand back any un-saved page messages cleanly.
                 core?.let { r ->
@@ -129,15 +146,20 @@ class BleRelayServer {
             }
             pageReceipts.failAll("Link restarted")
 
+            ownerSlot = slotId
+            _ownerSlotId.value = slotId
             this.radioAddress = radioAddress
-            if (radioName.isNotBlank()) this.radioName = radioName
+            if (radioName.isNotBlank()) {
+                this.radioName = radioName
+                _ownerRadioName.value = radioName
+            }
             onSendToRadioCb = onSendToRadio
             onPageFrameCb = onPageFrame
             onPageWriteDoneCb = onPageWriteDone
             radioAttached = true
             sharingWanted = share
 
-            ensureCore(ctx)
+            ensureCore(ctx, radioAddress)
             watchAdapter(ctx)
             core?.let { r ->
                 runEffects(r.attach(Client.PAGE))
@@ -150,6 +172,16 @@ class BleRelayServer {
                 disableSharingInternal()
             }
         }
+    }
+
+    fun onRadioDownForSlot(slotId: String) {
+        if (ownerSlot != slotId) return
+        onRadioDown()
+    }
+
+    fun stopForSlot(slotId: String) {
+        if (ownerSlot != slotId) return
+        stop()
     }
 
     /**
@@ -194,11 +226,13 @@ class BleRelayServer {
         return true
     }
 
-    fun updateRadioName(name: String) {
+    fun updateRadioName(name: String, slotId: String? = null) {
         val clean = name.trim()
         if (clean.isEmpty()) return
         runOnMain {
+            if (slotId != null && ownerSlot != slotId) return@runOnMain
             radioName = clean
+            _ownerRadioName.value = clean
         }
     }
 
@@ -233,6 +267,10 @@ class BleRelayServer {
             radioAttached = false
             sharingWanted = false
             radioAddress = null
+            ownerSlot = null
+            _ownerSlotId.value = null
+            _ownerRadioName.value = null
+            activeDbName = null
             main.removeCallbacksAndMessages(null)
             unregisterAdapterReceiver?.invoke()
             unregisterAdapterReceiver = null
@@ -325,10 +363,16 @@ class BleRelayServer {
         }
     }
 
-    private fun ensureCore(ctx: Context) {
-        if (core != null) return
+    private fun ensureCore(ctx: Context, address: String? = radioAddress) {
+        val wantedFile = inboxDbFileName(address)
+        if (core != null && activeDbName == wantedFile) return
+        core?.let { r ->
+            runCatching { r.close() }
+        }
+        core = null
+        activeDbName = wantedFile
         val dbPath = runCatching {
-            File(ctx.noBackupFilesDir, DATABASE_FILE).path
+            File(ctx.noBackupFilesDir, wantedFile).path
         }.getOrElse { ":memory:" }
         core = runCatching {
             Radio(dbPath, ByteArray(0), ByteArray(0), emptyList())
@@ -755,6 +799,13 @@ class BleRelayServer {
     companion object {
         private const val TAG = "BleRelayServer"
         private const val DATABASE_FILE = "relay_inboxes.db"
+        const val DEFAULT_SLOT_ID = "default"
+        private val UNSAFE_DB_CHARS = Regex("[^a-z0-9_-]")
+
+        internal fun inboxDbFileName(radioAddress: String?): String {
+            val clean = radioAddress?.trim()?.lowercase()?.let { UNSAFE_DB_CHARS.replace(it, "_") }?.trim('_')
+            return if (clean.isNullOrEmpty()) DATABASE_FILE else "relay_inboxes_$clean.db"
+        }
         private const val MAX_NOTIFY_TRIES = 50
         private const val NOTIFY_RETRY_MS = 20L
         const val PEER_CODE = 0xF1

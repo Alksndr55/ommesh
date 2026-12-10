@@ -85,7 +85,7 @@ object FollowPhoneManager {
     private val wroteByRadio = HashMap<String, FollowWriteRecord>()
     private val failedAtByRadio = HashMap<String, Long>()
     private val roughByRadio = HashMap<String, Int>()
-    private var writing = false
+    private val writingRadios = HashSet<String>()
 
     private val _statusByRadio = MutableStateFlow<Map<String, FollowStatus>>(emptyMap())
     val statusByRadio: StateFlow<Map<String, FollowStatus>> = _statusByRadio.asStateFlow()
@@ -193,7 +193,7 @@ object FollowPhoneManager {
                 val self = snap.selfInfo ?: return@collect
                 val nowMs = System.currentTimeMillis()
                 val shouldAttempt = synchronized(lock) {
-                    if (writing) return@synchronized false
+                    if (followerKey in writingRadios) return@synchronized false
                     val step = followStep(
                         fix = fix,
                         radioLat = self.lat,
@@ -209,7 +209,7 @@ object FollowPhoneManager {
                     if (step != FollowStep.WRITE) return@synchronized false
                     val lastFailed = failedAtByRadio[followerKey] ?: 0L
                     if (nowMs - lastFailed < RETRY_MS) return@synchronized false
-                    writing = true
+                    writingRadios.add(followerKey)
                     true
                 }
 
@@ -234,7 +234,7 @@ object FollowPhoneManager {
                         } catch (_: Exception) {
                             synchronized(lock) { failedAtByRadio[followerKey] = System.currentTimeMillis() }
                         } finally {
-                            synchronized(lock) { writing = false }
+                            synchronized(lock) { writingRadios.remove(followerKey) }
                         }
                     }
                 }
@@ -254,7 +254,7 @@ object FollowPhoneManager {
             wroteByRadio.clear()
             failedAtByRadio.clear()
             roughByRadio.clear()
-            writing = false
+            writingRadios.clear()
             _statusByRadio.value = emptyMap()
         }
     }
