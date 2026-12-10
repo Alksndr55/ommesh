@@ -310,9 +310,16 @@ pub enum SessionAction {
     Log { line: String },
 }
 
+enum DbFlush {
+    Empty,
+    Volatile,
+    Committed,
+}
+
 struct SessionInner {
     session: MeshSession,
     db: Option<Connection>,
+    peer_sync_full: bool,
     storage_buf: StorageBuffer,
     radio_key: String,
     pending_ts: i64,
@@ -384,6 +391,7 @@ impl SessionInner {
         Self {
             session,
             db,
+            peer_sync_full: false,
             storage_buf: StorageBuffer::new(),
             radio_key,
             pending_ts: 0,
@@ -395,24 +403,52 @@ impl SessionInner {
         self.storage_buf.push(op);
     }
 
-    fn flush_pending_db(&mut self) -> Option<String> {
+    fn flush_pending_db(&mut self) -> Result<DbFlush, String> {
+        let conn = self.db.as_mut().ok_or_else(|| {
+            "session db save failed: database unavailable; changes not saved".to_string()
+        })?;
         if self.storage_buf.is_empty() {
-            return None;
+            return Ok(DbFlush::Empty);
         }
+        let on_disk = conn.path().is_some_and(|p| !p.is_empty());
+        if on_disk && !self.peer_sync_full && self.session.peer_save_pending() {
+            // A relay may discard its only copy on SAVED. WAL/NORMAL handles an
+            // app restart but need not sync this commit against a power loss.
+            conn.pragma_update(None, "synchronous", "FULL")
+                .map_err(|e| format!("session db save failed: {e}"))?;
+            self.peer_sync_full = true;
+        }
+
         let ops = self.storage_buf.drain_ops();
-        let ts = std::mem::take(&mut self.pending_ts);
-        let Some(conn) = self.db.as_mut() else {
-            return None;
-        };
-        let res = if ts > 0 {
-            apply_storage_ops_at(conn, &self.radio_key, &ops, ts)
+        let res = if self.pending_ts > 0 {
+            apply_storage_ops_at(conn, &self.radio_key, &ops, self.pending_ts)
         } else {
             apply_storage_ops(conn, &self.radio_key, &ops)
         };
         if let Err(err) = res {
-            return Some(format!("session db save failed: {err}"));
+            // The Transaction guard has rolled back. Restore exactly this ordered
+            // batch before accepting any new events (SessionInner is locked).
+            for op in ops {
+                self.storage_buf.push(op);
+            }
+            return Err(format!("session db save failed: {err}"));
         }
-        None
+        self.pending_ts = 0;
+        Ok(if on_disk {
+            DbFlush::Committed
+        } else {
+            DbFlush::Volatile
+        })
+    }
+
+    fn flush_and_ack(&mut self, now_ms: i64, actions: &mut Vec<SessionAction>) {
+        match self.flush_pending_db() {
+            // SQLite commit and counter advancement run under the same session
+            // mutex. No newer frame can enter between them.
+            Ok(DbFlush::Committed) => self.append_peer_saved_actions(now_ms, actions),
+            Ok(DbFlush::Empty | DbFlush::Volatile) => {}
+            Err(line) => actions.push(SessionAction::Log { line }),
+        }
     }
 
     fn apply(&mut self, effects: Vec<SessionEffect>, now_ms: i64) -> Vec<SessionAction> {
@@ -455,9 +491,7 @@ impl SessionInner {
         if now_ms > 0 {
             self.pending_ts = now_ms;
         }
-        if let Some(err_line) = self.flush_pending_db() {
-            actions.push(SessionAction::Log { line: err_line });
-        }
+        self.flush_and_ack(now_ms, &mut actions);
         actions.push(SessionAction::MetaChanged);
         actions.push(SessionAction::MessagesReloaded);
         actions
@@ -641,7 +675,13 @@ impl SessionInner {
             }
         }
 
-        if need_meta {
+        // A replayed duplicate can advance the peer counters without adding a
+        // new row. Checkpoint the current metadata with the existing data rather
+        // than treating a later empty flush as evidence of a save.
+        let checkpoint = self.storage_buf.is_empty()
+            && self.session.peer_save_pending()
+            && self.db.as_ref().and_then(Connection::path).is_some_and(|p| !p.is_empty());
+        if need_meta || checkpoint {
             let meta = self.session.meta_snapshot();
             if let Some(ref si) = meta.self_info {
                 self.radio_key = si.public_key.to_ascii_lowercase();
@@ -658,12 +698,8 @@ impl SessionInner {
             if !defer_flush
                 && (force_flush || self.storage_buf.should_flush(DEFAULT_BUFFERED_FLUSH_THRESHOLD))
             {
-                if let Some(err_line) = self.flush_pending_db() {
-                    actions.push(SessionAction::Log { line: err_line });
-                } else {
-                    let ts = if now_ms > 0 { now_ms } else { self.last_now_ms };
-                    self.append_peer_saved_actions(ts, &mut actions);
-                }
+                let ts = if now_ms > 0 { now_ms } else { self.last_now_ms };
+                self.flush_and_ack(ts, &mut actions);
             }
         }
 
@@ -1344,17 +1380,15 @@ impl Session {
     }
 
     /// Commits any buffered SQLite writes in a single WAL transaction and acknowledges
-    /// durably saved messages/mirrors to the phone relay (`PEER_SAVED`).
+    /// durably saved messages/mirrors to the phone relay (`PEER_SAVED`). Empty
+    /// and in-memory flushes do not produce receipts. A failed write is retried
+    /// with the next flush; if opening the database failed, reopen the session.
     pub fn flush_db(&self) -> Vec<SessionAction> {
         let mut inner = self.lock();
-        if let Some(line) = inner.flush_pending_db() {
-            vec![SessionAction::Log { line }]
-        } else {
-            let mut actions = Vec::new();
-            let ts = inner.last_now_ms;
-            inner.append_peer_saved_actions(ts, &mut actions);
-            actions
-        }
+        let mut actions = Vec::new();
+        let ts = inner.last_now_ms;
+        inner.flush_and_ack(ts, &mut actions);
+        actions
     }
 
     /// Hands a `PEER_ENTRY` frame (`s:<key>` / `r:<conv>`) to the other app sharing the radio.
@@ -2219,9 +2253,7 @@ impl Session {
         if now_ms > 0 {
             inner.pending_ts = now_ms;
         }
-        if let Some(err_line) = inner.flush_pending_db() {
-            actions.push(SessionAction::Log { line: err_line });
-        }
+        inner.flush_and_ack(now_ms, &mut actions);
         actions.push(SessionAction::MessagesReloaded);
         actions
     }
@@ -4832,6 +4864,121 @@ mod tests {
         {
             ack_first_write(s, &actions, now + 17);
             s.from_radio(vec![RESP_OK], now + 18);
+        }
+    }
+
+    fn channel_mirror(text: &str, timestamp: u32) -> Vec<u8> {
+        let mut cmd = ByteWriter::new();
+        cmd.u8(CMD_SEND_CHANNEL_TXT_MSG)
+            .u8(TXT_TYPE_PLAIN)
+            .u8(0)
+            .u32(timestamp)
+            .string(text);
+        let cmd = cmd.into_bytes();
+        let mut frame = vec![PUSH_MIRROR, cmd.len() as u8];
+        frame.extend(cmd);
+        frame.push(RESP_OK);
+        frame
+    }
+
+    fn relay_saved(actions: &[SessionAction]) -> Vec<(u32, u32)> {
+        actions.iter().filter_map(|a| match a {
+            SessionAction::SendFrame { frame, .. }
+                if frame.len() == 10 && frame[..2] == [PEER, PEER_SAVED] => {
+                    Some((u32::from_le_bytes(frame[2..6].try_into().unwrap()),
+                          u32::from_le_bytes(frame[6..10].try_into().unwrap())))
+                }
+            _ => None,
+        }).collect()
+    }
+
+    fn enable_relay(s: &Session, now: i64) {
+        handshake_ffi_session(s, "Receiver", &[0x66; 32], now);
+        let hello = s.from_radio(vec![PEER, PEER_HELLO, 2, 0], now + 50);
+        assert!(hello.iter().any(|a| matches!(a, SessionAction::SendFrame { frame, .. }
+                  if frame.as_slice() == [PEER, PEER_KEEP, KEEP_MIRRORS])));
+        ack_first_write(s, &hello, now + 51);
+    }
+
+    #[test]
+    fn relay_saved_requires_a_disk_commit_and_retries_the_complete_failed_batch() {
+        let path = crate::store::scratch("relay-commit-retry");
+        let s = Session::new(path.clone(), "Ommesh Android".into());
+        let now = 1_730_002_000_000;
+        enable_relay(&s, now);
+        // Temporary SQLite fault on this connection only. FAIL leaves the insert
+        // inside the transaction until its guard rolls back: it must not leak out.
+        s.lock().db.as_ref().unwrap().execute_batch(
+            "CREATE TEMP TRIGGER fail_write AFTER INSERT ON messages
+             BEGIN SELECT RAISE(FAIL, 'test write unavailable'); END;").unwrap();
+        let ts = (now / 1000) as u32;
+        let mut blocked = s.from_radio_buffered(channel_mirror("durable relay", ts), now + 100);
+        // Keep one ordinary inbox message and one mirrored outgoing message.
+        let waiting = s.from_radio(vec![PUSH_MSG_WAITING], now + 101);
+        ack_first_write(&s, &waiting, now + 102);
+        let mut inbox = ByteWriter::new();
+        inbox.u8(RESP_CHANNEL_MSG_RECV_V3).i8(24).u16(0).u8(0).u8(1)
+            .u8(TXT_TYPE_PLAIN).u32(ts + 1).string("Alice: durable inbox");
+        let taken = s.from_radio_buffered(inbox.into_bytes(), now + 103);
+        ack_first_write(&s, &taken, now + 104);
+        blocked.extend(waiting);
+        blocked.extend(taken);
+        blocked.extend(s.from_radio(vec![RESP_NO_MORE_MESSAGES], now + 105));
+        blocked.extend(s.flush_db());
+        blocked.extend(s.flush_db());
+        assert!(relay_saved(&blocked).is_empty(), "failed and empty retries cannot ACK");
+        assert!(blocked.iter().any(|a| matches!(a, SessionAction::Log { line }
+            if line.contains("session db save failed"))));
+        let disk = Connection::open(&path).unwrap();
+        let rows = || disk.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(rows(), 0, "failed transaction rolled back");
+        s.lock().db.as_ref().unwrap().execute_batch("DROP TRIGGER fail_write;").unwrap();
+        let got = s.flush_db();
+        assert_eq!(rows(), 2);
+        assert_eq!(relay_saved(&got), vec![(1, 1)]);
+        assert_eq!(s.lock().db.as_ref().unwrap()
+            .query_row("PRAGMA synchronous", [], |r| r.get::<_, u32>(0)).unwrap(), 2);
+        ack_first_write(&s, &got, now + 110);
+        assert!(relay_saved(&s.flush_db()).is_empty());
+        drop(s);
+        let reopened = Session::new(path, "Ommesh Android".into());
+        let msgs = reopened.all_messages_page(0, 10);
+        assert_eq!(msgs.len(), 2);
+        assert!(msgs.iter().any(|m| m.text == "durable relay"));
+        assert!(msgs.iter().any(|m| m.text == "durable inbox"));
+    }
+
+    #[test]
+    fn relay_saved_checkpoints_duplicate_mirrors_without_duplicate_rows() {
+        let path = crate::store::scratch("relay-duplicate-receipt");
+        let s = Session::new(path.clone(), "Ommesh Android".into());
+        let now = 1_730_002_000_000;
+        enable_relay(&s, now);
+        let frame = channel_mirror("original", (now / 1000) as u32);
+        for n in 1..=2 {
+            let at = now + i64::from(n) * 100;
+            let mut out = s.from_radio_buffered(frame.clone(), at);
+            out.extend(s.flush_db());
+            assert_eq!(relay_saved(&out), vec![(0, n)]);
+            ack_first_write(&s, &out, at + 1);
+            assert!(relay_saved(&s.flush_db()).is_empty());
+        }
+        drop(s);
+        let reopened = Session::new(path, "Ommesh Android".into());
+        assert_eq!(reopened.all_messages_page(0, 10).len(), 1);
+    }
+
+    #[test]
+    fn relay_saved_never_advertises_memory_only_or_unavailable_storage() {
+        let missing = std::path::PathBuf::from(crate::store::scratch("no-db-dir")).join("data.sqlite");
+        for path in [missing.to_str().unwrap(), ":memory:"] {
+            let s = Session::new(path.into(), "Ommesh Android".into());
+            let now = 1_730_002_000_000;
+            enable_relay(&s, now);
+            let mut observed = s.from_radio(channel_mirror("not on disk", (now / 1000) as u32), now + 100);
+            observed.extend(s.flush_db());
+            observed.extend(s.flush_db());
+            assert!(relay_saved(&observed).is_empty(), "no durable receiver for {path}");
         }
     }
 
