@@ -83,7 +83,7 @@ export function showMiniAppNotice(appId: number, appTitle: string, options: Noti
   });
 }
 
-async function handleIncomingPeerData(s: MeshSession, raw: IncomingPeerData): Promise<void> {
+async function handleIncomingPeerData(s: MeshSession, raw: IncomingPeerData, allowActiveHost = true): Promise<void> {
   const packet: IncomingPacket = {
     peerPrefix: raw.peerPrefix.toLowerCase(),
     peerName: peerNameFor(s, raw.peerPrefix),
@@ -111,8 +111,8 @@ async function handleIncomingPeerData(s: MeshSession, raw: IncomingPeerData): Pr
   const { manifest } = installed.pkg;
   grantPeerToApp(manifest.id, packet.peerPrefix);
 
-  // If the app UI iframe is open right now, deliver directly into it.
-  if (activeHost && activeHost.appSlug === manifest.id) {
+  // If the app UI iframe is open right now for this radio, deliver directly into it.
+  if (allowActiveHost && activeHost && activeHost.appSlug === manifest.id) {
     activeHost.bridge.sendPacket(packet);
     return;
   }
@@ -189,15 +189,17 @@ export async function installAndReplay(pkg: MiniAppPackage, source: "catalog" | 
 }
 
 /** Starts forwarding `MeshSession` peer-data events into the mini-app runtime. */
-export function startMiniAppsRuntime(s: MeshSession): () => void {
+export function startMiniAppsRuntime(s: MeshSession, isActive: () => boolean = () => true): () => void {
   syncCatalogApps(STORE_CATALOG);
-  sessionRef = s;
+  if (isActive()) sessionRef = s;
   const stopData = s.onPeerData((pkt) => {
     incomingChain = incomingChain
-      .then(() => handleIncomingPeerData(s, pkt))
+      .then(() => handleIncomingPeerData(s, pkt, isActive()))
       .catch((error) => console.error("mini-app incoming packet failed", error));
   });
-  const stopDelivery = s.onPeerDataDelivery((ev) => handleDelivery(s, ev));
+  const stopDelivery = s.onPeerDataDelivery((ev) => {
+    if (isActive()) handleDelivery(s, ev);
+  });
   return () => {
     stopData();
     stopDelivery();

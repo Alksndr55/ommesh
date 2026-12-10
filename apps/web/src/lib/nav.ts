@@ -107,6 +107,14 @@ function same(a: Screen | undefined, b: Screen): boolean {
   return !!a && JSON.stringify(a) === JSON.stringify(b);
 }
 
+export function emptyNav(): Nav {
+  return { section: "chats", stacks: { chats: [], mesh: [], apps: [], radio: [] }, meshFocus: null };
+}
+
+export function replaceNav(next: Nav): void {
+  set(next);
+}
+
 // ---- reading ----
 
 export function getNav(): Nav {

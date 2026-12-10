@@ -229,5 +229,6 @@
   "multi.holdHint": "Удерживайте имя радио в шапке для быстрого переключения",
   "multi.limitReached": "Не больше {max} радио одновременно",
   "multi.alreadyConnected": "{name} уже подключено",
-  "multi.handover": "Радио уже подключено — переключено на {link}"
+  "multi.handover": "Радио уже подключено — переключено на {link}",
+  "multi.switchTo": "Переключить на {name}"
 }

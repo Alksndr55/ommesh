@@ -8,6 +8,7 @@ import { setFollowPhone, useFollowStatus } from "../lib/followPhone.js";
 import { parseLatLon, pointDecimal } from "../lib/geo.js";
 import { canOpenAnother, openAnother } from "../lib/instance.js";
 import { disconnect, useLink } from "../lib/link.js";
+import { MAX_RADIOS, openAddRadio, openRadioSwitcher, useRadios } from "../lib/radios.js";
 import { setLookalikePrefs, useLookalikePrefs } from "../lib/lookalikes.js";
 import { setOpenAtUnread, useOpenAtUnread } from "../lib/firstUnread.js";
 import { useBlocks } from "../lib/blocked.js";
@@ -1434,9 +1435,20 @@ function AboutPage() {
 function ConnectionPage() {
   const state = useSession();
   const link = useLink();
+  const radios = useRadios();
   const [auto, setAuto] = useState(autoConnectWanted);
   const [lend, setLend] = useState(relayWanted);
   const relay = useRelay();
+  const activeDeviceId = link.target?.device?.id;
+  const sharedByOther = Boolean(
+    relay.on &&
+      relay.sharedDeviceId &&
+      activeDeviceId &&
+      relay.sharedDeviceId.toUpperCase() !== activeDeviceId.toUpperCase(),
+  );
+  const sharedOwnerName = sharedByOther
+    ? (radios.slots.find((s) => s.deviceId?.toUpperCase() === relay.sharedDeviceId?.toUpperCase())?.name ?? t("connect.rail.theRadio"))
+    : null;
   const sharedSettings = useSharedSettings();
   const sharedSettingsRow = (
     <SwitchRow label={t("radio.connection.sharedSettings")} hint={t("radio.connection.sharedSettingsHint")} checked={sharedSettings} onChange={setSharedSettings} />
@@ -1449,6 +1461,10 @@ function ConnectionPage() {
   }, []);
   return (
     <>
+      <Group>
+        <LinkRow label={t("connect.multi.title")} value={String(radios.slots.length)} onClick={openRadioSwitcher} />
+        <ActionRow label={t("connect.multi.addAnother")} disabled={radios.slots.length >= MAX_RADIOS} onClick={openAddRadio} />
+      </Group>
       <Group>
         <InfoRow label={t("radio.connection.connected")}>{state.status === "ready" ? (state.link?.label ?? t("radio.connection.yes")) : link.phase === "connecting" ? t("radio.connection.reconnecting") : t("radio.connection.no")}</InfoRow>
         <SwitchRow
@@ -1500,21 +1516,29 @@ function ConnectionPage() {
         <Group note={t("radio.connection.shareNote")}>
           <SwitchRow
             label={t("radio.connection.share")}
-            hint={!lend ? undefined : relay.computer ? t("radio.connection.computerConnected") : t("radio.connection.waiting")}
-            checked={lend}
-            disabled={state.status !== "ready"}
+            hint={
+              sharedByOther && sharedOwnerName
+                ? t("radio.connection.sharedByOther", { name: sharedOwnerName })
+                : !lend
+                  ? undefined
+                  : relay.computer
+                    ? t("radio.connection.computerConnected")
+                    : t("radio.connection.waiting")
+            }
+            checked={lend && !sharedByOther}
+            disabled={state.status !== "ready" || sharedByOther}
             onChange={async (v) => {
               setLend(v);
               setRelayWanted(v);
               try {
                 // The page already goes through the phone's link: only the computer's side changes.
-                await setSharing(v);
+                await setSharing(v, activeDeviceId);
               } catch (err) {
                 toast(t("radio.connection.changeFailed", { error: errorText(err) }), "error");
               }
             }}
           />
-          {lend ? sharedSettingsRow : null}
+          {lend && !sharedByOther ? sharedSettingsRow : null}
         </Group>
       ) : null}
       {canOpenAnother() ? (

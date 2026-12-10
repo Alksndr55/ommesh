@@ -229,5 +229,6 @@
   "multi.holdHint": "Long-press the radio name in the header to switch quickly",
   "multi.limitReached": "Up to {max} radios at once",
   "multi.alreadyConnected": "{name} is already connected",
-  "multi.handover": "Already connected — switched to {link}"
+  "multi.handover": "Already connected — switched to {link}",
+  "multi.switchTo": "Switch to {name}"
 }

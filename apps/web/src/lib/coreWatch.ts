@@ -112,22 +112,28 @@ export function coreConfig(state: SessionState, now = Date.now()): string {
 }
 
 /** Keeps the core told, on a phone; stops when the returned function is called. */
-export function startCoreWatch(state: () => SessionState, subscribe: (listener: () => void) => () => void): () => void {
+export function startCoreWatch(
+  state: () => SessionState,
+  subscribe: (listener: () => void) => () => void,
+  deviceId?: () => string | undefined,
+): () => void {
   if (!relayAvailable()) return () => undefined;
   // The session changes often; the names only now and then.
-  let names: [unknown, unknown, unknown] = [null, null, null];
+  let names: [unknown, unknown, unknown, string | undefined] = [null, null, null, undefined];
   let told = "";
   // Android names its notice channels from the words the core keeps: named again once they are there.
   let named = "";
   const tell = (anyway: boolean): void => {
     const now = state();
-    if (!anyway && names[0] === now.self && names[1] === now.contacts && names[2] === now.channels) return;
-    names = [now.self, now.contacts, now.channels];
+    const dev = deviceId?.();
+    if (!anyway && names[0] === now.self && names[1] === now.contacts && names[2] === now.channels && names[3] === dev) return;
+    names = [now.self, now.contacts, now.channels, dev];
     const json = coreConfig(now);
-    if (json === told) return;
-    told = json;
+    const key = `${dev ?? ""}|${json}`;
+    if (key === told) return;
+    told = key;
     const spoken = language();
-    configureCore(json)
+    configureCore(json, dev)
       .then(() => {
         if (named === spoken) return;
         named = spoken;

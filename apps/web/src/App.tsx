@@ -1,5 +1,5 @@
 import { Fragment, useEffect } from "react";
-import { AdvType, type ContactRecord } from "@meshnet/meshcore";
+import { AdvType, type ContactRecord, type SessionState } from "@meshnet/meshcore";
 import { ConnectView } from "./components/connect/ConnectView.js";
 import { Workspace } from "./components/Workspace.js";
 import { UpdatesDialog } from "./components/Updates.js";
@@ -18,6 +18,17 @@ import { askPermissionOnce, notify, onCardAction, onNotificationClick, pageOnScr
 import { quickReply } from "./lib/quickReply.js";
 import { toast } from "./lib/toast.js";
 import { session, useSelector } from "./lib/session.js";
+import {
+  flushAllRadios,
+  getActiveSlot,
+  getSlots,
+  readAllHistoriesAgain,
+  subscribeRadios,
+  switchToRadioMatch,
+  syncAllReadyRadios,
+  useRadios,
+  type RadioSlot,
+} from "./lib/radios.js";
 import { startTray } from "./lib/tray.js";
 import { startCoreWatch } from "./lib/coreWatch.js";
 import { startTidyRule } from "./lib/cleanUp.js";
@@ -39,8 +50,8 @@ const NEW: Record<number, Key> = {
 };
 
 /** "Heard for the first time", and how far and which way when both positions are known. */
-function discoveredBody(contact: ContactRecord): string {
-  const self = session.getState().self;
+function discoveredBody(state: SessionState, contact: ContactRecord): string {
+  const self = state.self;
   if (self && hasPosition(self.lat, self.lon) && hasPosition(contact.lat, contact.lon)) {
     const km = distanceKm(self.lat, self.lon, contact.lat, contact.lon);
     const heading = compass(bearingDeg(self.lat, self.lon, contact.lat, contact.lon));
@@ -49,62 +60,144 @@ function discoveredBody(contact: ContactRecord): string {
   return t("notices.heardFirst");
 }
 
+function scopedNoticeTag(slot: RadioSlot, tag: string): string {
+  return getSlots().length > 1 ? `r:${slot.id}|${tag}` : tag;
+}
+
+function prefixedTitle(slot: RadioSlot, title: string): string {
+  if (getSlots().length <= 1) return title;
+  const radioName = slot.session.getState().self?.name;
+  return radioName ? `${radioName} · ${title}` : title;
+}
+
+/** Strips an optional `r:<slotOrRadioId>|` prefix and switches to that radio slot if present. */
+function unwrapRadioTag(rawTag: string): string {
+  if (!rawTag.startsWith("r:")) return rawTag;
+  const sep = rawTag.indexOf("|");
+  if (sep <= 2) return rawTag;
+  switchToRadioMatch(rawTag.slice(2, sep));
+  return rawTag.slice(sep + 1);
+}
+
 export function App() {
   // Two facts, not the whole state: the root re-rendering would re-render every screen.
   const status = useSelector((state) => state.status);
   const known = useSelector((state) => state.self !== null);
   const link = useLink();
+  const radios = useRadios();
   const language = useLanguage();
 
-  // The conversation on screen is read as its messages arrive. Behind another
-  // window or app, or on a locked phone, it is not, and they are announced.
+  // Only the active radio's visible conversation is focused; background radios stay
+  // unfocused so their incoming messages always count as unread and raise notifications.
   useEffect(() => {
     const update = () => {
-      const conversation = pageOnScreen() ? shownConversation(getNav(), isWide()) : null;
-      noteUnread(conversation, conversation ? (session.getState().unread[conversation] ?? 0) : 0);
-      session.focus(conversation);
+      const visible = pageOnScreen();
+      const conversation = visible ? shownConversation(getNav(), isWide()) : null;
+      const activeSlot = getActiveSlot();
+      noteUnread(conversation, conversation ? (activeSlot.session.getState().unread[conversation] ?? 0) : 0);
+      for (const slot of getSlots()) {
+        slot.session.focus(slot.id === activeSlot.id ? conversation : null);
+      }
     };
     update();
     const stopNav = subscribeNav(update);
     const stopWide = subscribeWide(update);
+    const stopRadios = subscribeRadios(update);
     document.addEventListener("visibilitychange", update);
     window.addEventListener("focus", update);
     window.addEventListener("blur", update);
     return () => {
       stopNav();
       stopWide();
+      stopRadios();
       document.removeEventListener("visibilitychange", update);
       window.removeEventListener("focus", update);
       window.removeEventListener("blur", update);
     };
   }, []);
 
-  // Messages the radio hands over, as notices grouped by conversation (see
-  // announce.ts). Watched here, once, rather than in a view that may not be mounted.
+  // Per-slot background pipelines: message announcer, node discovery, phone radio core watch,
+  // and mini-app peer-data runtime. Runs for every connected radio, active or background.
   useEffect(() => {
-    const announcer = createAnnouncer({
-      state: () => session.getState(),
-      // A blocked sender rings nothing, not even with a mention.
-      wanted: (message) => !isHidden(message) && messageWanted(getNoticePrefs(), session.getState(), message),
-      loud: (message) => {
-        const { quiet } = getNoticePrefs();
-        return !quietAt(quiet, Date.now()) || ringsThrough(quiet, session.getState(), message);
-      },
-      show: (notice) => void notify(notice),
-      withdraw: (tag) => void withdraw(tag),
-    });
-    const stopReceived = session.onReceived((message) => announcer.received(message));
-    const stopChanged = session.subscribe(() => announcer.changed());
-    const front = () => {
-      if (pageOnScreen()) announcer.opened();
+    const bound = new Map<string, () => void>();
+    const bindSlot = (slot: RadioSlot): (() => void) => {
+      const announcer = createAnnouncer({
+        state: () => slot.session.getState(),
+        wanted: (message) => !isHidden(message) && messageWanted(getNoticePrefs(), slot.session.getState(), message),
+        loud: (message) => {
+          const { quiet } = getNoticePrefs();
+          return !quietAt(quiet, Date.now()) || ringsThrough(quiet, slot.session.getState(), message);
+        },
+        show: (notice) =>
+          void notify({
+            ...notice,
+            title: prefixedTitle(slot, notice.title),
+            tag: scopedNoticeTag(slot, notice.tag),
+          }),
+        withdraw: (tag) => {
+          void withdraw(tag);
+          void withdraw(`r:${slot.id}|${tag}`);
+        },
+      });
+      const stopReceived = slot.session.onReceived((message) => announcer.received(message));
+      const stopChanged = slot.session.subscribe(() => announcer.changed());
+      const front = () => {
+        if (pageOnScreen() && getActiveSlot().id === slot.id) announcer.opened();
+      };
+      document.addEventListener("visibilitychange", front);
+      window.addEventListener("focus", front);
+
+      const stopDiscovered = slot.session.onDiscovered((contact) => {
+        if (!nodeWanted(getNoticePrefs(), contact.type) || quietAt(getNoticePrefs().quiet, Date.now())) return;
+        const name = contact.name || contact.prefix;
+        void notify({
+          title: prefixedTitle(slot, t(NEW[contact.type] ?? "notices.newNode", { name })),
+          body: discoveredBody(slot.session.getState(), contact),
+          tag: scopedNoticeTag(slot, `n:${contact.key}`),
+          kind: "nodes",
+          face: { name, type: contact.type },
+        });
+      });
+
+      const stopCore = startCoreWatch(
+        () => slot.session.getState(),
+        (listener) => slot.session.subscribe(listener),
+        () => (slot.session.getState().link?.kind === "ble" ? slot.link.getState().target?.device?.id : undefined),
+      );
+
+      const stopMiniApps = MINI_APPS_ENABLED
+        ? startMiniAppsRuntime(slot.session, () => getActiveSlot().id === slot.id)
+        : () => undefined;
+
+      return () => {
+        stopReceived();
+        stopChanged();
+        stopDiscovered();
+        stopCore();
+        stopMiniApps();
+        document.removeEventListener("visibilitychange", front);
+        window.removeEventListener("focus", front);
+      };
     };
-    document.addEventListener("visibilitychange", front);
-    window.addEventListener("focus", front);
+
+    const syncSlots = () => {
+      const liveIds = new Set(getSlots().map((s) => s.id));
+      for (const [id, stop] of bound) {
+        if (!liveIds.has(id)) {
+          stop();
+          bound.delete(id);
+        }
+      }
+      for (const slot of getSlots()) {
+        if (!bound.has(slot.id)) bound.set(slot.id, bindSlot(slot));
+      }
+    };
+    syncSlots();
+    const stopRadios = subscribeRadios(syncSlots);
     return () => {
-      stopReceived();
-      stopChanged();
-      document.removeEventListener("visibilitychange", front);
-      window.removeEventListener("focus", front);
+      stopRadios();
+      for (const stop of bound.values()) stop();
+      bound.clear();
     };
   }, []);
 
@@ -113,21 +206,6 @@ export function App() {
 
   // The desktop's tray icon shows whether anything is unread, and from whom.
   useEffect(() => startTray(() => session.getState(), (listener) => session.subscribe(listener)), []);
-
-  // The phone's radio core announces what arrives while the page sleeps, in the page's words and names.
-  useEffect(() => startCoreWatch(() => session.getState(), (listener) => session.subscribe(listener)), []);
-
-  // A node the radio hears for the first time.
-  useEffect(
-    () =>
-      session.onDiscovered((contact) => {
-        // While Do not disturb is on, a new node is not told of at all.
-        if (!nodeWanted(getNoticePrefs(), contact.type) || quietAt(getNoticePrefs().quiet, Date.now())) return;
-        const name = contact.name || contact.prefix;
-        void notify({ title: t(NEW[contact.type] ?? "notices.newNode", { name }), body: discoveredBody(contact), tag: `n:${contact.key}`, kind: "nodes", face: { name, type: contact.type } });
-      }),
-    [],
-  );
 
   // The tidy-up rule, when it is on for the radio: it runs while the radio is connected, whatever is on screen.
   useEffect(() => startTidyRule(), []);
@@ -141,12 +219,11 @@ export function App() {
   // What other apps share to this one (#88), waiting over the chat list for a chat.
   useEffect(() => startShareIn(), []);
   useEffect(() => startWifiAddress(), []);
-  // Sandboxed mini-apps runtime: routes MCRS v2 binary peer data to active iframe or background worker.
-  useEffect(() => (MINI_APPS_ENABLED ? startMiniAppsRuntime(session) : undefined), []);
 
-  // A click on a notice opens what it was about.
+  // A click on a notice switches to its radio (if multi-radio) and opens what it was about.
   useEffect(() => {
-    onNotificationClick((tag) => {
+    onNotificationClick((rawTag) => {
+      const tag = unwrapRadioTag(rawTag);
       if (tag === ALL_CHATS) openConversation(null);
       else if (tag.startsWith("c:")) openConversation(tag.slice(2));
       else if (tag.startsWith("n:")) openProfile(tag.slice(2), true);
@@ -166,7 +243,8 @@ export function App() {
   useEffect(
     () =>
       onCardAction((act) => {
-        const conversation = act.tag.slice(2);
+        const tag = unwrapRadioTag(act.tag);
+        const conversation = tag.slice(2);
         if (act.action === "read") session.markRead(conversation);
         else quickReply(conversation, act.text).catch((error: Error) => toast(errorText(error), "error"));
       }),
@@ -185,27 +263,20 @@ export function App() {
     };
   }, []);
 
-  // A phone may end the app in the background without a word, and history is
-  // saved a moment after it changes: on the way out it is saved at once. A
-  // page a phone started again out of sight may find its database shut, and
-  // the chats empty: back on screen it reads them again.
+  // Flush every radio's history on background; re-read histories and sync queues on foreground.
   useEffect(() => {
     const away = () => {
-      if (document.visibilityState === "hidden") void session.flush().catch(() => undefined);
-      else void session.readHistoryAgain();
+      if (document.visibilityState === "hidden") void flushAllRadios();
+      else void readAllHistoriesAgain();
     };
     document.addEventListener("visibilitychange", away);
     return () => document.removeEventListener("visibilitychange", away);
   }, []);
 
-  // Back on screen, the queue is read again: a phone suspends the page in the
-  // background, and a "message waiting" push that arrived meanwhile may never
-  // reach it. Reading an empty queue costs one short exchange.
   useEffect(() => {
     const resume = () => {
-      if (document.visibilityState !== "visible" || session.getState().status !== "ready") return;
-      session.syncMessages().catch(() => undefined);
-      if (MINI_APPS_ENABLED) session.syncPeerData().catch(() => undefined);
+      if (document.visibilityState !== "visible") return;
+      syncAllReadyRadios(MINI_APPS_ENABLED);
     };
     document.addEventListener("visibilitychange", resume);
     return () => document.removeEventListener("visibilitychange", resume);
@@ -217,10 +288,14 @@ export function App() {
     if (ready) void askPermissionOnce();
   }, [ready]);
 
-  // A dropped link keeps the chats on screen, the attempts to get it back included:
-  // the session keeps the radio and its history while it connects again. A radio
-  // asked for after a disconnect is connected from the connect screen, which shows how it goes.
-  const showWorkspace = status === "ready" || (link.dropped && known && link.phase !== "idle");
+  const showWorkspace = !radios.adding && (status === "ready" || (link.dropped && known && link.phase !== "idle") || radios.slots.length > 1);
   // A new language redraws every screen: a word made before the change would stay in the old one.
-  return <Fragment key={language}><TitleBar />{showWorkspace ? <Workspace /> : <ConnectView />}<UpdatesDialog /><NoticeBanner /></Fragment>;
+  return (
+    <Fragment key={language}>
+      <TitleBar />
+      {showWorkspace ? <Workspace /> : <ConnectView addMode={radios.adding} />}
+      <UpdatesDialog />
+      <NoticeBanner />
+    </Fragment>
+  );
 }

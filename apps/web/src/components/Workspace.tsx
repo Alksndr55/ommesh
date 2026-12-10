@@ -5,6 +5,7 @@ import { getPins } from "../lib/chatPins.js";
 import { summarize, totalUnread } from "../lib/conversations.js";
 import { totalUnreadReactions } from "../lib/reactions.js";
 import { beginPairLink, cancelPairLink, pairLink, reconnectNow, useLink } from "../lib/link.js";
+import { MAX_RADIOS, openAddRadio, switchToSlot, useRadios } from "../lib/radios.js";
 import { useSideways, useWide } from "../lib/layout.js";
 import { back, focusOnMap, getNav, goSection, openConversation, setStack, shownConversation, swapProfile, topOf, useNav, type Nav, type Screen, type Section } from "../lib/nav.js";
 import { hasPosition } from "../lib/geo.js";
@@ -27,7 +28,9 @@ import { ChannelWriters } from "./ChannelWriters.js";
 import { ChatSwitcher } from "./ChatSwitcher.js";
 import { ChatList, NEW_CHAT_EVENT } from "./ChatList.js";
 import { ChatView, FIND_IN_CHAT_EVENT } from "./ChatView.js";
-import { AppsIcon, ChatIcon, HeartFilledIcon, NodesIcon, SearchIcon, SettingsIcon } from "./Icons.js";
+import { AppsIcon, ChatIcon, HeartFilledIcon, NodesIcon, PlusIcon, RadioIcon, SearchIcon, SettingsIcon } from "./Icons.js";
+import { Avatar } from "./Avatar.js";
+import { RadioSwitcherSheet } from "./RadioSwitcherSheet.js";
 import { AppsHome } from "./AppsHome.js";
 import { AppsStoreView } from "./AppsStoreView.js";
 import { MiniAppHostView } from "./MiniAppHostView.js";
@@ -63,6 +66,7 @@ export function Workspace() {
   return (
     <>
       {wide ? <Desktop /> : <Phone />}
+      <RadioSwitcherSheet />
       <MenuHost />
       <CleanUpHost />
       <ToastHost />
@@ -71,10 +75,10 @@ export function Workspace() {
 }
 
 /** One screen of any section, laid out the same wherever it is shown. */
-function ScreenView({ screen, chrome, wide }: { screen: Screen; chrome: Chrome; wide: boolean }) {
+function ScreenView({ screen, chrome, wide, slotId }: { screen: Screen; chrome: Chrome; wide: boolean; slotId: string }) {
   switch (screen.kind) {
     case "chat":
-      return <ChatView key={screen.conversation} conversation={screen.conversation} chrome={chrome} />;
+      return <ChatView key={`${slotId}:${screen.conversation}`} conversation={screen.conversation} chrome={chrome} />;
     case "message":
       return <MessageView conversation={screen.conversation} id={screen.id} chrome={chrome} />;
     case "channel":
@@ -88,13 +92,13 @@ function ScreenView({ screen, chrome, wide }: { screen: Screen; chrome: Chrome; 
     case "pickNodePlace":
       return <NodePlacePicker contactKey={screen.key} at={screen.at} chrome={chrome} />;
     case "profile":
-      return <Profile key={screen.key} contactKey={screen.key} chrome={chrome} />;
+      return <Profile key={`${slotId}:${screen.key}`} contactKey={screen.key} chrome={chrome} />;
     case "node":
-      return <NodePageView key={`${screen.key}:${screen.page}`} contactKey={screen.key} page={screen.page} chrome={chrome} tabs={wide} />;
+      return <NodePageView key={`${slotId}:${screen.key}:${screen.page}`} contactKey={screen.key} page={screen.page} chrome={chrome} tabs={wide} />;
     case "radio":
       return <RadioPageView page={screen.page} chrome={chrome} />;
     case "app":
-      return <MiniAppHostView key={screen.id} appSlug={screen.id} activityId={screen.activityId} chrome={chrome} />;
+      return <MiniAppHostView key={`${slotId}:${screen.id}`} appSlug={screen.id} activityId={screen.activityId} chrome={chrome} />;
     case "appStore":
       return <AppsStoreView chrome={chrome} />;
   }
@@ -104,8 +108,10 @@ function ScreenView({ screen, chrome, wide }: { screen: Screen; chrome: Chrome; 
 function Offline() {
   const state = useSession();
   const link = useLink();
+  const radios = useRadios();
   const [asking, setAsking] = useState(false);
   if (state.status === "ready") return null;
+  const otherOnline = radios.slots.find((s) => !s.active && s.status === "ready");
   return (
     <div className="offline" role="status">
       {link.phase === "connecting" && link.bluetoothOff ? (
@@ -149,6 +155,11 @@ function Offline() {
           ) : null}
         </>
       )}
+      {otherOnline ? (
+        <Button size="sm" onClick={() => switchToSlot(otherOnline.id)}>
+          {t("connect.multi.switchTo", { name: otherOnline.name })}
+        </Button>
+      ) : null}
       <PairPrompt open={asking} onDone={() => setAsking(false)} />
     </div>
   );
@@ -197,6 +208,8 @@ function surveyCardShown(tool: MeshTool | null): boolean {
 
 function Phone() {
   const nav = useNav();
+  const radios = useRadios();
+  const slotId = radios.activeSlotId;
   const badges = useBadges();
   const tool = useMeshTool();
   const stack = nav.stacks[nav.section];
@@ -228,12 +241,12 @@ function Phone() {
 
   // The root of a section, then its stack: the top one on screen, the one under it kept mounted for Back.
   const layers: { key: string; node: ReactNode }[] = [];
-  if (nav.section === "chats") layers.push({ key: "root", node: <ChatList selected={null} /> });
-  else if (nav.section === "apps") layers.push({ key: "root", node: <AppsHome selected={null} /> });
-  else if (nav.section === "radio") layers.push({ key: "root", node: <RadioHome selected={null} /> });
+  if (nav.section === "chats") layers.push({ key: `${slotId}:root`, node: <ChatList selected={null} /> });
+  else if (nav.section === "apps") layers.push({ key: `${slotId}:root`, node: <AppsHome selected={null} /> });
+  else if (nav.section === "radio") layers.push({ key: `${slotId}:root`, node: <RadioHome selected={null} /> });
   screens.forEach((s, i) => {
-    const key = `${i}:${JSON.stringify(s)}`;
-    layers.push({ key, node: <ScreenView screen={s} chrome={{ onBack: goBack }} wide={false} /> });
+    const key = `${slotId}:${i}:${JSON.stringify(s)}`;
+    layers.push({ key, node: <ScreenView screen={s} chrome={{ onBack: goBack }} wide={false} slotId={slotId} /> });
   });
   const kept = layers.slice(-2);
 
@@ -289,7 +302,7 @@ function Phone() {
           const onTop = i === kept.length - 1;
           return (
             <div key={l.key} className={["layer", slide ? (onTop ? "enter" : "leave") : ""].join(" ")} data-layer={onTop ? "top" : "under"}>
-              <ScreenBoundary onBack={l.key === "root" ? undefined : goBack}>{l.node}</ScreenBoundary>
+              <ScreenBoundary onBack={l.key.endsWith(":root") ? undefined : goBack}>{l.node}</ScreenBoundary>
             </div>
           );
         })}
@@ -511,6 +524,8 @@ function layout(nav: Nav) {
 
 function Desktop() {
   const nav = useNav();
+  const radios = useRadios();
+  const slotId = radios.activeSlotId;
   const badges = useBadges();
   const miniApps = useMiniApps();
   const [palette, setPalette] = useState(false);
@@ -543,9 +558,9 @@ function Desktop() {
   if (nav.section === "chats") {
     list = <ChatList selected={chat?.conversation ?? null} />;
     main = full ? (
-      <ScreenView screen={full} chrome={{ onBack: fullBack }} wide />
+      <ScreenView screen={full} chrome={{ onBack: fullBack }} wide slotId={slotId} />
     ) : chat ? (
-      <ChatView key={chat.conversation} conversation={chat.conversation} chrome={{}} infoOpen={panel !== null} onInfo={togglePanel} />
+      <ChatView key={`${slotId}:${chat.conversation}`} conversation={chat.conversation} chrome={{}} infoOpen={panel !== null} onInfo={togglePanel} />
     ) : (
       <Empty>{t("connect.empty.pickChat")}</Empty>
     );
@@ -563,7 +578,7 @@ function Desktop() {
       />
     );
     main = full ? (
-      <ScreenView screen={full} chrome={{ onBack: fullBack }} wide />
+      <ScreenView screen={full} chrome={{ onBack: fullBack }} wide slotId={slotId} />
     ) : (
       <MeshMap
         selected={focus ?? null}
@@ -613,6 +628,31 @@ function Desktop() {
   return (
     <div className="app wide">
       <nav className="rail" aria-label={t("connect.tabs.label")}>
+        <div className="rail-radios" aria-label={t("connect.multi.title")}>
+          {radios.slots.map((slot) => {
+            const dotClass = slot.status === "ready" ? "ok" : slot.reconnecting ? "reconnecting" : "off";
+            return (
+              <button
+                key={slot.id}
+                type="button"
+                className={["rail-radio", slot.active ? "on" : ""].join(" ")}
+                title={slot.name}
+                aria-label={slot.name}
+                aria-current={slot.active ? "true" : undefined}
+                onClick={() => switchToSlot(slot.id)}
+              >
+                <Avatar name={slot.name} size={32} icon={<RadioIcon size={16} />} />
+                <span className={["rail-radio-dot", dotClass].join(" ")} aria-hidden="true" />
+                {!slot.active && slot.unread > 0 ? <span className="rail-radio-unread">{slot.unread}</span> : null}
+              </button>
+            );
+          })}
+          {radios.slots.length < MAX_RADIOS ? (
+            <button type="button" className="rail-radio-add" title={t("connect.multi.addAnother")} aria-label={t("connect.multi.addAnother")} onClick={openAddRadio}>
+              <PlusIcon size={16} />
+            </button>
+          ) : null}
+        </div>
         <button type="button" className="rail-search" title={t("connect.rail.search")} onClick={() => setPalette(true)}>
           <SearchIcon size={18} />
         </button>
@@ -630,7 +670,7 @@ function Desktop() {
       <main className="content">
         <Offline />
         {toolPanel && surveyCardShown(toolPanel) ? null : <SurveyStrip />}
-        <ScreenBoundary key={`${nav.section}:${JSON.stringify(full ?? chat)}`}>{main}</ScreenBoundary>
+        <ScreenBoundary key={`${slotId}:${nav.section}:${JSON.stringify(full ?? chat)}`}>{main}</ScreenBoundary>
       </main>
       {toolPanel ? (
         <aside className="panel">
@@ -640,8 +680,8 @@ function Desktop() {
         </aside>
       ) : panel ? (
         <aside className="panel">
-          <ScreenBoundary key={JSON.stringify(panel)} onBack={closePanel}>
-            <ScreenView screen={panel} chrome={panelChrome} wide />
+          <ScreenBoundary key={`${slotId}:${JSON.stringify(panel)}`} onBack={closePanel}>
+            <ScreenView screen={panel} chrome={panelChrome} wide slotId={slotId} />
           </ScreenBoundary>
         </aside>
       ) : (

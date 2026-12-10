@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { connectWith, useLink } from "../../lib/link.js";
+import { findConnectedSlot, useRadios } from "../../lib/radios.js";
 import { addressDevice, type Connector, type FoundDevice } from "../../transports/index.js";
 import { roleOf } from "../../transports/role.js";
 import { Button } from "../../ui/Button.js";
@@ -29,18 +30,22 @@ export function ConnectorPanel({
   connector,
   hideId,
   other,
+  addMode = false,
   onCardSignal,
   onCardFound,
 }: {
   connector: Connector;
   hideId: string | null;
   other: boolean;
+  addMode?: boolean;
   /** How well the radio hidden for the card is heard; told again whenever that changes. */
   onCardSignal?: (signal: CardSignal) => void;
   /** The card's radio as this search finds it: a port remembered from before says what board it is only once listed again. */
   onCardFound?: (device: FoundDevice | null) => void;
 }) {
   const link = useLink();
+  // Subscribe so the "Connected" pill stays in sync with background slots while addMode is open.
+  useRadios();
   const busy = link.phase === "connecting";
   const [remembered, setRemembered] = useState<FoundDevice[]>([]);
   const [found, setFound] = useState<FoundDevice[]>([]);
@@ -128,16 +133,20 @@ export function ConnectorPanel({
     .filter((d) => roleOf(d, connector.kind) === "radio")
     .sort((a, b) => Number(heard.has(b.id)) - Number(heard.has(a.id)) || (b.rssi ?? -999) - (a.rssi ?? -999));
   const others = all.filter((d) => roleOf(d, connector.kind) !== "radio");
-  const row = (d: FoundDevice) => (
-    <DeviceRow
-      key={d.id}
-      device={d}
-      connector={connector}
-      faint={connector.mode === "scan" && !heard.has(d.id)}
-      onClick={() => connect(d)}
-      onForget={connector.forget && kept.has(d.id) && !d.bonded ? () => forget(d.id) : undefined}
-    />
-  );
+  const row = (d: FoundDevice) => {
+    const alreadyConnected = addMode && findConnectedSlot(connector.id, d.id) !== null;
+    return (
+      <DeviceRow
+        key={d.id}
+        device={d}
+        connector={connector}
+        faint={connector.mode === "scan" && !heard.has(d.id) && !alreadyConnected}
+        connected={alreadyConnected}
+        onClick={() => connect(d)}
+        onForget={connector.forget && kept.has(d.id) && !d.bonded && !alreadyConnected ? () => forget(d.id) : undefined}
+      />
+    );
+  };
 
   if (connector.id === "demo") {
     return (
@@ -224,12 +233,14 @@ function DeviceRow({
   device,
   connector,
   faint,
+  connected,
   onClick,
   onForget,
 }: {
   device: FoundDevice;
   connector: Connector;
   faint: boolean;
+  connected: boolean;
   onClick: () => void;
   onForget?: (() => void) | undefined;
 }) {
@@ -248,8 +259,9 @@ function DeviceRow({
           <span className="device-name">{nameOf(device, connector)}</span>
           {line ? <span className="device-detail">{line}</span> : null}
         </span>
-        {connector.port ? <PortRowSummary access={connector.port} device={device} /> : null}
-        {device.rssi !== null && !faint ? <SignalBars rssi={device.rssi} /> : null}
+        {connected ? <span className="device-connected">{t("connect.card.connected")}</span> : null}
+        {!connected && connector.port ? <PortRowSummary access={connector.port} device={device} /> : null}
+        {!connected && device.rssi !== null && !faint ? <SignalBars rssi={device.rssi} /> : null}
       </button>
     </li>
   );

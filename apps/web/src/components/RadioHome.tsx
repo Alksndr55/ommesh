@@ -5,6 +5,7 @@ import { useFollowStatus } from "../lib/followPhone.js";
 import { t } from "../i18n/index.js";
 import { battery, batteryPercent, dayLabel, lowCharge, ownBatteryMv } from "../lib/format.js";
 import { disconnect, useLink } from "../lib/link.js";
+import { openRadioSwitcher, useRadios } from "../lib/radios.js";
 import { useLookalikePrefs } from "../lib/lookalikes.js";
 import { openRadioPage, type RadioPage } from "../lib/nav.js";
 import { useOwnConsole } from "../lib/ownConsole.js";
@@ -33,6 +34,7 @@ import { Avatar } from "./Avatar.js";
 import { MovedStrip } from "./BackupPage.js";
 import { AirIcon, AlertIcon, AttachIcon, BellIcon, FileIcon, GaugeIcon, InfoIcon, LinkIcon, LogIcon, PaletteIcon, PersonIcon, PowerIcon, RadioIcon, RefreshIcon, SearchIcon, ShieldIcon, SlidersIcon, TerminalIcon, TextIcon, UsersIcon, WavesIcon } from "./Icons.js";
 import { presetName, radioTitle } from "./RadioPages.js";
+import { RadioTag } from "./RadioTag.js";
 import { readingsSummary } from "./Readings.js";
 import { SettingsResults, useSettingContext } from "./SettingsFind.js";
 
@@ -88,6 +90,7 @@ export function RadioHome({ selected, consoleOpen = false }: { selected: RadioPa
     }
   })();
   const link = useLink();
+  const radios = useRadios();
   const scroller = useRef<HTMLDivElement>(null);
   const pull = usePull(scroller, onPull, online && !reading);
   // The field lives behind the magnifier: pulling the list down is taken, it reads the radio again.
@@ -130,6 +133,7 @@ export function RadioHome({ selected, consoleOpen = false }: { selected: RadioPa
       ) : (
         <header className="list-head">
           <h1>{t("radio.home.title")}</h1>
+          {radios.slots.length >= 2 ? <RadioTag /> : null}
           {hasConsole ? (
             <IconButton label={radioTitle("console")} className={consoleOpen ? "on" : undefined} aria-current={consoleOpen ? "page" : undefined} onClick={() => openRadioPage("console")}>
               <TerminalIcon size={18} />
@@ -219,6 +223,7 @@ export function RadioHome({ selected, consoleOpen = false }: { selected: RadioPa
           {row("advanced", <SlidersIcon size={17} />)}
         </Group>
         <Group title={t("radio.home.thisApp")}>
+          <LinkRow icon={<RadioIcon size={17} />} label={t("connect.multi.title")} value={String(radios.slots.length)} onClick={openRadioSwitcher} />
           {row("notifications", <BellIcon size={17} />, notices)}
           {row("messages", <TextIcon size={17} />, lookalikes.on ? t("radio.home.lookalikes") : undefined)}
           {row("attachments", <AttachIcon size={17} />, attachmentsValue)}

@@ -39,10 +39,16 @@ interface RelayState {
   computer: boolean;
   /** Linked to a radio for the page. */
   linked: boolean;
-  /** Android: the linked radio, by the id the BLE plugin gives it. */
+  /** The linked radio (or the radio whose state just changed), by the id the BLE plugin gives it. */
   radio?: string | null;
-  /** Android: the linked radio answers, so the page's frames go to it at once. */
+  /** Which BLE radio this state event describes (multi-radio iOS). */
+  deviceId?: string | null;
+  /** Which BLE radio currently owns peripheral sharing (multi-radio iOS). */
+  sharedDeviceId?: string | null;
+  /** Whether the linked radio answers, so the page's frames go to it at once. */
   up?: boolean;
+  /** All BLE radios currently held by the native relay. */
+  radios?: { deviceId: string; name?: string; up?: boolean; shared?: boolean }[];
 }
 
 /** A coverage survey as the radio core has it: its JSON (`survey.rs`), and whether it runs. */
@@ -55,25 +61,25 @@ export interface CoreSurveyAnswer {
 interface MeshRelayPlugin {
   start(options: { deviceId: string; name: string; share: boolean }): Promise<RelayState>;
   /** Shares the linked radio, or stops sharing it; the link stays. */
-  share(options: { on: boolean }): Promise<RelayState>;
-  stop(): Promise<RelayState>;
+  share(options: { on: boolean; deviceId?: string }): Promise<RelayState>;
+  stop(options?: { deviceId?: string }): Promise<RelayState>;
   /** The page's notice settings, sounds included, and names for the radio core. */
-  configure(options: { json: string }): Promise<void>;
+  configure(options: { json: string; deviceId?: string }): Promise<void>;
   /** The page announced this tag itself. */
-  announced(options: { tag: string }): Promise<void>;
+  announced(options: { tag: string; deviceId?: string }): Promise<void>;
   /** Android: why the app or its page stopped lately, newest first. */
   exits(): Promise<{ stops: AppStop[] }>;
-  state(): Promise<RelayState>;
-  attach(): Promise<void>;
-  detach(): Promise<void>;
-  send(options: { data: string }): Promise<void>;
+  state(options?: { deviceId?: string }): Promise<RelayState>;
+  attach(options?: { deviceId?: string }): Promise<void>;
+  detach(options?: { deviceId?: string }): Promise<void>;
+  send(options: { data: string; deviceId?: string }): Promise<void>;
   /** Starts the survey the JSON describes in the radio core; the survey as it stands. */
-  surveyStart(options: { json: string }): Promise<CoreSurveyAnswer>;
+  surveyStart(options: { json: string; deviceId?: string }): Promise<CoreSurveyAnswer>;
   /** Ends it; the survey as it ended, all its points with it. */
-  surveyStop(): Promise<CoreSurveyAnswer>;
-  survey(): Promise<CoreSurveyAnswer>;
+  surveyStop(options?: { deviceId?: string }): Promise<CoreSurveyAnswer>;
+  survey(options?: { deviceId?: string }): Promise<CoreSurveyAnswer>;
   addListener(event: "state", listener: (state: RelayState) => void): Promise<PluginListenerHandle>;
-  addListener(event: "frame", listener: (event: { data: string }) => void): Promise<PluginListenerHandle>;
+  addListener(event: "frame", listener: (event: { data: string; deviceId?: string }) => void): Promise<PluginListenerHandle>;
   /** Each step of the survey running, with its last point. */
   addListener(event: "survey", listener: (event: { json: string }) => void): Promise<PluginListenerHandle>;
 }
@@ -180,18 +186,38 @@ interface Route {
   held: boolean;
 }
 
-let route: Route | null = null;
+const routes = new Map<string, Route>();
 let listening: Promise<unknown> | null = null;
+
+function keyOf(deviceId: string): string {
+  return deviceId.toUpperCase();
+}
 
 function listen(): Promise<unknown> {
   listening ??= Promise.all([
-    withRelay((api) => api.addListener("frame", (event) => route?.onFrame(fromBase64(event.data)))),
+    withRelay((api) =>
+      api.addListener("frame", (event) => {
+        const target = event.deviceId ? routes.get(keyOf(event.deviceId)) : routes.values().next().value;
+        target?.onFrame(fromBase64(event.data));
+      }),
+    ),
     withRelay((api) =>
       api.addListener("state", (next) => {
         set(next);
-        // The link is gone, and the page's way to the radio with it.
-        if (!next.linked) route?.onStopped("the phone's link to the radio was closed");
-        else if (next.up === false && route?.held) route.onStopped("Bluetooth device disconnected");
+        const scopedId = next.deviceId ?? next.radio;
+        if (scopedId) {
+          const target = routes.get(keyOf(scopedId));
+          if (!target) return;
+          if (!next.linked) target.onStopped("the phone's link to the radio was closed");
+          else if (next.up === false && target.held) target.onStopped("Bluetooth device disconnected");
+          return;
+        }
+        // Global state event (no deviceId): applies to all open routes.
+        if (!next.linked) {
+          for (const target of [...routes.values()]) target.onStopped("the phone's link to the radio was closed");
+        } else if (next.up === false) {
+          for (const target of [...routes.values()]) if (target.held) target.onStopped("Bluetooth device disconnected");
+        }
       }),
     ),
   ]);
@@ -205,53 +231,59 @@ function listen(): Promise<unknown> {
  */
 export async function relayHolds(deviceId: string): Promise<boolean> {
   if (!relayAvailable()) return false;
-  const now = await withRelay((api) => api.state());
+  const now = await withRelay((api) => api.state({ deviceId }));
   set(now);
+  if (now.radios) {
+    const match = now.radios.find((r) => keyOf(r.deviceId) === keyOf(deviceId));
+    return Boolean(match?.up);
+  }
   return now.linked && now.up === true && now.radio?.toUpperCase() === deviceId.toUpperCase();
 }
 
 /**
  * Links to the radio the page has just connected to, shared if wanted, and
  * talks to it through the relay; `held`, takes over the link the phone already
- * has to it, as `relayHolds` found it. Closed, the link goes too unless the
+ * has to it, as `relayHolds` found it. Closed, the link goes too unless this
  * radio is shared: the app is then free to stop in the background.
  */
 export async function openRelay(deviceId: string, name: string, onFrame: Route["onFrame"], onStopped: Route["onStopped"], held = false): Promise<RelayLink> {
   await listen();
+  const key = keyOf(deviceId);
   // Not started again: that asks Android to start the link's service, which it may refuse a page in the background.
   if (!held) set(await withRelay((api) => api.start({ deviceId, name: name.replace(/^MeshCore-/, ""), share: relayWanted() })));
   const mine: Route = { onFrame, onStopped, held };
-  route = mine;
-  await withRelay((api) => api.attach());
+  routes.set(key, mine);
+  await withRelay((api) => api.attach({ deviceId }));
   return {
-    send: (frame) => withRelay((api) => api.send({ data: toBase64(frame) })),
+    send: (frame) => withRelay((api) => api.send({ data: toBase64(frame), deviceId })),
     async close() {
-      if (route !== mine) return;
-      route = null;
-      await withRelay((api) => api.detach()).catch(() => undefined);
-      if (!state.on) await withRelay((api) => api.stop().then(set)).catch(() => undefined);
+      if (routes.get(key) !== mine) return;
+      routes.delete(key);
+      await withRelay((api) => api.detach({ deviceId })).catch(() => undefined);
+      const ownsSharing = state.on && (!state.sharedDeviceId || keyOf(state.sharedDeviceId) === key);
+      if (!ownsSharing) await withRelay((api) => api.stop({ deviceId }).then(set)).catch(() => undefined);
     },
   };
 }
 
-/** Whether the page talks to its radio through the phone's link now, so the radio core is there to run a survey. */
-export function relayCarries(): boolean {
-  return route !== null;
+/** Whether the page talks to its radio (or a specific BLE device) through the phone's link now. */
+export function relayCarries(deviceId?: string): boolean {
+  return deviceId ? routes.has(keyOf(deviceId)) : routes.size > 0;
 }
 
 /** Hands the radio core a coverage survey to run, as the JSON `survey.rs` reads. */
-export function coreSurveyStart(json: string): Promise<CoreSurveyAnswer> {
-  return withRelay((api) => api.surveyStart({ json }));
+export function coreSurveyStart(json: string, deviceId?: string): Promise<CoreSurveyAnswer> {
+  return withRelay((api) => api.surveyStart(deviceId ? { json, deviceId } : { json }));
 }
 
-export function coreSurveyStop(): Promise<CoreSurveyAnswer> {
-  return withRelay((api) => api.surveyStop());
+export function coreSurveyStop(deviceId?: string): Promise<CoreSurveyAnswer> {
+  return withRelay((api) => api.surveyStop(deviceId ? { deviceId } : undefined));
 }
 
 /** The survey the radio core runs, or the one it kept when the app last stopped under it; none off a phone. */
-export async function coreSurvey(): Promise<CoreSurveyAnswer> {
+export async function coreSurvey(deviceId?: string): Promise<CoreSurveyAnswer> {
   if (!relayAvailable()) return { json: null, running: false };
-  return withRelay((api) => api.survey());
+  return withRelay((api) => api.survey(deviceId ? { deviceId } : undefined));
 }
 
 /** `listener` hears each step of the survey the radio core runs, until the returned function is called. */
@@ -260,21 +292,21 @@ export async function onCoreSurvey(listener: (json: string) => void): Promise<()
   return () => void handle.remove().catch(() => undefined);
 }
 
-/** Shares the linked radio with a computer, or stops, with no new connection. */
-export async function setSharing(on: boolean): Promise<void> {
-  set(await withRelay((api) => api.share({ on })));
+/** Shares the linked radio (or a specific BLE radio) with a computer, or stops, with no new connection. */
+export async function setSharing(on: boolean, deviceId?: string): Promise<void> {
+  set(await withRelay((api) => api.share(deviceId ? { on, deviceId } : { on })));
 }
 
 /** What the radio core needs to announce messages while the page sleeps. */
-export async function configureCore(json: string): Promise<void> {
+export async function configureCore(json: string, deviceId?: string): Promise<void> {
   if (!relayAvailable()) return;
-  await withRelay((api) => api.configure({ json }));
+  await withRelay((api) => api.configure(deviceId ? { json, deviceId } : { json }));
 }
 
 /** The page announced this itself, so the radio core's notice for it waits no more. */
-export async function coreAnnounced(tag: string): Promise<void> {
+export async function coreAnnounced(tag: string, deviceId?: string): Promise<void> {
   if (!relayAvailable()) return;
-  await withRelay((api) => api.announced({ tag }));
+  await withRelay((api) => api.announced(deviceId ? { tag, deviceId } : { tag }));
 }
 
 /** Android: why the app, or its page, stopped lately; none elsewhere. */
