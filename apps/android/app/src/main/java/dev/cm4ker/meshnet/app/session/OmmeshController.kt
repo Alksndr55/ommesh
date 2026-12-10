@@ -1285,6 +1285,14 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
                 }
                 sessionHandler.post {
                     if (transport !== next) return@post
+                    // The TCP reader posted every accepted frame before remote EOF. A
+                    // previously scheduled drain may still have more than one batch.
+                    if (next is TcpTransport) {
+                        while (transport === next && pendingFrames.isNotEmpty()) {
+                            drainFramesOnWorker(next, reschedule = false)
+                        }
+                    }
+                    if (transport !== next) return@post
                     transport = null
                     runCatching { next.close() }
                     handleTransportClosedOnWorker(
@@ -1314,6 +1322,7 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
         cancelOpenTimeoutOnWorker()
         muxedBleTransport = null
         pendingFrames.clear()
+        drainScheduled.set(false)
         _transportLabel.value = null
         clearTimersOnWorker()
         appendLog("Connection closed${reason?.let { ": $it" } ?: ""}")
@@ -1414,6 +1423,7 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
         muxedBleTransport = null
         lastPeerHelloFrame = null
         pendingFrames.clear()
+        drainScheduled.set(false)
         _transportLabel.value = null
         clearTimersOnWorker()
         if (stayInWorkspaceOnDrop && wantedTarget is ConnectTarget.Ble && !(wantedTarget as ConnectTarget.Ble).isRelay) {
@@ -1453,6 +1463,7 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
 
         Log.i(TAG, "Identified radio $normIncoming on open link (active DB was $activeDbRadioKey); switching DB")
         pendingFrames.clear()
+        drainScheduled.set(false)
         switchSessionDbOnWorker(normIncoming, publish = false)
         executeOnWorker(requireSession().connect(now))
         lastPeerHelloFrame?.let { hello ->
@@ -1461,12 +1472,11 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
         return true
     }
 
-    private fun drainFramesOnWorker(expectedTransport: RadioTransport) {
+    private fun drainFramesOnWorker(expectedTransport: RadioTransport, reschedule: Boolean = true) {
+        // Old drains may still be posted during teardown. The new connection owns
+        // its queue and scheduling flag; teardown already discarded the old frames.
+        if (transport !== expectedTransport) return
         drainScheduled.set(false)
-        if (transport !== expectedTransport) {
-            pendingFrames.clear()
-            return
-        }
         val first = pendingFrames.poll() ?: return
         val second = pendingFrames.poll()
         val now = System.currentTimeMillis()
@@ -1488,7 +1498,7 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
             }
             executeOnWorker(requireSession().fromRadioBatch(batch, now))
         }
-        if (pendingFrames.isNotEmpty() && drainScheduled.compareAndSet(false, true)) {
+        if (reschedule && pendingFrames.isNotEmpty() && drainScheduled.compareAndSet(false, true)) {
             sessionHandler.post { drainFramesOnWorker(expectedTransport) }
         }
     }
@@ -1517,6 +1527,7 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
         muxedBleTransport = null
         lastPeerHelloFrame = null
         pendingFrames.clear()
+        drainScheduled.set(false)
         _transportLabel.value = null
         _activeTargetLabel.value = null
         _connecting.value = false
@@ -3489,6 +3500,7 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
                 val stale = transport
                 transport = null
                 pendingFrames.clear()
+                drainScheduled.set(false)
                 _transportLabel.value = null
                 clearTimersOnWorker()
                 MeshRelayService.stop(appContext)

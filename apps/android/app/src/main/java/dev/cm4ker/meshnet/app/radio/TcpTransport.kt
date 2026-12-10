@@ -54,6 +54,9 @@ class TcpTransport internal constructor(
     private val stateLock = Any()
     private val started = AtomicBoolean(false)
     private val closed = AtomicBoolean(false)
+    // Only explicit cancellation suppresses events already posted to the FIFO callback
+    // dispatcher. Remote EOF is ordered after all frames decoded by the reader.
+    private val cancelled = AtomicBoolean(false)
     @Volatile private var readerThread: Thread? = null
     @Volatile private var writerThread: Thread? = null
     private val reader = Executors.newSingleThreadExecutor { r ->
@@ -156,7 +159,7 @@ class TcpTransport internal constructor(
                         }
                     }
                     if (abortedAfterConnect) return@execute
-                    dispatchCallback { if (!closed.get()) onConnected() }
+                    dispatchCallback { if (!cancelled.get()) onConnected() }
 
                     readLoop(candidate.getInputStream(), onFrame)
                     if (!closed.get()) {
@@ -196,7 +199,7 @@ class TcpTransport internal constructor(
             if (n == 0) continue
             val frames = decoder.push(buf, n)
             for (frame in frames) {
-                dispatchCallback { if (!closed.get()) onFrame(frame) }
+                dispatchCallback { if (!cancelled.get()) onFrame(frame) }
             }
         }
     }
@@ -233,6 +236,7 @@ class TcpTransport internal constructor(
     }
 
     override fun close() {
+        cancelled.set(true)
         closed.set(true)
         releaseResources()
     }
@@ -248,7 +252,7 @@ class TcpTransport internal constructor(
         }
         releaseResources(extraSocket)
         if (shouldNotify) {
-            dispatchCallback { onClosed(error.message) }
+            dispatchCallback { if (!cancelled.get()) onClosed(error.message) }
         }
     }
 
