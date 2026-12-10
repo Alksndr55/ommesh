@@ -14,7 +14,8 @@ pub const SET: u8 = 1;
 pub const TEST: u8 = 2;
 pub const SILENCE: u8 = 3;
 
-pub const CAP_REMINDER: u32 = 1 << 22;
+pub const CAP_REMINDER: u32 = 1 << 22; // Legacy Lab; not a public capability.
+pub const CAP_OFFLINE_REPEAT: u32 = 1 << 24; // Timer only; no mailbox or read receipts.
 pub const REMINDER_SUB: u8 = 0x08;
 pub const REMINDER_SCHEMA: u8 = 1;
 pub const REMINDER_MAX_MINUTES: u16 = 1440;

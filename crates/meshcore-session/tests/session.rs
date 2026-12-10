@@ -5168,6 +5168,75 @@ fn companion_reminder_waits_for_current_capability_and_verifies_write_by_readbac
 }
 
 #[test]
+fn public_offline_repeat_does_not_change_standard_message_retrieval() {
+    use meshcore_protocol::alerts::*;
+    let t = 1_730_040_000_000;
+    let mut session = MeshSession::new("Public offline repeat");
+    let link = alerts_handshake(&mut session, CAP | CAP_EXTERNAL_LED | (1 << 24), 2, t);
+    assert!(session.meta_snapshot().alerts.reminder_supported);
+
+    // Combined Refresh first reads the familiar alert profile and then reads 0x08.
+    let profile = session.companion_alerts(link, 7, &[], t + 100);
+    assert_eq!(sent_frames(&profile)[0].1, [CMD_MCRS, SUB, V2, GET]);
+    ack_writes(&mut session, &profile, t + 100);
+    let timer = session.on_frame(
+        &[RESP_MCRS, SUB, V2, GET, 15, 1, 2, 2, 0, 255, 255, 255, 255],
+        t + 101,
+    );
+    assert_eq!(sent_frames(&timer)[0].1, [CMD_MCRS, REMINDER_SUB, REMINDER_SCHEMA, GET]);
+    ack_writes(&mut session, &timer, t + 101);
+    session.on_frame(&[RESP_MCRS, REMINDER_SUB, REMINDER_SCHEMA, GET, 15, 0, 1], t + 102);
+    assert_eq!(session.meta_snapshot().alerts.reminder_report.unwrap().minutes, 15);
+
+    // A public timer-capable radio is still drained with the standard command, never 0x09.
+    let receive = session.on_frame(&[PUSH_MSG_WAITING], t + 103);
+    assert_eq!(sent_frames(&receive)[0].1, [CMD_SYNC_NEXT_MESSAGE]);
+    ack_writes(&mut session, &receive, t + 103);
+    let mut dm = ByteWriter::new();
+    dm.u8(RESP_CONTACT_MSG_RECV_V3)
+        .i8(20)
+        .u8(0)
+        .u8(0)
+        .bytes(&[0xAA; 6])
+        .u8(0)
+        .u8(TXT_TYPE_PLAIN)
+        .u32((t / 1000) as u32)
+        .string("Queued offline DM");
+    let next_message = session.on_frame(&dm.into_bytes(), t + 104);
+    assert_eq!(sent_frames(&next_message)[0].1, [CMD_SYNC_NEXT_MESSAGE]);
+    ack_writes(&mut session, &next_message, t + 104);
+    session.on_frame(&[RESP_NO_MORE_MESSAGES], t + 105);
+    let prefix = meshcore_session::prefix_conversation(&"aa".repeat(6));
+    let snapshot = session.snapshot();
+    assert_eq!(snapshot.messages[&prefix][0].text, "Queued offline DM");
+    assert_eq!(snapshot.unread.get(&prefix), Some(&1));
+
+    let set = session.companion_alerts(link, 6, &[2, 0], t + 106);
+    assert_eq!(sent_frames(&set)[0].1, [CMD_MCRS, REMINDER_SUB, REMINDER_SCHEMA, SET, 2, 0]);
+    ack_writes(&mut session, &set, t + 106);
+    session.on_frame(&[RESP_MCRS, REMINDER_SUB, REMINDER_SCHEMA, GET, 15, 0, 1], t + 107);
+    assert_eq!(session.meta_snapshot().alerts.reminder_phase, "busy");
+    let readback = session.on_frame(&[RESP_MCRS, REMINDER_SUB, REMINDER_SCHEMA, SET, 2, 0, 1], t + 108);
+    assert_eq!(sent_frames(&readback)[0].1, [CMD_MCRS, REMINDER_SUB, REMINDER_SCHEMA, GET]);
+    ack_writes(&mut session, &readback, t + 108);
+    session.on_frame(&[RESP_MCRS, REMINDER_SUB, REMINDER_SCHEMA, GET, 2, 0, 1], t + 109);
+    assert_eq!(session.meta_snapshot().alerts.reminder_phase, "saved");
+    assert_eq!(session.meta_snapshot().alerts.reminder_report.unwrap().minutes, 2);
+
+    session.disconnect(None, t + 110);
+    let stock = alerts_handshake(&mut session, CAP | CAP_EXTERNAL_LED | (1 << 23), 2, t + 120);
+    assert!(!session.meta_snapshot().alerts.reminder_supported);
+    assert!(session.meta_snapshot().alerts.reminder_report.is_none());
+    assert!(session.companion_alerts(link, 6, &[2, 0], t + 200).is_empty());
+    assert!(session.companion_alerts(stock, 5, &[], t + 200).is_empty());
+
+    session.disconnect(None, t + 210);
+    let no_profile = alerts_handshake(&mut session, CAP_OFFLINE_REPEAT, 2, t + 220);
+    assert!(!session.meta_snapshot().alerts.reminder_supported);
+    assert!(session.companion_alerts(no_profile, 5, &[], t + 300).is_empty());
+}
+
+#[test]
 fn tiny_preview_keeps_authoritative_form_and_cannot_overwrite_reconnected_link() {
     use meshcore_protocol::alerts::*;
     let t = 1_730_040_000_000;

@@ -63,7 +63,10 @@ impl MeshSession {
         }
         self.alerts.schema = schema;
         self.alerts.focus_supported = schema == alerts::V2 && has_mcrs_cap(info, FOCUS_CAP);
-        let reminder_supported = schema != 0 && has_mcrs_cap(info, alerts::CAP_REMINDER);
+        // Both capabilities use the same local timer command. Neither negotiates message transport.
+        let reminder_supported = schema != 0
+            && (has_mcrs_cap(info, alerts::CAP_OFFLINE_REPEAT)
+                || has_mcrs_cap(info, alerts::CAP_REMINDER));
         if schema_changed || !reminder_supported || self.alerts.reminder_supported != reminder_supported {
             self.alerts.reminder_report = None;
             self.alerts.reminder_phase = "";
