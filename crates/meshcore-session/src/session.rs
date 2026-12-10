@@ -7426,37 +7426,9 @@ impl MeshSession {
                             ..
                         } => {
                             if txt_type == TXT_TYPE_CLI_DATA {
-                                let prefix_hex = to_hex(&sender_prefix);
-                                let matched_chat = self
-                                    .contacts
-                                    .values()
-                                    .find(|c| c.public_key.starts_with(&prefix_hex))
-                                    .filter(|c| c.kind == ADV_TYPE_CHAT)
-                                    .cloned();
-                                if let (Some(contact), Some(dr)) =
-                                    (matched_chat, parse_direct_reaction(&text))
-                                {
-                                    let heard_at = (i64::from(timestamp) * 1000).min(now_ms);
-                                    let hc = self.note_heard_from(&contact.public_key, heard_at);
-                                    let conv = contact_conversation(&contact.public_key);
-                                    let mc = self.apply_reaction(
-                                        &conv,
-                                        &dr.target,
-                                        &dr.emoji,
-                                        &contact.name,
-                                        None,
-                                        timestamp,
-                                        true,
-                                        now_ms,
-                                        out,
-                                    );
-                                    dirty |= mc || hc;
-                                    persist |= mc || hc;
-                                } else {
-                                    self.ingest_cli_reply(sender_prefix, text, timestamp, now_ms, out);
-                                    dirty = true;
-                                    persist = true;
-                                }
+                                let changed = self.ingest_contact_cli_data(sender_prefix, text, timestamp, now_ms, out);
+                                dirty |= changed;
+                                persist |= changed;
                             } else {
                                 let mc = self.ingest_contact_message(
                                     sender_prefix,
@@ -7756,43 +7728,12 @@ impl MeshSession {
                     } => {
                         self.note_peer_taken();
                         if txt_type == TXT_TYPE_CLI_DATA {
-                            // A chat person sends no console replies: console data from one is a direct reaction.
-                            let prefix_hex = to_hex(&sender_prefix);
-                            let matched_chat = self
-                                .contacts
-                                .values()
-                                .find(|c| c.public_key.starts_with(&prefix_hex))
-                                .filter(|c| c.kind == ADV_TYPE_CHAT)
-                                .cloned();
-                            if let (Some(contact), Some(dr)) =
-                                (matched_chat, parse_direct_reaction(&text))
-                            {
-                                let heard_at = (i64::from(timestamp) * 1000).min(now_ms);
-                                let hc = self.note_heard_from(&contact.public_key, heard_at);
-                                let conv = contact_conversation(&contact.public_key);
-                                let meta_changed = self.apply_reaction(
-                                    &conv,
-                                    &dr.target,
-                                    &dr.emoji,
-                                    &contact.name,
-                                    None,
-                                    timestamp,
-                                    true,
-                                    now_ms,
-                                    out,
-                                ) || hc;
-                                self.enqueue_sync_next(now_ms, out);
-                                if meta_changed {
-                                    (true, true)
-                                } else {
-                                    out.push(SessionEffect::StateChanged);
-                                    (false, false)
-                                }
-                            } else {
-                                self.ingest_cli_reply(sender_prefix, text, timestamp, now_ms, out);
-                                self.enqueue_sync_next(now_ms, out);
-                                (true, true)
+                            let changed = self.ingest_contact_cli_data(sender_prefix, text, timestamp, now_ms, out);
+                            self.enqueue_sync_next(now_ms, out);
+                            if !changed {
+                                out.push(SessionEffect::StateChanged);
                             }
+                            (changed, changed)
                         } else {
                             let meta_changed = self.ingest_contact_message(
                                 sender_prefix,
@@ -8965,7 +8906,7 @@ impl MeshSession {
                         ..
                     } => {
                         if txt_type == TXT_TYPE_CLI_DATA {
-                            self.ingest_cli_reply(sender_prefix, text, timestamp, now_ms, out);
+                            self.ingest_contact_cli_data(sender_prefix, text, timestamp, now_ms, out);
                         } else {
                             self.ingest_contact_message(
                                 sender_prefix,
@@ -11739,6 +11680,34 @@ impl MeshSession {
                 let drop_n = series.len() - MAX_HISTORY_SAMPLES;
                 series.drain(0..drop_n);
             }
+        }
+    }
+
+    /// CLI_DATA is shared by real console replies and direct-chat reactions.
+    /// Classify it identically for live inbox reads, stray replies, and explicit resyncs.
+    fn ingest_contact_cli_data(
+        &mut self,
+        sender_prefix: Vec<u8>,
+        text: String,
+        timestamp: u32,
+        now_ms: i64,
+        out: &mut Vec<SessionEffect>,
+    ) -> bool {
+        let prefix = to_hex(&sender_prefix);
+        let contact = self.contacts.values()
+            .find(|c| c.public_key.starts_with(&prefix))
+            .filter(|c| c.kind == ADV_TYPE_CHAT);
+        if let (Some(contact), Some(reaction)) = (contact, parse_direct_reaction(&text)) {
+            let (key, name) = (contact.public_key.clone(), contact.name.clone());
+            let heard_at = (i64::from(timestamp) * 1000).min(now_ms);
+            let heard = self.note_heard_from(&key, heard_at);
+            self.apply_reaction(
+                &contact_conversation(&key), &reaction.target, &reaction.emoji, &name,
+                None, timestamp, true, now_ms, out,
+            ) || heard
+        } else {
+            self.ingest_cli_reply(sender_prefix, text, timestamp, now_ms, out);
+            true
         }
     }
 

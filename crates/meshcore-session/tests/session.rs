@@ -3728,6 +3728,31 @@ fn radio_settings_wifi_cli_sensors_archive_shared_resync_and_frame_recording() {
         .string("Eve: Caught up!");
     let eff = session.on_frame(&new_m.into_bytes(), now + 12_070);
     ack_writes(&mut session, &eff, now + 12_070);
+    // Explicit resync drains the same typed direct frames as a live inbox.
+    let stamp = ((now + 12_070) / 1000) as u32;
+    let dm = |kind, body: &str| {
+        let mut frame = ByteWriter::new();
+        frame.u8(RESP_CONTACT_MSG_RECV_V3).i8(18).u16(0).bytes(&eve_key[..6])
+            .u8(0).u8(kind).u32(stamp).string(body);
+        frame.into_bytes()
+    };
+    let body = "Good morning";
+    let eff = session.on_frame(&dm(TXT_TYPE_PLAIN, body), now + 12_071);
+    ack_writes(&mut session, &eff, now + 12_071);
+    let reaction = meshcore_protocol::reaction::direct_reaction_text(
+        "👍", &meshcore_protocol::reaction::message_hash(body, stamp),
+    );
+    let eff = session.on_frame(&dm(TXT_TYPE_CLI_DATA, &reaction), now + 12_072);
+    ack_writes(&mut session, &eff, now + 12_072);
+    let snap = session.snapshot();
+    let eve = "ee".repeat(32);
+    let row = &snap.messages[&contact_conversation(&eve)][0];
+    assert_eq!(row.reactions.len(), 1);
+    assert_eq!(row.reactions[0].emoji, "👍");
+    assert!(snap.consoles.get(&eve).is_none());
+    let eff = session.on_frame(&dm(TXT_TYPE_CLI_DATA, "ordinary console reply"), now + 12_073);
+    ack_writes(&mut session, &eff, now + 12_073);
+    assert_eq!(session.snapshot().consoles[&eve][0].reply.as_deref(), Some("ordinary console reply"));
     let eff = session.on_frame(&[RESP_NO_MORE_MESSAGES], now + 12_080);
     assert_eq!(session.meta_snapshot().resync_progress.as_ref().unwrap().step, "battery");
     ack_writes(&mut session, &eff, now + 12_080);
@@ -3738,7 +3763,7 @@ fn radio_settings_wifi_cli_sensors_archive_shared_resync_and_frame_recording() {
     assert_eq!(prog.done, 8);
     assert!(!prog.running);
     assert_eq!(prog.new_contacts, 1);
-    assert_eq!(prog.new_messages, 1);
+    assert_eq!(prog.new_messages, 2);
 
     // Raw frames were recorded for both TX and RX.
     let frames = session.recent_frames();
