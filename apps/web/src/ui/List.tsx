@@ -54,11 +54,12 @@ export function LinkRow({ label, hint, icon, value, onClick, disabled, tone, tra
 }
 
 /** Does something right away. */
-export function ActionRow({ label, hint, icon, onClick, disabled, danger, air, busy }: RowBase & { onClick: () => void; disabled?: boolean | undefined; danger?: boolean | undefined; air?: boolean | undefined; busy?: boolean | undefined }) {
+export function ActionRow({ label, hint, icon, value, onClick, disabled, danger, air, busy }: RowBase & { value?: ReactNode; onClick: () => void; disabled?: boolean | undefined; danger?: boolean | undefined; air?: boolean | undefined; busy?: boolean | undefined }) {
   return (
-    <button type="button" className={["line", "line-action", danger ? "danger" : ""].join(" ")} onClick={onClick} disabled={disabled || busy}>
+    <button type="button" className={["line", "line-action", danger ? "danger" : "", busy ? "busy" : ""].filter(Boolean).join(" ")} onClick={onClick} disabled={disabled || busy}>
       {icon ? <span className="line-icon">{icon}</span> : null}
       <Text label={label} hint={hint} />
+      {value !== undefined && value !== null ? <span className="line-value tabular">{glue(value)}</span> : null}
       {busy ? <span className="spinner" aria-hidden="true" /> : air ? <AirMark /> : null}
     </button>
   );

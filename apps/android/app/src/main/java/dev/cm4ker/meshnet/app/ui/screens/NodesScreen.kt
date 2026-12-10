@@ -2882,7 +2882,9 @@ private fun MeshSheetBody(
                                 act?.invoke()
                             }
                         },
-                        onClose = actions.onStepBackRoutingTool
+                        onClose = actions.onStepBackRoutingTool,
+                        onSendLogin = actions.onSendLogin,
+                        onRelearnReturnPath = actions.onRelearnReturnPath
                     )
                     is MeshRoutingTool.Span -> SpanSheetPanel(
                         tool = activeRoutingTool,

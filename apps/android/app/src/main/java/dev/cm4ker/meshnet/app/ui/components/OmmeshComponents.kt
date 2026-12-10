@@ -145,6 +145,7 @@ import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
@@ -1427,35 +1428,86 @@ fun OmmeshSwitchRow(
     }
 }
 
-/** Exact `ActionRow` from `apps/web/src/ui/List.tsx`: immediate action with optional AirMark or busy spinner. */
+/** Exact `ActionRow` from `apps/web/src/ui/List.tsx`: immediate action with optional value, AirMark, or busy spinner. */
 @Composable
 fun OmmeshActionRow(
     label: String,
     onClick: () -> Unit,
     icon: ImageVector? = null,
     hint: String? = null,
+    value: String? = null,
     danger: Boolean = false,
     air: Boolean = false,
     busy: Boolean = false,
     disabled: Boolean = false
 ) {
     val c = LocalOmmeshColors.current
-    OmmeshLinkRow(
-        icon = icon,
-        label = label,
-        hint = hint,
-        danger = danger,
-        tone = if (danger) OmmeshRowTone.DANGER else OmmeshRowTone.DEFAULT,
-        labelColorOverride = if (danger) c.danger else c.accent,
-        showChevron = false,
-        disabled = disabled || busy,
-        onClick = onClick,
-        trailing = when {
-            busy -> ({ OmmeshSpinner(size = 12.dp, color = c.textMuted) })
-            air -> ({ OmmeshAirMark() })
-            else -> null
+    val effectiveColor = if (danger) c.danger else c.accent
+    if (!busy) {
+        OmmeshLinkRow(
+            icon = icon,
+            label = label,
+            hint = hint,
+            value = value,
+            danger = danger,
+            tone = if (danger) OmmeshRowTone.DANGER else OmmeshRowTone.DEFAULT,
+            labelColorOverride = effectiveColor,
+            showChevron = false,
+            disabled = disabled,
+            onClick = onClick,
+            trailing = if (air) ({ OmmeshAirMark() }) else null
+        )
+    } else {
+        // While waiting on air, keep the countdown and spinner crisp while dimming only the label/icon.
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            if (icon != null) {
+                Box(modifier = Modifier.width(20.dp).alpha(0.55f), contentAlignment = Alignment.Center) {
+                    OmmeshIcon(icon, tint = if (danger) c.danger else c.textMuted, size = 17.dp)
+                }
+            }
+            Column(modifier = Modifier.weight(1f).alpha(0.55f)) {
+                Text(
+                    text = label,
+                    color = effectiveColor,
+                    fontSize = 14.sp,
+                    lineHeight = 18.sp
+                )
+                if (!hint.isNullOrBlank()) {
+                    Text(
+                        text = hint,
+                        color = c.textFaint,
+                        fontSize = 12.sp,
+                        lineHeight = 16.sp,
+                        modifier = Modifier.padding(top = 1.dp)
+                    )
+                }
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (!value.isNullOrBlank()) {
+                    Text(
+                        text = value,
+                        color = c.accent,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        lineHeight = 18.sp,
+                        maxLines = 1,
+                        style = TextStyle(fontFeatureSettings = "tnum")
+                    )
+                }
+                OmmeshSpinner(size = 12.dp, color = c.textMuted)
+            }
         }
-    )
+    }
 }
 
 /** Exact `InfoRow` from `apps/web/src/ui/List.tsx`: a read-only label and value, optionally monospace. */
@@ -2049,6 +2101,65 @@ fun formatAgoMs(ms: Long?, nowMs: Long = System.currentTimeMillis()): String {
         delta < 7 * 86_400_000L -> OmmeshI18n.t("common.days", count = (delta / 86_400_000L).toInt())
         else -> dayMonthFmt().format(Date(ms))
     }
+}
+
+/** Exact port of `apps/web/src/lib/format.ts#clockPast` ("16:34", "Вчера 21:10", "9 дек. 21:10"). */
+fun formatClockPastMs(ms: Long?, nowMs: Long = System.currentTimeMillis(), lang: String = OmmeshI18n.currentLang): String? {
+    if (ms == null || ms <= 0L) return null
+    val cal = Calendar.getInstance().apply { timeInMillis = ms }
+    val today = Calendar.getInstance().apply { timeInMillis = nowMs }
+    val sameDay = { a: Calendar, b: Calendar ->
+        a.get(Calendar.YEAR) == b.get(Calendar.YEAR) &&
+            a.get(Calendar.DAY_OF_YEAR) == b.get(Calendar.DAY_OF_YEAR)
+    }
+    val loc = if (lang == "ru") Locale.forLanguageTag("ru") else Locale.US
+    val clock = SimpleDateFormat("HH:mm", loc).format(Date(ms))
+    if (sameDay(cal, today)) return clock
+    val yesterday = Calendar.getInstance().apply { timeInMillis = nowMs - 86_400_000L }
+    if (sameDay(cal, yesterday)) return "${OmmeshI18n.t("common.yesterday", lang = lang)} $clock"
+    if (cal.get(Calendar.YEAR) == today.get(Calendar.YEAR)) {
+        return "${dayMonthFmt().format(Date(ms))} $clock"
+    }
+    return dayMonthYearFmt().format(Date(ms))
+}
+
+/** Remaining seconds until [remoteActive] times out, matching `apps/web/src/lib/remoteWait.ts`. */
+fun formatRemoteCountdown(
+    remoteActive: RemoteJobRecord?,
+    key: String,
+    label: String,
+    nowMs: Long,
+    lang: String = OmmeshI18n.currentLang
+): String? {
+    if (remoteActive == null) return null
+    if (!remoteActive.key.equals(key, ignoreCase = true) || remoteActive.label != label) return null
+    val until = remoteActive.untilMs ?: return null
+    val secs = ceil((until - nowMs).toDouble() / 1000.0).toInt().coerceAtLeast(1)
+    return OmmeshI18n.t("node.unit.seconds", "value" to secs.toString(), lang = lang)
+}
+
+/** Live countdown string beside a remote action button; ticks only while that request is on the air. */
+@Composable
+fun rememberRemoteCountdown(
+    remoteActive: RemoteJobRecord?,
+    key: String,
+    label: String
+): String? {
+    val lang = LocalOmmeshLang.current
+    val active = remoteActive != null &&
+        remoteActive.key.equals(key, ignoreCase = true) &&
+        remoteActive.label == label &&
+        remoteActive.untilMs != null
+    var nowMs by remember(remoteActive?.id, remoteActive?.untilMs) { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(active, remoteActive?.id, remoteActive?.untilMs) {
+        if (!active) return@LaunchedEffect
+        nowMs = System.currentTimeMillis()
+        while (true) {
+            delay(250L)
+            nowMs = System.currentTimeMillis()
+        }
+    }
+    return if (active) formatRemoteCountdown(remoteActive, key, label, nowMs, lang) else null
 }
 
 /** Exact port of `apps/web/src/lib/format.ts#span` ("40 с"/"40 s", "5 мин"/"5 min", "3 ч"/"3 h", "2 дн."/"2 d"). */

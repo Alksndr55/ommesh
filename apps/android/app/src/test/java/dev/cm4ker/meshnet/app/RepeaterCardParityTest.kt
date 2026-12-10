@@ -145,7 +145,8 @@ class RepeaterCardParityTest {
                 "id": "r1",
                 "key": "$key",
                 "label": "status",
-                "startedAtMs": 1760000300000
+                "startedAtMs": 1760000300000,
+                "untilMs": 1760000315000
               }
             }
         """.trimIndent()
@@ -173,6 +174,7 @@ class RepeaterCardParityTest {
         assertEquals("22", snap.nodeSettings[key]?.get("tx")?.value)
         assertEquals(2, snap.nodeNeighboursMeta[key]?.order)
         assertEquals("status", snap.remoteActive?.label)
+        assertEquals(1760000315000L, snap.remoteActive?.untilMs)
     }
 
     @Test

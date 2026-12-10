@@ -27,8 +27,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -555,6 +557,18 @@ fun NodeReadingsSection(
     val isRemoteBusyForNode = remoteActive != null && remoteActive.key.equals(key, ignoreCase = true)
     val telemetryBusy = telemetryWaiting || (isRemoteBusyForNode && remoteActive?.label == "telemetry")
     val statusBusy = isRemoteBusyForNode && remoteActive?.label == "status"
+    val telemetryCountdown = rememberRemoteCountdown(remoteActive, key, "telemetry")
+    val statusCountdown = rememberRemoteCountdown(remoteActive, key, "status")
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(30_000L)
+            nowMs = System.currentTimeMillis()
+        }
+    }
+    val telemetryValue = if (telemetryBusy) telemetryCountdown else formatClockPastMs(telemetry?.atMs, nowMs, lang)
+    val statsAt = nodeStats?.atMs ?: nodeStatsRaw?.atMs
+    val statusValue = if (statusBusy) statusCountdown else formatClockPastMs(statsAt, nowMs, lang)
 
     fun askTelemetryTracked() {
         if (!online || telemetryBusy || statusBusy) return
@@ -662,7 +676,7 @@ fun NodeReadingsSection(
 
     if (!statusNode) {
         val title = if (telemetry != null) {
-            OmmeshI18n.t("node.readings.titleAgo", "time" to formatAgoMs(telemetry.atMs), lang = lang)
+            OmmeshI18n.t("node.readings.titleAgo", "time" to formatAgoMs(telemetry.atMs, nowMs), lang = lang)
         } else {
             OmmeshI18n.t("node.readings.title", lang = lang)
         }
@@ -760,6 +774,7 @@ fun NodeReadingsSection(
             if (hasContentAbove) OmmeshRowDivider()
             OmmeshActionRow(
                 label = i18n("node.readings.refresh"),
+                value = telemetryValue,
                 air = true,
                 busy = telemetryBusy,
                 disabled = !online || telemetryBusy || statusBusy,
@@ -770,7 +785,7 @@ fun NodeReadingsSection(
         // Repeater or Room: two groups (Battery & sensors + Statistics)
         val sensorsAt = telemetry?.atMs ?: batteryPair?.second
         val sensorsTitle = if (sensorsAt != null) {
-            OmmeshI18n.t("node.readings.sensorsAgo", "time" to formatAgoMs(sensorsAt), lang = lang)
+            OmmeshI18n.t("node.readings.sensorsAgo", "time" to formatAgoMs(sensorsAt, nowMs), lang = lang)
         } else {
             OmmeshI18n.t("node.readings.sensors", lang = lang)
         }
@@ -808,6 +823,7 @@ fun NodeReadingsSection(
             OmmeshActionRow(
                 label = if (telemetry != null) i18n("node.readings.refresh") else i18n("node.readings.ask"),
                 hint = i18n("node.readings.sensorsHint"),
+                value = telemetryValue,
                 air = true,
                 busy = telemetryBusy,
                 disabled = !online || telemetryBusy || statusBusy,
@@ -817,9 +833,8 @@ fun NodeReadingsSection(
 
         Spacer(modifier = Modifier.height(16.dp))
 
-        val statsAt = nodeStats?.atMs ?: nodeStatsRaw?.atMs
         val statsTitle = if (statsAt != null) {
-            OmmeshI18n.t("node.readings.statsAgo", "time" to formatAgoMs(statsAt), lang = lang)
+            OmmeshI18n.t("node.readings.statsAgo", "time" to formatAgoMs(statsAt, nowMs), lang = lang)
         } else {
             OmmeshI18n.t("node.readings.stats", lang = lang)
         }
@@ -858,6 +873,7 @@ fun NodeReadingsSection(
             OmmeshActionRow(
                 label = if (nodeStats != null || nodeStatsRaw != null) i18n("node.readings.refresh") else i18n("node.readings.ask"),
                 hint = i18n("node.readings.statsHint"),
+                value = statusValue,
                 air = true,
                 busy = statusBusy,
                 disabled = !online || telemetryBusy || statusBusy,

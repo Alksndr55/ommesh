@@ -604,7 +604,8 @@ data class RemoteJobRecord(
     val id: String,
     val key: String,
     val label: String,
-    val startedAtMs: Long
+    val startedAtMs: Long,
+    val untilMs: Long? = null
 )
 
 @Immutable
@@ -1533,7 +1534,8 @@ data class SessionSnapshot(
                     id = o.optString("id"),
                     key = o.optString("key").lowercase(),
                     label = o.optString("label"),
-                    startedAtMs = o.optLong("startedAtMs", 0L)
+                    startedAtMs = o.optLong("startedAtMs", 0L),
+                    untilMs = if (o.has("untilMs") && !o.isNull("untilMs")) o.optLong("untilMs") else null
                 )
             }
 

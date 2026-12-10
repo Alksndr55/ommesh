@@ -2677,7 +2677,9 @@ fn repeater_card_parity_histories_clock_owner_mcrs_access_settings_and_undo() {
     // 1. Login records server_time, firmware_level and clears remote_active
     let eff = session.send_login(&rep_hex, "", now + 100);
     assert!(sent_frames(&eff).iter().any(|(_, b)| b[0] == CMD_SEND_LOGIN));
-    assert_eq!(session.meta_snapshot().remote_active.as_ref().map(|r| r.label.as_str()), Some("sign in"));
+    let active = session.meta_snapshot().remote_active.expect("remote_active set on login");
+    assert_eq!(active.label, "sign in");
+    assert_eq!(active.until_ms, Some(now + 100 + 15_000));
     ack_writes(&mut session, &eff, now + 100);
     let mut sent = ByteWriter::new();
     sent.u8(RESP_SENT).u8(0).u32(101).u32(1200);

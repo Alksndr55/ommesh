@@ -3,8 +3,10 @@ import { AdvType, NoReplyError, TelemMode, type BatterySample, type ContactRecor
 import { errorText } from "../i18n/errors.js";
 import { locale, t, type Key } from "../i18n/index.js";
 import { BATTERY_TYPES, batteryTypeLabel, setBatteryType, useChosenBatteryType } from "../lib/batteryType.js";
-import { ago, agoPhrase, batteryPercent, errorShare, lowCharge, statusBattery, steadyMv } from "../lib/format.js";
+import { ago, agoPhrase, batteryPercent, clockPast, errorShare, lowCharge, statusBattery, steadyMv } from "../lib/format.js";
 import { openNodePage, push, showOnMap } from "../lib/nav.js";
+import { useRemoteWait } from "../lib/remoteWait.js";
+import { useNow } from "../lib/routes.js";
 import { session, useSession } from "../lib/session.js";
 import { reach } from "../lib/privacy.js";
 import { useFollowStatus } from "../lib/followPhone.js";
@@ -238,7 +240,10 @@ export function NodeReadings({ contact }: { contact: ContactRecord }) {
   const telemetry = state.telemetry[key];
   const login = state.logins[key];
   const chosen = useChosenBatteryType(key);
-  const [busy, setBusy] = useState<"status" | "telemetry" | null>(null);
+  const now = useNow(30_000);
+  const telemetryWait = useRemoteWait(key, "telemetry");
+  const statusWait = useRemoteWait(key, "status");
+  const [pending, setPending] = useState<{ status: boolean; telemetry: boolean }>({ status: false, telemetry: false });
   // When the node last let a request go unanswered; an answer that comes after, however late, ends it.
   const [silentAt, setSilentAt] = useState<number | null>(null);
   const [picking, setPicking] = useState(false);
@@ -254,7 +259,7 @@ export function NodeReadings({ contact }: { contact: ContactRecord }) {
   const batteryTiles: Tile[] = mv !== null ? [batteryTile(mv, history, chosen, false, () => setPicking(true))] : [];
 
   const ask = (what: "status" | "telemetry", request: () => Promise<unknown>) => async () => {
-    setBusy(what);
+    setPending((p) => ({ ...p, [what]: true }));
     try {
       await request();
       setSilentAt(null);
@@ -262,23 +267,27 @@ export function NodeReadings({ contact }: { contact: ContactRecord }) {
       if (e instanceof NoReplyError && !statusNode) setSilentAt(Date.now());
       else toast(errorText(e), "error");
     } finally {
-      setBusy(null);
+      setPending((p) => ({ ...p, [what]: false }));
     }
   };
   const askTelemetry = ask("telemetry", () => session.requestTelemetry(key));
   const askStatus = ask("status", () => session.requestStatus(key));
+  const telemetryBusy = pending.telemetry || telemetryWait.active || telemetryWait.queued;
+  const statusBusy = pending.status || statusWait.active || statusWait.queued;
+  const telemetryValue = telemetryBusy ? telemetryWait.text : telemetry ? clockPast(telemetry.at, now) : undefined;
+  const statusValue = statusBusy ? statusWait.text : status ? clockPast(status.at, now) : undefined;
   const sheet = battery && mv !== null ? <BatterySheet open={picking} onClose={() => setPicking(false)} nodeKey={key} lineKey={key} name={name} mv={mv} latest={battery.mv} count={history.length} /> : null;
 
   if (!statusNode)
     return (
       <>
-        <Group title={telemetry ? t("node.readings.titleAgo", { time: ago(telemetry.at) }) : t("node.readings.title")} note={silentAt !== null && (telemetry?.at ?? 0) < silentAt ? t("mesh.profile.readingsSilent") : contact.type === AdvType.Sensor ? (contact.name ? t("node.status.alerts", { name: contact.name }) : t("node.status.alertsUnnamed")) : undefined}>
+        <Group title={telemetry ? t("node.readings.titleAgo", { time: ago(telemetry.at, now) }) : t("node.readings.title")} note={silentAt !== null && (telemetry?.at ?? 0) < silentAt ? t("mesh.profile.readingsSilent") : contact.type === AdvType.Sensor ? (contact.name ? t("node.status.alerts", { name: contact.name }) : t("node.status.alertsUnnamed")) : undefined}>
           <TileGrid tiles={batteryTiles} name={name} />
           {telemetry ? <Readings readings={telemetry.readings} history={state.readingHistory[key]} name={name} onClear={(line) => clearLine(key, line)} skipBattery titled from={state.self} onMap={() => showOnMap(key, true)} /> : null}
           {contact.type === AdvType.Sensor && login?.ok ? <LinkRow label={t("node.page.history")} value={t("node.readings.historyHint")} onClick={() => openNodePage(key, "history")} /> : null}
           {/* A sensor on 1.18 sends by itself; only a radio on 1.18 hands up what it sends. */}
           {contact.type === AdvType.Sensor && login?.ok && (state.device?.firmwareVerCode ?? 0) >= 14 ? <PushRows contact={contact} online={online} /> : null}
-          <ActionRow label={t("node.readings.refresh")} air busy={busy === "telemetry"} disabled={!online || busy !== null} onClick={askTelemetry} />
+          <ActionRow label={t("node.readings.refresh")} value={telemetryValue} air busy={telemetryBusy} disabled={!online || telemetryBusy} onClick={askTelemetry} />
         </Group>
         {sheet}
       </>
@@ -289,16 +298,16 @@ export function NodeReadings({ contact }: { contact: ContactRecord }) {
   const noise = (state.statusHistory[key] ?? []).flatMap((s) => (s.noiseFloor !== undefined ? [{ at: s.at, dbm: s.noiseFloor }] : []));
   return (
     <>
-      <Group title={sensorsAt ? t("node.readings.sensorsAgo", { time: ago(sensorsAt) }) : t("node.readings.sensors")}>
+      <Group title={sensorsAt ? t("node.readings.sensorsAgo", { time: ago(sensorsAt, now) }) : t("node.readings.sensors")}>
         <TileGrid tiles={batteryTiles} name={name} />
         {telemetry ? <Readings readings={telemetry.readings} history={state.readingHistory[key]} name={name} onClear={(line) => clearLine(key, line)} skipBattery titled from={state.self} onMap={() => showOnMap(key, true)} /> : null}
-        <ActionRow label={telemetry ? t("node.readings.refresh") : t("node.readings.ask")} hint={t("node.readings.sensorsHint")} air busy={busy === "telemetry"} disabled={!online || busy !== null} onClick={askTelemetry} />
+        <ActionRow label={telemetry ? t("node.readings.refresh") : t("node.readings.ask")} hint={t("node.readings.sensorsHint")} value={telemetryValue} air busy={telemetryBusy} disabled={!online || telemetryBusy} onClick={askTelemetry} />
       </Group>
-      <Group title={status ? t("node.readings.statsAgo", { time: ago(status.at) }) : t("node.readings.stats")}>
+      <Group title={status ? t("node.readings.statsAgo", { time: ago(status.at, now) }) : t("node.readings.stats")}>
         {stats ? <TileGrid tiles={airTiles(stats, { values: noise.map((s) => s.dbm), times: noise.map((s) => s.at) }, contact.type === AdvType.Room, () => clearLine(key, "noise"))} name={name} /> : null}
         {status && !stats ? <InfoRow label={t("node.readings.answer")}>{t("node.status.unreadBytes", { count: status.raw.length / 2 })}</InfoRow> : null}
         {stats ? <PacketsAndSignal stats={stats} /> : null}
-        <ActionRow label={status ? t("node.readings.refresh") : t("node.readings.ask")} hint={t("node.readings.statsHint")} air busy={busy === "status"} disabled={!online || busy !== null} onClick={askStatus} />
+        <ActionRow label={status ? t("node.readings.refresh") : t("node.readings.ask")} hint={t("node.readings.statsHint")} value={statusValue} air busy={statusBusy} disabled={!online || statusBusy} onClick={askStatus} />
       </Group>
       {sheet}
     </>
@@ -328,6 +337,7 @@ export function OwnReadings() {
   const self = state.self;
   const online = state.status === "ready";
   const chosen = useChosenBatteryType(self?.key);
+  const now = useNow(30_000);
   const gps = useFollowStatus(self?.key).gps;
   const [radio, setRadio] = useState<RadioStats | null>(null);
   const [core, setCore] = useState<CoreStats | null>(null);
@@ -369,10 +379,10 @@ export function OwnReadings() {
 
   return (
     <>
-      <Group title={at ? t("node.readings.titleAgo", { time: ago(at) }) : t("node.readings.title")} note={t("radio.sensors.read", { time: agoPhrase(at || null) })}>
+      <Group title={at ? t("node.readings.titleAgo", { time: ago(at, now) }) : t("node.readings.title")} note={t("radio.sensors.read", { time: agoPhrase(at || null, now) })}>
         <TileGrid tiles={tiles} name={self.name} />
         {telemetry ? <Readings readings={telemetry.readings} history={state.readingHistory["self"]} name={self.name} onClear={(line) => clearLine("self", line)} skipBattery titled onCopy={(text) => void navigator.clipboard?.writeText(text).then(() => toast(t("common.copied")))} /> : null}
-        <ActionRow label={t("node.readings.refresh")} disabled={!online} onClick={() => void act(() => Promise.all([session.refreshBattery(), session.requestTelemetry(), session.radioStats().then(setRadio), session.coreStats().then(setCore)]))} />
+        <ActionRow label={t("node.readings.refresh")} value={at ? clockPast(at, now) : undefined} disabled={!online} onClick={() => void act(() => Promise.all([session.refreshBattery(), session.requestTelemetry(), session.radioStats().then(setRadio), session.coreStats().then(setCore)]))} />
       </Group>
       <Group>
         <LinkRow

@@ -35,6 +35,20 @@ export function clockAhead(ms: number, now = Date.now()): string {
   return ms - now < 86_400_000 ? clock : `${dates().weekday.format(ms)} ${clock}`;
 }
 
+/** A moment past: its clock reading today, with the day before it after that ("16:34", "Yesterday 21:10", "9 Dec 21:10"). */
+export function clockPast(ms: number, now = Date.now()): string {
+  const date = new Date(ms);
+  const today = new Date(now);
+  const sameDay = (a: Date, b: Date) =>
+    a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+  const clock = dates().clock.format(date);
+  if (sameDay(date, today)) return clock;
+  const yesterday = new Date(now - 86_400_000);
+  if (sameDay(date, yesterday)) return `${t("common.yesterday")} ${clock}`;
+  if (date.getFullYear() === today.getFullYear()) return `${dates().day.format(date)} ${clock}`;
+  return dates().dayOfYear.format(date);
+}
+
 export function dayLabel(unixSeconds: number, now = Date.now()): string {
   const date = new Date(unixSeconds * 1000);
   const today = new Date(now);

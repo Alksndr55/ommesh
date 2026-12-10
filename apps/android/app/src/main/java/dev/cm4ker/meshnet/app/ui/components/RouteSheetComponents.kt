@@ -1,5 +1,6 @@
 package dev.cm4ker.meshnet.app.ui.components
 
+import android.content.Context
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -76,6 +77,7 @@ import dev.cm4ker.meshnet.app.routing.sameRelays
 import dev.cm4ker.meshnet.app.text.LocalOmmeshLang
 import dev.cm4ker.meshnet.app.text.OmmeshI18n
 import dev.cm4ker.meshnet.app.text.i18n
+import dev.cm4ker.meshnet.app.ui.screens.NodeSignInSheet
 import dev.cm4ker.meshnet.app.ui.theme.LocalOmmeshColors
 import dev.cm4ker.meshnet.app.ui.theme.ThemeLook
 import dev.cm4ker.meshnet.app.ui.theme.ommeshClassicRaised
@@ -102,7 +104,9 @@ fun RouteSheetPanel(
     onOpenLos: (LosEnd, LosEnd, MeasuredLeg?) -> Unit,
     onToast: (String) -> Unit,
     onClose: () -> Unit,
-    onUndoToast: ((msg: String, detail: String?, actionLabel: String?, action: (() -> Unit)?) -> Unit)? = null
+    onUndoToast: ((msg: String, detail: String?, actionLabel: String?, action: (() -> Unit)?) -> Unit)? = null,
+    onSendLogin: ((publicKey: String, password: String) -> Unit)? = null,
+    onRelearnReturnPath: ((publicKey: String, password: String) -> Unit)? = null
 ) {
     val c = LocalOmmeshColors.current
     val lang = LocalOmmeshLang.current
@@ -131,7 +135,53 @@ fun RouteSheetPanel(
     val key = contact.publicKey.lowercase()
     val name = contact.name.ifBlank { key.take(8) }
     val online = snapshot.status == SessionStatus.READY
+    val isNode = contact.type == 2 || contact.type == 3 || contact.type == 4
+    val login = snapshot.logins[key]
+    val signedIn = login?.ok == true
     val relaysItself = contact.type == 2
+    val prefs = remember(context) { context.getSharedPreferences("ommesh_prefs", Context.MODE_PRIVATE) }
+    var relearnSheetOpen by remember(key) { mutableStateOf(false) }
+    var relearning by remember(key) { mutableStateOf(false) }
+    var relearnStartedAtMs by remember(key) { mutableLongStateOf(0L) }
+    val relearnCountdown = rememberRemoteCountdown(snapshot.remoteActive, key, "sign in by flood")
+    val relearnActive = snapshot.remoteActive != null &&
+        snapshot.remoteActive.key.equals(key, ignoreCase = true) &&
+        snapshot.remoteActive.label == "sign in by flood"
+    val relearnBusy = relearning || relearnActive
+
+    LaunchedEffect(login?.atMs, login?.ok, relearning, relearnStartedAtMs) {
+        if (!relearning || relearnStartedAtMs <= 0L) return@LaunchedEffect
+        val rec = login ?: return@LaunchedEffect
+        if (rec.atMs >= relearnStartedAtMs) {
+            relearning = false
+            if (rec.ok) {
+                onToast(OmmeshI18n.t("node.console.relearned", "name" to name, lang = lang))
+            } else {
+                relearnSheetOpen = true
+            }
+        }
+    }
+
+    LaunchedEffect(relearning, relearnStartedAtMs) {
+        if (!relearning || relearnStartedAtMs <= 0L) return@LaunchedEffect
+        delay(15_500L)
+        if (relearning) {
+            relearning = false
+            onToast(OmmeshI18n.t("node.signIn.noReply", "name" to name, lang = lang))
+        }
+    }
+
+    fun triggerRelearn() {
+        if (!online || !signedIn || relearnBusy) return
+        val saved = readSavedNodePassword(prefs, key)
+        if (saved != null && onRelearnReturnPath != null) {
+            relearning = true
+            relearnStartedAtMs = System.currentTimeMillis()
+            onRelearnReturnPath(contact.publicKey, saved)
+        } else {
+            relearnSheetOpen = true
+        }
+    }
     val messaged = isConversationType(contact.type)
     val held = contactRoute(contact)
     val expiresAt = routeExpiresAtMs(contact, snapshot.routing)
@@ -583,6 +633,23 @@ fun RouteSheetPanel(
             )
         }
 
+        if (isNode && !editing) {
+            OmmeshGroup(
+                title = i18n("tools.route.wayBack"),
+                note = if (signedIn) null else i18n("tools.route.wayBackSignIn")
+            ) {
+                OmmeshActionRow(
+                    icon = OmmeshIcons.Refresh,
+                    label = i18n("node.console.relearn"),
+                    value = if (relearnBusy) relearnCountdown else null,
+                    air = true,
+                    busy = relearnBusy,
+                    disabled = !online || !signedIn || running || saving,
+                    onClick = { triggerRelearn() }
+                )
+            }
+        }
+
         if (relaysItself && !editing) {
             OmmeshGroup {
                 OmmeshLinkRow(
@@ -599,6 +666,23 @@ fun RouteSheetPanel(
                 )
             }
         }
+    }
+
+    if (relearnSheetOpen && onSendLogin != null) {
+        NodeSignInSheet(
+            contact = contact,
+            online = online,
+            login = login,
+            remoteActive = snapshot.remoteActive,
+            relearn = true,
+            onSendLogin = { pwd -> onSendLogin(contact.publicKey, pwd) },
+            onRelearnReturnPath = onRelearnReturnPath?.let { fn -> { pwd -> fn(contact.publicKey, pwd) } },
+            onSignedIn = {
+                relearnSheetOpen = false
+                onToast(OmmeshI18n.t("node.console.relearned", "name" to name, lang = lang))
+            },
+            onDismiss = { relearnSheetOpen = false }
+        )
     }
 
     // Hop action menu (Replace / Insert before / Remove)

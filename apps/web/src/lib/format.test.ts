@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { LppReading, SeriesSummary } from "@meshnet/meshcore";
-import { batteryPercent, emojiOnly, errorShare, lowCharge, powerSummary, powerWatts, span, splitLast, steadyMv, trailingEmoji } from "./format.js";
+import { batteryPercent, clockPast, emojiOnly, errorShare, lowCharge, powerSummary, powerWatts, span, splitLast, steadyMv, trailingEmoji } from "./format.js";
 
 test("the emoji a name ends with goes on its circle", () => {
   assert.equal(trailingEmoji("Fox 🦊"), "🦊");
@@ -161,4 +161,18 @@ test("a stretch of time reads in its largest whole unit, either way", () => {
   assert.equal(span(-299.6), "5 min");
   assert.equal(span(3 * 3600 + 600), "3 h");
   assert.equal(span(868 * 86_400), "868 d");
+});
+
+test("a past moment shows clock time today, Yesterday the day before, and the date earlier", () => {
+  const now = new Date(2026, 11, 10, 16, 40).getTime();
+  const earlierToday = new Date(2026, 11, 10, 14, 5).getTime();
+  const yesterday = new Date(2026, 11, 9, 21, 15).getTime();
+  const olderThisYear = new Date(2026, 10, 3, 9, 30).getTime();
+  const prevYear = new Date(2025, 4, 15, 12, 0).getTime();
+
+  const todayText = clockPast(earlierToday, now);
+  assert.ok(!todayText.includes("Yesterday") && !todayText.includes("2026"), `expected clock time only, got ${todayText}`);
+  assert.ok(clockPast(yesterday, now).startsWith("Yesterday "), `expected Yesterday prefix, got ${clockPast(yesterday, now)}`);
+  assert.ok(!clockPast(olderThisYear, now).includes("2026"), `expected month+day without year, got ${clockPast(olderThisYear, now)}`);
+  assert.ok(clockPast(prevYear, now).includes("2025"), `expected year for previous year, got ${clockPast(prevYear, now)}`);
 });

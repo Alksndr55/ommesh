@@ -382,5 +382,7 @@
   "route.nowUnknownRequests": "Not known yet: requests flood",
   "route.findAgain": "Find again",
   "route.autoAgain": "The radio picks the way again",
-  "route.setDirectDone": "Route: direct"
+  "route.setDirectDone": "Route: direct",
+  "route.wayBack": "Way back",
+  "route.wayBackSignIn": "Sign in to this node first."
 }

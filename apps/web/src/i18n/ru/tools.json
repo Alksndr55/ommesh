@@ -382,5 +382,7 @@
   "route.nowUnknownRequests": "Пока неизвестен: запросы идут по всей сети",
   "route.findAgain": "Найти заново",
   "route.autoAgain": "Путь снова выбирает радио",
-  "route.setDirectDone": "Маршрут: напрямую"
+  "route.setDirectDone": "Маршрут: напрямую",
+  "route.wayBack": "Путь назад",
+  "route.wayBackSignIn": "Сначала войдите на узел."
 }

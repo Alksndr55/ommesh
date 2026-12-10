@@ -537,6 +537,8 @@ pub struct RemoteJobRecord {
     pub key: String,
     pub label: String,
     pub started_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_ms: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -3957,6 +3959,7 @@ impl MeshSession {
             key: key.to_ascii_lowercase(),
             label: label.to_string(),
             started_at_ms: now_ms,
+            until_ms: Some(now_ms + REMOTE_JOB_TIMEOUT_MS as i64),
         });
         let tid = self.alloc_timer(
             TimerTarget::RemoteActivity { id: job_id },

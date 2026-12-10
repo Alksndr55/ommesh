@@ -13,8 +13,9 @@
  * else a route is one row that opens this.
  */
 
-import { AdvType, contactRoute, isConversationType, type ContactRecord, type SessionState } from "@meshnet/meshcore";
+import { AdvType, contactRoute, isConversationType, isNodeType, type ContactRecord, type SessionState } from "@meshnet/meshcore";
 import { Fragment, useEffect, useId, useMemo, useState, type ReactNode } from "react";
+import { errorText } from "../../i18n/errors.js";
 import { t } from "../../i18n/index.js";
 import { nameOfHash } from "../../lib/echoes.js";
 import { agoPhrase } from "../../lib/format.js";
@@ -27,16 +28,19 @@ import { setMeshTool, type LosEnd, type RouteTool } from "../../lib/meshTool.js"
 import { heardAt } from "../../lib/nodes.js";
 import { measuredLegs, ping, ROUNDS, settlePing, stopPing, usePing, weakestLeg, type Ping } from "../../lib/ping.js";
 import { relayChoices, type RelayChoice } from "../../lib/relayPick.js";
+import { useRemoteWait } from "../../lib/remoteWait.js";
 import { inMinutes, useNow } from "../../lib/routes.js";
+import { hasSavedPassword, readPassword } from "../../lib/secrets.js";
 import { session, useSession } from "../../lib/session.js";
-import { act } from "../../lib/toast.js";
+import { act, toast } from "../../lib/toast.js";
 import { cancelRouteEdit, editRoute, forgetRoute, openLineOfSight } from "../../lib/toolActions.js";
 import { Button, IconButton } from "../../ui/Button.js";
 import { SearchField } from "../../ui/Field.js";
-import { Block, Group } from "../../ui/List.js";
+import { ActionRow, Block, Group } from "../../ui/List.js";
 import { showMenu } from "../../ui/Menu.js";
 import { Sheet } from "../../ui/Sheet.js";
 import { AlertIcon, BackIcon, CheckIcon, ChevronRightIcon, CloseIcon, MoreIcon, PingIcon, PlusIcon, RefreshIcon, SaveIcon, StopIcon } from "../Icons.js";
+import { SignIn } from "../node/SignIn.js";
 
 export function QualityChip({ snr, numbers = true, trailing }: { snr: number; numbers?: boolean; trailing?: ReactNode }) {
   const q = quality(snr);
@@ -80,7 +84,10 @@ export function RouteSheet({ tool, onClose }: { tool: RouteTool; onClose: () => 
   const state = useSession();
   const now = useNow();
   const p = usePing(tool.key);
+  const relearnWait = useRemoteWait(tool.key, "sign in by flood");
   const [saving, setSaving] = useState(false);
+  const [relearning, setRelearning] = useState(false);
+  const [askingRelearn, setAskingRelearn] = useState(false);
   const [picking, setPicking] = useState<Picking | null>(null);
   const contact = state.contacts[tool.key];
   const self = state.self;
@@ -105,6 +112,8 @@ export function RouteSheet({ tool, onClose }: { tool: RouteTool; onClose: () => 
   const key = contact.key;
   const name = contact.name || contact.prefix;
   const online = state.status === "ready";
+  const node = isNodeType(contact.type);
+  const signedIn = !!state.logins[key]?.ok;
   const relaysItself = contact.type === AdvType.Repeater;
   // Messages go to a chat or a room, requests to every other node; the words follow which.
   const messaged = isConversationType(contact.type);
@@ -275,6 +284,23 @@ export function RouteSheet({ tool, onClose }: { tool: RouteTool; onClose: () => 
     { mode: "flood", label: t("tools.route.alwaysFlood"), hint: messaged ? t("tools.route.mode.floodHint") : t("tools.route.mode.floodRequestsHint") },
   ];
 
+  const relearnBusy = relearning || relearnWait.active || relearnWait.queued;
+  /** Signs in by flood so the node forgets a stale return route and learns a fresh one. */
+  const relearn = async () => {
+    if (!hasSavedPassword(key)) return setAskingRelearn(true);
+    const password = await readPassword(key);
+    if (password === null) return setAskingRelearn(true);
+    setRelearning(true);
+    try {
+      const login = await session.relearnReturnPath(key, password);
+      toast(login.ok ? t("node.console.relearned", { name }) : t("node.signIn.refused"), login.ok ? "" : "error");
+    } catch (error) {
+      toast(errorText(error), "error");
+    } finally {
+      setRelearning(false);
+    }
+  };
+
   return (
     <div className="tool route-sheet">
       <SheetHead title={t("tools.route.to", { name })} sub={editing ? t("tools.route.notSaved") : null} onBack={onClose} />
@@ -286,6 +312,29 @@ export function RouteSheet({ tool, onClose }: { tool: RouteTool; onClose: () => 
           </Fragment>
         ))}
       </Group>
+      {node && !editing ? (
+        <Group title={t("tools.route.wayBack")} note={signedIn ? undefined : t("tools.route.wayBackSignIn")}>
+          <ActionRow
+            icon={<RefreshIcon size={17} />}
+            label={t("node.console.relearn")}
+            air
+            busy={relearnBusy}
+            value={relearnBusy ? relearnWait.text : undefined}
+            disabled={!online || !signedIn || running}
+            onClick={() => void relearn()}
+          />
+        </Group>
+      ) : null}
+      <SignIn
+        open={askingRelearn}
+        nodeKey={key}
+        relearn
+        onClose={() => setAskingRelearn(false)}
+        onSignedIn={() => {
+          setAskingRelearn(false);
+          toast(t("node.console.relearned", { name }));
+        }}
+      />
       <RelayPicker picking={picking} hops={hops} hopName={hopName} target={contact} size={size} onPick={picked} onClose={() => setPicking(null)} />
     </div>
   );

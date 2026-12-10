@@ -3,6 +3,22 @@
 .line-action {
   color: var(--accent);
 }
+/* While an action is waiting on air, its countdown stays readable while the label dims. */
+.line-action.busy:disabled {
+  opacity: 1;
+}
+.line-action.busy .line-text,
+.line-action.busy .line-icon {
+  opacity: 0.55;
+}
+.line-action.busy .line-value {
+  color: var(--accent);
+  font-weight: 500;
+}
+.line-value.tabular {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
 .line-action.danger,
 .line-link.danger {
   color: var(--danger);
