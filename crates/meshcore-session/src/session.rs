@@ -335,6 +335,9 @@ pub struct MessageRecord {
     pub past_ack_tags: Vec<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub past_stamps: Vec<u32>,
+    /// Intended channel at compose time. Never persist its encryption key in the message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_fingerprint: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1595,6 +1598,7 @@ pub struct MeshSession {
     draining_peer_data: bool,
     sync_channels_remaining: u8,
     probed_empty_channels: HashSet<u8>,
+    verified_channels: HashSet<u8>, // queried on this link, never restored from storage
     peer: Option<PeerSide>,
     peer_keeping: Option<PeerKeeping>,
     peer_ready_emitted: bool,
@@ -1710,6 +1714,7 @@ impl MeshSession {
             draining_peer_data: false,
             sync_channels_remaining: 0,
             probed_empty_channels: HashSet::new(),
+            verified_channels: HashSet::new(),
             peer: None,
             peer_keeping: None,
             peer_ready_emitted: false,
@@ -1789,6 +1794,7 @@ impl MeshSession {
     }
 
     pub fn restore(&mut self, snapshot: SessionSnapshot) {
+        self.verified_channels.clear();
         self.self_info = snapshot.self_info;
         if let Some(ref si) = self.self_info {
             self.routing_engine.on_self_key(&si.public_key);
@@ -2150,6 +2156,7 @@ impl MeshSession {
         self.draining_peer_data = false;
         self.sync_channels_remaining = 0;
         self.probed_empty_channels.clear();
+        self.verified_channels.clear();
         self.peer = None;
         self.peer_keeping = None;
         self.peer_ready_emitted = false;
@@ -2236,6 +2243,7 @@ impl MeshSession {
         self.draining_peer_data = false;
         self.sync_channels_remaining = 0;
         self.probed_empty_channels.clear();
+        self.verified_channels.clear();
         self.peer = None;
         self.peer_keeping = None;
         self.peer_ready_emitted = false;
@@ -2886,6 +2894,7 @@ impl MeshSession {
             next_retry_at: None,
             past_ack_tags: Vec::new(),
             past_stamps: Vec::new(),
+            channel_fingerprint: None,
         };
         self.messages
             .entry(conversation.clone())
@@ -2974,11 +2983,13 @@ impl MeshSession {
             .map(str::trim)
             .filter(|o| !o.is_empty() && *o != trimmed)
             .map(str::to_string);
-        let has_client = self.client.is_some();
+        let fingerprint = self.channel_fingerprint(channel_index);
+        let hold = self.channel_hold_reason(channel_index, fingerprint.as_deref());
+        let has_client = self.client.is_some() && hold.is_none();
         let (initial_status, initial_error) = if has_client {
             (MessageStatus::Sending, None)
         } else if self.self_info.is_some() {
-            (MessageStatus::Queued, None)
+            (MessageStatus::Queued, hold.map(str::to_owned))
         } else {
             (MessageStatus::Failed, Some("Radio disconnected".into()))
         };
@@ -3008,6 +3019,7 @@ impl MeshSession {
             next_retry_at: None,
             past_ack_tags: Vec::new(),
             past_stamps: Vec::new(),
+            channel_fingerprint: fingerprint,
         };
         self.messages
             .entry(conversation.clone())
@@ -3029,6 +3041,10 @@ impl MeshSession {
             );
         }
 
+        if self.client.is_some() && self.status == SessionStatus::Ready
+            && !self.verified_channels.contains(&channel_index) {
+            self.request_channel_read(channel_index, now_ms, &mut out);
+        }
         out.push(SessionEffect::StateChanged);
         out
     }
@@ -3209,6 +3225,73 @@ impl MeshSession {
         }
     }
 
+    fn channel_fingerprint(&self, index: u8) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        let secret = from_hex(&self.channels.get(&index)?.secret).ok()?;
+        (secret.len() == 16).then(|| to_hex(&Sha256::digest(&secret)))
+    }
+
+    fn channel_hold_reason(&self, index: u8, expected: Option<&str>) -> Option<&'static str> {
+        let Some(expected) = expected else {
+            return Some("Original channel unknown. Copy the text into the intended channel to send.");
+        };
+        let being_changed = self.pending.values().any(
+            |op| matches!(op, PendingOp::SetChannel { index: slot, .. } if *slot == index),
+        );
+        if !self.verified_channels.contains(&index) || being_changed {
+            return Some("Waiting for the radio to confirm the channel.");
+        }
+        if self.channel_fingerprint(index).as_deref() != Some(expected) {
+            return Some("The original channel is not in this slot. Message not sent.");
+        }
+        None
+    }
+
+    /// Check before touching timestamps, attempt counters or timers. An ambiguous legacy
+    /// row stays in the outbox, inspectable and cancellable, without guessing its audience.
+    fn hold_channel_message(
+        &mut self,
+        conversation: &str,
+        message_id: &str,
+        out: &mut Vec<SessionEffect>,
+    ) -> bool {
+        let Some(index) = conversation.strip_prefix("ch:").and_then(|s| s.parse().ok()) else {
+            return false;
+        };
+        let Some((pos, msg)) = self.messages.get(conversation)
+            .and_then(|list| list.iter().enumerate().find(|(_, m)| m.id == message_id)) else {
+            return true;
+        };
+        let Some(reason) = self.channel_hold_reason(index, msg.channel_fingerprint.as_deref()) else {
+            return false;
+        };
+        if msg.error.as_deref() != Some(reason) {
+            if let Some(row) = self.messages.get_mut(conversation).and_then(|list| list.get_mut(pos)) {
+                row.error = Some(reason.into());
+                out.push(SessionEffect::MessageUpdated { message: row.clone() });
+                out.push(SessionEffect::StateChanged);
+            }
+        }
+        true
+    }
+
+    fn channel_confirmed(&mut self, index: u8, now_ms: i64, out: &mut Vec<SessionEffect>) {
+        self.verified_channels.insert(index);
+        if self.status != SessionStatus::Ready {
+            return;
+        }
+        let conv = channel_conversation(index);
+        let mut queued: Vec<_> = self.messages.get(&conv).into_iter().flatten()
+            .filter(|m| m.status == MessageStatus::Queued && m.direction == MessageDirection::Out)
+            .map(|m| (m.received_at, m.id.clone()))
+            .collect();
+        queued.sort_by_key(|e| e.0);
+        let mut last_ts = 0;
+        for (_, id) in queued {
+            self.transmit_queued_message(&conv, &id, &mut last_ts, now_ms, out);
+        }
+    }
+
     fn transmit_queued_message(
         &mut self,
         conversation: &str,
@@ -3217,7 +3300,7 @@ impl MeshSession {
         now_ms: i64,
         out: &mut Vec<SessionEffect>,
     ) {
-        if self.client.is_none() {
+        if self.client.is_none() || self.hold_channel_message(conversation, message_id, out) {
             return;
         }
         let Some((text, attempt, old_ts, want_flood)) = self
@@ -4424,6 +4507,9 @@ impl MeshSession {
         now_ms: i64,
     ) -> Vec<SessionEffect> {
         let mut out = Vec::new();
+        if self.hold_channel_message(conversation, message_id, &mut out) {
+            return out;
+        }
         if let Some(tid) = self.msg_ack_timers.remove(message_id) {
             self.cancel_timer_id(tid, &mut out);
         }
@@ -5279,6 +5365,7 @@ impl MeshSession {
             }
             ResyncStage::Channels => {
                 self.probed_empty_channels.clear();
+                self.verified_channels.clear();
                 let max_ch = self
                     .device_info
                     .as_ref()
@@ -7583,6 +7670,7 @@ impl MeshSession {
                         );
                         changed = true;
                     }
+                    self.channel_confirmed(index, now_ms, out);
                 } else if self.channels.remove(&idx).is_some() {
                     changed = true;
                 }
@@ -7616,6 +7704,7 @@ impl MeshSession {
                         );
                         changed = true;
                     }
+                    self.channel_confirmed(index, now_ms, out);
                 } else {
                     self.probed_empty_channels.insert(idx);
                 }
@@ -8260,6 +8349,7 @@ impl MeshSession {
                         line: format!("channel #{index} saved: {name}"),
                     });
                 }
+                self.channel_confirmed(index, now_ms, out);
                 (true, true)
             }
             PendingOp::Reboot => {
@@ -8833,6 +8923,7 @@ impl MeshSession {
                         );
                         changed = true;
                     }
+                    self.channel_confirmed(index, now_ms, out);
                 } else if self.channels.remove(&idx).is_some() {
                     changed = true;
                 }
@@ -10236,6 +10327,10 @@ impl MeshSession {
         if self.channels.contains_key(&index) || self.probed_empty_channels.contains(&index) {
             return;
         }
+        self.request_channel_read(index, now_ms, out);
+    }
+
+    fn request_channel_read(&mut self, index: u8, now_ms: i64, out: &mut Vec<SessionEffect>) {
         let already_pending = self.pending.values().any(|op| {
             matches!(
                 op,
@@ -12256,6 +12351,7 @@ impl MeshSession {
             next_retry_at: None,
             past_ack_tags: Vec::new(),
             past_stamps: Vec::new(),
+            channel_fingerprint: None,
         };
         let msg_text = record.text.clone();
         self.messages
@@ -12354,6 +12450,7 @@ impl MeshSession {
             next_retry_at: None,
             past_ack_tags: Vec::new(),
             past_stamps: Vec::new(),
+            channel_fingerprint: None,
         };
         let msg_text = record.text.clone();
         self.messages
@@ -13521,6 +13618,14 @@ impl MeshSession {
                 return false;
             };
             let name = from_utf8_nul(&name_raw);
+            // A mirrored command can invalidate this link's last read. Re-read the
+            // actual slot; the mirrored arguments alone are not authorization to send.
+            self.verified_channels.remove(&index);
+            if self.messages.get(&channel_conversation(index)).is_some_and(|rows|
+                rows.iter().any(|m| m.direction == MessageDirection::Out && m.status == MessageStatus::Queued)
+            ) {
+                self.request_channel_read(index, now_ms, out);
+            }
             self.probed_empty_channels.remove(&index);
             if is_empty_channel(&name, &secret) {
                 return self.channels.remove(&index).is_some();
@@ -13887,6 +13992,7 @@ impl MeshSession {
             next_retry_at: None,
             past_ack_tags: Vec::new(),
             past_stamps: Vec::new(),
+            channel_fingerprint: None,
         };
         self.messages
             .entry(conversation.to_string())

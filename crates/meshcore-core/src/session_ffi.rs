@@ -776,7 +776,8 @@ fn open_db(path: &str) -> rusqlite::Result<Connection> {
               max_attempts INTEGER NOT NULL DEFAULT 0,
               next_retry_at INTEGER,
               past_ack_tags_json TEXT,
-              past_stamps_json TEXT
+              past_stamps_json TEXT,
+              channel_fingerprint TEXT
           );
           CREATE INDEX IF NOT EXISTS idx_messages_conv_seq ON messages(conversation, seq);
           CREATE TABLE IF NOT EXISTS unread (
@@ -811,6 +812,7 @@ fn open_db(path: &str) -> rusqlite::Result<Connection> {
         ("next_retry_at", "ALTER TABLE messages ADD COLUMN next_retry_at INTEGER"),
         ("past_ack_tags_json", "ALTER TABLE messages ADD COLUMN past_ack_tags_json TEXT"),
         ("past_stamps_json", "ALTER TABLE messages ADD COLUMN past_stamps_json TEXT"),
+        ("channel_fingerprint", "ALTER TABLE messages ADD COLUMN channel_fingerprint TEXT"),
     ] {
         if !existing_cols.contains(col) {
             conn.execute(ddl, [])?;
@@ -928,7 +930,7 @@ fn load_all_messages(conn: &Connection) -> rusqlite::Result<BTreeMap<String, Vec
         "SELECT id, conversation, direction, text, sender_name, timestamp, received_at,
                 snr, hops, status, ack_tag, round_trip_ms, error, reactions_json, attempt,
                 echoes_json, route_hex, flood, original, sent_at, max_attempts, next_retry_at,
-                past_ack_tags_json, past_stamps_json
+                past_ack_tags_json, past_stamps_json, channel_fingerprint
          FROM messages
          ORDER BY seq ASC",
     )?;
@@ -985,6 +987,7 @@ fn load_all_messages(conn: &Connection) -> rusqlite::Result<BTreeMap<String, Vec
             next_retry_at,
             past_ack_tags: decode_u32_vec_json(past_acks_raw),
             past_stamps: decode_u32_vec_json(past_stamps_raw),
+            channel_fingerprint: row.get(24)?,
         };
         out.entry(conv).or_default().push(rec);
     }
@@ -1059,6 +1062,7 @@ fn upsert_message_row(
         m.next_retry_at,
         encode_u32_vec_json(&m.past_ack_tags),
         encode_u32_vec_json(&m.past_stamps),
+        m.channel_fingerprint,
     ])?;
     Ok(())
 }
@@ -1067,9 +1071,9 @@ const SQL_UPSERT_MESSAGE: &str = "INSERT INTO messages
      (id, conversation, direction, text, sender_name, timestamp, received_at,
       snr, hops, status, ack_tag, round_trip_ms, error, reactions_json, attempt,
       echoes_json, route_hex, flood, original, sent_at, max_attempts, next_retry_at,
-      past_ack_tags_json, past_stamps_json)
+      past_ack_tags_json, past_stamps_json, channel_fingerprint)
      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-             ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
+             ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)
      ON CONFLICT(id) DO UPDATE SET
        conversation = excluded.conversation,
        direction = excluded.direction,
@@ -1093,7 +1097,8 @@ const SQL_UPSERT_MESSAGE: &str = "INSERT INTO messages
        max_attempts = excluded.max_attempts,
        next_retry_at = excluded.next_retry_at,
        past_ack_tags_json = excluded.past_ack_tags_json,
-       past_stamps_json = excluded.past_stamps_json";
+       past_stamps_json = excluded.past_stamps_json,
+       channel_fingerprint = excluded.channel_fingerprint";
 
 const SQL_UPDATE_MESSAGE: &str = "UPDATE messages
      SET timestamp = ?1,
@@ -3550,6 +3555,7 @@ fn import_history_source(
             next_retry_at: None,
             past_ack_tags: Vec::new(),
             past_stamps: Vec::new(),
+            channel_fingerprint: None,
         };
         snap.messages.entry(m.conversation).or_default().push(rec);
         messages_added += 1;
@@ -4032,7 +4038,23 @@ mod tests {
             next_retry_at: None,
             past_ack_tags: Vec::new(),
             past_stamps: Vec::new(),
+            channel_fingerprint: None,
         }
+    }
+
+    #[test]
+    fn composed_channel_fingerprint_survives_sqlite_reopen() {
+        let path = crate::store::scratch("channel-fingerprint");
+        let mut row = make_test_message("draft", "ch:2", "note", 123, 0);
+        row.status = MessageStatus::Queued;
+        row.channel_fingerprint = Some("33".repeat(32));
+        {
+            let conn = open_db(&path).unwrap();
+            let mut stmt = conn.prepare_cached(SQL_UPSERT_MESSAGE).unwrap();
+            upsert_message_row(&mut stmt, &row).unwrap();
+        }
+        let conn = open_db(&path).unwrap();
+        assert_eq!(load_all_messages(&conn).unwrap()["ch:2"], vec![row]);
     }
 
     fn read_seq_order(conn: &Connection) -> Vec<(i64, String, u32, u8)> {
@@ -4229,12 +4251,12 @@ mod tests {
             assert_eq!(ch0[0].text, "old message");
             assert_eq!(ch0[0].attempt, 0);
 
-            // Retry the legacy message to verify writing attempt works after migration.
+            // A channel row from this schema has no proof of its audience. Do not retry it by slot alone.
             let _ = s.retry_message("ch:0".into(), "legacy-1".into(), false, 1_750_000_000_000);
             let _ = s.flush_db();
         }
 
-        // Verify schema has both columns and updated attempt persisted cleanly.
+        // Verify the additive migration preserved the row and saved the hold reason.
         let conn = Connection::open(&path).unwrap();
         let mut cols = Vec::new();
         {
@@ -4246,11 +4268,16 @@ mod tests {
         }
         assert!(cols.iter().any(|c| c == "reactions_json"));
         assert!(cols.iter().any(|c| c == "attempt"));
+        assert!(cols.iter().any(|c| c == "channel_fingerprint"));
+        let loaded = load_all_messages(&conn).unwrap();
+        let held = &loaded["ch:0"][0];
+        assert!(held.channel_fingerprint.is_none());
+        assert!(held.error.as_deref().is_some_and(|s| s.contains("channel")));
         let rows = read_seq_order(&conn);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].1, "legacy-1");
-        assert_eq!(rows[0].2, 1_750_000_000);
-        assert_eq!(rows[0].3, 1);
+        assert_eq!(rows[0].2, 1_700_000_000);
+        assert_eq!(rows[0].3, 0);
     }
 
     #[test]
