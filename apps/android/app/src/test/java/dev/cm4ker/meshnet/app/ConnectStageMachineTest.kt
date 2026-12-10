@@ -5,6 +5,7 @@ import dev.cm4ker.meshnet.app.model.ConnectStageMachine
 import dev.cm4ker.meshnet.app.model.LinkReconnectState
 import dev.cm4ker.meshnet.app.model.SessionStatus
 import dev.cm4ker.meshnet.app.session.LogEntry
+import dev.cm4ker.meshnet.app.radio.RadioConnectFailure
 import dev.cm4ker.meshnet.app.session.ReconnectPolicy
 import dev.cm4ker.meshnet.app.text.OmmeshI18n
 import org.junit.Assert.assertEquals
@@ -110,7 +111,7 @@ class ConnectStageMachineTest {
         val (btState, btDelay) = ReconnectPolicy.nextDroppedState(
             prev = LinkReconnectState(attempt = 4),
             reason = "Bluetooth is off",
-            nowMs = 10_000L
+            nowMs = 10_000L, failure = RadioConnectFailure.BLUETOOTH_OFF
         )
         assertTrue(btState.dropped)
         assertTrue(btState.reconnecting)
@@ -124,7 +125,7 @@ class ConnectStageMachineTest {
         val (pairState, pairDelay) = ReconnectPolicy.nextDroppedState(
             prev = LinkReconnectState(attempt = 1),
             reason = "GATT insufficient authentication (status 5)",
-            nowMs = 20_000L
+            nowMs = 20_000L, failure = RadioConnectFailure.PAIRING
         )
         assertTrue(pairState.dropped)
         assertFalse(pairState.reconnecting)
@@ -133,11 +134,11 @@ class ConnectStageMachineTest {
         assertNull(pairState.nextRetryAtMs)
 
         // Initial 3-try policy retries ordinary drops up to attempt 3, stops early on btOff / pairing
-        assertTrue(ReconnectPolicy.shouldRetryInitialConnect(1, 3, "GATT timeout"))
-        assertTrue(ReconnectPolicy.shouldRetryInitialConnect(2, 3, "GATT timeout"))
-        assertFalse(ReconnectPolicy.shouldRetryInitialConnect(3, 3, "GATT timeout"))
-        assertFalse(ReconnectPolicy.shouldRetryInitialConnect(1, 3, "Bluetooth is off"))
-        assertFalse(ReconnectPolicy.shouldRetryInitialConnect(1, 3, "Device requires pairing"))
+        assertTrue(ReconnectPolicy.shouldRetryInitialConnect(1, 3, RadioConnectFailure.TRANSIENT))
+        assertTrue(ReconnectPolicy.shouldRetryInitialConnect(2, 3, RadioConnectFailure.TRANSIENT))
+        assertFalse(ReconnectPolicy.shouldRetryInitialConnect(3, 3, RadioConnectFailure.TRANSIENT))
+        assertFalse(ReconnectPolicy.shouldRetryInitialConnect(1, 3, RadioConnectFailure.BLUETOOTH_OFF))
+        assertFalse(ReconnectPolicy.shouldRetryInitialConnect(1, 3, RadioConnectFailure.PAIRING))
     }
 
     @Test

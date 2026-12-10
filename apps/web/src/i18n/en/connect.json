@@ -110,6 +110,8 @@
   "error.pickPort": "pick a port from the list",
   "error.typeAddress": "type the radio's address",
   "error.notAddress": "{address} is not an address",
+  "permission.allowBluetooth": "Allow Bluetooth",
+  "permission.openSettings": "Open app settings",
   "error.blePermission": "Bluetooth permission was not granted",
   "error.noGatt": "this device has no GATT server",
   "error.noStreams": "the port opened without streams",

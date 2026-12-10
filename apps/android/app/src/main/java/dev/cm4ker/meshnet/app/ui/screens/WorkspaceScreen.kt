@@ -399,6 +399,8 @@ fun WorkspaceScreen(
     incomingShare: Pair<Int, String>? = null,
     onConsumeIncomingShare: () -> Unit = {},
     linkState: LinkReconnectState = LinkReconnectState(),
+    onAllowBleConnection: () -> Unit = {},
+    permissionActionKey: String = "connect.permission.allowBluetooth",
     availableUpdate: UpdateReleaseInfo? = null,
     unseenNews: String? = null,
     onDismissNews: () -> Unit = {},
@@ -1479,7 +1481,8 @@ fun WorkspaceScreen(
         if (showOfflineBanner) {
             OfflineReconnectBanner(
                 linkState = linkState,
-                onTryNow = { controller?.reconnectNow() },
+                onTryNow = { if (linkState.needsBluetoothPermission) onAllowBleConnection() else controller?.reconnectNow() },
+                permissionActionKey = permissionActionKey,
                 onDisconnect = onDisconnect
             )
             HorizontalDivider(color = c.border, thickness = 1.dp)
@@ -1893,10 +1896,12 @@ fun WorkspaceScreen(
 private fun OfflineReconnectBanner(
     linkState: LinkReconnectState,
     onTryNow: () -> Unit,
+    permissionActionKey: String,
     onDisconnect: () -> Unit
 ) {
     val c = LocalOmmeshColors.current
     val statusText = when {
+        linkState.needsBluetoothPermission -> i18n("connect.error.blePermission")
         linkState.btOff -> i18n("connect.error.bluetoothOff")
         linkState.needsPairing -> linkState.lastError?.takeIf { it.isNotBlank() }?.let {
             i18n("connect.status.disconnectedWith", "error" to it)
@@ -1911,7 +1916,9 @@ private fun OfflineReconnectBanner(
         } ?: i18n("connect.status.disconnected")
     }
     val retryEnabled = !linkState.reconnecting || linkState.btOff || linkState.nextRetryAtMs != null
-    val retryLabel = if (!linkState.reconnecting && !linkState.btOff && !linkState.needsPairing) {
+    val retryLabel = if (linkState.needsBluetoothPermission) {
+        i18n(permissionActionKey)
+    } else if (!linkState.reconnecting && !linkState.btOff && !linkState.needsPairing) {
         i18n("connect.status.reconnect")
     } else {
         i18n("connect.status.tryNow")
@@ -1930,7 +1937,7 @@ private fun OfflineReconnectBanner(
         when {
             linkState.reconnecting && !linkState.btOff -> OmmeshSpinner(size = 14.dp, color = c.accent)
             linkState.btOff -> OmmeshIcon(OmmeshIcons.Bluetooth, tint = c.warning, size = 15.dp)
-            linkState.needsPairing -> OmmeshIcon(OmmeshIcons.Lock, tint = c.warning, size = 15.dp)
+            linkState.needsPairing || linkState.needsBluetoothPermission -> OmmeshIcon(OmmeshIcons.Lock, tint = c.warning, size = 15.dp)
             else -> OmmeshIcon(OmmeshIcons.Alert, tint = c.danger, size = 15.dp)
         }
         Text(

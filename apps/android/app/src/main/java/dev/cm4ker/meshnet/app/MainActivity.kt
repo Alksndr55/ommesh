@@ -5,6 +5,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
+import android.net.Uri
+import android.provider.Settings
 import android.content.res.Configuration
 import android.graphics.Point
 import android.os.Build
@@ -32,7 +34,6 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
@@ -47,6 +48,7 @@ import dev.cm4ker.meshnet.app.model.SessionStatus
 import dev.cm4ker.meshnet.app.radio.BleDeviceInfo
 import dev.cm4ker.meshnet.app.radio.BleDeviceRole
 import dev.cm4ker.meshnet.app.radio.BleScanner
+import dev.cm4ker.meshnet.app.radio.mayConnectBle
 import dev.cm4ker.meshnet.app.service.DirectShareManager
 import dev.cm4ker.meshnet.app.service.MeshRelayService
 import dev.cm4ker.meshnet.app.service.MessageNotifier
@@ -102,6 +104,25 @@ class MainActivity : ComponentActivity() {
     ) { granted ->
         if (granted.values.all { it }) {
             controller.startBleScan()
+        }
+    }
+
+    private var openBluetoothSettings by mutableStateOf(false)
+    private val connectPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        openBluetoothSettings = !granted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            !shouldShowRequestPermissionRationale(Manifest.permission.BLUETOOTH_CONNECT)
+        if (granted) controller.resumeAfterBlePermission()
+    }
+
+    private fun allowSavedBleConnection() {
+        // This is invoked only by a user action, never by startup or a background retry.
+        if (mayConnectBle(this)) controller.resumeAfterBlePermission()
+        else if (openBluetoothSettings) {
+            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)))
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            connectPermissionLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
         }
     }
 
@@ -187,6 +208,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (mayConnectBle(this)) openBluetoothSettings = false
         locationEnabledFlow.value = BleScanner.isLocationEnabled(this)
         if (::controller.isInitialized) {
             controller.onAppForeground()
@@ -247,7 +269,8 @@ class MainActivity : ComponentActivity() {
             val locationEnabled by locationEnabledFlow.collectAsState()
             val newBuildState by UpdateChecker.state.collectAsState()
 
-            var autoConnectAttempted by rememberSaveable { mutableStateOf(false) }
+            val permissionActionKey = if (openBluetoothSettings) "connect.permission.openSettings"
+                else "connect.permission.allowBluetooth"
             var legacyTcpVersion by remember { mutableIntStateOf(0) }
             var migrationRevision by remember { mutableIntStateOf(0) }
             var migratingFromCapacitor by remember {
@@ -538,8 +561,8 @@ class MainActivity : ComponentActivity() {
                     if (parityReq != null) return@LaunchedEffect
                     val currentAutoConnect = AppSettingsStore.current.autoConnect
                     val currentLastRadio = loadLastRadio(prefs)
-                    if (!autoConnectAttempted && currentAutoConnect && !connected && !connecting && !connectStage.isInProgress && !linkState.dropped) {
-                        autoConnectAttempted = true
+                    if (currentAutoConnect && !connected && !connecting && !connectStage.isInProgress &&
+                        !linkState.dropped && controller.claimStartupAutoConnect()) {
                         val resumedCached = controller.resumeCachedLastRadio()
                         if (!resumedCached && currentLastRadio != null) {
                             connectToLast(currentLastRadio)
@@ -597,6 +620,8 @@ class MainActivity : ComponentActivity() {
                         onConnectLast = { connectToLast(lastRadio) },
                         onCancelConnect = { controller.disconnect(null) },
                         linkState = linkState,
+                        onAllowBleConnection = ::allowSavedBleConnection,
+                        permissionActionKey = permissionActionKey,
                         activeTargetLabel = activeTargetLabel,
                         rememberedBle = appPrefs.rememberedBle,
                         rememberedTcpEntries = appPrefs.rememberedTcp,
@@ -743,15 +768,14 @@ class MainActivity : ComponentActivity() {
                         onPeerDataRouteStatus = { peerPrefix ->
                             controller.peerDataRouteStatus(peerPrefix)
                         },
-                        onDisconnect = {
-                            autoConnectAttempted = true
-                            controller.disconnect(null)
-                        },
+                        onDisconnect = { controller.disconnect(null) },
                         parityRoute = parityRoute,
                         openConversationRequest = notifConv,
                         incomingShare = incomingShareText.collectAsState().value,
                         onConsumeIncomingShare = { incomingShareText.value = null },
                         linkState = linkState,
+                        onAllowBleConnection = ::allowSavedBleConnection,
+                        permissionActionKey = permissionActionKey,
                         availableUpdate = availableUpdate,
                         unseenNews = unseenNews,
                         onDismissNews = {

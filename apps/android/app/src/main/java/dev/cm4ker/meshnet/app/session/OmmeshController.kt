@@ -34,6 +34,9 @@ import dev.cm4ker.meshnet.app.radio.BleRelayServer
 import dev.cm4ker.meshnet.app.radio.BleScanner
 import dev.cm4ker.meshnet.app.radio.BleTransport
 import dev.cm4ker.meshnet.app.radio.DemoTransport
+import dev.cm4ker.meshnet.app.radio.RadioConnectFailure
+import dev.cm4ker.meshnet.app.radio.mayConnectBle
+import dev.cm4ker.meshnet.app.radio.radioConnectFailure
 import dev.cm4ker.meshnet.app.radio.RadioTransport
 import dev.cm4ker.meshnet.app.radio.RelayServerState
 import dev.cm4ker.meshnet.app.radio.TcpTransport
@@ -103,8 +106,8 @@ interface RadioRelayBridge {
 }
 
 /**
- * Pure reconnect, backoff, error classification, and discovery-formatting policy matched 1-to-1
- * with Web `apps/web/src/lib/link.ts` and `apps/web/src/lib/geo.ts`.
+ * Native reconnect and discovery-formatting policy. Retry decisions use typed transport
+ * failures; localized text and radio/host names are for display only.
  */
 object ReconnectPolicy {
     const val CONNECT_TRIES = 3
@@ -120,50 +123,30 @@ object ReconnectPolicy {
         return minOf(RETRY_MAX_MS, exp)
     }
 
-    fun isBluetoothOffError(reason: String?): Boolean {
-        if (reason.isNullOrBlank()) return false
-        val low = reason.lowercase(Locale.ROOT)
-        return low.contains("bluetooth is off") ||
-            low.contains("bluetooth off") ||
-            low.contains("bluetooth выключен") ||
-            low.contains("adapter is disabled") ||
-            low.contains("bt_off")
-    }
+    internal fun mayResumePermissionBlockedLink(isBle: Boolean, state: LinkReconnectState, granted: Boolean): Boolean =
+        isBle && state.needsBluetoothPermission && granted
 
-    fun isNeedsPairingError(reason: String?): Boolean {
-        if (reason.isNullOrBlank()) return false
-        val low = reason.lowercase(Locale.ROOT)
-        return low.contains("pair") ||
-            low.contains("bond") ||
-            low.contains("insufficient authentication") ||
-            low.contains("authentication") ||
-            low.contains("status 5") ||
-            low.contains("status 137") ||
-            low.contains("unpaired") ||
-            low.contains("pin")
-    }
-
-    fun shouldRetryInitialConnect(tryNo: Int, maxTries: Int, reason: String?): Boolean {
-        if (tryNo >= maxTries) return false
-        if (isBluetoothOffError(reason) || isNeedsPairingError(reason)) return false
-        return true
-    }
+    fun shouldRetryInitialConnect(tryNo: Int, maxTries: Int, failure: RadioConnectFailure): Boolean =
+        tryNo < maxTries && failure == RadioConnectFailure.TRANSIENT
 
     fun nextDroppedState(
         prev: LinkReconnectState,
         reason: String?,
-        nowMs: Long
+        nowMs: Long,
+        failure: RadioConnectFailure
     ): Pair<LinkReconnectState, Long?> {
-        val btOff = isBluetoothOffError(reason)
-        val needsPair = isNeedsPairingError(reason)
-        if (needsPair) {
+        val btOff = failure == RadioConnectFailure.BLUETOOTH_OFF
+        val needsPair = failure == RadioConnectFailure.PAIRING
+        val needsPermission = failure == RadioConnectFailure.BLUETOOTH_PERMISSION
+        if (needsPair || needsPermission) {
             return LinkReconnectState(
                 dropped = true,
                 reconnecting = false,
                 attempt = 0,
                 nextRetryAtMs = null,
                 btOff = false,
-                needsPairing = true,
+                needsPairing = needsPair,
+                needsBluetoothPermission = needsPermission,
                 connectTry = 0,
                 connectMaxTries = CONNECT_TRIES,
                 lastError = reason
@@ -403,6 +386,7 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
         )
     }
 
+    private val startupAutoConnect = StartupAutoConnectGate()
     private val connectAttemptSeq = AtomicLong(0L)
     private var suppressSnapshotError = false
     private var connectDoneRunnable: Runnable? = null
@@ -875,7 +859,20 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
         disconnect(null)
     }
 
-    /** Called by MainActivity when the app returns to the foreground. */
+    fun claimStartupAutoConnect(): Boolean = startupAutoConnect.claim()
+
+    /** Called after an explicit grant (or from Settings). Never requests permissions itself. */
+    fun resumeAfterBlePermission() {
+        sessionHandler.post { resumeAfterBlePermissionOnWorker() }
+    }
+
+    private fun resumeAfterBlePermissionOnWorker() {
+        val eligible = ReconnectPolicy.mayResumePermissionBlockedLink(
+            wantedTarget is ConnectTarget.Ble, _linkState.value, mayConnectBle(appContext)
+        )
+        if (eligible) reconnectNowOnWorker()
+    }
+
     fun onAppForeground() {
         val wasForeground = _isAppForeground.value
         _isAppForeground.value = true
@@ -891,6 +888,9 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
             if (cachedMeta.status == SessionStatus.READY) {
                 syncMessagesOnWorker()
                 syncPeerDataOnWorker()
+            }
+            if (_linkState.value.needsBluetoothPermission) {
+                resumeAfterBlePermissionOnWorker()
             } else if (_linkState.value.dropped && retryRunnable != null) {
                 reconnectNowOnWorker()
             }
@@ -1092,6 +1092,7 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
     }
 
     private fun connectTarget(target: ConnectTarget, dropped: Boolean) {
+        startupAutoConnect.claim()
         val attemptId = connectAttemptSeq.incrementAndGet()
         val maxTries = if (target is ConnectTarget.Demo) 1 else ReconnectPolicy.CONNECT_TRIES
         _activeTargetLabel.value = target.label
@@ -1169,7 +1170,8 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
                 dropped = true,
                 reconnecting = true,
                 nextRetryAtMs = null,
-                needsPairing = false
+                needsPairing = false,
+                needsBluetoothPermission = false
             )
         }
 
@@ -1300,7 +1302,8 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
                         maxTries = maxTries,
                         dropped = dropped,
                         reachedReadyThisAttempt = currentAttemptReachedReady,
-                        reason = reason
+                        reason = reason,
+                        failure = radioConnectFailure(target is ConnectTarget.Ble, next.lastError)
                     )
                 }
             }
@@ -1314,7 +1317,8 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
         maxTries: Int,
         dropped: Boolean,
         reachedReadyThisAttempt: Boolean,
-        reason: String?
+        reason: String?,
+        failure: RadioConnectFailure = RadioConnectFailure.TRANSIENT
     ) {
         cancelConnectDoneBeatOnWorker()
         cancelOpenTimeoutOnWorker()
@@ -1346,15 +1350,21 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
             val (nextLinkState, delayMs) = ReconnectPolicy.nextDroppedState(
                 prev = _linkState.value,
                 reason = reason,
-                nowMs = System.currentTimeMillis()
+                nowMs = System.currentTimeMillis(),
+                failure = failure
             )
             _linkState.value = nextLinkState
-            MeshRelayService.update(
-                context = appContext,
-                radioLabel = currentRadioNotificationLabel(),
-                reconnecting = true,
-                sharingState = currentSharingServiceState()
-            )
+            if (!nextLinkState.needsBluetoothPermission) {
+                MeshRelayService.update(
+                    context = appContext,
+                    radioLabel = currentRadioNotificationLabel(),
+                    reconnecting = true,
+                    sharingState = currentSharingServiceState()
+                )
+            } else {
+                // A foreground permission action is needed; no background retry is running.
+                MeshRelayService.stop(appContext)
+            }
             if (delayMs != null) {
                 val r = Runnable {
                     retryRunnable = null
@@ -1376,7 +1386,7 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
         MeshRelayService.stop(appContext)
         relayBridge?.onRadioDisconnected()
 
-        if (!wasDroppedOrOnline && ReconnectPolicy.shouldRetryInitialConnect(tryNo, maxTries, reason)) {
+        if (!wasDroppedOrOnline && ReconnectPolicy.shouldRetryInitialConnect(tryNo, maxTries, failure)) {
             appendLog("Attempt $tryNo/$maxTries failed${reason?.let { ": $it" } ?: ""}, retrying…")
             executeOnWorker(requireSession().disconnect(null, System.currentTimeMillis()))
             val nextTry = tryNo + 1
@@ -1402,8 +1412,9 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
             reconnecting = false,
             attempt = 0,
             nextRetryAtMs = null,
-            btOff = ReconnectPolicy.isBluetoothOffError(reason),
-            needsPairing = ReconnectPolicy.isNeedsPairingError(reason),
+            btOff = failure == RadioConnectFailure.BLUETOOTH_OFF,
+            needsPairing = failure == RadioConnectFailure.PAIRING,
+            needsBluetoothPermission = failure == RadioConnectFailure.BLUETOOTH_PERMISSION,
             connectTry = 0,
             connectMaxTries = maxTries,
             lastError = reason
@@ -1502,6 +1513,7 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
     }
 
     fun disconnect(reason: String? = null) {
+        startupAutoConnect.claim()
         val attemptId = connectAttemptSeq.incrementAndGet()
         _connecting.value = false
         _connectStage.value = ConnectStage.IDLE

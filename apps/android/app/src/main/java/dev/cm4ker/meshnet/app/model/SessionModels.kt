@@ -940,7 +940,8 @@ data class LinkReconnectState(
     val needsPairing: Boolean = false,
     val connectTry: Int = 0,
     val connectMaxTries: Int = 3,
-    val lastError: String? = null
+    val lastError: String? = null,
+    val needsBluetoothPermission: Boolean = false
 )
 
 enum class RelayShareStatus {

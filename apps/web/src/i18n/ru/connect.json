@@ -110,6 +110,8 @@
   "error.pickPort": "выберите порт в списке",
   "error.typeAddress": "введите адрес радио",
   "error.notAddress": "{address} — не адрес",
+  "permission.allowBluetooth": "Разрешить Bluetooth",
+  "permission.openSettings": "Настройки приложения",
   "error.blePermission": "Нет разрешения на Bluetooth",
   "error.noGatt": "у этого устройства нет GATT-сервера",
   "error.noStreams": "порт открылся без потоков",

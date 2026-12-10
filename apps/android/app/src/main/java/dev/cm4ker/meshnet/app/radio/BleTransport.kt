@@ -436,6 +436,10 @@ class BleTransport(
         onFrameCb = onFrame
         onClosedCb = onClosed
         lastError = null
+        if (!mayConnectBle(context)) {
+            failWith(BleConnectPermissionException())
+            return
+        }
 
         val manager = context.getSystemService(BluetoothManager::class.java)
         val adapter = manager?.adapter
@@ -477,7 +481,7 @@ class BleTransport(
             }
             gatt = next
         } catch (se: SecurityException) {
-            failWith(TransportException(OmmeshI18n.t("connect.error.blePermission"), se))
+            failWith(BleConnectPermissionException(se))
         } catch (t: Throwable) {
             failWith(TransportException(t.message ?: OmmeshI18n.t("connect.error.linkDropped"), t))
         }
