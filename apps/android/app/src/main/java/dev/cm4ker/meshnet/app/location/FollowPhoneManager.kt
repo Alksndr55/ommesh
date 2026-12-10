@@ -4,6 +4,7 @@ import android.content.Context
 import dev.cm4ker.meshnet.app.model.SessionSnapshot
 import dev.cm4ker.meshnet.app.model.SessionStatus
 import dev.cm4ker.meshnet.app.session.AppSettingsStore
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -51,6 +52,7 @@ object FollowPhoneManager {
     const val FOLLOW_EVERY_MS = 5L * 60_000L
     const val FOLLOW_ACCURACY_M = 100.0
     const val RETRY_MS = 30_000L
+    const val FOLLOW_FIX_MAX_AGE_MS = 30_000L
 
     /** Pure port of `followStep` in `apps/web/src/lib/followPhone.ts`. */
     fun followStep(
@@ -60,7 +62,10 @@ object FollowPhoneManager {
         lastWriteMs: Long?,
         nowMs: Long
     ): FollowStep {
-        if (fix.accuracy.toDouble() > FOLLOW_ACCURACY_M) return FollowStep.ROUGH
+        if (!isFollowFixFresh(fix.atMs, nowMs, FOLLOW_FIX_MAX_AGE_MS)) return FollowStep.WAIT
+        if (!fix.accuracy.isFinite() || fix.accuracy < 0f ||
+            fix.accuracy.toDouble() > FOLLOW_ACCURACY_M
+        ) return FollowStep.ROUGH
         if (radioLat != null &&
             radioLon != null &&
             hasValidCoords(radioLat, radioLon) &&
@@ -140,7 +145,8 @@ object FollowPhoneManager {
     fun attach(
         context: Context,
         snapshotFlow: StateFlow<SessionSnapshot>,
-        onWriteLocation: suspend (lat: Double, lon: Double) -> Unit,
+        foregroundFlow: StateFlow<Boolean>,
+        onWriteLocation: suspend (radioKey: String, lat: Double, lon: Double) -> Boolean,
         onFetchCustomVars: (suspend () -> Map<String, String>?)? = null,
         onPermissionDenied: (() -> Unit)? = null,
         scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -150,10 +156,10 @@ object FollowPhoneManager {
         var askedGpsKey: String? = null
 
         val job: Job = scope.launch {
-            combine(snapshotFlow, PhoneLocationStore.state, AppSettingsStore.prefs) { snap, loc, _ ->
-                snap to loc
-            }.collect { (snap, loc) ->
-                val connectedKey = if (snap.status == SessionStatus.READY) snap.selfInfo?.publicKey?.takeIf { it.isNotEmpty() } else null
+            combine(snapshotFlow, PhoneLocationStore.state, AppSettingsStore.prefs, foregroundFlow) { snap, loc, _, visible ->
+                Triple(snap, loc, visible)
+            }.collect { (snap, loc, visible) ->
+                val connectedKey = if (visible && snap.status == SessionStatus.READY) snap.selfInfo?.publicKey?.takeIf { it.isNotEmpty() } else null
                 if (connectedKey != askedGpsKey) {
                     askedGpsKey = connectedKey
                     if (connectedKey != null && onFetchCustomVars != null) {
@@ -166,7 +172,7 @@ object FollowPhoneManager {
                     }
                 }
 
-                val followerKey = shouldFollow(snap)
+                val followerKey = if (visible) shouldFollow(snap) else null
                 if (followerKey != null && releaseWatch == null) {
                     releaseWatch = PhoneLocationStore.startWatch(appCtx, highFrequency = false)
                 } else if (followerKey == null && releaseWatch != null) {
@@ -182,6 +188,7 @@ object FollowPhoneManager {
                     return@collect
                 }
 
+                if (loc.problem != null) return@collect
                 val fix = loc.fix ?: return@collect
                 val self = snap.selfInfo ?: return@collect
                 val nowMs = System.currentTimeMillis()
@@ -194,7 +201,7 @@ object FollowPhoneManager {
                         lastWriteMs = wroteByRadio[followerKey]?.atMs,
                         nowMs = nowMs
                     )
-                    val isRough = if (step == FollowStep.ROUGH) fix.accuracy.roundToInt() else null
+                    val isRough = if (step == FollowStep.ROUGH && fix.accuracy.isFinite()) fix.accuracy.roundToInt() else null
                     if (roughByRadio[followerKey] != isRough) {
                         if (isRough == null) roughByRadio.remove(followerKey) else roughByRadio[followerKey] = isRough
                         publishLocked(followerKey)
@@ -207,17 +214,27 @@ object FollowPhoneManager {
                 }
 
                 if (shouldAttempt) {
-                    val lat = roundCoord6(fix.lat)
-                    val lon = roundCoord6(fix.lon)
-                    val ok = runCatching { onWriteLocation(lat, lon) }.isSuccess
-                    synchronized(lock) {
-                        writing = false
-                        if (ok) {
-                            wroteByRadio[followerKey] = FollowWriteRecord(nowMs, fix.accuracy.roundToInt())
-                            failedAtByRadio.remove(followerKey)
-                            publishLocked(followerKey)
-                        } else {
-                            failedAtByRadio[followerKey] = nowMs
+                    launch {
+                        val lat = roundCoord6(fix.lat)
+                        val lon = roundCoord6(fix.lon)
+                        try {
+                            val ok = onWriteLocation(followerKey, lat, lon)
+                            val resultAt = System.currentTimeMillis()
+                            synchronized(lock) {
+                                if (ok) {
+                                    wroteByRadio[followerKey] = FollowWriteRecord(resultAt, fix.accuracy.roundToInt())
+                                    failedAtByRadio.remove(followerKey)
+                                    publishLocked(followerKey)
+                                } else {
+                                    failedAtByRadio[followerKey] = resultAt
+                                }
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            synchronized(lock) { failedAtByRadio[followerKey] = System.currentTimeMillis() }
+                        } finally {
+                            synchronized(lock) { writing = false }
                         }
                     }
                 }

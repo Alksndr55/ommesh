@@ -63,7 +63,9 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -436,7 +438,8 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
         followPhoneStop = FollowPhoneManager.attach(
             context = appContext,
             snapshotFlow = snapshot,
-            onWriteLocation = { lat, lon -> setAdvertLatLon(lat, lon) },
+            foregroundFlow = isAppForeground,
+            onWriteLocation = ::setFollowPhonePosition,
             onFetchCustomVars = {
                 refreshCustomVars()
                 snapshot.value.customVars
@@ -2400,6 +2403,32 @@ class OmmeshController(private val appContext: Context) : RoutingBackend {
             executeOnWorker(requireSession().setTxPower(dbm.toByte(), System.currentTimeMillis()))
         }
     }
+
+    /** For automatic updates only: guard the target at dispatch and wait for its normal response. */
+    private suspend fun setFollowPhonePosition(radioKey: String, lat: Double, lon: Double): Boolean =
+        withTimeoutOrNull(7_500L) {
+            val submitted = CompletableDeferred<Boolean>()
+            if (!sessionHandler.post {
+                val matches = FollowPhoneManager.shouldFollow(snapshot.value) == radioKey &&
+                    cachedMeta.selfInfo?.publicKey == radioKey
+                if (!_isAppForeground.value || transport == null || !matches) {
+                    submitted.complete(false)
+                } else {
+                    val actions = requireSession().setAdvertLatLon(lat, lon, System.currentTimeMillis())
+                    executeOnWorker(actions)
+                    submitted.complete(true)
+                }
+            } || !submitted.await()) return@withTimeoutOrNull false
+
+            // Rust only updates SELF_INFO position for this command after the radio answers OK.
+            // Observe the active matching session, not successful enqueue or raw write.
+            val report = snapshot.first { state ->
+                val self = state.selfInfo
+                state.status != SessionStatus.READY || self?.publicKey != radioKey ||
+                    (kotlin.math.abs(self.lat - lat) < 0.000002 && kotlin.math.abs(self.lon - lon) < 0.000002)
+            }
+            report.status == SessionStatus.READY && report.selfInfo?.publicKey == radioKey
+        } ?: false
 
     fun setAdvertLatLon(lat: Double, lon: Double) {
         appendLog("Координаты радио: $lat, $lon")
