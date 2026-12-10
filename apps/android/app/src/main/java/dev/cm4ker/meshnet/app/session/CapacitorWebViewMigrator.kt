@@ -1280,6 +1280,10 @@ object CapacitorWebViewMigrator {
     private const val KEY_MIGRATED_V2 = "capacitor_migrated_v2"
     private const val KEY_MIGRATED = "capacitor_migrated_v3"
     private const val KEY_ATTEMPTS = "capacitor_migration_attempts_v3"
+    /** These describe the install's migration state, not user preferences. */
+    internal fun ownsMigrationState(key: String): Boolean =
+        key == KEY_MIGRATED_V1 || key == KEY_MIGRATED_V2 || key == KEY_MIGRATED || key == KEY_ATTEMPTS
+
     private const val MAX_ATTEMPTS = 3
     private const val MIGRATION_URL = "https://localhost/__ommesh_migrate__"
     private const val MIGRATION_LS_ONLY_URL = "https://localhost/__ommesh_migrate_ls__"

@@ -1286,6 +1286,7 @@ object AppSettingsStore {
             try {
                 val editor = prefs.edit()
                 for (key in prefs.all.keys) {
+                    if (CapacitorWebViewMigrator.ownsMigrationState(key)) continue
                     if (!clearNodePasswords && key.startsWith(PREFIX_NODE_PWD)) continue
                     editor.remove(key)
                 }
