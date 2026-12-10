@@ -113,6 +113,8 @@ import kotlin.math.roundToInt
 private const val PREF_MOVES_JSON = "ommesh_radio_moves_json"
 private const val PREF_BLANK_SEEN_JSON = "ommesh_blank_seen_json"
 private const val PREF_KEY_SAVED_JSON = "ommesh_key_saved_at_json"
+// Old backup timestamps were written even when the file chooser was cancelled.
+private const val VERIFIED_FULL_BACKUP_PREFIX = "verified_full_backup_at:"
 
 internal fun recordRadioMove(context: Context, key: String, board: String) {
     if (key.isBlank()) return
@@ -181,6 +183,17 @@ private fun recordKeySavedAt(context: Context, key: String, atMs: Long = System.
     root.put(key.lowercase(Locale.ROOT), atMs)
     sp.edit().putString(PREF_KEY_SAVED_JSON, root.toString()).apply()
 }
+
+internal fun readVerifiedFullBackupAt(context: Context, key: String): Long? =
+    context.getSharedPreferences(AppSettingsStore.PREFS_NAME, Context.MODE_PRIVATE)
+        .getLong(VERIFIED_FULL_BACKUP_PREFIX + key.lowercase(Locale.ROOT), 0L)
+        .takeIf { it > 0L }
+
+private data class PendingBackupDocument(
+    val payload: String,
+    val radioKey: String?,
+    val hasValidatedKey: Boolean = false
+)
 
 @Composable
 internal fun MovedOrBlankStrip(
@@ -317,7 +330,8 @@ internal fun BackupSubPage(
     val self = snapshot.selfInfo
     val online = snapshot.status == SessionStatus.READY
 
-    var pendingBackupJson by remember { mutableStateOf<String?>(null) }
+    var pendingBackup by remember { mutableStateOf<PendingBackupDocument?>(null) }
+    var pendingKey by remember { mutableStateOf<PendingBackupDocument?>(null) }
     var exporting by remember { mutableStateOf(false) }
     var pendingSaveKey by remember { mutableStateOf(false) }
     var keySavedTick by remember { mutableIntStateOf(0) }
@@ -325,17 +339,23 @@ internal fun BackupSubPage(
     val saveBackupLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/json")
     ) { uri ->
-        val json = pendingBackupJson
-        pendingBackupJson = null
-        if (uri != null && json != null) {
-            val ok = runCatching {
-                context.contentResolver.openOutputStream(uri)?.use { it.write(json.toByteArray(Charsets.UTF_8)) }
-                true
-            }.getOrDefault(false)
-            if (ok) {
-                val hasKey = runCatching { JSONObject(json).has("key") && !JSONObject(json).isNull("key") }.getOrDefault(false)
+        val doc = pendingBackup
+        pendingBackup = null
+        if (uri != null && doc != null) {
+            val written = writeBackupDocument(doc.payload) { context.contentResolver.openOutputStream(uri) }
+            if (!written) {
+                onShowToast(OmmeshI18n.t("radio.backup.androidSaveFailed"))
+            } else {
+                val now = System.currentTimeMillis()
+                doc.radioKey?.let { key ->
+                    if (doc.hasValidatedKey) {
+                        context.getSharedPreferences(AppSettingsStore.PREFS_NAME, Context.MODE_PRIVATE).edit()
+                            .putLong(VERIFIED_FULL_BACKUP_PREFIX + key.lowercase(Locale.ROOT), now).apply()
+                    }
+                    AppSettingsStore.setLastBackupAt(key, now)
+                }
                 onShowToast(
-                    OmmeshI18n.t(if (hasKey) "radio.backup.downloaded" else "radio.backup.savedKeyless")
+                    OmmeshI18n.t(if (doc.hasValidatedKey) "radio.backup.downloaded" else "radio.backup.androidSavedWithoutKey")
                 )
             }
         }
@@ -344,38 +364,43 @@ internal fun BackupSubPage(
     val saveKeyLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/json")
     ) { uri ->
-        val hex = snapshot.exportedPrivateKey
-        if (uri != null && !hex.isNullOrBlank() && self != null) {
-            val payload = JSONObject()
-                .put("format", MeshProtocolConsts.KEY_FORMAT)
-                .put("version", MeshProtocolConsts.KEY_VERSION)
-                .put(
-                    "saved",
-                    SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
-                        timeZone = TimeZone.getTimeZone("UTC")
-                    }.format(Date())
-                )
-                .put("by", "Ommesh ${BuildConfig.VERSION_NAME}")
-                .put("name", self.name)
-                .put("publicKey", self.publicKey)
-                .put("privateKey", hex)
-                .toString(2) + "\n"
-            val ok = runCatching {
-                context.contentResolver.openOutputStream(uri)?.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
-                true
-            }.getOrDefault(false)
-            if (ok) {
-                recordKeySavedAt(context, self.publicKey)
+        val doc = pendingKey
+        pendingKey = null
+        if (uri != null && doc != null) {
+            if (writeBackupDocument(doc.payload) { context.contentResolver.openOutputStream(uri) }) {
+                doc.radioKey?.let { recordKeySavedAt(context, it) }
                 keySavedTick++
                 onShowToast(OmmeshI18n.t("radio.key.downloaded"))
+            } else {
+                onShowToast(OmmeshI18n.t("radio.backup.androidSaveFailed"))
             }
         }
     }
 
+    fun launchSaveKey(name: String, publicKey: String, privateKey: String) {
+        val payload = JSONObject()
+            .put("format", MeshProtocolConsts.KEY_FORMAT)
+            .put("version", MeshProtocolConsts.KEY_VERSION)
+            .put(
+                "saved",
+                SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
+                    timeZone = TimeZone.getTimeZone("UTC")
+                }.format(Date())
+            )
+            .put("by", "Ommesh ${BuildConfig.VERSION_NAME}")
+            .put("name", name)
+            .put("publicKey", publicKey)
+            .put("privateKey", privateKey)
+            .toString(2) + "\n"
+        pendingKey = PendingBackupDocument(payload, publicKey)
+        saveKeyLauncher.launch(safeExportFileName("ommesh-key", name))
+    }
+
     LaunchedEffect(snapshot.exportedPrivateKey, pendingSaveKey) {
-        if (pendingSaveKey && !snapshot.exportedPrivateKey.isNullOrBlank() && self != null) {
+        val key = snapshot.exportedPrivateKey
+        if (pendingSaveKey && !key.isNullOrBlank() && self != null) {
             pendingSaveKey = false
-            saveKeyLauncher.launch(safeExportFileName("ommesh-key", self.name))
+            launchSaveKey(self.name, self.publicKey, key)
         }
     }
 
@@ -417,15 +442,20 @@ internal fun BackupSubPage(
                 hint = summaryParts,
                 icon = OmmeshIcons.Down,
                 busy = exporting,
-                disabled = !online || self == null || exporting,
+                disabled = !online || self == null || exporting || pendingBackup != null,
                 onClick = {
-                    val radioName = self?.name ?: "radio"
+                    val radio = self ?: return@OmmeshActionRow
+                    val radioName = radio.name
                     exporting = true
                     if (controller != null) {
-                        controller.exportFullBackupJson { json ->
+                        controller.exportFullBackupJson { json, plan ->
                             exporting = false
-                            if (!json.isNullOrBlank()) {
-                                pendingBackupJson = json
+                            if (json == null || plan == null ||
+                                !plan.radioKey.equals(radio.publicKey, ignoreCase = true)
+                            ) {
+                                onShowToast(OmmeshI18n.t("radio.backup.androidSaveFailed"))
+                            } else {
+                                pendingBackup = PendingBackupDocument(json, plan.radioKey, plan.hasPrivateKey)
                                 saveBackupLauncher.launch(safeExportFileName("ommesh-backup", radioName))
                             }
                         }
@@ -433,8 +463,10 @@ internal fun BackupSubPage(
                         onExportHistoryJson { json ->
                             exporting = false
                             if (!json.isNullOrBlank()) {
-                                pendingBackupJson = json
+                                pendingBackup = PendingBackupDocument(json, null)
                                 saveBackupLauncher.launch(safeExportFileName("ommesh-backup", radioName))
+                            } else {
+                                onShowToast(OmmeshI18n.t("radio.backup.androidSaveFailed"))
                             }
                         }
                     }
@@ -460,11 +492,12 @@ internal fun BackupSubPage(
                 hint = keySavedAt?.let { i18n("radio.key.savedOn", "when" to formatAgoPhrase(it)) }
                     ?: i18n("radio.key.neverSaved"),
                 busy = pendingSaveKey,
-                disabled = !online || self == null || controller == null || pendingSaveKey,
+                disabled = !online || self == null || controller == null || pendingSaveKey || pendingKey != null,
                 onClick = {
                     val s = self ?: return@OmmeshActionRow
-                    if (!snapshot.exportedPrivateKey.isNullOrBlank()) {
-                        saveKeyLauncher.launch(safeExportFileName("ommesh-key", s.name))
+                    val key = snapshot.exportedPrivateKey
+                    if (!key.isNullOrBlank()) {
+                        launchSaveKey(s.name, s.publicKey, key)
                     } else {
                         pendingSaveKey = true
                         controller?.exportPrivateKey()
