@@ -121,6 +121,7 @@ data class AppSettings(
 enum class SettingsSubPage(val titleKey: String) {
     NAME("radio.titles.name"),
     FREQUENCY("radio.titles.frequency"),
+    COMPANION_ALERTS("radio.titles.companionAlerts"),
     READINGS("radio.titles.readings"),
     PRIVACY("radio.titles.privacy"),
     TRUSTED("radio.titles.trusted"),
@@ -324,7 +325,12 @@ fun RadioScreen(
                 Column(modifier = Modifier.fillMaxSize()) {
                     OmmeshScreenHead(
                         title = open.title,
-                        onBack = ::goBack
+                        onBack = ::goBack,
+                        actions = {
+                            if (open == SettingsSubPage.COMPANION_ALERTS) {
+                                CompanionBuzzerHeaderAction(snapshot, controller)
+                            }
+                        }
                     )
                     key(open) {
                         val subPadding = when (open) {
@@ -349,6 +355,7 @@ fun RadioScreen(
                                 onSetNodeName = onSetNodeName,
                                 onShowToast = { showToast(it) }
                             )
+                            SettingsSubPage.COMPANION_ALERTS -> CompanionAlertsSubPage(snapshot, controller)
                             SettingsSubPage.FREQUENCY -> FrequencySubPage(
                                 snapshot = snapshot,
                                 controller = controller,
@@ -903,6 +910,12 @@ private fun RadioHomeView(
                     label = i18n("radio.titles.frequency"),
                     value = presetPowerValue,
                     onClick = { onOpenPage(SettingsSubPage.FREQUENCY, null) }
+                )
+                OmmeshRowDivider()
+                OmmeshLinkRow(
+                    icon = OmmeshIcons.Bell,
+                    label = i18n("radio.titles.companionAlerts"),
+                    onClick = { onOpenPage(SettingsSubPage.COMPANION_ALERTS, null) }
                 )
                 OmmeshRowDivider()
                 OmmeshLinkRow(
