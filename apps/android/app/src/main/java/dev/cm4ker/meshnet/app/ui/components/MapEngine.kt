@@ -68,9 +68,8 @@ class MapCameraState(
     fun project(targetLat: Double, targetLon: Double, viewW: Float, viewH: Float, density: Float): Offset {
         val z = zoom.coerceIn(MIN_ZOOM, MAX_ZOOM)
         val tilePx = 256.0 * density
-        val cTx = OsmTileCache.lonToTileX(lon, z)
         val cTy = OsmTileCache.latToTileY(lat, z)
-        val dx = ((OsmTileCache.lonToTileX(targetLon, z) - cTx) * tilePx).toFloat()
+        val dx = (mapLongitudeDelta(lon, targetLon) * (2.0.pow(z) / 360.0) * tilePx).toFloat()
         val dy = ((OsmTileCache.latToTileY(targetLat, z) - cTy) * tilePx).toFloat()
         if (abs(bearing) < 0.05) {
             return Offset(viewW / 2f + dx, viewH / 2f + dy)
@@ -267,6 +266,7 @@ class MapCameraState(
         }
         val startLat = lat
         val startLon = lon
+        val deltaLon = mapLongitudeDelta(startLon, dstLon)
         val startZoom = zoom
         val startBearing = normBearing(bearing)
         var deltaBearing = dstBearing - startBearing
@@ -277,7 +277,7 @@ class MapCameraState(
             anim.animateTo(1f, tween(durationMs, easing = easing)) {
                 val t = value.toDouble()
                 lat = startLat + (dstLat - startLat) * t
-                lon = startLon + (dstLon - startLon) * t
+                lon = wrapMapLongitude(startLon + deltaLon * t)
                 zoom = startZoom + (z - startZoom) * t
                 bearing = normBearing(startBearing + deltaBearing * t)
             }
@@ -340,15 +340,12 @@ class MapCameraState(
         }
         val minLat = pts.minOf { it.lat }
         val maxLat = pts.maxOf { it.lat }
-        val minLon = pts.minOf { it.lon }
-        val maxLon = pts.maxOf { it.lon }
-        val minMx = OsmTileCache.lonToTileX(minLon, 0.0)
-        val maxMx = OsmTileCache.lonToTileX(maxLon, 0.0)
+        val lonArc = mapLongitudeArc(pts.map { it.lon })
         val minMy = OsmTileCache.latToTileY(maxLat, 0.0)
         val maxMy = OsmTileCache.latToTileY(minLat, 0.0)
-        val midLon = OsmTileCache.tileXToLon((minMx + maxMx) / 2.0, 0.0)
+        val midLon = lonArc.center
         val midLat = OsmTileCache.tileYToLat((minMy + maxMy) / 2.0, 0.0)
-        val spanMx = max(0.002 / 360.0, abs(maxMx - minMx))
+        val spanMx = max(0.002, lonArc.spanDegrees) / 360.0
         val spanMy = max(0.002 / 180.0, abs(maxMy - minMy))
         val tilePx = 256.0 * density
         val zLon = ln(usableW / (spanMx * tilePx)) / ln(2.0)
