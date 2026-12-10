@@ -289,6 +289,7 @@ internal fun FrequencySubPage(
         return
     }
 
+    var submitted by remember(self.publicKey, online) { mutableStateOf<RadioApplyRequest?>(null) }
     val presets = DomainHelpers.radioPresets
     val bandwidths = DomainHelpers.loraBandwidthsHz
     val maxTx = self.maxTxPower.coerceAtLeast(1)
@@ -303,7 +304,7 @@ internal fun FrequencySubPage(
     var repeatOn by remember(dev?.repeatEnabled) { mutableStateOf(dev?.repeatEnabled == true) }
     var hashMode by remember(dev?.pathHashMode) { mutableIntStateOf(dev?.pathHashMode ?: 0) }
     var pickerSheet by remember { mutableStateOf<String?>(null) }
-    var confirmApply by remember { mutableStateOf(false) }
+    var confirmApply by remember(self.publicKey, online) { mutableStateOf(false) }
     var regionSheetOpen by remember { mutableStateOf(false) }
 
     val parsedFreqKhz = remember(freqMhzText) {
@@ -543,6 +544,38 @@ internal fun FrequencySubPage(
         }
     }
 
+    submitted?.let { request ->
+        val message = when (request.outcome(snapshot)) {
+            RadioReadback.UNVERIFIED -> i18n("radio.frequency.unverified")
+            RadioReadback.MATCH -> i18n("radio.frequency.verified")
+            RadioReadback.DIFFERENT -> {
+                // Editors are drafts. Show the reported values separately when they differ.
+                val reported = mutableListOf<String>()
+                if (snapshot.radioSelfReads > request.previousSelfReads) {
+                    if (request.modem != null) {
+                        reported += i18n(
+                            "radio.frequency.reportedModem",
+                            "freq" to String.format(Locale.US, "%.3f", self.frequencyKhz / 1000.0),
+                            "bw" to String.format(Locale.US, "%.3f", self.bandwidthHz / 1000.0).trimEnd('0').trimEnd('.'),
+                            "sf" to self.spreadingFactor, "cr" to self.codingRate
+                        )
+                    }
+                    if (request.tx != null) reported += i18n("radio.restore.dbm", "tx" to self.txPower)
+                }
+                if (snapshot.radioDeviceReads > request.previousDeviceReads) {
+                    if (request.repeat != null && dev?.repeatEnabled != null) {
+                        reported += i18n("radio.frequency.repeat") + ": " + i18n(if (dev.repeatEnabled) "common.on" else "common.off")
+                    }
+                    if (request.hash != null && dev?.pathHashMode != null) {
+                        reported += i18n("radio.frequency.hash") + ": " + i18n("radio.frequency.hashBytes", count = dev.pathHashMode + 1)
+                    }
+                }
+                i18n("radio.frequency.different", "values" to reported.joinToString(" · "))
+            }
+        }
+        Text(message, color = c.textMuted, modifier = Modifier.padding(horizontal = 12.dp))
+    }
+
     // Page actions: Revert + Apply (exact match with HEAD & Web `.page-actions`)
     Row(
         modifier = Modifier
@@ -554,6 +587,7 @@ internal fun FrequencySubPage(
         if (dirty) {
             OmmeshButton(
                 onClick = {
+                    submitted = null
                     freqMhzText = String.format(Locale.US, "%.3f", self.frequencyKhz / 1000.0)
                     bwHz = self.bandwidthHz.toInt()
                     sf = self.spreadingFactor
@@ -642,7 +676,7 @@ internal fun FrequencySubPage(
         }
     }
 
-    if (confirmApply && parsedFreqKhz != null) {
+    if (confirmApply && online && dirty && valid && parsedFreqKhz != null) {
         val confirmNotes = buildList {
             if (freqBwSfCrChanged) add(i18n("radio.frequency.confirmBody"))
             if (repeatChanged) {
@@ -667,7 +701,16 @@ internal fun FrequencySubPage(
             confirmLabel = i18n("radio.frequency.apply"),
             onConfirm = {
                 confirmApply = false
-                if (freqBwSfCrChanged || repeatChanged) {
+                val changeModem = freqBwSfCrChanged || repeatChanged
+                submitted = RadioApplyRequest(
+                    modem = if (changeModem) ModemParams(parsedFreqKhz, bwHz, sf, cr) else null,
+                    tx = parsedTx.takeIf { txChanged },
+                    repeat = effectiveRepeat.takeIf { changeModem && repeatSupported },
+                    hash = hashMode.takeIf { hashChanged },
+                    previousSelfReads = snapshot.radioSelfReads,
+                    previousDeviceReads = snapshot.radioDeviceReads
+                )
+                if (changeModem) {
                     onSetRadioParams(
                         parsedFreqKhz,
                         bwHz,
@@ -676,9 +719,8 @@ internal fun FrequencySubPage(
                         if (repeatSupported) effectiveRepeat else null
                     )
                 }
-                if (txChanged && parsedTx != null) onSetTxPower(parsedTx)
+                if (txChanged) onSetTxPower(parsedTx)
                 if (hashChanged) onSetPathHashMode(hashMode)
-                onShowToast(OmmeshI18n.t("radio.frequency.applied"))
             },
             onDismiss = { confirmApply = false },
             bodyContent = {
