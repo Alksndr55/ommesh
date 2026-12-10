@@ -203,3 +203,34 @@ test("a stable release's page says what it brings", (t) => {
   assert.match(notes, /Built from abc\.\n$/);
   assert.ok(calls[0].includes("--notes-file"));
 });
+
+test("an unreadable or malformed existing feed never changes the rolling Android APK or feed", (t) => {
+  const { directory, info, env } = publication(t);
+  writeFileSync(join(directory, "Ommesh_android.apk"), "fixture");
+  for (const response of [new Error("HTTP 503"), "not JSON", "{}", '{"version":"unknown"}']) {
+    const rolling = [];
+    assert.throws(() => publish(info, directory, env, (...args) => {
+      if (args[1] === "download") {
+        if (response instanceof Error) throw response;
+        return response;
+      }
+      if (args[0] === "api") return JSON.stringify({ draft: false, assets: [] });
+      if (args[2] === "dev") rolling.push(args[1]);
+      return "";
+    }));
+    assert.deepEqual(rolling, []);
+  }
+});
+
+test("only explicit first-time bootstrap can promote without reading an existing feed", (t) => {
+  const { directory, info, env } = publication(t);
+  const calls = [];
+  publish(info, directory, env, (...args) => {
+    calls.push(args);
+    if (args[1] === "download") throw new Error("first-time channel has no feed");
+    if (args[0] === "api") return JSON.stringify({ draft: false, assets: [] });
+    return "";
+  }, () => {}, true);
+  assert.equal(calls.some(args => args[1] === "download"), false);
+  assert.ok(calls.some(args => args[1] === "upload" && args[2] === "dev" && basename(args.at(-1)) === "latest.json"));
+});
