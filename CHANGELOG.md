@@ -19,6 +19,7 @@
 - Channels and direct chats now show a heart badge in the chat list (and on the Chats tab when no messages are unread) whenever someone reacts to one of your messages, as in Telegram. Inside the chat, a floating heart button jumps straight to the reacted message if it is scrolled out of sight, and the reaction clears automatically once you see it — or when you choose Mark as read from the chat's menu. Sorting by Unread first keeps chats with new reactions on top too.
 
 ### Settings
+- On Android, you can now stay connected to up to four MeshCore radios at once (for example, a pocket Bluetooth radio and a home Wi-Fi/TCP node, or two radios on different frequencies) without dropping the current link (#140). Each radio keeps its own SQLite database, chat settings, and background connection; tapping the radio pill in the header (or holding it for a quick swap, or picking an avatar in the tablet rail) switches instantly while showing unread counts from background radios, and incoming notifications label which radio received the message and switch straight to it on tap.
 - On radios that support a radio console (MeshCore 1.18 and SmartUI), a terminal icon now sits in the Settings header beside the search button so Radio console opens in one tap instead of going through Advanced. On a desktop it lights up while the console is open, without selecting Advanced or adding a back button.
 
 ### Mesh and the map
