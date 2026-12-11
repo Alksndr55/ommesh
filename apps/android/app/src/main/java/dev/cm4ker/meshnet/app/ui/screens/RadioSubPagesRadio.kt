@@ -3373,6 +3373,7 @@ internal fun AdvancedSubPage(
                 onClick = {
                     controller?.syncOwnClock()
                     controller?.syncTimeZone()
+                    onShowToast(i18n("radio.advanced.clockSyncRequested"))
                 }
             )
         }
