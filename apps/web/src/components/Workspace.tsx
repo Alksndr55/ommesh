@@ -628,31 +628,33 @@ function Desktop() {
   return (
     <div className="app wide">
       <nav className="rail" aria-label={t("connect.tabs.label")}>
-        <div className="rail-radios" aria-label={t("connect.multi.title")}>
-          {radios.slots.map((slot) => {
-            const dotClass = slot.status === "ready" ? "ok" : slot.reconnecting ? "reconnecting" : "off";
-            return (
-              <button
-                key={slot.id}
-                type="button"
-                className={["rail-radio", slot.active ? "on" : ""].join(" ")}
-                title={slot.name}
-                aria-label={slot.name}
-                aria-current={slot.active ? "true" : undefined}
-                onClick={() => switchToSlot(slot.id)}
-              >
-                <Avatar name={slot.name} size={32} icon={<RadioIcon size={16} />} />
-                <span className={["rail-radio-dot", dotClass].join(" ")} aria-hidden="true" />
-                {!slot.active && slot.unread > 0 ? <span className="rail-radio-unread">{slot.unread}</span> : null}
+        {radios.slots.length >= 2 ? (
+          <div className="rail-radios" aria-label={t("connect.multi.title")}>
+            {radios.slots.map((slot) => {
+              const dotClass = slot.status === "ready" ? "ok" : slot.reconnecting ? "reconnecting" : "off";
+              return (
+                <button
+                  key={slot.id}
+                  type="button"
+                  className={["rail-radio", slot.active ? "on" : ""].join(" ")}
+                  title={slot.name}
+                  aria-label={slot.name}
+                  aria-current={slot.active ? "true" : undefined}
+                  onClick={() => switchToSlot(slot.id)}
+                >
+                  <Avatar name={slot.name} size={32} icon={<RadioIcon size={16} />} />
+                  <span className={["rail-radio-dot", dotClass].join(" ")} aria-hidden="true" />
+                  {!slot.active && slot.unread > 0 ? <span className="rail-radio-unread">{slot.unread}</span> : null}
+                </button>
+              );
+            })}
+            {radios.slots.length < MAX_RADIOS ? (
+              <button type="button" className="rail-radio-add" title={t("connect.multi.addAnother")} aria-label={t("connect.multi.addAnother")} onClick={openAddRadio}>
+                <PlusIcon size={16} />
               </button>
-            );
-          })}
-          {radios.slots.length < MAX_RADIOS ? (
-            <button type="button" className="rail-radio-add" title={t("connect.multi.addAnother")} aria-label={t("connect.multi.addAnother")} onClick={openAddRadio}>
-              <PlusIcon size={16} />
-            </button>
-          ) : null}
-        </div>
+            ) : null}
+          </div>
+        ) : null}
         <button type="button" className="rail-search" title={t("connect.rail.search")} onClick={() => setPalette(true)}>
           <SearchIcon size={18} />
         </button>

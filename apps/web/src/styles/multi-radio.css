@@ -213,9 +213,6 @@
   padding: 0;
   border-radius: 12px;
 }
-.rail .rail-radio.on {
-  box-shadow: 0 0 0 2px var(--accent);
-}
 .rail-radio-dot {
   position: absolute;
   right: 2px;
@@ -224,6 +221,9 @@
   height: 9px;
   border-radius: 50%;
   box-shadow: 0 0 0 2px var(--chrome);
+}
+.rail .rail-radio.on .rail-radio-dot {
+  box-shadow: 0 0 0 2px var(--selected);
 }
 .rail-radio-dot.ok {
   background: var(--success);
