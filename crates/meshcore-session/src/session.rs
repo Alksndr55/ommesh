@@ -27,7 +27,7 @@ use meshcore_protocol::{
     group::{group_data_payload, group_text_payload, heard_group_text_payload, relays_audible},
     lpp::{LppReading, LPP_CHANNEL_SELF},
     mcrs::{
-        encode_send_peer_data_body, has_mcrs_cap, is_meshcore_rs_version, read_mcrs_info,
+        encode_send_peer_data_body, has_mcrs_cap, read_mcrs_info, should_probe_mcrs_info,
         read_peer_data_frame, read_peer_data_sent, McrsInfo, CAP_PEER_DATA, SUB_INFO,
         SUB_PEER_DATA_WAITING, SUB_SEND_PEER_DATA, SUB_SYNC_PEER_DATA,
     },
@@ -7684,7 +7684,7 @@ impl MeshSession {
             PendingOp::DeviceQuery => {
                 if let Some(Frame::DeviceInfo { info }) = frames.into_iter().next() {
                     let max_channels = info.max_channels.clamp(1, 64);
-                    let is_mcrs = is_meshcore_rs_version(Some(&info.firmware_version));
+                    let is_mcrs = should_probe_mcrs_info(&info.firmware_version);
                     if !is_mcrs { self.alerts_discovered(None); }
                     self.device_info = Some(info);
                     if is_mcrs {
@@ -8899,7 +8899,7 @@ impl MeshSession {
             }
             PendingOp::ResyncDevice => {
                 if let Some(Frame::DeviceInfo { info }) = frames.into_iter().next() {
-                    let is_mcrs = is_meshcore_rs_version(Some(&info.firmware_version));
+                    let is_mcrs = should_probe_mcrs_info(&info.firmware_version);
                     if !is_mcrs { self.alerts_discovered(None); }
                     let has_repeat = info.repeat_enabled.is_some();
                     let fw = info.firmware_ver_code;

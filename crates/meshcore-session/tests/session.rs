@@ -4930,9 +4930,15 @@ fn alerts_handshake(session: &mut MeshSession, caps: u32, role: u8, now: i64) ->
 }
 
 fn alerts_board_handshake(session: &mut MeshSession, caps: u32, role: u8, board: u8, now: i64) -> u32 {
+    alerts_board_handshake_with_version(session, caps, role, board, "Bench-rs", now)
+}
+
+fn alerts_board_handshake_with_version(
+    session: &mut MeshSession, caps: u32, role: u8, board: u8, firmware_version: &str, now: i64,
+) -> u32 {
     let mut eff = session.connect(now);
     let mut cmds = sent_frames(&eff);
-    for step in 0..50 {
+    for step in 0..70 {
         let Some((id, cmd)) = cmds.pop() else { break; };
         let t = now + step;
         session.on_write_done(id, true, None, t);
@@ -4940,8 +4946,20 @@ fn alerts_board_handshake(session: &mut MeshSession, caps: u32, role: u8, board:
             CMD_APP_START => build_self_info("Bench", &[0x33;32]),
             CMD_DEVICE_QUERY => {
                 let mut d=build_device_info(1);
+                // D320 cmp_put_str_padded writes at most 20 bytes (including
+                // the "ommesh-fw " prefix and the "-rs" marker).
+                assert!(firmware_version.is_ascii());
+                if firmware_version.starts_with("ommesh-fw ") {
+                    // Same DEVICE_INFO wire extent as D320's BLE response:
+                    // fw code v14, 350 contacts, 40 channels, two tail bytes.
+                    d[1..4].copy_from_slice(&[14, 175, 40]);
+                    d.extend([0, 0]);
+                    assert_eq!(d.len(), 82);
+                }
+                let bytes = firmware_version.as_bytes();
+                let n = bytes.len().min(20);
                 d[60..80].fill(0);
-                d[60..68].copy_from_slice(b"Bench-rs");
+                d[60..60+n].copy_from_slice(&bytes[..n]);
                 d
             }
             CMD_SET_DEVICE_TIME | CMD_SET_FLOOD_SCOPE_KEY => vec![RESP_OK],
@@ -4954,7 +4972,13 @@ fn alerts_board_handshake(session: &mut MeshSession, caps: u32, role: u8, board:
             CMD_MCRS => {
                 assert_eq!(cmd,vec![CMD_MCRS,MCRS_SUB_INFO]); // no proactive settings probe
                 let mut w=ByteWriter::new();
-                w.u8(RESP_MCRS).u8(MCRS_SUB_INFO).u8(3).u8(board).u8(role).u32(5).u32(caps).u8(0);
+                w.u8(RESP_MCRS).u8(MCRS_SUB_INFO).u8(3).u8(board).u8(role).u32(5).u32(caps);
+                if firmware_version.starts_with("ommesh-fw ") {
+                    // Authored D320 MCRS INFO carries exactly 11 product bytes.
+                    w.u8(11).bytes(&firmware_version.as_bytes()[..11]);
+                } else {
+                    w.u8(0);
+                }
                 w.into_bytes()
             }
             CMD_GET_CHANNEL => build_channel_info(cmd[1], "", &[0;16]),
@@ -5398,7 +5422,6 @@ fn public_alert_wiring_negotiates_external_led_only_on_known_d320_profiles() {
         (BOARD_HELTEC_T114, CAP | CAP_EXTERNAL_LED, V1, 7),
         (BOARD_HELTEC_MESH_POCKET, CAP | CAP_OFFLINE_REPEAT, V1, 7),
         (BOARD_HELTEC_PAPER, CAP, V1, 1),
-        (255, caps, V1, 7),
     ] {
         let mut session = MeshSession::new("Wiring negotiation");
         let link = alerts_board_handshake(&mut session, bits, 2, board, t);
@@ -5410,4 +5433,43 @@ fn public_alert_wiring_negotiates_external_led_only_on_known_d320_profiles() {
         ], t + 91);
         assert_eq!(session.meta_snapshot().alerts.report.unwrap().outputs, outputs, "board {board}");
     }
+}
+
+#[test]
+fn d320_ble_device_query_truncation_still_discovers_companion_alerts() {
+    use meshcore_protocol::{alerts::*, mcrs::*};
+    let t = 1_730_040_000_000;
+    let version = "ommesh-fw D320LBTW-rs";
+    let mut session = MeshSession::new("D320 T096 Bluetooth");
+    let link = alerts_board_handshake_with_version(&mut session, CAP | CAP_EXTERNAL_LED | CAP_OFFLINE_REPEAT,
+        ROLE_COMPANION, BOARD_HELTEC_T096, version, t);
+    let meta = session.meta_snapshot();
+    assert_eq!(meta.device_info.unwrap().firmware_version, "ommesh-fw D320LBTW-r");
+    assert_eq!(meta.alerts.discovery, "supported");
+    let info = meta.mcrs.unwrap();
+    assert_eq!(info.board, BOARD_HELTEC_T096);
+    assert_eq!(info.role, ROLE_COMPANION);
+    assert_eq!(info.product_version, "ommesh-fw D");
+    let get = session.companion_alerts(link, GET, &[], t+90);
+    assert_eq!(sent_frames(&get)[0].1, [CMD_MCRS, SUB, V2, GET]);
+    ack_writes(&mut session, &get, t+90);
+    session.on_frame(&[RESP_MCRS, SUB, V2, GET, 15, 1, 0, 0, 0, 255, 255, 255, 255], t+91);
+    assert_eq!(session.meta_snapshot().alerts.report.unwrap().outputs, 15);
+
+    for (caps, role, board) in [
+        (0, ROLE_COMPANION, BOARD_HELTEC_T096),
+        (CAP, ROLE_REPEATER, BOARD_HELTEC_T096),
+        (CAP, ROLE_COMPANION, 255),
+    ] {
+        let mut session = MeshSession::new("Unauthorised alert features");
+        let link = alerts_board_handshake_with_version(&mut session, caps, role, board, version, t);
+        assert!(session.meta_snapshot().mcrs.is_some());
+        assert_eq!(session.meta_snapshot().alerts.discovery, "unsupported");
+        assert!(session.companion_alerts(link, SET, &[0;7], t+90).is_empty());
+    }
+    let mut stock = MeshSession::new("Original firmware");
+    let _ = alerts_board_handshake_with_version(&mut stock, 0, ROLE_COMPANION,
+        BOARD_HELTEC_T096, "MeshCore v1.19", t);
+    assert!(stock.meta_snapshot().mcrs.is_none());
+    assert_eq!(stock.meta_snapshot().alerts.discovery, "unsupported");
 }

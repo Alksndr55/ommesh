@@ -43,6 +43,7 @@ impl MeshSession {
             Some(i)
                 if i.role == meshcore_protocol::mcrs::ROLE_COMPANION
                     && i.version >= 1
+                    && meshcore_protocol::mcrs::mcrs_board_name(i.board).is_some()
                     && has_mcrs_cap(Some(i), alerts::CAP) =>
             {
                 use meshcore_protocol::mcrs::*;
