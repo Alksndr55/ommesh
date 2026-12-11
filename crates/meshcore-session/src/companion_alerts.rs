@@ -45,8 +45,14 @@ impl MeshSession {
                     && i.version >= 1
                     && has_mcrs_cap(Some(i), alerts::CAP) =>
             {
-                if i.board == meshcore_protocol::mcrs::BOARD_HELTEC_T096
-                    && has_mcrs_cap(Some(i), alerts::CAP_EXTERNAL_LED)
+                use meshcore_protocol::mcrs::*;
+                // D320 advertises this profile for known companion mappings. Keep
+                // legacy T096 support and do not probe v2 on unknown/older boards.
+                let public_external_profile = has_mcrs_cap(Some(i), alerts::CAP_OFFLINE_REPEAT)
+                    && matches!(i.board, BOARD_HELTEC_V4 | BOARD_HELTEC_V3 | BOARD_XIAO_C6
+                        | BOARD_T_ECHO | BOARD_PRO_MICRO | BOARD_HELTEC_T114 | BOARD_T3S3);
+                if has_mcrs_cap(Some(i), alerts::CAP_EXTERNAL_LED)
+                    && (i.board == BOARD_HELTEC_T096 || public_external_profile)
                 {
                     alerts::V2
                 } else {
@@ -62,7 +68,8 @@ impl MeshSession {
             self.alerts.phase = "";
         }
         self.alerts.schema = schema;
-        self.alerts.focus_supported = schema == alerts::V2 && has_mcrs_cap(info, FOCUS_CAP);
+        self.alerts.focus_supported = schema == alerts::V2 && has_mcrs_cap(info, FOCUS_CAP)
+            && info.is_some_and(|i| i.board == meshcore_protocol::mcrs::BOARD_HELTEC_T096);
         // Both capabilities use the same local timer command. Neither negotiates message transport.
         let reminder_supported = schema != 0
             && (has_mcrs_cap(info, alerts::CAP_OFFLINE_REPEAT)

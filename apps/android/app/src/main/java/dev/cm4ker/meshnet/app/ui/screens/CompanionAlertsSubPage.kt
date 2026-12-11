@@ -2,11 +2,17 @@ package dev.cm4ker.meshnet.app.ui.screens
 
 import android.content.Context
 import android.content.SharedPreferences
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -19,7 +25,12 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.painterResource
@@ -208,7 +219,7 @@ internal fun CompanionAlertsContents(snapshot: SessionSnapshot, request: ((Long,
         var wiringGuideOpen by remember { mutableStateOf(false) }
         if (guide != null && wiringGuideOpen) CompanionWiringSheet(
             guide = guide,
-            selectedMode = displayedMode.takeIf { it in guide.availableModes(live) },
+            alerts = live,
             onDismiss = { wiringGuideOpen = false }
         )
         fun update(change: AlertFormDraft.() -> AlertFormDraft) {
@@ -288,7 +299,7 @@ internal fun CompanionAlertsContents(snapshot: SessionSnapshot, request: ((Long,
             if (guide != null) OmmeshLinkRow(
                 icon = OmmeshIcons.Help,
                 label = tr("Как подключить", "How to wire"),
-                hint = tr("Схема зуммера и светодиода", "Buzzer and LED schematic"),
+                hint = guide.boardName,
                 onClick = { wiringGuideOpen = true }
             )
             if (live.outputs != 0) OmmeshSelectRow(label = tr("Рисунок сигнала", "Signal pattern"), value = edit.pattern, disabled = !editing,
@@ -402,7 +413,7 @@ private fun companionReminderFeedback(live: CompanionAlerts): String {
 @Composable
 private fun CompanionWiringSheet(
     guide: CompanionWiringGuide,
-    selectedMode: Int?,
+    alerts: CompanionAlerts,
     onDismiss: () -> Unit
 ) {
     val c = LocalOmmeshColors.current
@@ -419,41 +430,143 @@ private fun CompanionWiringSheet(
                 .padding(start = 16.dp, end = 16.dp, bottom = 18.dp)
         ) {
             OmmeshSheetGrab()
-            val title = when (guide) {
-                CompanionWiringGuide.HELTEC_T096 -> tr("Как подключить к Heltec T096", "How to wire a Heltec T096")
+            Text(guide.boardName, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+            guide.revision?.let { Text(it, color = c.textMuted) }
+            val modes = guide.availableModes(alerts)
+            if (modes.isNotEmpty() || guide.hasExternalLed(alerts)) Text(
+                tr("Сверьте маркировку и ревизию платы. Паяйте при отключённых USB и аккумуляторе.",
+                    "Verify the board and revision. Disconnect USB and battery before soldering."),
+                color = c.textMuted,
+                modifier = Modifier.padding(vertical = 6.dp)
+            )
+            if (guide.usesApprovedArtwork(alerts)) {
+                val diagram = painterResource(R.drawable.t096_alert_wiring_rev_b)
+                Image(
+                    painter = diagram,
+                    contentDescription = tr(
+                        "Вид сзади, USB-C сверху. P3-1 — верхний контакт P3.",
+                        "Back view, USB-C at top. P3-1 is the top pad of P3."
+                    ),
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp)
+                        .aspectRatio(diagram.intrinsicSize.width / diagram.intrinsicSize.height)
+                )
             }
-            Text(title, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-            val orientation = tr(
-                "Вид сзади, разъём USB-C сверху. P3-1 (GND) — верхний контакт P3.",
-                "Back view, USB-C at the top. P3-1 (GND) is the top pad of P3."
-            )
-            Text(orientation, color = c.textMuted, modifier = Modifier.padding(vertical = 6.dp))
-            val buzzer = t096WiringHint(true, selectedMode ?: 0) ?: tr(
-                "На схеме оба варианта для пассивного пьезоизлучателя: мост D31–D29 без GND или один выход D31 и GND. Выберите один вариант.",
-                "Both passive piezo options are shown: bridge D31–D29 without GND, or single-ended D31 to GND. Use one option only."
-            )
-            val led = tr(
-                "Светодиод: D45 (P3-7) → резистор → анод (+); катод (−) → GND (P3-1).",
-                "LED: D45 (P3-7) → resistor → anode (+); cathode (−) → GND (P3-1)."
-            )
-            val caution = tr(
-                "Если установлена опциональная SPI-флеш-память или D45 занят, внешний светодиод на D45 не подключайте.",
-                "If the optional SPI flash is fitted or D45 is in use, do not connect an external LED to D45."
-            )
-            val asset = when (guide) {
-                CompanionWiringGuide.HELTEC_T096 -> R.drawable.t096_alert_wiring_rev_b
+            if (modes.isNotEmpty() || guide.hasExternalLed(alerts)) Column(
+                Modifier.fillMaxWidth().padding(vertical = 8.dp)
+                    .border(1.dp, c.textMuted, RoundedCornerShape(8.dp)).padding(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (1 in modes && 2 in modes) Text(
+                    tr("Выберите один вариант подключения пьезо.", "Choose one piezo wiring option."),
+                    fontSize = 13.sp
+                )
+                if (1 in modes) CompanionWiringCircuit(
+                    tr("Один пин", "Single-ended"), requireNotNull(guide.piezoA),
+                    requireNotNull(guide.ground).let { if (it.startsWith("GND")) it else "$it · GND" }
+                )
+                if (2 in modes) CompanionWiringCircuit(
+                    tr("Мост · без GND", "Bridge · no GND"), requireNotNull(guide.piezoA), requireNotNull(guide.piezoB)
+                )
+                if (guide.hasExternalLed(alerts)) CompanionWiringCircuit(
+                    tr("Внешний LED · 3,3 кОм", "External LED · 3.3 kΩ"), requireNotNull(guide.externalLed),
+                    requireNotNull(guide.ground).let { if (it.startsWith("GND")) it else "$it · GND" }, led = true
+                )
             }
-            val diagram = painterResource(asset)
-            Image(
-                painter = diagram,
-                contentDescription = "$orientation $buzzer $led $caution",
-                modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp)
-                    .aspectRatio(diagram.intrinsicSize.width / diagram.intrinsicSize.height)
+            if (modes.isNotEmpty()) Text(
+                tr("Только пассивный пьезоизлучатель. Активную пищалку и динамик к GPIO не подключайте.",
+                    "Use a passive piezo only. Do not connect an active buzzer or speaker to GPIO."),
+                color = c.textMuted, fontSize = 13.sp
             )
-            Text(buzzer, color = c.text, fontSize = 14.sp, modifier = Modifier.padding(bottom = 6.dp))
-            Text(led, color = c.text, fontSize = 14.sp, modifier = Modifier.padding(bottom = 6.dp))
-            Text(caution, color = c.textMuted, fontSize = 14.sp)
+            if (guide.hasOnboardLed(alerts)) Text(
+                tr("Встроенный LED: ${guide.onboardLed}. Пайка не нужна.",
+                    "Onboard LED: ${guide.onboardLed}. No soldering required."),
+                color = c.text, fontSize = 14.sp, modifier = Modifier.padding(vertical = 6.dp)
+            )
+            val boardNote = when (guide) {
+                CompanionWiringGuide.HELTEC_T096 -> if (guide.hasExternalLed(alerts)) tr(
+                    "D45 только если не распаяна SPI-флеш U8 и вывод свободен.",
+                    "Use D45 only if U8 SPI flash is not fitted and the pin is free."
+                ) else null
+                CompanionWiringGuide.HELTEC_T114 -> if (guide.hasExternalLed(alerts)) tr(
+                    "Для внешнего LED используйте D30, не D45: D45 может быть занят SPI-флеш.",
+                    "Use D30 for the external LED, not D45: D45 may be used by SPI flash."
+                ) else null
+                CompanionWiringGuide.HELTEC_V4 -> if (guide.hasExternalLed(alerts)) tr(
+                    "Не используйте J3-18 (GPIO7): на V4 он управляет питанием усилителя.",
+                    "Do not use J3-18 (GPIO7): it controls amplifier power on the V4."
+                ) else null
+                CompanionWiringGuide.XIAO_C6 -> if (guide.hasExternalLed(alerts)) tr(
+                    "Не включайте внешний LED, если на D4/D5 подключён I²C.",
+                    "Do not enable the external LED if D4/D5 are in use for I²C."
+                ) else null
+                CompanionWiringGuide.PROMICRO -> tr(
+                    "Сверьте GPIO на своей плате: расположение площадок у клонов различается.",
+                    "Check the GPIO markings: pad locations differ across clones."
+                )
+                CompanionWiringGuide.T_ECHO -> tr(
+                    "CN1: внутренний разъём 2×5. Проверьте нумерацию контактов.",
+                    "CN1: internal 2×5 connector. Verify its pin numbering."
+                )
+                CompanionWiringGuide.MESH_POCKET -> tr(
+                    "P1: внутренний сервисный ряд. Для штатного LED корпус вскрывать не нужно.",
+                    "P1: internal service header. The onboard LED works without opening the case."
+                )
+                else -> null
+            }
+            boardNote?.let { Text(it, color = c.textMuted, fontSize = 13.sp) }
         }
+    }
+}
+
+/** Connector boxes represent solder pads; this is a schematic, not a physical pinout drawing. */
+@Composable
+private fun CompanionWiringCircuit(label: String, from: String, to: String, led: Boolean = false) {
+    val c = LocalOmmeshColors.current
+    Column {
+        Text(label, color = c.text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        Row(Modifier.fillMaxWidth().padding(top = 3.dp), verticalAlignment = Alignment.CenterVertically) {
+            val pad = Modifier.weight(1f)
+                .border(1.dp, c.textMuted, RoundedCornerShape(4.dp)).padding(4.dp)
+            Text(from, pad, color = c.text, fontSize = 12.sp)
+            Canvas(Modifier.width(75.dp).height(30.dp)) {
+                val m = size.height / 2
+                fun x(f: Float) = f * size.width
+                val stroke = 1.4.dp.toPx()
+                fun wire(a: Float, b: Float) = drawLine(c.text, Offset(x(a), m), Offset(x(b), m), stroke)
+                drawCircle(c.text, stroke, Offset(0f, m))
+                drawCircle(c.text, stroke, Offset(size.width, m))
+                if (led) {
+                    val h = 4.dp.toPx()
+                    wire(0f, .09f); wire(.39f, .49f); wire(.75f, 1f)
+                    drawRect(c.text, Offset(x(.09f), m - h),
+                        androidx.compose.ui.geometry.Size(x(.30f), 2 * h), style = Stroke(stroke))
+                    val diode = Path().apply {
+                        moveTo(x(.49f), m - h); lineTo(x(.72f), m); lineTo(x(.49f), m + h); close()
+                    }
+                    drawPath(diode, c.text, style = Stroke(stroke))
+                    drawLine(c.text, Offset(x(.75f), m-h), Offset(x(.75f), m+h), stroke)
+                    for (shift in listOf(0f, .12f)) {
+                        val head = Offset(x(.65f + shift), m - 11.dp.toPx())
+                        drawLine(c.text, Offset(x(.56f + shift), m - 7.dp.toPx()), head, stroke)
+                        drawLine(c.text, head, head + Offset(-3.dp.toPx(), 0f), stroke)
+                        drawLine(c.text, head, head + Offset(0f, 3.dp.toPx()), stroke)
+                    }
+                } else {
+                    val radius = 8.dp.toPx()
+                    val center = Offset(size.width / 2, m)
+                    drawLine(c.text, Offset(0f, m), center - Offset(radius, 0f), stroke)
+                    drawLine(c.text, center + Offset(radius, 0f), Offset(size.width, m), stroke)
+                    drawCircle(c.text, radius, center, style = Stroke(stroke))
+                    drawCircle(c.text, 4.dp.toPx(), center, style = Stroke(stroke))
+                }
+            }
+            Text(to, pad, color = c.text, fontSize = 12.sp)
+        }
+        Text(
+            if (led) tr("Резистор → анод (+); катод (−) → GND.", "Resistor → anode (+); cathode (−) → GND.")
+            else tr("Пассивный пьезодиск между указанными контактами.", "Passive piezo disc between the labelled pads."),
+            color = c.textMuted, fontSize = 12.sp
+        )
     }
 }
 

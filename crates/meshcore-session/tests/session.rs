@@ -5380,3 +5380,34 @@ fn companion_settings_do_not_probe_stock_or_resume_abandoned_writes_on_reconnect
     assert_eq!(live.phase, "loaded");
     assert_eq!(live.report.unwrap().profile, initial);
 }
+
+#[test]
+fn public_alert_wiring_negotiates_external_led_only_on_known_d320_profiles() {
+    use meshcore_protocol::{alerts::*, mcrs::*};
+    let t = 1_730_040_000_000;
+    let caps = CAP | CAP_EXTERNAL_LED | CAP_OFFLINE_REPEAT;
+    for (board, bits, schema, outputs) in [
+        (BOARD_HELTEC_V4, caps, V2, 15),
+        (BOARD_HELTEC_V3, caps, V2, 15),
+        (BOARD_XIAO_C6, caps, V2, 15),
+        (BOARD_T_ECHO, caps, V2, 15),
+        (BOARD_PRO_MICRO, caps, V2, 15),
+        (BOARD_HELTEC_T114, caps, V2, 15),
+        (BOARD_T3S3, caps, V2, 15),
+        (BOARD_HELTEC_T096, CAP | CAP_EXTERNAL_LED, V2, 15),
+        (BOARD_HELTEC_T114, CAP | CAP_EXTERNAL_LED, V1, 7),
+        (BOARD_HELTEC_MESH_POCKET, CAP | CAP_OFFLINE_REPEAT, V1, 7),
+        (BOARD_HELTEC_PAPER, CAP, V1, 1),
+        (255, caps, V1, 7),
+    ] {
+        let mut session = MeshSession::new("Wiring negotiation");
+        let link = alerts_board_handshake(&mut session, bits, 2, board, t);
+        let get = session.companion_alerts(link, GET, &[], t + 90);
+        assert_eq!(sent_frames(&get)[0].1, [CMD_MCRS, SUB, schema, GET], "board {board}");
+        ack_writes(&mut session, &get, t + 90);
+        session.on_frame(&[
+            RESP_MCRS, SUB, schema, GET, outputs, 1, 0, 0, 0, 255, 255, 255, 255
+        ], t + 91);
+        assert_eq!(session.meta_snapshot().alerts.report.unwrap().outputs, outputs, "board {board}");
+    }
+}

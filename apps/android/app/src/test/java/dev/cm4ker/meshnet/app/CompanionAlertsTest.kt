@@ -65,6 +65,40 @@ class CompanionAlertsTest {
         assertNull(CompanionWiringGuide.forLiveRadio(a.copy(outputs = 9), t096))
     }
 
+    @Test fun d320WiringCoversTenBoardsWithoutInventingOutputs() {
+        val info = McrsInfo(version = 3, role = 2, caps = 0x11c0000L)
+        val a = CompanionAlerts(link = 1, discovery = "supported", schema = 2, outputs = 15,
+            profile = AlertProfile(0,0,0,65535,65535))
+        for (board in 1..10) {
+            val alerts = when (board) {
+                6 -> a.copy(schema = 1, outputs = 1)
+                10 -> a.copy(schema = 1, outputs = 7)
+                else -> a
+            }
+            val live = when (board) {
+                6 -> info.copy(board = board, caps = 1L shl 18)
+                10 -> info.copy(board = board, caps = info.caps and (1L shl 19).inv())
+                else -> info.copy(board = board)
+            }
+            val guide = checkNotNull(CompanionWiringGuide.forLiveRadio(alerts, live))
+            assertEquals(board, guide.mcrsBoardId)
+            assertEquals(board !in setOf(6, 10), guide.hasExternalLed(alerts))
+            assertEquals(if (board == 6) emptyList<Int>() else listOf(1, 2), guide.availableModes(alerts))
+            assertTrue(guide.hasOnboardLed(alerts))
+            assertEquals(board == 9, guide.usesApprovedArtwork(alerts))
+            assertNull(CompanionWiringGuide.forLiveRadio(alerts.copy(phase = "unverified"), live))
+        }
+        val t114 = checkNotNull(CompanionWiringGuide.forLiveRadio(a, info.copy(board = 7)))
+        assertEquals("P2-10 · D31", t114.piezoA)
+        assertEquals("P2-11 · D29", t114.piezoB)
+        assertEquals("P2-12 · D30", t114.externalLed)
+        assertFalse(t114.hasExternalLed(a.copy(outputs = 7)))
+        assertEquals(listOf(1), t114.availableModes(a.copy(outputs = 3)))
+        assertNull(CompanionWiringGuide.forLiveRadio(a, info.copy(board = 7, caps = 0x1c0000L)))
+        assertNull(CompanionWiringGuide.forLiveRadio(a, info.copy(board = 6)))
+        assertNull(CompanionWiringGuide.forLiveRadio(a, info.copy(board = 255)))
+    }
+
     @Test fun localClockUsesStrictHoursAndMinutes() {
         assertEquals(0,AlertProfile.parseTime("00:00")); assertEquals(1439,AlertProfile.parseTime("23:59"))
         for (s in listOf("24:00","23:60","99:99","x:12","1:3","12:00AM"," 15:00","-1:05"))

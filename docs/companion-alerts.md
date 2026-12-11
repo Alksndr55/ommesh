@@ -15,3 +15,13 @@ Writes are explicit and use the existing single physical request queue. Profile 
 If supplied by firmware, the offline timer reminds while a qualifying message is still waiting for retrieval, not until it is read by a person. App message retrieval remains standard `SYNC_NEXT_MESSAGE`; bit 24 does not enable any private mailbox command or until-read behavior. The firmware should never advertise the old overloaded Lab bit 22 for the public timer.
 
 The protocol codec is in meshcore-protocol::alerts; native session operations validate each requested schema and match responses to the active link. This proposal includes no Lab package ID, custom signing or update-channel changes.
+
+### Bundled Android wiring help
+
+The **Sound and light → How to wire** sheet uses the current companion's MCRS
+board ID and reported outputs, not the last connected radio or a selected
+preset. The pad map is based on [ommesh-fw D320's wiring
+guide](https://github.com/cm4ker/ommesh-fw/blob/D320/docs/alerts/README.md).
+Drawings and notes are available offline; the approved T096 Rev B artwork is
+retained. Wireless Paper has only its onboard LED. MeshPocket has no external
+LED guide. Verify the board revision and pad labels before soldering.
