@@ -1554,6 +1554,10 @@ export class MeshSession {
   private readonly trace: SessionOptions["trace"];
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
   private saveChain: Promise<void> = Promise.resolve();
+  private wifiPendingRadioKey: string | null = null;
+  private wifiPendingSinceMs: number | null = null;
+  private wifiPendingUptime: { atMs: number; uptimeSecs: number } | null = null;
+  private wifiPendingDisconnected = false;
   /** The radio whose stored history could not be read at connect: nothing is written over it until it can be. */
   private unreadHistory: string | null = null;
   /** The next read of a history that could not be read, and how many reads failed in a row. */
@@ -1931,7 +1935,15 @@ export class MeshSession {
     this.client = client;
     // While it connects again, the radio and its history stay in sight, so the
     // chats stay on screen rather than giving way to the connect screen.
-    const staying = this.held ? { self: this.state.self, device: this.state.device, mcrs: this.state.mcrs, ...this.held.history } : {};
+    const staying = this.held
+      ? {
+          self: this.state.self,
+          device: this.state.device,
+          mcrs: this.state.mcrs,
+          ...(this.wifiPendingRadioKey === this.held.key && this.state.wifi ? { wifi: this.state.wifi } : {}),
+          ...this.held.history,
+        }
+      : {};
     this.set({
       ...EMPTY,
       ...staying,
@@ -1967,6 +1979,9 @@ export class MeshSession {
       this.marksTold.clear();
       this.peerBacklog = [];
       this.keeping = null;
+      if (this.state.wifi?.pending) {
+        this.wifiPendingDisconnected = true;
+      }
       this.set({ status: "closed", syncing: false, connectStep: null, peer: null, error: reason ? reason.message : this.state.error });
       this.log("link", reason ? `link dropped: ${reason.message}` : "disconnected");
     });
@@ -1992,7 +2007,17 @@ export class MeshSession {
       if (this.unreadHistory === key) this.readHistoryLater(key);
       else this.stopHistoryRetry();
       this.contactsKnown = persisted && (persisted.contactsCursor > 0 || Object.keys(persisted.contacts).length > 0) ? key : null;
-      this.set({ device, mcrs, self, ...this.restored(persisted), autoAdd: null, repeatFreqs: null, region: null, contactsFull: false, removing: null, companionAlerts: null });
+      const samePendingRadio = this.wifiPendingRadioKey === key && this.wifiPendingSinceMs !== null;
+      if (!samePendingRadio) {
+        this.wifiPendingRadioKey = null;
+        this.wifiPendingSinceMs = null;
+        this.wifiPendingUptime = null;
+        this.wifiPendingDisconnected = false;
+      }
+      const restoredWifi = samePendingRadio
+        ? (this.state.wifi ?? { ssid: null, enabled: true, connected: false, ip: null, pending: true })
+        : null;
+      this.set({ device, mcrs, self, ...this.restored(persisted), wifi: restoredWifi, autoAdd: null, repeatFreqs: null, region: null, contactsFull: false, removing: null, companionAlerts: null });
       const extLabel = mcrs ? `, ${mcrs.version >= 4 ? "MCEP" : "MCRS"} v${mcrs.version}` : "";
       this.log("link", `connected to ${self.name} (${device.firmwareVersion}${extLabel})`);
 
@@ -5825,6 +5850,11 @@ export class MeshSession {
     return this.need().getCustomVars();
   }
 
+  /** Writes a radio custom variable (such as `gps` -> `"0"` or `"1"`). */
+  setCustomVar(name: string, value: string): Promise<void> {
+    return this.need().setCustomVar(name, value);
+  }
+
   /**
    * Runs a console line on the connected radio itself (protocol 14, or a SmartUI radio that
    * answers the same command). It keeps the same log as a node's console, under the radio's own
@@ -5910,15 +5940,74 @@ export class MeshSession {
     return (this.state.device?.firmwareVerCode ?? 0) >= 14;
   }
 
+  private async checkWifiRebootConfirmed(client: MeshCoreClient): Promise<boolean> {
+    if (!this.state.wifi?.pending) return false;
+    try {
+      const frame = await client.getStats(StatsType.Core);
+      if (frame.kind !== "statsCore") return false;
+      const nowMs = this.now();
+      const uptimeSecs = frame.uptimeSecs;
+      const sinceMs = this.wifiPendingSinceMs ?? nowMs;
+      const elapsedSinceChangeSecs = Math.max(0, Math.floor((nowMs - sinceMs) / 1000));
+      let confirmed = false;
+      if (this.wifiPendingUptime && nowMs >= this.wifiPendingUptime.atMs) {
+        const elapsedSinceBaseSecs = Math.floor((nowMs - this.wifiPendingUptime.atMs) / 1000);
+        const expected = this.wifiPendingUptime.uptimeSecs + elapsedSinceBaseSecs;
+        const uptimeDropped = uptimeSecs < this.wifiPendingUptime.uptimeSecs || uptimeSecs + 5 < expected;
+        confirmed = uptimeDropped && uptimeSecs <= elapsedSinceChangeSecs + 5;
+      } else if (!this.wifiPendingUptime) {
+        if (!this.wifiPendingDisconnected) {
+          this.wifiPendingUptime = { atMs: nowMs, uptimeSecs };
+        } else {
+          confirmed = elapsedSinceChangeSecs >= 3 && uptimeSecs + 2 < elapsedSinceChangeSecs;
+        }
+      }
+      if (confirmed) {
+        this.wifiPendingRadioKey = null;
+        this.wifiPendingSinceMs = null;
+        this.wifiPendingUptime = null;
+        this.wifiPendingDisconnected = false;
+        const cur = this.state.wifi;
+        if (cur?.pending) this.set({ wifi: { ...cur, pending: false } });
+        return true;
+      }
+      if (!this.wifiPendingDisconnected) {
+        this.wifiPendingUptime = { atMs: nowMs, uptimeSecs };
+      }
+    } catch {
+      // Unconfirmed reboot: keep pending banner so the user can retry.
+    }
+    return false;
+  }
+
+  private async markWifiPending(client: MeshCoreClient): Promise<void> {
+    this.wifiPendingRadioKey = this.state.self?.key ?? null;
+    this.wifiPendingSinceMs = this.now();
+    this.wifiPendingDisconnected = false;
+    this.wifiPendingUptime = null;
+    try {
+      const frame = await client.getStats(StatsType.Core);
+      if (frame.kind === "statsCore" && !this.wifiPendingDisconnected) {
+        this.wifiPendingUptime = { atMs: this.now(), uptimeSecs: frame.uptimeSecs };
+      }
+    } catch {
+      // Fall back to elapsed-since-change verification if core stats are unavailable now.
+    }
+  }
+
   /**
    * The radio's Wi-Fi as its console tells it (MeshCore 1.18), into `wifi`:
    * null when the radio has no console or was built without Wi-Fi. What was
-   * written since the radio last started stays marked as waiting for a restart.
+   * written since the radio last started stays marked as waiting for a restart
+   * until a confirmed reboot resets the radio's uptime (#194).
    */
   async readWifi(client = this.need()): Promise<RadioWifi | null> {
     if (!this.hasOwnCli() || (this.state.mcrs && !hasMcepFeature(this.state.mcrs, McepFeatureId.Wifi, 1))) {
       this.set({ wifi: null });
       return null;
+    }
+    if (this.state.wifi?.pending && this.wifiPendingDisconnected) {
+      await this.checkWifiRebootConfirmed(client);
     }
     const ssid = await this.quietCli(client, "get wifi.ssid");
     if (ssid === null) {
@@ -5959,6 +6048,7 @@ export class MeshSession {
     this.log("wifi", `network set to ${ssid}; used from the radio's next start`);
     const wifi = this.state.wifi;
     this.set({ wifi: wifi ? { ...wifi, ssid, pending: true } : { ssid, enabled: true, connected: false, ip: null, pending: true } });
+    await this.markWifiPending(client);
   }
 
   /** Turns the radio's Wi-Fi on or off from its next start. */
@@ -5968,6 +6058,7 @@ export class MeshSession {
     this.log("wifi", `Wi-Fi ${on ? "on" : "off"} from the radio's next start`);
     const wifi = this.state.wifi;
     if (wifi) this.set({ wifi: { ...wifi, enabled: on, pending: true } });
+    await this.markWifiPending(client);
   }
 
   /**

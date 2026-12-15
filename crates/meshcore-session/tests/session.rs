@@ -5682,3 +5682,135 @@ fn ommesh_fw_without_rs_suffix_probes_mcep_v4_and_enables_peer_data() {
     assert_eq!(frames[0].1[0], CMD_MCRS);
     assert_eq!(frames[0].1[1], MCRS_SUB_SEND_PEER_DATA);
 }
+
+#[test]
+fn wifi_pending_clears_only_after_confirmed_reboot_and_rereads_wifi() {
+    let mut session = MeshSession::new("Ommesh");
+    let now = 1_750_000_000_000i64;
+    let key = [0x8bu8; 16];
+
+    let build_stats_core = |uptime_secs: u32| -> Vec<u8> {
+        let mut w = ByteWriter::new();
+        w.u8(RESP_STATS)
+            .u8(STATS_TYPE_CORE)
+            .u16(4100)
+            .u32(uptime_secs)
+            .u16(0)
+            .u8(0);
+        w.into_bytes()
+    };
+
+    let connect_v14_radio = |session: &mut MeshSession, t0: i64| -> Vec<SessionEffect> {
+        let self_key = [0x11u8; 32];
+        let eff = session.connect(t0);
+        ack_writes(session, &eff, t0);
+        let eff = session.on_frame(&build_self_info("WiFiNode", &self_key), t0);
+        ack_writes(session, &eff, t0);
+        let mut dev = ByteWriter::new();
+        dev.u8(RESP_DEVICE_INFO)
+            .u8(14)
+            .u8(50)
+            .u8(2)
+            .u32(123456)
+            .fixed_string("15 Oct 2026", 12)
+            .fixed_string("Heltec V4", 40)
+            .fixed_string("v1.18.0", 20);
+        let eff = session.on_frame(&dev.into_bytes(), t0);
+        ack_writes(session, &eff, t0);
+        let eff = session.on_frame(&[RESP_OK], t0); // setDeviceTime
+        ack_writes(session, &eff, t0);
+        let mut cs = ByteWriter::new();
+        cs.u8(RESP_CONTACTS_START).u32(0);
+        session.on_frame(&cs.into_bytes(), t0);
+        let mut end = ByteWriter::new();
+        end.u8(RESP_END_OF_CONTACTS).u32(1_730_000_010);
+        let eff = session.on_frame(&end.into_bytes(), t0);
+        ack_writes(session, &eff, t0);
+        let eff = session.on_frame(&build_batt(4120), t0);
+        ack_writes(session, &eff, t0);
+        let eff = session.on_frame(&[RESP_DEFAULT_FLOOD_SCOPE, 0], t0);
+        ack_writes(session, &eff, t0);
+        let eff = session.on_frame(&build_channel_info(0, "Public", &key), t0);
+        ack_writes(session, &eff, t0);
+        let eff = session.on_frame(&build_channel_info(1, "", &[0u8; 16]), t0);
+        ack_writes(session, &eff, t0);
+        let eff = session.on_frame(&[RESP_NO_MORE_MESSAGES], t0);
+        ack_writes(session, &eff, t0);
+        // Protocol >= 11 clears any temporary flood scope right after RESP_NO_MORE_MESSAGES.
+        let eff_ok = session.on_frame(&[RESP_OK], t0);
+        ack_writes(session, &eff_ok, t0);
+        assert_eq!(session.status(), SessionStatus::Ready);
+        let mut combined = eff;
+        combined.extend(eff_ok);
+        combined
+    };
+
+    connect_v14_radio(&mut session, now);
+    assert_eq!(session.status(), SessionStatus::Ready);
+
+    // Save Wi-Fi network -> sets wifi.pending = true and requests StatsCore baseline.
+    let eff = session.set_wifi_network("HomeWiFi", "secret123", now + 1_000);
+    let ssid_tag = std::str::from_utf8(&sent_frames(&eff)[0].1[1..3]).unwrap().to_string();
+    ack_writes(&mut session, &eff, now + 1_000);
+    let mut r1 = ByteWriter::new();
+    r1.u8(RESP_CLI_REPLY).string(&format!("{ssid_tag}|> OK"));
+    let eff = session.on_frame(&r1.into_bytes(), now + 1_050);
+    let pwd_tag = std::str::from_utf8(&sent_frames(&eff)[0].1[1..3]).unwrap().to_string();
+    ack_writes(&mut session, &eff, now + 1_050);
+    let mut r2 = ByteWriter::new();
+    r2.u8(RESP_CLI_REPLY).string(&format!("{pwd_tag}|> OK"));
+    let eff = session.on_frame(&r2.into_bytes(), now + 1_100);
+    ack_writes(&mut session, &eff, now + 1_100);
+    assert!(session.meta_snapshot().wifi_state.as_ref().unwrap().pending);
+    assert!(
+        sent_frames(&eff).iter().any(|(_, f)| f == &[CMD_GET_STATS, STATS_TYPE_CORE]),
+        "saving Wi-Fi captures pre-reboot uptime baseline"
+    );
+    // Radio reports pre-reboot uptime = 500s.
+    session.on_frame(&build_stats_core(500), now + 1_150);
+    assert!(session.meta_snapshot().wifi_state.as_ref().unwrap().pending);
+
+    // Sending reboot_radio alone must NOT clear pending (#194).
+    let eff = session.reboot_radio(now + 2_000);
+    ack_writes(&mut session, &eff, now + 2_000);
+    assert!(session.meta_snapshot().wifi_state.as_ref().unwrap().pending);
+
+    // Ordinary BLE disconnect + reconnect WITHOUT reboot (uptime grew from 500s to 510s)
+    // must keep pending = true so user can retry (#194).
+    session.disconnect(Some("ble drop".into()), now + 3_000);
+    let ready_eff = connect_v14_radio(&mut session, now + 11_000);
+    assert!(
+        sent_frames(&ready_eff).iter().any(|(_, f)| f == &[CMD_GET_STATS, STATS_TYPE_CORE]),
+        "reconnect with pending Wi-Fi probes StatsCore"
+    );
+    ack_writes(&mut session, &ready_eff, now + 11_000);
+    let eff = session.on_frame(&build_stats_core(510), now + 11_200);
+    assert!(
+        session.meta_snapshot().wifi_state.as_ref().unwrap().pending,
+        "BLE drop without reboot must NOT clear wifi.pending"
+    );
+    assert!(
+        !sent_frames(&eff).iter().any(|(_, f)| f[0] == CMD_RUN_CLI_COMMAND),
+        "no post-reboot Wi-Fi re-read when reboot is not confirmed"
+    );
+
+    // Now the radio actually reboots: disconnect + reconnect with uptime = 4s (< 500s).
+    session.disconnect(Some("rebooting".into()), now + 12_000);
+    let ready_eff = connect_v14_radio(&mut session, now + 20_000);
+    assert!(sent_frames(&ready_eff).iter().any(|(_, f)| f == &[CMD_GET_STATS, STATS_TYPE_CORE]));
+    let eff = session.on_frame(&build_stats_core(4), now + 20_200);
+    ack_writes(&mut session, &eff, now + 20_200);
+    assert!(
+        !session.meta_snapshot().wifi_state.as_ref().unwrap().pending,
+        "confirmed reboot must clear wifi.pending"
+    );
+    let mut all_after = sent_frames(&eff);
+    if all_after.iter().any(|(_, f)| f[0] == CMD_SET_FLOOD_SCOPE_KEY) {
+        let eff2 = session.on_frame(&[RESP_OK], now + 20_250);
+        all_after.extend(sent_frames(&eff2));
+    }
+    assert!(
+        all_after.iter().any(|(_, f)| f[0] == CMD_RUN_CLI_COMMAND),
+        "confirmed reboot immediately triggers Wi-Fi state re-read; got: {all_after:?}"
+    );
+}

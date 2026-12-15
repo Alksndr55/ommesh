@@ -1623,6 +1623,9 @@ pub struct MeshSession {
     active_resync: Option<ActiveResync>,
     removed_contacts: BTreeMap<String, RemovedContactRecord>,
     wifi_state: Option<RadioWifiRecord>,
+    wifi_pending_since_ms: Option<i64>,
+    wifi_pending_uptime: Option<(i64, u32)>,
+    wifi_pending_disconnected: bool,
     sensor_series: BTreeMap<String, SensorSeriesRecord>,
     sensor_watches: BTreeMap<String, SensorWatchRecord>,
     contacts_cursor: u32,
@@ -1744,6 +1747,9 @@ impl MeshSession {
             active_resync: None,
             removed_contacts: BTreeMap::new(),
             wifi_state: None,
+            wifi_pending_since_ms: None,
+            wifi_pending_uptime: None,
+            wifi_pending_disconnected: false,
             sensor_series: BTreeMap::new(),
             sensor_watches: BTreeMap::new(),
             contacts_cursor: 0,
@@ -2250,6 +2256,9 @@ impl MeshSession {
         self.sync_channels_remaining = 0;
         self.probed_empty_channels.clear();
         self.verified_channels.clear();
+        if self.wifi_state.as_ref().is_some_and(|w| w.pending) {
+            self.wifi_pending_disconnected = true;
+        }
         self.peer = None;
         self.peer_keeping = None;
         self.peer_ready_emitted = false;
@@ -2372,6 +2381,9 @@ impl MeshSession {
         self.sync_channels_remaining = 0;
         self.probed_empty_channels.clear();
         self.verified_channels.clear();
+        if self.wifi_state.as_ref().is_some_and(|w| w.pending) {
+            self.wifi_pending_disconnected = true;
+        }
         self.peer = None;
         self.peer_keeping = None;
         self.peer_ready_emitted = false;
@@ -2474,6 +2486,9 @@ impl MeshSession {
         self.active_resync = None;
         self.removed_contacts.clear();
         self.wifi_state = None;
+        self.wifi_pending_since_ms = None;
+        self.wifi_pending_uptime = None;
+        self.wifi_pending_disconnected = false;
         self.sensor_series.clear();
         self.sensor_watches.clear();
         self.contacts_cursor = 0;
@@ -3354,6 +3369,9 @@ impl MeshSession {
         }
         for (conv, msg_id) in held_retries {
             self.execute_auto_retry(&conv, &msg_id, now_ms, out);
+        }
+        if self.wifi_state.as_ref().is_some_and(|w| w.pending) {
+            self.enqueue_stats_core_if_idle(now_ms, out);
         }
     }
 
@@ -5835,8 +5853,89 @@ impl MeshSession {
             }
             return out;
         }
+        if self.wifi_state.as_ref().is_some_and(|w| w.pending) && self.wifi_pending_disconnected {
+            self.enqueue_stats_core_if_idle(now_ms, &mut out);
+        }
         self.enqueue_quiet_cli("get wifi.ssid", QuietCliKind::WifiSsid, now_ms, &mut out);
         out
+    }
+
+    fn enqueue_stats_core_if_idle(&mut self, now_ms: i64, out: &mut Vec<SessionEffect>) {
+        if self
+            .pending
+            .values()
+            .any(|op| matches!(op, PendingOp::GetStatsCore))
+        {
+            return;
+        }
+        let Some(client) = self.client.as_mut() else {
+            return;
+        };
+        let (id, effs) = client.enqueue(RequestSpec::one(
+            "getStatsCore",
+            commands::get_stats(STATS_TYPE_CORE),
+            FrameKind::StatsCore,
+        ));
+        self.pending.insert(id, PendingOp::GetStatsCore);
+        self.translate_client_effects(effs, now_ms, out);
+    }
+
+    fn mark_wifi_pending(&mut self, now_ms: i64, out: &mut Vec<SessionEffect>) {
+        self.wifi_pending_since_ms = Some(now_ms);
+        self.wifi_pending_disconnected = false;
+        self.wifi_pending_uptime = self
+            .own_stats
+            .uptime_secs
+            .and_then(|u| (self.own_stats.at_ms > 0).then_some((self.own_stats.at_ms, u)));
+        self.enqueue_stats_core_if_idle(now_ms, out);
+    }
+
+    fn check_wifi_reboot_confirmed(
+        &mut self,
+        now_ms: i64,
+        uptime_secs: u32,
+        out: &mut Vec<SessionEffect>,
+    ) -> bool {
+        if !self.wifi_state.as_ref().is_some_and(|w| w.pending) {
+            return false;
+        }
+        let since_ms = self.wifi_pending_since_ms.unwrap_or(now_ms);
+        let elapsed_since_change_secs = ((now_ms - since_ms).max(0) / 1000) as u64;
+        let confirmed = match self.wifi_pending_uptime {
+            Some((base_ms, base_uptime)) if now_ms >= base_ms => {
+                let elapsed_since_base_secs = ((now_ms - base_ms) / 1000) as u64;
+                let expected = u64::from(base_uptime) + elapsed_since_base_secs;
+                let uptime_dropped = u64::from(uptime_secs) < u64::from(base_uptime)
+                    || u64::from(uptime_secs) + 5 < expected;
+                uptime_dropped && u64::from(uptime_secs) <= elapsed_since_change_secs + 5
+            }
+            Some(_) => false,
+            None => {
+                if !self.wifi_pending_disconnected {
+                    self.wifi_pending_uptime = Some((now_ms, uptime_secs));
+                    false
+                } else {
+                    elapsed_since_change_secs >= 3
+                        && u64::from(uptime_secs) + 2 < elapsed_since_change_secs
+                }
+            }
+        };
+        if confirmed {
+            if let Some(w) = self.wifi_state.as_mut() {
+                w.pending = false;
+            }
+            self.wifi_pending_since_ms = None;
+            self.wifi_pending_uptime = None;
+            self.wifi_pending_disconnected = false;
+            if self.has_own_cli() {
+                self.enqueue_quiet_cli("get wifi.ssid", QuietCliKind::WifiSsid, now_ms, out);
+            }
+            return true;
+        }
+        if !self.wifi_pending_disconnected {
+            self.wifi_pending_uptime = Some((now_ms, uptime_secs));
+        }
+        false
     }
 
     /// Reads the radio's Wi-Fi password (`get wifi.pwd`, MeshCore 1.18) into `wifi_state.password`.
@@ -8832,7 +8931,8 @@ impl MeshSession {
                 if let Some(Frame::StatsCore { uptime_secs, .. }) = frames.into_iter().next() {
                     self.own_stats.uptime_secs = Some(uptime_secs);
                     self.own_stats.at_ms = now_ms;
-                    return (true, false);
+                    let cleared = self.check_wifi_reboot_confirmed(now_ms, uptime_secs, out);
+                    return (true, cleared);
                 }
                 (false, false)
             }
@@ -12224,6 +12324,7 @@ impl MeshSession {
                             password: None,
                         });
                     }
+                    self.mark_wifi_pending(now_ms, out);
                     return (true, false);
                 }
                 (false, false)
@@ -12249,6 +12350,7 @@ impl MeshSession {
                             password: None,
                         });
                     }
+                    self.mark_wifi_pending(now_ms, out);
                     return (true, false);
                 }
                 (false, false)

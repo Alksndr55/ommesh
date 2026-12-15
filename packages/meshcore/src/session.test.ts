@@ -44,6 +44,8 @@ class ScriptedRadio extends BaseTransport {
   console = false;
   /** The protocol its firmware says it speaks: 13 is MeshCore 1.17, 14 is 1.18. */
   protocol = 13;
+  /** Uptime reported by `Cmd.GetStats` core stats (seconds). */
+  uptimeSecs = 7200;
   /** What its own console answers, line by line, besides `get tx`; and every line it was given. */
   cli: Record<string, string> = {};
   cliLines: string[] = [];
@@ -220,7 +222,7 @@ class ScriptedRadio extends BaseTransport {
       case Cmd.SetOtherParams:
         return [new Uint8Array([Resp.Ok])];
       case Cmd.GetStats:
-        if (frame[1] === 0) return [new ByteWriter().u8(Resp.Stats).u8(0).u16(4100).u32(7200).u16(2).u8(16).toBytes()];
+        if (frame[1] === 0) return [new ByteWriter().u8(Resp.Stats).u8(0).u16(4100).u32(this.uptimeSecs).u16(2).u8(16).toBytes()];
         if (frame[1] === 2) return [new ByteWriter().u8(Resp.Stats).u8(2).u32(900).u32(40).u32(30).u32(10).u32(700).u32(200).u32(5).toBytes()];
         return [new ByteWriter().u8(Resp.Stats).u8(1).u16(-115 & 0xffff).i8(-90).i8(28).u32(120).u32(3400).toBytes()];
       case Cmd.RunCliCommand: {
@@ -464,6 +466,46 @@ test("Wi-Fi settings are written together and wait for the radio's next start", 
   await session.setWifiEnabled(false);
   assert.equal(radio.cliLines.at(-1), "set wifi.enabled 0");
   await assert.rejects(session.setWifiNetwork("x".repeat(33), ""), /1 to 32/);
+  await session.disconnect();
+});
+
+test("Wi-Fi pending banner clears only after a confirmed reboot (#194)", async () => {
+  let clock = 1_750_000_000_000;
+  const session = new MeshSession({ now: () => clock, zoneOffsetMin: () => 120 });
+
+  const first = wifiRadio();
+  first.uptimeSecs = 500;
+  await session.connect(first);
+  await settle();
+  await session.setWifiNetwork("Office 5G", "two words");
+  assert.equal(session.getState().wifi?.pending, true);
+
+  // Sending reboot command alone must NOT clear pending.
+  clock += 1_000;
+  await session.reboot();
+  assert.equal(session.getState().wifi?.pending, true);
+
+  // Ordinary disconnect + reconnect WITHOUT reboot (uptime kept growing) keeps pending = true.
+  clock += 1_000;
+  await session.disconnect();
+  clock += 8_000;
+  const noReboot = wifiRadio();
+  noReboot.uptimeSecs = 510;
+  await session.connect(noReboot);
+  await settle();
+  assert.equal(session.getState().wifi?.pending, true, "BLE drop without reboot keeps pending");
+
+  // Confirmed reboot (uptime dropped to 4s) clears pending and refreshes Wi-Fi state.
+  clock += 1_000;
+  await session.disconnect();
+  clock += 8_000;
+  const rebooted = wifiRadio();
+  rebooted.uptimeSecs = 4;
+  rebooted.cli["get wifi.ssid"] = "> Office 5G";
+  await session.connect(rebooted);
+  await settle();
+  assert.equal(session.getState().wifi?.pending, false, "confirmed reboot clears pending");
+  assert.equal(session.getState().wifi?.ssid, "Office 5G");
   await session.disconnect();
 });
 
