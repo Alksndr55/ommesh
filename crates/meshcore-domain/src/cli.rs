@@ -396,6 +396,7 @@ const MCRS_SHARED_SETTINGS: &[SettingDef] = &[
     s("fw.server", CliGroup::Updates, Some("cli.about.fw.server"), Some("cli.about.fw.server.set"), Some("node.cli.fwServer"), None, Some(1), Some(CAP_WIFI)),
     s("fw.root", CliGroup::Updates, Some("cli.about.fw.root"), Some("cli.about.fw.root.set"), Some("node.cli.fwKeys"), None, Some(1), None),
     s("fw.owner", CliGroup::Updates, Some("cli.about.fw.owner"), Some("cli.about.fw.owner.set"), Some("node.cli.fwKeys"), None, Some(1), None),
+    s("wifi.ps", CliGroup::Net, Some("cli.about.wifi.ps"), Some("cli.about.wifi.ps.set"), None, Some(ONOFF), Some(1), Some(CAP_WIFI)),
     s("time.status", CliGroup::Node, Some("cli.about.time.status"), None, None, None, Some(1), Some(CAP_TIME_SYNC)),
     s("time.sync", CliGroup::Node, Some("cli.about.time.sync"), Some("cli.about.time.sync.set"), None, Some(TIME_SYNC_VALS), Some(1), Some(CAP_TIME_SYNC)),
     s("screen", CliGroup::Power, Some("cli.about.screen"), Some("cli.about.screen.set"), None, Some(SCREEN_VALS), Some(1), Some(CAP_SCREEN)),
@@ -405,16 +406,21 @@ const MCRS_SHARED_SETTINGS: &[SettingDef] = &[
 const MCRS_SHARED_PLAIN: &[PlainDef] = &[
     p("mcrs", "cli.about.mcrs", CliGroup::Node, None, None, Some(1), None),
     p("fw", "cli.about.fw", CliGroup::Updates, None, None, Some(1), None),
+    p("fw info", "cli.about.fwInfo", CliGroup::Updates, None, None, Some(1), None),
+    p("fw help", "cli.about.fwHelp", CliGroup::Updates, None, None, Some(1), None),
     p("fw check", "cli.about.fwCheck", CliGroup::Updates, None, None, Some(1), None),
     p("fw update", "cli.about.fwUpdate", CliGroup::Updates, None, None, Some(1), Some(CAP_OTA)),
     p("fw install", "cli.about.fwInstall", CliGroup::Updates, None, None, Some(1), Some(CAP_OTA)),
+    p("fw cancel", "cli.about.fwCancel", CliGroup::Updates, None, None, Some(1), None),
     p("fw rollback", "cli.about.fwRollback", CliGroup::Updates, None, None, Some(1), Some(CAP_OTA)),
+    p("fw tcp", "cli.about.fwTcp", CliGroup::Updates, None, None, Some(1), Some(CAP_WIFI)),
+    p("wifi ps ", "cli.about.wifiPs", CliGroup::Net, None, Some(ZERO_ONE), Some(1), Some(CAP_WIFI)),
     p("time sync", "cli.about.timeSync", CliGroup::Node, None, None, Some(1), Some(CAP_TIME_SYNC)),
     p("sensor scan", "cli.about.sensorScan", CliGroup::Sensors, None, None, Some(1), None),
 ];
 
 const MCRS_NODE_EXTRA_SETTINGS: &[SettingDef] = &[
-    s("fw.serve", CliGroup::Updates, Some("cli.about.fw.serve"), Some("cli.about.fw.serve.set"), None, Some(ONOFF), Some(1), Some(CAP_WIFI)),
+    s("fw.serve", CliGroup::Updates, Some("cli.about.fw.serve"), Some("cli.about.fw.serve.set"), None, Some(ONOFF), Some(1), None),
     s("time.serve", CliGroup::Node, Some("cli.about.time.serve"), Some("cli.about.time.serve.set"), None, Some(ONOFF), Some(1), Some(CAP_WIFI)),
     s("time.server", CliGroup::Node, Some("cli.about.time.server"), Some("cli.about.time.server.set"), Some("node.cli.timeServer"), None, Some(1), Some(CAP_WIFI)),
     s("time.beacon", CliGroup::Node, Some("cli.about.time.beacon"), Some("cli.about.time.beacon.set"), Some("node.cli.timeBeacon"), None, Some(1), Some(CAP_WIFI)),
@@ -537,6 +543,21 @@ pub fn commands_for(target: CliTarget, ctx: Option<&CliContext>) -> Vec<CliComma
     if mcrs.is_none() && !ctx.is_rs {
         return base;
     }
+    // Ommesh FW / meshcore-rs does not implement MeshCoreTel's `wifi.powersaving` (it uses
+    // `wifi.ps` / `wifi ps 0|1` instead, #202). When capabilities are known and Wi-Fi is absent,
+    // hide base Wi-Fi commands too (#195).
+    let hide_all_wifi = mcrs.is_some_and(|info| !has_mcrs_cap(Some(info), CAP_WIFI));
+    base.retain(|c| {
+        if c.text == "get wifi.powersaving" || c.text == "set wifi.powersaving " {
+            return false;
+        }
+        if hide_all_wifi
+            && (c.text.starts_with("get wifi.") || c.text.starts_with("set wifi."))
+        {
+            return false;
+        }
+        true
+    });
     let extra = match target {
         CliTarget::Radio => mcrs_radio_commands(),
         CliTarget::Node => mcrs_node_commands(),
@@ -872,6 +893,7 @@ pub fn is_dangerous_command(command: &str) -> bool {
         "fw rollback",
         "fw wifi",
         "fw ble",
+        "fw tcp",
     ] {
         if lower == exact
             || lower
@@ -951,5 +973,103 @@ mod tests {
         assert_eq!(prepare_console_command("set guest.password secret"), "set guest.password secret");
         assert_eq!(prepare_console_command("get radio "), "get radio");
         assert_eq!(mask_sensitive_command("set wifi.pwd hunter2"), "set wifi.pwd ••••");
+    }
+
+    #[test]
+    fn ommesh_fw_hides_wifi_powersaving_and_exposes_fw_and_wifi_ps_commands() {
+        // Upstream / MeshCoreTel node still sees `set wifi.powersaving`.
+        let upstream = suggest("set wi", CliTarget::Node, 12, None);
+        assert!(upstream.chips.iter().any(|c| c.label == "set wifi.powersaving"));
+        assert!(!upstream.chips.iter().any(|c| c.label == "set wifi.ps"));
+
+        // Ommesh FW Wi-Fi repeater hides `wifi.powersaving` and exposes `wifi.ps`, `wifi ps`,
+        // `fw info`, `fw help`, `fw cancel`, `fw tcp`, `fw.server`, and `fw.serve` (#202, #195).
+        let wifi_rep = CliContext {
+            mcrs: Some(McrsInfo {
+                version: 4,
+                board: 1,
+                role: 1,
+                counter: 326,
+                caps: CAP_WIFI | CAP_OTA | CAP_BLE_OTA | CAP_WIFI_OTA,
+                product_version: "0.9.0".into(),
+                features: vec![],
+            }),
+            is_rs: true,
+        };
+        let set_wi = suggest("set wi", CliTarget::Node, 12, Some(&wifi_rep));
+        assert!(!set_wi.chips.iter().any(|c| c.label == "set wifi.powersaving"));
+        assert!(set_wi.chips.iter().any(|c| c.label == "set wifi.ps"));
+        let wifi_ps_vals: Vec<String> = suggest("wifi ps ", CliTarget::Node, 12, Some(&wifi_rep))
+            .chips
+            .into_iter()
+            .map(|c| c.label)
+            .collect();
+        assert_eq!(wifi_ps_vals, vec!["0", "1"]);
+
+        let get_fw: Vec<String> = suggest("get fw", CliTarget::Node, 12, Some(&wifi_rep))
+            .chips
+            .into_iter()
+            .map(|c| c.label)
+            .collect();
+        assert!(get_fw.contains(&"get fw.server".to_string()));
+        assert!(get_fw.contains(&"get fw.serve".to_string()));
+        assert!(get_fw.contains(&"get fw.auto".to_string()));
+
+        let fw_cmds: Vec<String> = suggest("fw ", CliTarget::Node, 20, Some(&wifi_rep))
+            .chips
+            .into_iter()
+            .map(|c| c.label)
+            .collect();
+        for expected in ["fw info", "fw help", "fw cancel", "fw tcp", "fw check", "fw ble", "fw wifi"] {
+            assert!(fw_cmds.contains(&expected.to_string()), "missing {expected} in {fw_cmds:?}");
+        }
+
+        // Non-Wi-Fi Ommesh FW repeater hides `fw.server`, `fw tcp`, and `wifi.*` while keeping `fw.serve` and `fw info`.
+        let lora_rep = CliContext {
+            mcrs: Some(McrsInfo {
+                version: 4,
+                board: 7,
+                role: 1,
+                counter: 326,
+                caps: CAP_OTA | CAP_BLE_OTA,
+                product_version: "0.9.0".into(),
+                features: vec![],
+            }),
+            is_rs: true,
+        };
+        let lora_get_fw: Vec<String> = suggest("get fw", CliTarget::Node, 12, Some(&lora_rep))
+            .chips
+            .into_iter()
+            .map(|c| c.label)
+            .collect();
+        assert!(!lora_get_fw.contains(&"get fw.server".to_string()));
+        assert!(lora_get_fw.contains(&"get fw.serve".to_string()));
+        assert!(suggest("set wi", CliTarget::Node, 12, Some(&lora_rep)).chips.is_empty());
+        assert!(!suggest("fw ", CliTarget::Node, 20, Some(&lora_rep))
+            .chips
+            .iter()
+            .any(|c| c.label == "fw tcp"));
+
+        // Companion never sees repeater-only `fw.serve` even with Wi-Fi.
+        let wifi_comp = CliContext {
+            mcrs: Some(McrsInfo {
+                version: 4,
+                board: 1,
+                role: 2,
+                counter: 326,
+                caps: CAP_WIFI | CAP_OTA,
+                product_version: "0.9.0".into(),
+                features: vec![],
+            }),
+            is_rs: true,
+        };
+        assert!(!suggest("get fw", CliTarget::Radio, 12, Some(&wifi_comp))
+            .chips
+            .iter()
+            .any(|c| c.label == "get fw.serve"));
+        assert!(suggest("fw ", CliTarget::Radio, 20, Some(&wifi_comp))
+            .chips
+            .iter()
+            .any(|c| c.label == "fw tcp"));
     }
 }

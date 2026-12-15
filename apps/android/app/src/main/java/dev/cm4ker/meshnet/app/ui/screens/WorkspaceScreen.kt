@@ -901,12 +901,16 @@ fun WorkspaceScreen(
                 )
                 NodeSubPageKind.CONSOLE -> {
                     val lowerKey = pageContact.publicKey.lowercase(Locale.ROOT)
+                    val consoleEntries = snapshot.consoles[lowerKey].orEmpty()
+                    val ownerFw = snapshot.ownerInfo[lowerKey]?.firmware
+                    val nodeMcrsRec = snapshot.nodeMcrs[lowerKey]
+                    val autoProbedMcrsKeys = remember { mutableSetOf<String>() }
                     NodeConsoleScreen(
                         contact = pageContact,
-                        entries = snapshot.consoles[lowerKey].orEmpty(),
+                        entries = consoleEntries,
                         online = snapshot.status == SessionStatus.READY,
-                        isRs = snapshot.nodeMcrs[lowerKey] != null || isMcepFirmwareVersion(snapshot.ownerInfo[lowerKey]?.firmware),
-                        mcrs = snapshot.nodeMcrs[lowerKey]?.toMcrsInfo(),
+                        isRs = inferRemoteIsRs(consoleEntries, ownerFw, nodeMcrsRec != null),
+                        mcrs = nodeMcrsRec?.toMcrsInfo(),
                         hasBottomBar = hasBottomBar,
                         onSendCommand = { cmd -> onSendCli(pageContact.publicKey, cmd) },
                         onClearHistory = { onClearConsole(pageContact.publicKey) },
@@ -918,7 +922,15 @@ fun WorkspaceScreen(
                         contacts = snapshot.contacts,
                         login = snapshot.logins[lowerKey],
                         onSendLogin = { pwd -> onSendLogin(pageContact.publicKey, pwd) },
-                        onRelearnReturnPath = { pwd -> onRelearnReturnPath(pageContact.publicKey, pwd) }
+                        onRelearnReturnPath = { pwd -> onRelearnReturnPath(pageContact.publicKey, pwd) },
+                        onAutoProbeMcrs = {
+                            if (nodeMcrsRec == null &&
+                                (ownerFw == null || isMcepFirmwareVersion(ownerFw)) &&
+                                autoProbedMcrsKeys.add(lowerKey)
+                            ) {
+                                onRequestNodeMcrs(pageContact.publicKey)
+                            }
+                        }
                     )
                 }
             }
