@@ -516,7 +516,18 @@
   "place.remove": "Remove the place",
   "place.fieldHint": "Coordinates or a link",
   "place.done": "Done",
-  "place.preview": "Place"
+  "place.preview": "Place",
+  "multipart.assembling": "assembling · {seconds} s",
+  "multipart.incomplete": "incomplete",
+  "multipart.waitingOne": "waiting for part {index} of {total}…",
+  "multipart.waitingRange": "waiting for parts {from}–{to} of {total}…",
+  "multipart.missingOne": "part {index} of {total} missed",
+  "multipart.missingRange": "parts {from}–{to} of {total} missed",
+  "multipart.badgeComplete": "{total} pts",
+  "multipart.badgePartial": "{received}/{total} pts",
+  "multipart.detailsComplete": "Assembled from {total} parts",
+  "multipart.detailsPartial": "Received {received} of {total} parts",
+  "multipart.arrivedOrder": "arrived #{order}"
 }
 
 

@@ -87,8 +87,10 @@ import dev.cm4ker.meshnet.app.model.isOwnReaction
 import dev.cm4ker.meshnet.app.routing.SignalQuality
 import dev.cm4ker.meshnet.app.routing.candidatesOfHash
 import dev.cm4ker.meshnet.app.routing.snrQuality
+import dev.cm4ker.meshnet.app.text.AssembledGroup
 import dev.cm4ker.meshnet.app.text.ComposerFormatChoice
 import dev.cm4ker.meshnet.app.text.LocalOmmeshLang
+import dev.cm4ker.meshnet.app.text.MultipartAssemblyStatus
 import dev.cm4ker.meshnet.app.text.OmmeshI18n
 import dev.cm4ker.meshnet.app.text.SharedDomainText
 import dev.cm4ker.meshnet.app.text.i18n
@@ -472,8 +474,12 @@ fun BubbleMetaRow(
     maxAttempts: Int = 0,
     nextRetryAt: Long? = null,
     isDirectTrying: Boolean = false,
-    hideOutStatus: Boolean = false
+    hideOutStatus: Boolean = false,
+    partsBadgeText: String? = null,
+    partsBadgeBg: Color = Color.Transparent,
+    partsBadgeColor: Color = faintColor
 ) {
+    val c = LocalOmmeshColors.current
     val spinTransition = if (isDirectTrying && nextRetryAt != null) {
         rememberInfiniteTransition(label = "retrySpin")
     } else null
@@ -492,6 +498,23 @@ fun BubbleMetaRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp)
     ) {
+        if (!partsBadgeText.isNullOrEmpty()) {
+            Box(
+                modifier = Modifier
+                    .clip(c.shape(7.dp))
+                    .background(partsBadgeBg)
+                    .padding(horizontal = 5.dp, vertical = 1.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = partsBadgeText,
+                    color = partsBadgeColor,
+                    fontSize = 10.sp,
+                    lineHeight = 13.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        }
         if (timeStr.isNotEmpty()) {
             Text(text = timeStr, color = faintColor, style = META_TEXT_STYLE)
         }
@@ -754,7 +777,9 @@ fun MessageDetailsSheet(
     onOpenContactProfile: ((String) -> Unit)?,
     onRetryMessage: (String, Boolean) -> Unit,
     onCopyText: (String) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    assembly: AssembledGroup? = null,
+    partRecords: List<MessageRecord> = emptyList()
 ) {
     val c = LocalOmmeshColors.current
     val lang = LocalOmmeshLang.current
@@ -919,6 +944,98 @@ fun MessageDetailsSheet(
             // A held outbox item hasn't travelled. Explain the hold instead of showing an empty route.
             val channelHold = msg.error?.takeIf { isOut && isChannel && msg.status == MessageStatus.QUEUED }
             when {
+                assembly != null && partRecords.isNotEmpty() -> {
+                    val recById = remember(partRecords) { partRecords.associateBy { it.id } }
+                    val timeFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.US) }
+                    val leadText = if (assembly.status == MultipartAssemblyStatus.COMPLETE) {
+                        i18n("chats.multipart.detailsComplete", "total" to assembly.total)
+                    } else {
+                        i18n("chats.multipart.detailsPartial", "received" to assembly.received, "total" to assembly.total)
+                    }
+                    Text(
+                        text = leadText,
+                        color = c.text,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        assembly.parts.forEach { part ->
+                            val rec = recById[part.messageId]
+                            val firstEcho = rec?.echoes?.firstOrNull()
+                            val path = remember(firstEcho) {
+                                firstEcho?.let { e ->
+                                    if (e.path.isNotEmpty()) e.path else parseRouteHashes(e.pathHex).orEmpty()
+                                }.orEmpty()
+                            }
+                            val snr = firstEcho?.snr ?: rec?.snr
+                            val outOfOrder = part.arrivalOrder != part.index
+                            val rowShape = c.shape(8.dp)
+                            val idxShape = c.shape(6.dp)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(rowShape)
+                                    .background(c.bg)
+                                    .border(1.dp, c.border, rowShape)
+                                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(idxShape)
+                                        .background(if (outOfOrder) c.warning.copy(alpha = 0.16f) else c.accent.copy(alpha = 0.14f))
+                                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                                ) {
+                                    Text(
+                                        text = "${part.index}/${assembly.total}",
+                                        color = if (outOfOrder) c.warning else c.accent,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontFamily = FontFamily.Monospace
+                                    )
+                                }
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    if (path.isNotEmpty()) {
+                                        FlowRow(
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                                            itemVerticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            path.forEachIndexed { j, h ->
+                                                if (j > 0) Text("›", color = c.textFaint, fontSize = 12.sp)
+                                                RelayChip(h)
+                                            }
+                                        }
+                                    } else if (rec != null && (rec.hops ?: 0) > 0) {
+                                        Text(
+                                            text = i18n("chats.chat.hops", count = rec.hops ?: 0),
+                                            color = c.textMuted,
+                                            fontSize = 12.5.sp
+                                        )
+                                    } else {
+                                        Text(
+                                            text = i18n("chats.details.heardDirect"),
+                                            color = c.textMuted,
+                                            fontSize = 12.5.sp
+                                        )
+                                    }
+                                    val arrTime = timeFmt.format(Date(part.receivedAtMs))
+                                    val orderText = i18n("chats.multipart.arrivedOrder", "order" to part.arrivalOrder)
+                                    Text(
+                                        text = "$arrTime · $orderText",
+                                        color = c.textFaint,
+                                        fontSize = 11.sp
+                                    )
+                                }
+                                SnrText(snr)
+                            }
+                        }
+                    }
+                }
                 channelHold != null -> Text(channelHold, color = c.textMuted, fontSize = 13.5.sp)
                 isOut && isChannel -> {
                     if (spread.first.isNotEmpty()) {

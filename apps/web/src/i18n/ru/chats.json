@@ -582,7 +582,18 @@
   "place.remove": "Убрать место",
   "place.fieldHint": "Координаты или ссылка",
   "place.done": "Готово",
-  "place.preview": "Место"
+  "place.preview": "Место",
+  "multipart.assembling": "собирается · {seconds} с",
+  "multipart.incomplete": "неполное",
+  "multipart.waitingOne": "ждём часть {index} из {total}…",
+  "multipart.waitingRange": "ждём части {from}–{to} из {total}…",
+  "multipart.missingOne": "часть {index} из {total} не дошла",
+  "multipart.missingRange": "части {from}–{to} из {total} не дошли",
+  "multipart.badgeComplete": "{total} ч.",
+  "multipart.badgePartial": "{received}/{total} ч.",
+  "multipart.detailsComplete": "Собрано из {total} частей",
+  "multipart.detailsPartial": "Получено {received} из {total} частей",
+  "multipart.arrivedOrder": "пришла {order}-й"
 }
 
 

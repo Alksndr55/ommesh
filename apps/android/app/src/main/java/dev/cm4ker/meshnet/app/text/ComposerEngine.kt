@@ -10,6 +10,7 @@ import dev.cm4ker.meshnet.core.domainComposerMentionQueryJson
 import dev.cm4ker.meshnet.core.domainComposerPathBytes
 import dev.cm4ker.meshnet.core.domainComposerQuoteOf
 import dev.cm4ker.meshnet.core.domainComposerSplitParts
+import dev.cm4ker.meshnet.core.domainComposerSplitPartsGrouped
 import dev.cm4ker.meshnet.core.domainComposerTranslit
 import dev.cm4ker.meshnet.core.domainLongestLink
 import dev.cm4ker.meshnet.core.domainPackLookalikesFlags
@@ -171,9 +172,23 @@ object ComposerEngine {
 
     fun translit(text: String): String = domainComposerTranslit(text)
 
+    private var splitGroupSeq = 0
+
+    @Synchronized
+    fun nextSplitGroupId(): Int {
+        val id = splitGroupSeq and 3
+        splitGroupSeq = (splitGroupSeq + 1) and 3
+        return id
+    }
+
     fun splitParts(text: String, budget: Int): List<String> {
         if (budget <= 10) return listOf(text)
         return domainComposerSplitParts(text, budget.toUInt())
+    }
+
+    fun splitPartsGrouped(text: String, budget: Int, groupId: Int? = null): List<String> {
+        if (budget <= 10) return listOf(text)
+        return domainComposerSplitPartsGrouped(text, budget.toUInt(), groupId?.and(3)?.toUByte())
     }
 
     fun longestLink(text: String): LongLink? {

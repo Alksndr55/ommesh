@@ -812,3 +812,147 @@ button.hop {
   font-size: var(--text-xs);
   text-align: left;
 }
+
+/* Multi-part incoming message assembly (#128): live A2 skeleton while parts arrive, and per-part breakdown in details. */
+.bubble.assembling {
+  border: 1.5px dashed color-mix(in oklab, var(--accent) 55%, var(--border-strong));
+  background: color-mix(in oklab, var(--bubble-in) 72%, var(--bg));
+}
+.bubble.assembling.incomplete {
+  border: 1px solid color-mix(in oklab, var(--warning) 55%, var(--border-strong));
+  background: color-mix(in oklab, var(--warning) 7%, var(--bubble-in));
+}
+.asm-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin-bottom: 4px;
+}
+.asm-head .msg-sender {
+  margin-bottom: 0;
+}
+.asm-state {
+  font-size: calc(10.5px * var(--text-scale));
+  font-weight: 600;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.asm-state.warn {
+  color: var(--warning);
+}
+.asm-bars {
+  display: flex;
+  gap: 3px;
+  margin-bottom: 6px;
+}
+.asm-bar {
+  flex: 1;
+  height: 4px;
+  border-radius: 999px;
+  background: color-mix(in oklab, var(--text-faint) 28%, transparent);
+}
+.asm-bar.got {
+  background: var(--accent);
+}
+.asm-bar.wait {
+  background: repeating-linear-gradient(
+    90deg,
+    color-mix(in oklab, var(--accent) 45%, transparent) 0 4px,
+    transparent 4px 7px
+  );
+}
+.asm-bar.miss {
+  background: color-mix(in oklab, var(--warning) 65%, transparent);
+}
+.asm-gap {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  width: fit-content;
+  margin: 4px 0;
+  padding: 2px 8px;
+  border: 1px dashed color-mix(in oklab, var(--accent) 45%, transparent);
+  border-radius: 8px;
+  background: color-mix(in oklab, var(--accent) 11%, transparent);
+  color: var(--accent);
+  font-size: var(--text-xs);
+  line-height: 1.35;
+}
+.asm-gap.miss {
+  border-color: color-mix(in oklab, var(--warning) 55%, transparent);
+  background: color-mix(in oklab, var(--warning) 13%, transparent);
+  color: var(--warning);
+}
+.asm-gap-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.msg-parts-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  height: 15px;
+  border-radius: 7px;
+  background: color-mix(in oklab, var(--text) 9%, transparent);
+  color: var(--text-muted);
+  font-size: calc(10px * var(--text-scale));
+  font-weight: 600;
+}
+.msg-parts-badge.live {
+  background: color-mix(in oklab, var(--accent) 15%, transparent);
+  color: var(--accent);
+}
+.msg-parts-badge.warn {
+  background: color-mix(in oklab, var(--warning) 18%, transparent);
+  color: var(--warning);
+}
+.asm-parts {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.asm-part-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--bg);
+}
+.asm-part-idx {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: color-mix(in oklab, var(--accent) 14%, transparent);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.asm-part-idx.late {
+  background: color-mix(in oklab, var(--warning) 16%, transparent);
+  color: var(--warning);
+}
+.asm-part-path {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.asm-part-relays {
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.asm-part-time {
+  color: var(--text-faint);
+  font-size: calc(10.5px * var(--text-scale));
+  font-variant-numeric: tabular-nums;
+}

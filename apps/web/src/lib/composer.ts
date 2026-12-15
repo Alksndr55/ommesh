@@ -125,6 +125,20 @@ export function splitParts(text: string, budget: number): string[] {
   return wasm.composerSplitParts(text, budget) as string[];
 }
 
+let splitGroupSeq = 0;
+
+/** Next rolling 2-bit group ID (`0..3`) for separating interleaved split messages (#128). */
+export function nextSplitGroupId(): number {
+  const id = splitGroupSeq & 3;
+  splitGroupSeq = (splitGroupSeq + 1) & 3;
+  return id;
+}
+
+/** Splits `text` into parts fitting `budget`, attaching an invisible 3-byte group marker when `groupId` is set. */
+export function splitPartsGrouped(text: string, budget: number, groupId?: number): string[] {
+  return wasm.composerSplitPartsGrouped(text, budget, groupId ?? null) as string[];
+}
+
 export function translit(text: string): string {
   return wasm.composerTranslit(text);
 }

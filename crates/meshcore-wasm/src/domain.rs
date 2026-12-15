@@ -10,6 +10,7 @@ use meshcore_domain::{
     format::{self, FormatChoice, FormatRun},
     history,
     los::{self, ElevationProfile, LinkRadio},
+    multipart::{self, MultipartInput},
     node_order::{self, NodeFilter, NodeSort, NodeSortItem},
     omapp, place, presets,
     routing::{self, LinkBook, LinkGraph, RoutingContact},
@@ -370,6 +371,37 @@ pub fn composer_quote_of(
 #[wasm_bindgen(js_name = composerSplitParts)]
 pub fn composer_split_parts(text: &str, budget: usize) -> Result<JsValue, JsError> {
     to_js(&composer::split_parts(text, budget))
+}
+
+#[wasm_bindgen(js_name = composerSplitPartsGrouped)]
+pub fn composer_split_parts_grouped(
+    text: &str,
+    budget: usize,
+    group_id: Option<u8>,
+) -> Result<JsValue, JsError> {
+    to_js(&composer::split_parts_with_group(text, budget, group_id))
+}
+
+#[wasm_bindgen(js_name = multipartParsePart)]
+pub fn multipart_parse_part(text: &str) -> Result<JsValue, JsError> {
+    match multipart::parse_multipart_part(text) {
+        Some(part) => to_js(&part),
+        None => Ok(JsValue::NULL),
+    }
+}
+
+#[wasm_bindgen(js_name = multipartAssemble)]
+pub fn multipart_assemble(
+    inputs: JsValue,
+    now_ms: f64,
+    timeout_ms: f64,
+) -> Result<JsValue, JsError> {
+    let items: Vec<MultipartInput> = from_js(inputs)?;
+    to_js(&multipart::assemble_multipart(
+        &items,
+        now_ms as i64,
+        timeout_ms as i64,
+    ))
 }
 
 #[wasm_bindgen(js_name = composerTranslit)]

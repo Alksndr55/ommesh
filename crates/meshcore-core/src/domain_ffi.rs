@@ -4,8 +4,8 @@
 //! Android share one canonical Rust implementation.
 
 use meshcore_domain::{
-    battery, cli, composer, coverage, format, history, los, node_order, omapp, place, presets,
-    text, tidy,
+    battery, cli, composer, coverage, format, history, los, multipart, node_order, omapp, place,
+    presets, text, tidy,
 };
 use serde::{Deserialize, Serialize};
 
@@ -207,6 +207,32 @@ pub fn domain_composer_has_cyrillic(input: String) -> bool {
 #[uniffi::export]
 pub fn domain_composer_split_parts(input: String, budget: u32) -> Vec<String> {
     composer::split_parts(&input, budget as usize)
+}
+
+#[uniffi::export]
+pub fn domain_composer_split_parts_grouped(
+    input: String,
+    budget: u32,
+    group_id: Option<u8>,
+) -> Vec<String> {
+    composer::split_parts_with_group(&input, budget as usize, group_id)
+}
+
+#[uniffi::export]
+pub fn domain_multipart_parse_part_json(input: String) -> Option<String> {
+    multipart::parse_multipart_part(&input).and_then(|p| serde_json::to_string(&p).ok())
+}
+
+#[uniffi::export]
+pub fn domain_multipart_assemble_json(
+    inputs_json: String,
+    now_ms: i64,
+    timeout_ms: i64,
+) -> String {
+    let inputs: Vec<multipart::MultipartInput> =
+        serde_json::from_str(&inputs_json).unwrap_or_default();
+    let groups = multipart::assemble_multipart(&inputs, now_ms, timeout_ms);
+    serde_json::to_string(&groups).unwrap_or_else(|_| "[]".to_string())
 }
 
 #[uniffi::export]

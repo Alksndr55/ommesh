@@ -12,7 +12,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { AdvType, parseConversation, type MessageRecord } from "@meshnet/meshcore";
 import { isHidden } from "../lib/blocked.js";
 import { onAsk, takeAsk } from "../lib/chatAsk.js";
-import { costOf, blockEdges, ceilingOf, hasCyrillic, headerBytes, mentionOf, mentionQuery, pathBytes, quoteOf, segments, withFormat, splitParts, translit } from "../lib/composer.js";
+import { costOf, blockEdges, ceilingOf, hasCyrillic, headerBytes, mentionOf, mentionQuery, nextSplitGroupId, pathBytes, quoteOf, segments, withFormat, splitPartsGrouped, translit } from "../lib/composer.js";
 import { messagesIn } from "../lib/conversations.js";
 import { getDraft, setDraft } from "../lib/drafts.js";
 import { rememberRough, setPlace, updatePlace, usePlace } from "../lib/placeDraft.js";
@@ -546,7 +546,7 @@ export function Composer({ conversation, title, reply, onReplyDone, onSent }: { 
   };
 
   const sendSplit = async () => {
-    const parts = splitParts(pack(body), cost.budget);
+    const parts = splitPartsGrouped(pack(body), cost.budget, nextSplitGroupId());
     const first = mention + takePlace();
     const replyTo = reply?.id;
     cleared();
@@ -652,7 +652,7 @@ export function Composer({ conversation, title, reply, onReplyDone, onSent }: { 
   // Offered only where it saves something: the sets already on may leave nothing to swap.
   const allCost = over && !cursive && hasCyrillic(text) ? utf8Length(packLookalikes(text, ALL_SETS)) : null;
   const cursiveCost = allCost !== null && allCost < cost.used ? allCost : null;
-  const parts = over ? splitParts(pack(body), cost.budget).length : 0;
+  const parts = over ? splitPartsGrouped(pack(body), cost.budget, 0).length : 0;
 
   return (
     <footer className={["compose", focused ? "focus" : "", text || reply || place ? "has" : "", online ? "" : "waiting", shake ? "shake" : ""].join(" ")} onAnimationEnd={() => setShake(false)}>
