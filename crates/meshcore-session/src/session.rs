@@ -1256,7 +1256,8 @@ enum PendingOp {
     SendReaction {
         conversation: String,
         message_id: String,
-        prev_reactions: Vec<ReactionRecord>,
+        prev_own: Option<ReactionRecord>,
+        sent_emoji: String,
         watch_channel: Option<(u8, String, Vec<u8>)>,
     },
     SendAdvert,
@@ -1363,7 +1364,7 @@ const MAX_AIR_PACKETS: usize = 80;
 const CONSOLE_LIMIT: usize = 200;
 const REACTION_WAIT_MS: i64 = 60_000;
 const MAX_PENDING_REACTIONS: usize = 64;
-const REACTION_REACH: usize = 200;
+const REACTION_REACH: usize = 2000;
 const MAX_SEEN_PEER_DATA: usize = 256;
 const MAX_PEER_DATA_DEFERS: u8 = 6;
 const REGION_ANSWER_BYTES: usize = 48;
@@ -4424,19 +4425,21 @@ impl MeshSession {
             return out;
         };
 
-        let Some((target_hash, can_react, prev_reactions, existing_same)) = self
+        let Some((target_hash, can_react, prev_own, existing_same)) = self
             .messages
             .get(conversation)
             .and_then(|list| list.iter().find(|m| m.id == message_id))
             .map(|msg| {
-                let same = msg
+                let prev_own = msg
                     .reactions
                     .iter()
-                    .any(|r| (r.mine || r.by == me) && r.emoji == emoji);
+                    .find(|r| r.mine || r.by == me)
+                    .cloned();
+                let same = prev_own.as_ref().is_some_and(|r| r.emoji == emoji);
                 (
                     message_hash(&msg.text, msg.timestamp),
                     self.can_react_to(conversation, msg),
-                    msg.reactions.clone(),
+                    prev_own,
                     same,
                 )
             })
@@ -4565,7 +4568,8 @@ impl MeshSession {
                     PendingOp::SendReaction {
                         conversation: conversation.to_string(),
                         message_id: message_id.to_string(),
-                        prev_reactions,
+                        prev_own,
+                        sent_emoji: wire_emoji.to_string(),
                         watch_channel,
                     },
                     now_ms,
@@ -4579,7 +4583,8 @@ impl MeshSession {
                 PendingOp::SendReaction {
                     conversation: conversation.to_string(),
                     message_id: message_id.to_string(),
-                    prev_reactions,
+                    prev_own,
+                    sent_emoji: wire_emoji.to_string(),
                     watch_channel: None,
                 },
             );
@@ -9402,14 +9407,34 @@ impl MeshSession {
             PendingOp::SendReaction {
                 conversation,
                 message_id,
-                prev_reactions,
+                prev_own,
+                sent_emoji,
                 ..
             } => {
+                let me = self
+                    .self_info
+                    .as_ref()
+                    .map(|s| s.name.as_str())
+                    .unwrap_or("");
                 if let Some(list) = self.messages.get_mut(&conversation) {
                     if let Some(m) = list.iter_mut().rev().find(|m| m.id == message_id) {
-                        m.reactions = prev_reactions;
-                        out.push(SessionEffect::MessageUpdated { message: m.clone() });
-                        out.push(SessionEffect::StateChanged);
+                        let still_matches = match m
+                            .reactions
+                            .iter()
+                            .find(|r| r.mine || (!me.is_empty() && r.by == me))
+                        {
+                            Some(cur) => !sent_emoji.is_empty() && cur.emoji == sent_emoji,
+                            None => sent_emoji.is_empty(),
+                        };
+                        if still_matches {
+                            m.reactions
+                                .retain(|r| !(r.mine || (!me.is_empty() && r.by == me)));
+                            if let Some(prev) = prev_own {
+                                m.reactions.push(prev);
+                            }
+                            out.push(SessionEffect::MessageUpdated { message: m.clone() });
+                            out.push(SessionEffect::StateChanged);
+                        }
                     }
                 }
                 out.push(SessionEffect::Log {

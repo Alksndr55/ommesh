@@ -1122,7 +1122,7 @@ class AndroidSharedSettingsSync(
         private val VALID_CHAT_ORDERS = setOf("latest", "name", "unread")
         private val VALID_NODE_ORDERS = setOf("heard", "name", "near", "relays")
         private val VALID_PREVIEW_MODES = setOf("off", "tap", "auto")
-        private val VALID_BATTERY_TYPES = setOf("liion", "linear", "lifepo4", "naion", "lto2s", "none")
+        private val VALID_BATTERY_TYPES = setOf("liion", "linear", "lifepo4", "naion", "lto1s", "lto2s", "none")
 
         private fun normalizeBg(value: Any?): String? {
             val s = (value as? String)?.trim()?.lowercase(Locale.US) ?: return null

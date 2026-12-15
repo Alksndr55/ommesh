@@ -75,6 +75,12 @@ test("a sodium cell and two titanate cells in series read off their own curves",
   assert.equal(batteryPercent(4600), 100);
   assert.equal(batteryPercent(4600, "lto2s"), 23);
   assert.equal(lowCharge(4440, "lto2s"), true);
+  assert.equal(batteryPercent(2800, "lto1s"), 100);
+  assert.equal(batteryPercent(2390, "lto1s"), 50);
+  assert.equal(batteryPercent(1800, "lto1s"), 0);
+  assert.equal(batteryPercent(2300, "lto1s"), 23);
+  assert.equal(lowCharge(2220, "lto1s"), true);
+  assert.equal(lowCharge(2330, "lto1s"), false);
 });
 
 test("a linear count goes straight from 3.0 to 4.2 V and drops the fraction, as the radio's screen does (#81)", () => {

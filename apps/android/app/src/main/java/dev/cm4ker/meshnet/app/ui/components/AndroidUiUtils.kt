@@ -107,7 +107,7 @@ fun normalizeBatteryType(raw: String): String = when (raw.trim().lowercase(Local
     "li-ion" -> "liion"
     "na-ion" -> "naion"
     "lto" -> "lto2s"
-    "liion", "linear", "lifepo4", "naion", "lto2s", "none" -> raw.trim().lowercase(Locale.US)
+    "liion", "linear", "lifepo4", "naion", "lto1s", "lto2s", "none" -> raw.trim().lowercase(Locale.US)
     else -> "liion"
 }
 

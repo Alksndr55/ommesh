@@ -1,5 +1,7 @@
 package dev.cm4ker.meshnet.app
 
+import android.view.KeyCharacterMap
+import android.view.KeyEvent
 import dev.cm4ker.meshnet.app.location.FollowPhoneManager
 import dev.cm4ker.meshnet.app.model.ConsoleEntryRecord
 import dev.cm4ker.meshnet.app.model.McepFeature
@@ -8,6 +10,10 @@ import dev.cm4ker.meshnet.app.model.McrsInfo
 import dev.cm4ker.meshnet.app.service.MessageNotifier
 import dev.cm4ker.meshnet.app.service.NoticeDelivery
 import dev.cm4ker.meshnet.app.session.OmmeshAppPrefs
+import dev.cm4ker.meshnet.app.ui.components.NodeReadingsMath
+import dev.cm4ker.meshnet.app.ui.components.normalizeBatteryType
+import dev.cm4ker.meshnet.app.ui.screens.HardwareEnterAction
+import dev.cm4ker.meshnet.app.ui.screens.classifyHardwareEnter
 import dev.cm4ker.meshnet.app.ui.screens.inferRemoteIsRs
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -165,5 +171,94 @@ class IssuesRegressionTest {
         // Upstream / legacy firmware without MCRS falls back to customVars["gps"] == "1".
         assertTrue(FollowPhoneManager.radioGpsActive(mapOf("gps" to "1"), null))
         assertFalse(FollowPhoneManager.radioGpsActive(mapOf("gps" to "0"), null))
+    }
+
+    @Test
+    fun lto1sBatteryTypeNormalizedAndListed() {
+        // #206: LTO 1S must be recognized as its own chemistry alongside LTO 2S.
+        assertEquals("lto1s", normalizeBatteryType("lto1s"))
+        assertEquals("lto1s", normalizeBatteryType("LTO1S"))
+        assertEquals("lto2s", normalizeBatteryType("lto2s"))
+        assertEquals("lto2s", normalizeBatteryType("lto"))
+        val ids = NodeReadingsMath.batteryTypes("ru").map { it.id }
+        assertTrue("lto1s must be offered in battery choices", "lto1s" in ids)
+        assertTrue("lto2s must remain in battery choices", "lto2s" in ids)
+    }
+
+    @Test
+    fun hardwareKeyboardEnterSendsWhileVirtualKeyboardKeepsNewline() {
+        // #148: Bluetooth/USB keyboard Enter sends; Shift+Enter or virtual keyboard keeps newline.
+        assertEquals(
+            HardwareEnterAction.SEND,
+            classifyHardwareEnter(
+                keyCode = KeyEvent.KEYCODE_ENTER,
+                action = KeyEvent.ACTION_DOWN,
+                deviceId = 7,
+                isShiftPressed = false,
+                isCtrlPressed = false,
+                isAltPressed = false,
+                isMetaPressed = false
+            )
+        )
+        assertEquals(
+            HardwareEnterAction.SEND,
+            classifyHardwareEnter(
+                keyCode = KeyEvent.KEYCODE_NUMPAD_ENTER,
+                action = KeyEvent.ACTION_DOWN,
+                deviceId = 7,
+                isShiftPressed = false,
+                isCtrlPressed = false,
+                isAltPressed = false,
+                isMetaPressed = false
+            )
+        )
+        assertEquals(
+            HardwareEnterAction.IGNORE,
+            classifyHardwareEnter(
+                keyCode = KeyEvent.KEYCODE_ENTER,
+                action = KeyEvent.ACTION_DOWN,
+                deviceId = 7,
+                isShiftPressed = true,
+                isCtrlPressed = false,
+                isAltPressed = false,
+                isMetaPressed = false
+            )
+        )
+        assertEquals(
+            HardwareEnterAction.INSERT_NEWLINE,
+            classifyHardwareEnter(
+                keyCode = KeyEvent.KEYCODE_ENTER,
+                action = KeyEvent.ACTION_DOWN,
+                deviceId = 7,
+                isShiftPressed = false,
+                isCtrlPressed = true,
+                isAltPressed = false,
+                isMetaPressed = false
+            )
+        )
+        assertEquals(
+            HardwareEnterAction.IGNORE,
+            classifyHardwareEnter(
+                keyCode = KeyEvent.KEYCODE_ENTER,
+                action = KeyEvent.ACTION_DOWN,
+                deviceId = KeyCharacterMap.VIRTUAL_KEYBOARD,
+                isShiftPressed = false,
+                isCtrlPressed = false,
+                isAltPressed = false,
+                isMetaPressed = false
+            )
+        )
+        assertEquals(
+            HardwareEnterAction.IGNORE,
+            classifyHardwareEnter(
+                keyCode = KeyEvent.KEYCODE_ENTER,
+                action = KeyEvent.ACTION_UP,
+                deviceId = 7,
+                isShiftPressed = false,
+                isCtrlPressed = false,
+                isAltPressed = false,
+                isMetaPressed = false
+            )
+        )
     }
 }

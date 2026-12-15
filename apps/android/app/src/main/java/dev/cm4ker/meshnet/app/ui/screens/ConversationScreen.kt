@@ -4,6 +4,8 @@ import android.Manifest
 import android.content.Context
 import android.content.SharedPreferences
 import android.graphics.Bitmap
+import android.view.KeyCharacterMap
+import android.view.KeyEvent as AndroidKeyEvent
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -111,6 +113,11 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -3782,6 +3789,45 @@ private fun ConversationComposerSection(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .focusRequester(overlay.composerFocusRequester)
+                                            .onPreviewKeyEvent { event ->
+                                                val native = event.nativeKeyEvent
+                                                when (
+                                                    classifyHardwareEnter(
+                                                        keyCode = native.keyCode,
+                                                        action = native.action,
+                                                        deviceId = native.deviceId,
+                                                        isShiftPressed = event.isShiftPressed,
+                                                        isCtrlPressed = event.isCtrlPressed,
+                                                        isAltPressed = event.isAltPressed,
+                                                        isMetaPressed = event.isMetaPressed
+                                                    )
+                                                ) {
+                                                    HardwareEnterAction.SEND -> {
+                                                        val canSend = !composer.uploading &&
+                                                            !composer.nothing &&
+                                                            !(place != null && !place.isReady()) &&
+                                                            !composer.overLimit
+                                                        if (canSend) {
+                                                            actions.sendWire(composer, raw = false, flood = false)
+                                                        }
+                                                        true
+                                                    }
+                                                    HardwareEnterAction.INSERT_NEWLINE -> {
+                                                        val start = draft.selection.min.coerceIn(0, draft.text.length)
+                                                        val end = draft.selection.max.coerceIn(start, draft.text.length)
+                                                        val nextText = draft.text.substring(0, start) + "\n" + draft.text.substring(end)
+                                                        ui.draft = TextFieldValue(nextText, selection = TextRange(start + 1))
+                                                        val cleanDraft = if (ui.autoQuoteLine.isNotEmpty() && nextText.startsWith(ui.autoQuoteLine)) {
+                                                            nextText.removePrefix(ui.autoQuoteLine)
+                                                        } else {
+                                                            nextText
+                                                        }
+                                                        callbacks.onDraftChange(cleanDraft)
+                                                        true
+                                                    }
+                                                    HardwareEnterAction.IGNORE -> false
+                                                }
+                                            }
                                             .onFocusChanged { st ->
                                                 if (st.isFocused && place?.open == true) {
                                                     PlaceDraftStore.update(context, radioKey, conversationId) { it.copy(open = false) }
@@ -6047,4 +6093,34 @@ private fun BubbleBodyAndFootLayout(
             )
         }
     }
+}
+
+internal enum class HardwareEnterAction {
+    IGNORE,
+    SEND,
+    INSERT_NEWLINE
+}
+
+/**
+ * Classifies Enter key events on the Android chat composer so a connected hardware/Bluetooth
+ * keyboard sends on plain Enter (while Shift+Enter and Ctrl/Alt/Meta+Enter insert a newline),
+ * without changing the on-screen virtual keyboard's newline behavior (#148).
+ */
+internal fun classifyHardwareEnter(
+    keyCode: Int,
+    action: Int,
+    deviceId: Int,
+    isShiftPressed: Boolean,
+    isCtrlPressed: Boolean,
+    isAltPressed: Boolean,
+    isMetaPressed: Boolean
+): HardwareEnterAction {
+    if (action != AndroidKeyEvent.ACTION_DOWN) return HardwareEnterAction.IGNORE
+    if (keyCode != AndroidKeyEvent.KEYCODE_ENTER && keyCode != AndroidKeyEvent.KEYCODE_NUMPAD_ENTER) {
+        return HardwareEnterAction.IGNORE
+    }
+    if (deviceId == KeyCharacterMap.VIRTUAL_KEYBOARD) return HardwareEnterAction.IGNORE
+    if (isShiftPressed) return HardwareEnterAction.IGNORE
+    if (isCtrlPressed || isAltPressed || isMetaPressed) return HardwareEnterAction.INSERT_NEWLINE
+    return HardwareEnterAction.SEND
 }

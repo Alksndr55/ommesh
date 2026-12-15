@@ -3283,6 +3283,61 @@ test("a reaction goes out as a channel datagram naming the message by its hash, 
   await session.disconnect();
 });
 
+test("replacing our delivered emoji keeps other participants' reactions and mergeHistory keeps both sides' reactions (#144)", async () => {
+  const { radio, session, id, hash } = await withAlice();
+  const hear = async (data: Uint8Array) => {
+    radio.queue.push(channelDataFrame(0, REACTION_DATA_TYPE, data));
+    radio.push(new Uint8Array([Push.MsgWaiting]));
+    await tick(10);
+  };
+  await hear(encodeReaction({ target: hash, emoji: "🔥", by: "Bob", stamp: 1_700_000_100 }));
+  await hear(encodeReaction({ target: hash, emoji: "😂", by: "Carol", stamp: 1_700_000_101 }));
+  await session.react(id, "👍");
+  // Simulate repeater echo (delivered) then replace our delivered emoji with another.
+  const firstFrame = radio.sent.filter((f) => f[0] === Cmd.SendChannelData).at(-1)!;
+  const secret = fromHex(session.getState().channels[0]!.secret);
+  radio.push(heardPacket(6, [0x79], await groupDataPayload(secret, REACTION_DATA_TYPE, firstFrame.subarray(5))));
+  await tick(10);
+  await session.react(id, "❤️");
+  assert.deepEqual(reactionsOf(session, id), [
+    ["🔥", "Bob"],
+    ["😂", "Carol"],
+    ["❤️", null],
+  ]);
+
+  // Merging persisted history with newer reactions on the same message keeps every participant's reaction.
+  const baseMsg = session.getState().messages.find((m) => m.id === id)!;
+  const emptyState: PersistedState = {
+    contacts: {},
+    contactsCursor: 0,
+    removed: {},
+    channels: [],
+    chatKeys: {},
+    messages: [],
+    unread: {},
+    logins: {},
+    statusHistory: {},
+    batteryHistory: {},
+    readingHistory: {},
+    consoles: {},
+    channelRegions: {},
+    pushes: {},
+  };
+  const merged = mergeHistory(
+    { ...emptyState, messages: [{ ...baseMsg, reactions: [{ emoji: "👍", by: null, at: 10 }, { emoji: "🔥", by: "Bob", at: 11 }] }] },
+    { ...emptyState, messages: [{ ...baseMsg, reactions: [{ emoji: "❤️", by: null, at: 20 }, { emoji: "😂", by: "Carol", at: 21 }] }] },
+  );
+  assert.deepEqual(
+    (merged.messages[0]?.reactions ?? []).map((r) => [r.emoji, r.by]),
+    [
+      ["❤️", null],
+      ["🔥", "Bob"],
+      ["😂", "Carol"],
+    ],
+  );
+  await session.disconnect();
+});
+
 test("our reaction no repeater sends on goes faded after the window; one heard, or sent again, is not", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
   const radio = new ScriptedRadio();
@@ -3628,7 +3683,21 @@ test("a path's hashes are read at the size its length byte gives, and routes com
   assert.deepEqual(pathHashes(2, "3fa1"), ["3f", "a1"]);
   assert.deepEqual(pathHashes(0x42, "3f01a102"), ["3f01", "a102"]);
   assert.equal(routeKey(2, "3fa1".padEnd(128, "0")), "2:3fa1");
+  assert.equal(routeKey(0, "".padEnd(128, "0")), "0:");
+  assert.equal(routeKey(0x40, "".padEnd(128, "0")), "0:");
   assert.equal(routeKey(0xff, ""), "none");
+});
+
+test("setting a direct route in 2-byte route hash mode writes outPathLen 0 (#139)", async () => {
+  const { radio, session } = await nodeSession();
+  await session.setPathHashMode(1);
+  assert.equal(session.getState().device?.pathHashMode, 1);
+  await session.setRoute(HILL_KEY, []);
+  const write = radio.sent.filter((f) => f[0] === Cmd.AddUpdateContact).at(-1)!;
+  assert.equal(write[35], 0);
+  assert.equal(session.getState().contacts[HILL_KEY]?.outPathLen, 0);
+  assert.ok(session.routeSetByHand(HILL_KEY));
+  await session.disconnect();
 });
 
 test("a trace goes out and back along the path, and resolves with every hop's SNR", async () => {

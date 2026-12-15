@@ -17,7 +17,7 @@ import { messagesIn } from "../lib/conversations.js";
 import { getDraft, setDraft } from "../lib/drafts.js";
 import { rememberRough, setPlace, updatePlace, usePlace } from "../lib/placeDraft.js";
 import { attachPlace, placeLine, placeReady, PlaceBar, PlacePanel, usePlaceFollow } from "./ComposerPlace.js";
-import { raiseKeyboard } from "../lib/keyboard.js";
+import { hardwareEnterSends, raiseKeyboard } from "../lib/keyboard.js";
 import { utf8Length } from "../lib/format.js";
 import { ALL_SETS, looksDifferent, packLookalikes, useLookalikePrefs } from "../lib/lookalikes.js";
 import { touchFirst } from "../lib/platform.js";
@@ -620,8 +620,9 @@ export function Composer({ conversation, title, reply, onReplyDone, onSent }: { 
       return;
     }
     // On a screen keyboard the return key starts a new line and only the button sends. With a real
-    // keyboard Enter sends, and Shift, Ctrl, Alt or ⌘ with it starts a new line instead.
-    if (e.key === "Enter" && !touch && !e.shiftKey && !e.nativeEvent.isComposing) {
+    // keyboard (including a Bluetooth keyboard on a tablet, #148) Enter sends, and Shift, Ctrl, Alt
+    // or ⌘ with it starts a new line instead.
+    if (hardwareEnterSends({ key: e.key, code: e.code, shiftKey: e.shiftKey, isComposing: e.nativeEvent.isComposing }, touch)) {
       e.preventDefault();
       if (e.ctrlKey || e.altKey || e.metaKey) replace(e.currentTarget.selectionStart, e.currentTarget.selectionEnd, "\n");
       else void send();

@@ -768,6 +768,92 @@ fn channel_reaction_wire_format_replace_toggle_and_rollback() {
 }
 
 #[test]
+fn failed_reaction_change_rolls_back_only_own_reaction_and_keeps_others() {
+    use meshcore_protocol::reaction::{encode_reaction, message_hash, Reaction};
+
+    let now = 1_750_000_000_000i64;
+    let mut session = MeshSession::new("Ommesh");
+    complete_handshake(&mut session, now);
+    let ch_conv = channel_conversation(0);
+
+    // Send a channel message so we have a message to react to.
+    let eff = session.send_channel(0, "hello everyone", now + 100);
+    ack_writes(&mut session, &eff, now + 100);
+    session.on_frame(&[RESP_OK], now + 110);
+    let msg = session.snapshot().messages[&ch_conv][0].clone();
+    let hash = message_hash(&msg.text, msg.timestamp);
+
+    let make_ch_reaction = |by: &str, emoji: &str, stamp: u32| {
+        let payload = encode_reaction(&Reaction {
+            target: hash.to_vec(),
+            emoji: emoji.into(),
+            by: by.into(),
+            stamp,
+        })
+        .unwrap();
+        let mut w = ByteWriter::new();
+        w.u8(RESP_CHANNEL_DATA_RECV)
+            .i8(24)
+            .u8(0)
+            .u8(0)
+            .u8(0)
+            .u8(1)
+            .u16(REACTION_DATA_TYPE)
+            .u8(payload.len() as u8)
+            .bytes(&payload);
+        w.into_bytes()
+    };
+
+    // Bob reacts first via normal inbox drain.
+    let eff = session.on_frame(&[PUSH_MSG_WAITING], now + 150);
+    ack_writes(&mut session, &eff, now + 150);
+    let eff = session.on_frame(&make_ch_reaction("Bob", "🔥", 1_750_000_001), now + 160);
+    ack_writes(&mut session, &eff, now + 160);
+    session.on_frame(&[RESP_NO_MORE_MESSAGES], now + 170);
+
+    // We put 👍 and it succeeds.
+    let eff1 = session.send_reaction(&ch_conv, &msg.id, "👍", now + 200);
+    ack_writes(&mut session, &eff1, now + 200);
+    session.on_frame(&[RESP_OK], now + 210);
+
+    // Radio signals an incoming message is waiting; while SyncNextMessage is in flight,
+    // user changes 👍 -> ❤️ (queued behind SyncNextMessage).
+    let eff_wait = session.on_frame(&[PUSH_MSG_WAITING], now + 290);
+    ack_writes(&mut session, &eff_wait, now + 290);
+    let eff2 = session.send_reaction(&ch_conv, &msg.id, "❤️", now + 300);
+    ack_writes(&mut session, &eff2, now + 300);
+
+    // Carol's reaction 😂 arrives before our SendReaction runs and fails!
+    let eff_carol = session.on_frame(&make_ch_reaction("Carol", "😂", 1_750_000_002), now + 320);
+    ack_writes(&mut session, &eff_carol, now + 320);
+    let eff_done = session.on_frame(&[RESP_NO_MORE_MESSAGES], now + 330);
+    ack_writes(&mut session, &eff_done, now + 330);
+
+    // Now our SendReaction frame is in flight and the radio rejects it -> must restore 👍
+    // WITHOUT wiping Bob's 🔥 or Carol's 😂 (#144).
+    session.on_frame(&[RESP_ERR, 1], now + 350);
+
+    let reactions = &session.snapshot().messages[&ch_conv][0].reactions;
+    let summary: Vec<(&str, &str, bool)> = reactions
+        .iter()
+        .map(|r| (r.by.as_str(), r.emoji.as_str(), r.mine))
+        .collect();
+    assert!(
+        summary.contains(&("Bob", "🔥", false)),
+        "Bob's reaction must survive rollback: {summary:?}"
+    );
+    assert!(
+        summary.contains(&("Carol", "😂", false)),
+        "Carol's in-flight reaction must survive rollback: {summary:?}"
+    );
+    assert!(
+        summary.contains(&("MyRadio", "👍", true)),
+        "Our previous reaction must be restored: {summary:?}"
+    );
+    assert_eq!(summary.len(), 3);
+}
+
+#[test]
 fn direct_reaction_uses_cli_data_both_ways_and_pending_reaction_adopts() {
     use meshcore_protocol::reaction::{
         direct_reaction_text, encode_reaction, message_hash, parse_direct_reaction, Reaction,

@@ -296,6 +296,7 @@ object NodeReadingsMath {
         BatteryChoice("linear", OmmeshI18n.t("radio.battery.linear", lang = lang), OmmeshI18n.t("radio.battery.linearHint", lang = lang)),
         BatteryChoice("lifepo4", "LiFePO4", OmmeshI18n.t("radio.battery.lifepo4Hint", lang = lang)),
         BatteryChoice("naion", "Na-ion", OmmeshI18n.t("radio.battery.naionHint", lang = lang)),
+        BatteryChoice("lto1s", "LTO 1S", OmmeshI18n.t("radio.battery.lto1sHint", lang = lang)),
         BatteryChoice("lto2s", "LTO 2S", OmmeshI18n.t("radio.battery.lto2sHint", lang = lang)),
         BatteryChoice("none", OmmeshI18n.t("radio.battery.none", lang = lang), OmmeshI18n.t("radio.battery.noneHint", lang = lang))
     )

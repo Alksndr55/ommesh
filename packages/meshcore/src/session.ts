@@ -1006,7 +1006,9 @@ export function pathOf(hashes: string[]): { outPathLen: number; outPath: string 
 
 /** A route as one string, so two can be compared: its length byte and the hashes it holds. */
 export function routeKey(outPathLen: number, outPath: string): string {
-  return outPathLen === 0xff ? "none" : `${outPathLen}:${outPath.slice(0, pathByteLength(outPathLen) * 2)}`;
+  if (outPathLen === 0xff) return "none";
+  if ((outPathLen & 63) === 0) return "0:";
+  return `${outPathLen}:${outPath.slice(0, pathByteLength(outPathLen) * 2)}`;
 }
 
 /**
@@ -1163,12 +1165,49 @@ function joinLists<T>(stored: Record<string, T[]> | undefined, later: Record<str
  * start): the messages it lacks, the radio's contacts and channels as read since, the unread counts
  * of both, the readings and console lines after the stored ones.
  */
+function mergeReactions(
+  stored: readonly MessageReaction[] | undefined,
+  later: readonly MessageReaction[] | undefined,
+): MessageReaction[] | undefined {
+  if (!later?.length) return stored ? [...stored] : undefined;
+  if (!stored?.length) return [...later];
+  const merged = [...stored];
+  for (const r of later) {
+    const idx = merged.findIndex((existing) => existing.by === r.by);
+    if (idx < 0) {
+      merged.push(r);
+    } else if (r.at >= merged[idx]!.at) {
+      merged[idx] = r;
+    }
+  }
+  return merged;
+}
+
 export function mergeHistory(stored: PersistedState, later: PersistedState): PersistedState {
   const same = (m: MessageRecord) => [m.conversation, m.direction, m.timestamp, m.senderPrefix, m.text].join("\n");
-  const ids = new Set(stored.messages.map((m) => m.id));
-  const seen = new Set(stored.messages.map(same));
-  const added = later.messages.filter((m) => !ids.has(m.id) && !seen.has(same(m)));
-  const messages = added.length ? [...stored.messages, ...added].sort((a, b) => a.receivedAt - b.receivedAt) : stored.messages;
+  const byId = new Map<string, number>();
+  const bySame = new Map<string, number>();
+  const base = stored.messages.map((m, i) => {
+    byId.set(m.id, i);
+    bySame.set(same(m), i);
+    return m;
+  });
+  const added: MessageRecord[] = [];
+  let updated = false;
+  for (const m of later.messages) {
+    const idx = byId.get(m.id) ?? bySame.get(same(m));
+    if (idx === undefined) {
+      added.push(m);
+    } else if (m.reactions?.length) {
+      const existing = base[idx]!;
+      const reactions = mergeReactions(existing.reactions, m.reactions);
+      if (reactions) {
+        base[idx] = { ...existing, reactions };
+        updated = true;
+      }
+    }
+  }
+  const messages = added.length ? [...base, ...added].sort((a, b) => a.receivedAt - b.receivedAt) : updated ? base : stored.messages;
 
   const contacts = { ...stored.contacts };
   for (const [key, fresh] of Object.entries(later.contacts)) {
@@ -2946,7 +2985,9 @@ export class MeshSession {
     if (!Number.isInteger(size) || size < 1 || size > 4 || hashes.some((h) => h.length !== size * 2 || !/^[0-9a-f]+$/.test(h)) || hashes.length > 63 || hashes.length * size > 64) {
       throw new Error("not a route the radio can hold");
     }
-    const outPathLen = hashes.length | ((size - 1) << 6);
+    // A direct 0-hop route has no hashes regardless of pathHashMode; encoding mode bits in a
+    // 0-hop outPathLen (e.g. 0x40 in 2-byte hash mode) mismatches radio/Rust normalization (#139).
+    const outPathLen = hashes.length === 0 ? 0 : hashes.length | ((size - 1) << 6);
     // Kept at the radio's full width, as it hands contacts back.
     const outPath = hashes.join("").padEnd(128, "0");
     if (options.learnedAt !== undefined) {
@@ -4354,12 +4395,15 @@ export class MeshSession {
     if (!self) throw new Error("not connected");
     const hash = await messageHash(message.text, message.timestamp);
     let watched = false;
+    let watchKey: string | null = null;
     if (target.kind === "channel") {
       const stamp = Math.max(Math.floor(this.now() / 1000), this.reactionStamp + 1);
       this.reactionStamp = stamp;
       const data = encodeReaction({ target: hash, emoji: emoji ?? "", by: self.name, stamp });
-      if (emoji) watched = await this.watchReaction(id, target.index, emoji, data);
-      else this.stopReactionWatch(id);
+      if (emoji) {
+        watchKey = await this.watchReaction(id, target.index, emoji, data);
+        watched = watchKey !== null;
+      } else this.stopReactionWatch(id);
       await this.inChannelRegion(client, target.index, () => client.sendChannelData(target.index, REACTION_DATA_TYPE, data));
     } else if (target.kind === "contact") {
       const contact = this.state.contacts[target.key];
@@ -4369,26 +4413,30 @@ export class MeshSession {
     } else {
       return;
     }
-    this.putReaction(id, emoji ?? "", null, true, watched);
+    const heard = watchKey ? (this.reactionWatch.get(watchKey)?.paths.length ?? 0) : 0;
+    this.putReaction(id, emoji ?? "", null, true, watched, heard);
+    if (heard > 0) this.stopReactionWatch(id);
   }
 
   /**
    * Works out the packet our reaction makes, as for a message (`watchEchoes`),
    * and gives a repeater the same window to be heard sending it on. Nothing
    * goes again by itself: ours goes faded, and a tap sends it once more.
-   * Whether it is watched: a channel with no key here is not.
+   * Returns the watched payload hex, or null when the channel has no key here.
    */
-  private async watchReaction(id: string, channelIndex: number, emoji: string, data: Uint8Array): Promise<boolean> {
+  private async watchReaction(id: string, channelIndex: number, emoji: string, data: Uint8Array): Promise<string | null> {
     const secret = this.channelSecret(channelIndex);
-    if (!secret) return false;
+    if (!secret) return null;
+    let hex: string;
     try {
       const payload = await groupDataPayload(secret, REACTION_DATA_TYPE, data);
       const now = this.now();
       for (const [key, watch] of this.reactionWatch) if (now - watch.at > ECHO_WINDOW_MS) this.reactionWatch.delete(key);
-      this.reactionWatch.set(toHex(payload), { id, emoji, at: now, paths: [] });
+      hex = toHex(payload);
+      this.reactionWatch.set(hex, { id, emoji, at: now, paths: [] });
     } catch (error) {
       this.log("echo", `cannot work out the reaction's packet: ${(error as Error).message}`);
-      return false;
+      return null;
     }
     // Ours already on the message, sent again or put by the other app, waits from now.
     this.patchOurReaction(id, emoji, { relays: 0, unheard: false });
@@ -4399,7 +4447,7 @@ export class MeshSession {
     }, SILENCE_MS);
     (timer as { unref?: () => void }).unref?.();
     this.reactionTimers.set(id, timer);
-    return true;
+    return hex;
   }
 
   private stopReactionWatch(id: string): void {
@@ -4512,7 +4560,7 @@ export class MeshSession {
    * Someone else's reaction to one of our messages arrives unread unless they
    * are hidden or only sent the same emoji again.
    */
-  private putReaction(id: string, emoji: string, by: string | null, replaces: boolean, watched = false): void {
+  private putReaction(id: string, emoji: string, by: string | null, replaces: boolean, watched = false, initialRelays = 0): void {
     const message = this.state.messages.find((m) => m.id === id);
     if (!message) return;
     const prior = message.reactions ?? [];
@@ -4525,7 +4573,7 @@ export class MeshSession {
     }
     if (emoji) {
       const unread = message.direction === "out" && by !== null && !this.hiddenReaction(message.conversation, by);
-      reactions = [...reactions, { emoji, by, at: this.now(), ...(unread ? { unread: true } : {}), ...(watched ? { relays: 0 } : {}) }];
+      reactions = [...reactions, { emoji, by, at: this.now(), ...(unread ? { unread: true } : {}), ...(watched ? { relays: initialRelays } : {}) }];
     } else if (reactions.length === prior.length) {
       return;
     }
