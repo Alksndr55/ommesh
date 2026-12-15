@@ -201,6 +201,13 @@ impl Core {
             .collect()
     }
 
+    /// Appends per-client frames into the active inboxes and persists them immediately (#160).
+    pub fn import_inboxes(&mut self, extra: Vec<Inbox>) -> Vec<Effect> {
+        self.mux
+            .import_inboxes(extra.into_iter().map(|i| (i.client, i.frames)).collect());
+        self.settle()
+    }
+
     // Clients
 
     pub fn attach(&mut self, client: Client) -> Vec<Effect> {

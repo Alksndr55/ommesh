@@ -391,7 +391,7 @@ class OmmeshController(
         if (uiDirty) publishUiNow()
     }
     private val lastNotifyByConv = HashMap<String, Long>()
-    private val pendingNotifyByConv = HashMap<String, MessageRecord>()
+    private val pendingNotifyByConv = HashMap<String, ArrayList<MessageRecord>>()
 
     // Connection & reconnect state owned by sessionHandler:
     private var wantedTarget: ConnectTarget? = null
@@ -1630,7 +1630,8 @@ class OmmeshController(
                                 )
                             }
                         },
-                        slotId = slotId
+                        slotId = slotId,
+                        expectedRadioKey = currentLinkPublicKey
                     )
                 }
                 sessionHandler.post {
@@ -1847,6 +1848,7 @@ class OmmeshController(
         val normIncoming = RadioDbStore.normalizeRadioKey(incomingKey)
         currentLinkPublicKey = normIncoming
         if (wantedTarget is ConnectTarget.Demo || expectedTransport is DemoTransport) return false
+        BleRelayServer.shared.confirmRadioKey(normIncoming, slotId)
         multiHost?.claimRadioKey(slotId, normIncoming, _transportLabel.value)
         if (normIncoming == activeDbRadioKey) return false
 
@@ -3586,7 +3588,12 @@ class OmmeshController(
                     }
                     map.getOrPut(rec.conversation) { ArrayList(4) }.add(rec)
                     if (rec.direction == MessageDirection.IN && cachedMeta.status == SessionStatus.READY) {
-                        pendingNotifyByConv[rec.conversation] = rec
+                        val batch = pendingNotifyByConv.getOrPut(rec.conversation) { ArrayList(4) }
+                        if (batch.size < 64) {
+                            batch.add(rec)
+                        } else {
+                            batch[batch.lastIndex] = rec
+                        }
                     }
                     if (rec.direction == MessageDirection.OUT) {
                         directShareDirty = true
@@ -4075,7 +4082,7 @@ class OmmeshController(
                 }
                 if (next.customVars != lastCustomVars) {
                     lastCustomVars = next.customVars
-                    FollowPhoneManager.updateCustomVars(self.publicKey, next.customVars)
+                    FollowPhoneManager.updateCustomVars(self.publicKey, next.customVars, next.mcrs)
                 }
                 val maxContacts = next.deviceInfo?.maxContacts ?: 0
                 if (maxContacts > 0 && next.contacts.size < maxContacts && _contactsFull.value) {
@@ -4094,44 +4101,78 @@ class OmmeshController(
         val isSlotOnScreen = _isAppForeground.value && (multiHost?.isSlotDisplayed(slotId) ?: true)
         if (prevStatus == SessionStatus.READY && next.status == SessionStatus.READY && pendingNotifyByConv.isNotEmpty()) {
             val now = SystemClock.elapsedRealtime()
+            val wallNowMs = System.currentTimeMillis()
+            AppSettingsStore.currentOrLoad(appContext)
+            AppSettingsStore.expireMutes(wallNowMs)
+            val prefs = AppSettingsStore.current
+            val radioKey = next.selfInfo?.publicKey.orEmpty()
             val it = pendingNotifyByConv.entries.iterator()
             while (it.hasNext()) {
-                val (convId, lastMsg) = it.next()
+                val (convId, batch) = it.next()
                 it.remove()
+                if (batch.isEmpty()) continue
                 if (isSlotOnScreen && next.focused == convId) continue
                 if ((unreadSnapshot[convId] ?: 0) <= 0) continue
                 val lastAt = lastNotifyByConv[convId] ?: 0L
                 if (now - lastAt < NOTIFY_MIN_INTERVAL_MS) continue
-                lastNotifyByConv[convId] = now
-                val title = resolveConversationTitle(next, convId)
-                val decodedText = SharedDomainText.decodeLookalikes(lastMsg.text)
-                val body = if (!lastMsg.senderName.isNullOrBlank() && (convId.startsWith("ch:") || lastMsg.roomAuthorPrefix != null)) {
-                    "${lastMsg.senderName}: $decodedText"
-                } else {
-                    decodedText
-                }
                 val contact = if (convId.startsWith("c:")) {
                     val key = convId.removePrefix("c:")
                     next.contacts.find { it.publicKey.equals(key, ignoreCase = true) }
                 } else {
                     null
                 }
-                val roomSenderPrefix = lastMsg.roomAuthorPrefix
+                val isFavouriteContact = contact != null && (contact.flags and 1) != 0
+                val selected = MessageNotifier.selectBatchCandidate(
+                    items = batch,
+                    prefs = prefs,
+                    conversationId = convId,
+                    selfName = next.selfInfo?.name,
+                    nowMs = wallNowMs,
+                    radioKey = radioKey
+                ) { msg ->
+                    val decodedText = SharedDomainText.decodeLookalikes(msg.text)
+                    val body = if (!msg.senderName.isNullOrBlank() && (convId.startsWith("ch:") || msg.roomAuthorPrefix != null)) {
+                        "${msg.senderName}: $decodedText"
+                    } else {
+                        decodedText
+                    }
+                    val roomSenderPrefix = msg.roomAuthorPrefix
+                    val isSignedRoomPost = roomSenderPrefix != null
+                    val isDirect = !convId.startsWith("ch:") && contact?.type != 3 && !isSignedRoomPost
+                    MessageNotifier.BatchNoticeCandidate(
+                        body = body,
+                        senderName = msg.senderName,
+                        senderPrefix = roomSenderPrefix,
+                        isSignedRoomPost = isSignedRoomPost,
+                        isDirect = isDirect,
+                        isFavouriteContact = isFavouriteContact
+                    )
+                } ?: continue
+                lastNotifyByConv[convId] = now
+                val winningMsg = selected.item
+                val title = resolveConversationTitle(next, convId)
+                val decodedText = SharedDomainText.decodeLookalikes(winningMsg.text)
+                val body = if (!winningMsg.senderName.isNullOrBlank() && (convId.startsWith("ch:") || winningMsg.roomAuthorPrefix != null)) {
+                    "${winningMsg.senderName}: $decodedText"
+                } else {
+                    decodedText
+                }
+                val roomSenderPrefix = winningMsg.roomAuthorPrefix
                 val isSignedRoomPost = roomSenderPrefix != null
                 val isDirect = !convId.startsWith("ch:") && contact?.type != 3 && !isSignedRoomPost
-                val isFavouriteContact = contact != null && (contact.flags and 1) != 0
                 MessageNotifier.notifyMessage(
                     context = appContext,
-                    radioKey = next.selfInfo?.publicKey.orEmpty(),
+                    radioKey = radioKey,
                     conversationId = convId,
                     title = title,
                     body = body,
                     selfName = next.selfInfo?.name,
-                    senderName = lastMsg.senderName,
+                    senderName = winningMsg.senderName,
                     senderPrefix = roomSenderPrefix,
                     isSignedRoomPost = isSignedRoomPost,
                     isDirect = isDirect,
                     isFavouriteContact = isFavouriteContact,
+                    nowMs = wallNowMs,
                     radioSubText = multiHost?.notificationSubText(slotId, next.selfInfo?.name)
                 )
             }

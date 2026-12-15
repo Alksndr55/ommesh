@@ -1,6 +1,8 @@
 package dev.cm4ker.meshnet.app.location
 
 import android.content.Context
+import dev.cm4ker.meshnet.app.model.McepFeatures
+import dev.cm4ker.meshnet.app.model.McrsInfo
 import dev.cm4ker.meshnet.app.model.SessionSnapshot
 import dev.cm4ker.meshnet.app.model.SessionStatus
 import dev.cm4ker.meshnet.app.session.AppSettingsStore
@@ -108,11 +110,25 @@ object FollowPhoneManager {
         }
     }
 
-    /** Records `customVars["gps"] == "1"` reported by the connected radio. */
-    fun updateCustomVars(radioKey: String, customVars: Map<String, String>) {
+    /**
+     * Returns whether the connected radio actually has an active onboard GPS receiver (#198).
+     * When MCEP/MCRS capabilities are known and report no GPS hardware, a stale `gps=1` custom var
+     * carried over from another build must not block phone GPS.
+     */
+    fun radioGpsActive(customVars: Map<String, String>, mcrs: McrsInfo?): Boolean {
+        if (mcrs != null && !mcrs.hasFeature(McepFeatures.GPS)) return false
+        return customVars["gps"] == "1"
+    }
+
+    /** Records whether the connected radio's own GPS is enabled. */
+    fun updateCustomVars(
+        radioKey: String,
+        customVars: Map<String, String>,
+        mcrs: McrsInfo? = null
+    ) {
         if (radioKey.isEmpty()) return
         synchronized(lock) {
-            gpsByRadio[radioKey] = customVars["gps"] == "1"
+            gpsByRadio[radioKey] = radioGpsActive(customVars, mcrs)
             publishLocked(radioKey)
         }
     }
@@ -133,6 +149,7 @@ object FollowPhoneManager {
         if (snapshot.status != SessionStatus.READY) return null
         val key = snapshot.selfInfo?.publicKey?.takeIf { it.isNotEmpty() } ?: return null
         if (!AppSettingsStore.current.followPhone(key)) return null
+        if (snapshot.mcrs != null && !snapshot.mcrs.hasFeature(McepFeatures.GPS)) return key
         val hasGps = synchronized(lock) { gpsByRadio[key] == true }
         if (hasGps) return null
         return key
@@ -166,7 +183,7 @@ object FollowPhoneManager {
                         launch {
                             val vars = runCatching { onFetchCustomVars() }.getOrNull()
                             if (vars != null) {
-                                updateCustomVars(connectedKey, vars)
+                                updateCustomVars(connectedKey, vars, snap.mcrs)
                             }
                         }
                     }

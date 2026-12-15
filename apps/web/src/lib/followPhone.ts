@@ -12,6 +12,7 @@
  */
 
 import { useSyncExternalStore } from "react";
+import { hasMcepFeature, McepFeatureId } from "@meshnet/meshcore";
 import { t } from "../i18n/index.js";
 import { distanceKm, hasPosition } from "./geo.js";
 import { getPhoneState, holdPhone, phoneLocates, subscribePhone, type Fix } from "./phonePosition.js";
@@ -54,6 +55,8 @@ export interface FollowStatus {
   on: boolean;
   /** The radio's own GPS is on, so it is not followed; null until the radio has said. */
   gps: boolean | null;
+  /** Raw `customVars["gps"]` value reported by the radio, if the firmware exposed `gps`. */
+  gpsVar: boolean | null;
   /** The last position written from the phone in this run of the app. */
   wrote: { at: number; accuracy: number } | null;
   /** The phone's latest fix was too rough to write: how rough, in metres. */
@@ -62,6 +65,7 @@ export interface FollowStatus {
 
 let following = restore(readSetting<unknown>(KEY, null));
 const gps: Record<string, boolean> = {};
+const gpsVar: Record<string, boolean> = {};
 const wrote: Record<string, { at: number; accuracy: number }> = {};
 const failed: Record<string, number> = {};
 let rough: Record<string, number> = {};
@@ -80,6 +84,16 @@ export function followsPhone(radioKey: string | undefined): boolean {
 /** Whether the radio's own GPS is on; null until the radio has said. */
 export function radioHasGps(radioKey: string | undefined): boolean | null {
   return radioKey ? gps[radioKey] ?? null : null;
+}
+
+export async function setRadioGps(radioKey: string, on: boolean): Promise<void> {
+  await session.setCustomVar("gps", on ? "1" : "0");
+  gpsVar[radioKey] = on;
+  const mcrs = session.getState().mcrs;
+  const allowsGps = !mcrs || hasMcepFeature(mcrs, McepFeatureId.Gps, 1);
+  gps[radioKey] = allowsGps ? on : false;
+  changed();
+  check();
 }
 
 export function setFollowPhone(radioKey: string, on: boolean): void {
@@ -102,7 +116,7 @@ function statusOf(radioKey: string | undefined): FollowStatus {
   const id = radioKey ?? "";
   const cached = statusCache.get(id);
   if (cached && cached.version === version) return cached.status;
-  const status: FollowStatus = { on: followsPhone(radioKey), gps: radioHasGps(radioKey), wrote: radioKey ? wrote[radioKey] ?? null : null, rough: radioKey ? rough[radioKey] ?? null : null };
+  const status: FollowStatus = { on: followsPhone(radioKey), gps: radioHasGps(radioKey), gpsVar: radioKey ? gpsVar[radioKey] ?? null : null, wrote: radioKey ? wrote[radioKey] ?? null : null, rough: radioKey ? rough[radioKey] ?? null : null };
   statusCache.set(id, { version, status });
   return status;
 }
@@ -151,7 +165,16 @@ function check(): void {
 function readGps(key: string): void {
   session.customVars().then(
     (vars) => {
-      gps[key] = vars["gps"] === "1";
+      if ("gps" in vars) {
+        const rawOn = vars["gps"] === "1";
+        gpsVar[key] = rawOn;
+        const mcrs = session.getState().mcrs;
+        const allowsGps = !mcrs || hasMcepFeature(mcrs, McepFeatureId.Gps, 1);
+        gps[key] = allowsGps ? rawOn : false;
+      } else {
+        delete gpsVar[key];
+        gps[key] = false;
+      }
       changed();
       check();
     },

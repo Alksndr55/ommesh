@@ -79,6 +79,8 @@
   "position.followWaiting": "Waiting for the phone's position…",
   "position.followRough": "The phone knows its place only roughly (±{accuracy} m), so the radio stays put.",
   "position.followGps": "The radio has its own GPS and takes its position from it.",
+  "position.radioGps": "Radio's own GPS",
+  "position.radioGpsHint": "Turn off to use the phone's GPS or set coordinates manually.",
   "position.followDenied": "Following the phone is off: no access to its location.",
   "position.mapHint": "Or on the map: hold a spot, then “Put this radio here”.",
   "position.mapHintMouse": "Or on the map: right-click a spot, then “Put this radio here”.",
