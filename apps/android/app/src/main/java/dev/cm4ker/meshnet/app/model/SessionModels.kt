@@ -201,12 +201,22 @@ data class ContactRecord(
     val lastHeardAt: Long? = null,
     val pathSince: Long? = null
 ) {
-    val conversationId: String get() = "c:${publicKey.lowercase()}"
+    val lowerKey: String = publicKey.lowercase(java.util.Locale.ROOT)
 
-    /** Canonical Rust `heard_at` in ms (`meshcore_domain::tidy::contact_heard_at_ms`). */
-    val heardAtMs: Long get() = DomainHelpers.contactHeardAtMs(this)
+    val conversationId: String get() = "c:$lowerKey"
 
-    /** Canonical Rust `heard_at` in seconds. */
+    /**
+     * Canonical `heard_at` in ms, mirroring Rust `meshcore_domain::tidy::contact_heard_at_ms`
+     * without crossing UniFFI/JNA on every frame in map and list loops.
+     */
+    val heardAtMs: Long = run {
+        val advertSecs = lastAdvert.coerceIn(0L, UInt.MAX_VALUE.toLong())
+        val modSecs = lastMod.coerceIn(0L, UInt.MAX_VALUE.toLong())
+        val effectiveSecs = if (modSecs > 0L) minOf(advertSecs, modSecs) else advertSecs
+        maxOf(lastHeardAt ?: 0L, effectiveSecs * 1000L, 0L)
+    }
+
+    /** Canonical `heard_at` in seconds. */
     val heardAtSecs: Long get() = heardAtMs / 1000L
 
     /** Canonical Rust `last_word` in ms (`meshcore_domain::tidy::contact_last_word_ms`). */

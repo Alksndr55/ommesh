@@ -38,6 +38,51 @@ import kotlin.math.pow
 import kotlin.math.sin
 
 /**
+ * Per-frame immutable camera projection snapshot captured once at the top of `Canvas.onDraw`.
+ *
+ * Avoids repeated Compose `SnapshotState` reads and repeated `pow()` / `latToTileY()` / `sin()` /
+ * `cos()` calls inside per-node loops when projecting hundreds of map pins.
+ */
+class MapCameraProjection(
+    val camLat: Double,
+    val camLon: Double,
+    val zoom: Double,
+    val bearing: Double,
+    val viewW: Float,
+    val viewH: Float,
+    val density: Float
+) {
+    val worldScale: Double = 2.0.pow(zoom)
+    val tilePx: Double = 256.0 * density
+    val worldPx: Double = tilePx * worldScale
+    val lonToPx: Double = (worldScale / 360.0) * tilePx
+    val camMy: Double = dev.cm4ker.meshnet.app.location.unitMercatorY(camLat)
+    val camMx: Double = dev.cm4ker.meshnet.app.location.unitMercatorX(camLon)
+    val halfW: Float = viewW / 2f
+    val halfH: Float = viewH / 2f
+    val rotated: Boolean = abs(bearing) >= 0.05
+    val bearingRad: Double = if (rotated) Math.toRadians(-bearing) else 0.0
+    val cosB: Float = if (rotated) cos(bearingRad).toFloat() else 1f
+    val sinB: Float = if (rotated) sin(bearingRad).toFloat() else 0f
+
+    fun project(targetLat: Double, targetLon: Double): Offset =
+        projectMercator(targetLon, dev.cm4ker.meshnet.app.location.unitMercatorY(targetLat))
+
+    fun projectMercator(targetLon: Double, targetMy: Double): Offset {
+        val dx = (mapLongitudeDelta(camLon, targetLon) * lonToPx).toFloat()
+        val dy = ((targetMy - camMy) * worldPx).toFloat()
+        return if (!rotated) {
+            Offset(halfW + dx, halfH + dy)
+        } else {
+            Offset(
+                halfW + dx * cosB - dy * sinB,
+                halfH + dx * sinB + dy * cosB
+            )
+        }
+    }
+}
+
+/**
  * Draw-phase-only geographic map camera matching MapLibre GL UX:
  * - Zero recompositions during pan, pinch, fling, or flyTo (states read ONLY inside `Canvas`).
  * - Exact focal-point pinch-zoom (point under fingers stays glued to fingers).
@@ -64,6 +109,22 @@ class MapCameraState(
     }
 
     private fun normBearing(deg: Double): Double = ((deg % 360.0) + 360.0) % 360.0
+
+    fun snapshotProjection(
+        viewW: Float,
+        viewH: Float,
+        density: Float,
+        minZoom: Double = MIN_ZOOM,
+        maxZoom: Double = MAX_ZOOM
+    ): MapCameraProjection = MapCameraProjection(
+        camLat = lat,
+        camLon = lon,
+        zoom = zoom.coerceIn(minZoom, maxZoom),
+        bearing = bearing,
+        viewW = viewW,
+        viewH = viewH,
+        density = density
+    )
 
     fun project(targetLat: Double, targetLon: Double, viewW: Float, viewH: Float, density: Float): Offset {
         val z = zoom.coerceIn(MIN_ZOOM, MAX_ZOOM)

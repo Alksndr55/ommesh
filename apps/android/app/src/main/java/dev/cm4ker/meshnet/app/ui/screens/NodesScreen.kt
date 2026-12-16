@@ -439,6 +439,26 @@ private fun Modifier.sheetTopBorder(color: Color, cornerRadiusDp: Dp): Modifier 
     drawPath(path = path, color = color, style = Stroke(width = strokeW))
 }
 
+/**
+ * Lightweight 10dp top shadow scrim drawn as a single gradient quad above a bottom sheet.
+ * Replaces Compose `Modifier.shadow(14.dp)` which triggers expensive multi-pass Gaussian elevation
+ * shadows over the live map on mid-range GPUs (e.g. Mali-G71) on every frame.
+ */
+private fun Modifier.sheetTopScrim(isDark: Boolean): Modifier = drawWithContent {
+    val h = 10.dp.toPx()
+    val alpha = if (isDark) 0.34f else 0.12f
+    drawRect(
+        brush = Brush.verticalGradient(
+            colors = listOf(Color.Transparent, Color.Black.copy(alpha = alpha)),
+            startY = -h,
+            endY = 0f
+        ),
+        topLeft = Offset(0f, -h),
+        size = androidx.compose.ui.geometry.Size(size.width, h)
+    )
+    drawContent()
+}
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
 fun NodesScreen(
@@ -1236,14 +1256,22 @@ fun NodesScreen(
         val profileHalfFrac = 0.56f.coerceAtMost(fullFrac - 0.12f)
         val peekHeightDp = if (showDefaultListChrome && filterChanged) 108.dp else 72.dp
         val peekFrac = (with(density) { peekHeightDp.toPx() } / totalHeightPx).coerceIn(0.08f, halfFrac - 0.08f)
-        val mapCoverFrac = if (isSplitLandscape) 0f else if (listHiddenForProfile) profileSheetFracAnim.value else sheetFracAnim.value
-        val sheetCoverFrac = if (isSplitLandscape) 0f else sheetFracAnim.value
+        val currentMapCoverFrac: () -> Float = remember(isSplitLandscape, listHiddenForProfile) {
+            {
+                if (isSplitLandscape) 0f
+                else if (listHiddenForProfile) profileSheetFracAnim.value
+                else sheetFracAnim.value
+            }
+        }
+        val currentSheetCoverFrac: () -> Float = remember(isSplitLandscape) {
+            { if (isSplitLandscape) 0f else sheetFracAnim.value }
+        }
 
         // Center initial view on radio in the visible safe area above the half-open list sheet (once measured)
         LaunchedEffect(mapViewWidthPx, mapViewHeightPx) {
             if (!ui.camInitialized && mapViewHeightPx > 100f) {
                 ui.camInitialized = true
-                val center = visibleCenterFor(mapViewWidthPx, mapViewHeightPx, sheetCoverFrac)
+                val center = visibleCenterFor(mapViewWidthPx, mapViewHeightPx, currentSheetCoverFrac())
                 camera.snapPointTo(baseLat, baseLon, camera.zoom, mapViewWidthPx, mapViewHeightPx, density.density, center.x, center.y)
             }
         }
@@ -1253,7 +1281,7 @@ fun NodesScreen(
             val pt = focusTarget?.second ?: return@LaunchedEffect
             if (mapViewHeightPx > 100f && hasValidPosition(pt.lat, pt.lon)) {
                 ui.camInitialized = true
-                val center = visibleCenterFor(mapViewWidthPx, mapViewHeightPx, sheetCoverFrac)
+                val center = visibleCenterFor(mapViewWidthPx, mapViewHeightPx, currentSheetCoverFrac())
                 camera.easeTo(pt.lat, pt.lon, max(camera.zoom, 14.5), mapViewWidthPx, mapViewHeightPx, density.density, scope, center.x, center.y)
             }
         }
@@ -1269,7 +1297,7 @@ fun NodesScreen(
             val pts = buildList {
                 if (selfHasPos) add(LatLon(self!!.lat, self.lon))
                 if (!hearsListening) {
-                    val byKey = snapshot.contacts.associateBy { it.publicKey.lowercase(Locale.US) }
+                    val byKey = snapshot.contacts.associateBy { it.lowerKey }
                     for (r in snapshot.discoveredNodes) {
                         val ct = byKey[r.keyHex.lowercase(Locale.US)]
                         if (ct != null && hasValidPosition(ct.lat, ct.lon)) {
@@ -1278,8 +1306,9 @@ fun NodesScreen(
                     }
                 }
             }
+            val cover = currentSheetCoverFrac()
             if (pts.size == 1) {
-                val center = visibleCenterFor(mapViewWidthPx, mapViewHeightPx, sheetCoverFrac)
+                val center = visibleCenterFor(mapViewWidthPx, mapViewHeightPx, cover)
                 camera.easeTo(pts[0].lat, pts[0].lon, max(camera.zoom, 12.0), mapViewWidthPx, mapViewHeightPx, density.density, scope, center.x, center.y)
             } else if (pts.size >= 2) {
                 camera.fitPoints(
@@ -1289,7 +1318,7 @@ fun NodesScreen(
                     viewW = mapViewWidthPx,
                     viewH = mapViewHeightPx,
                     density = density.density,
-                    coverBottomFrac = sheetCoverFrac,
+                    coverBottomFrac = cover,
                     scope = scope,
                     padTopPx = mapPadTopPx,
                     padRightPx = mapPadRightPx
@@ -1317,7 +1346,8 @@ fun NodesScreen(
                 abs(ui.lastFollowViewSize.second - mapViewHeightPx) > 4f
             ui.lastFollowViewSize = mapViewWidthPx to mapViewHeightPx
 
-            val visibleH = max(140f, (1f - mapCoverFrac) * mapViewHeightPx)
+            val coverForSurvey = currentMapCoverFrac()
+            val visibleH = max(140f, (1f - coverForSurvey) * mapViewHeightPx)
             val safeTop = (statusBarTopPx + 28f * density.density + badgeExtraTopPx).coerceIn(0f, visibleH * 0.42f)
             when (ui.followMode) {
                 SurveyFollowMode.COURSE, SurveyFollowMode.NORTH -> {
@@ -1374,7 +1404,7 @@ fun NodesScreen(
                             viewW = mapViewWidthPx,
                             viewH = mapViewHeightPx,
                             density = density.density,
-                            coverBottomFrac = mapCoverFrac,
+                            coverBottomFrac = coverForSurvey,
                             scope = scope,
                             maxZoom = SURVEY_FOLLOW_ZOOM,
                             targetBearing = 0.0,
@@ -1402,7 +1432,7 @@ fun NodesScreen(
                     viewW = mapViewWidthPx,
                     viewH = mapViewHeightPx,
                     density = density.density,
-                    coverBottomFrac = sheetCoverFrac,
+                    coverBottomFrac = currentSheetCoverFrac(),
                     scope = scope,
                     maxZoom = SURVEY_FOLLOW_ZOOM,
                     targetBearing = 0.0,
@@ -1417,7 +1447,7 @@ fun NodesScreen(
             val idx = pickedSurveyPointIdx ?: return@LaunchedEffect
             val pt = displayedSurvey?.points?.getOrNull(idx) ?: return@LaunchedEffect
             if (mapViewHeightPx <= 100f) return@LaunchedEffect
-            val center = visibleCenterFor(mapViewWidthPx, mapViewHeightPx, sheetCoverFrac)
+            val center = visibleCenterFor(mapViewWidthPx, mapViewHeightPx, currentSheetCoverFrac())
             camera.easeTo(
                 targetLat = pt.lat,
                 targetLon = pt.lon,
@@ -1749,7 +1779,7 @@ fun NodesScreen(
                                     viewW = mapViewWidthPx,
                                     viewH = mapViewHeightPx,
                                     density = density.density,
-                                    coverBottomFrac = mapCoverFrac,
+                                    coverBottomFrac = currentMapCoverFrac(),
                                     scope = scope,
                                     minZoom = max(camera.zoom + 1.5, 11.5),
                                     maxZoom = 17.5,
@@ -1975,7 +2005,7 @@ fun NodesScreen(
                         mapPadRightPx = mapPadRightPx,
                         baseLat = baseLat,
                         baseLon = baseLon,
-                        coverFrac = mapCoverFrac,
+                        coverFracProvider = currentMapCoverFrac,
                         halfFrac = halfFrac,
                         sheetFracAnim = sheetFracAnim,
                         mapPrefs = mapPrefs,
@@ -1984,8 +2014,8 @@ fun NodesScreen(
                         onDismissRoutingTools = onDismissRoutingTools,
                         onSetActiveSurveyTool = setActiveSurveyTool,
                         onRequestAndStartSurvey = { requestAndStartSurvey(fromHold = true) },
-                        onFitAllNodes = { fitAllNodes(mapViewWidthPx, mapViewHeightPx, mapCoverFrac) },
-                        onLocatePhone = { locatePhone(mapViewWidthPx, mapViewHeightPx, mapCoverFrac) },
+                        onFitAllNodes = { fitAllNodes(mapViewWidthPx, mapViewHeightPx, currentMapCoverFrac()) },
+                        onLocatePhone = { locatePhone(mapViewWidthPx, mapViewHeightPx, currentMapCoverFrac()) },
                         onRequestLocationPerm = {
                             ui.pendingLocateSize = mapViewWidthPx to mapViewHeightPx
                             locPermLauncher.launch(
@@ -2025,7 +2055,7 @@ fun NodesScreen(
                                 val visPx = if (listHiddenForProfile) 0f else sheetFracAnim.value * totalHeightPx
                                 translationY = if (listHiddenForProfile) fullSheetHPx + 48f else (fullSheetHPx - visPx).coerceAtLeast(0f)
                             }
-                            .shadow(14.dp, sheetShape, clip = false)
+                            .sheetTopScrim(isDark = c.isDark)
                     }
 
                     if (isSplitLandscape) {
@@ -2277,7 +2307,9 @@ fun NodesScreen(
                             val memUse = remember(snapshot.contacts.size, snapshot.deviceInfo?.maxContacts) {
                                 TidyRuleManager.memoryUse(snapshot)
                             }
-                            val memoryTight = TidyRuleManager.isMemoryTight(snapshot, contactsFull)
+                            val memoryTight = remember(snapshot.contacts.size, snapshot.deviceInfo?.maxContacts, contactsFull) {
+                                TidyRuleManager.isMemoryTight(snapshot, contactsFull)
+                            }
 
                             // Sheet body: plain rectangular c.bg (no rounded-rect clip mask over LazyColumn/ScrollView!)
                             MeshSheetBody(
@@ -2303,7 +2335,7 @@ fun NodesScreen(
                                 memUse = memUse,
                                 contactsFull = contactsFull,
                                 activeProfileKey = activeProfileKey,
-                                savedPasswordKeys = savedPasswordKeys,
+                                yoursKeys = yoursKeys,
                                 appSharedPrefs = appSharedPrefs,
                                 phoneFix = phoneState.fix,
                                 self = self,
@@ -2317,7 +2349,7 @@ fun NodesScreen(
                                 totalHeightPx = mapViewHeightPx,
                                 mapPadTopPx = mapPadTopPx,
                                 mapPadRightPx = mapPadRightPx,
-                                coverBottomFrac = sheetCoverFrac,
+                                coverBottomFracProvider = currentSheetCoverFrac,
                                 scope = scope,
                                 modifier = Modifier
                                     .weight(1f)
@@ -2581,7 +2613,7 @@ private fun MeshMapControlsColumn(
     mapPadRightPx: Float,
     baseLat: Double,
     baseLon: Double,
-    coverFrac: Float,
+    coverFracProvider: () -> Float,
     halfFrac: Float,
     sheetFracAnim: Animatable<Float, *>,
     mapPrefs: SharedPreferences,
@@ -2718,7 +2750,7 @@ private fun MeshMapControlsColumn(
                             viewW = totalWidthPx,
                             viewH = totalHeightPx,
                             density = density.density,
-                            coverBottomFrac = coverFrac,
+                            coverBottomFrac = coverFracProvider(),
                             scope = scope,
                             maxZoom = SURVEY_FOLLOW_ZOOM,
                             padTopPx = mapPadTopPx,
@@ -2833,7 +2865,7 @@ private fun MeshSheetBody(
     memUse: dev.cm4ker.meshnet.app.session.RadioMemoryUse?,
     contactsFull: Boolean,
     activeProfileKey: String?,
-    savedPasswordKeys: Set<String>,
+    yoursKeys: Set<String>,
     appSharedPrefs: SharedPreferences,
     phoneFix: dev.cm4ker.meshnet.app.location.PhoneFix?,
     self: dev.cm4ker.meshnet.app.model.SelfInfo?,
@@ -2847,7 +2879,7 @@ private fun MeshSheetBody(
     totalHeightPx: Float,
     mapPadTopPx: Float,
     mapPadRightPx: Float,
-    coverBottomFrac: Float,
+    coverBottomFracProvider: () -> Float,
     scope: kotlinx.coroutines.CoroutineScope,
     modifier: Modifier = Modifier
 ) {
@@ -2926,7 +2958,7 @@ private fun MeshSheetBody(
                                         viewW = totalWidthPx,
                                         viewH = totalHeightPx,
                                         density = density.density,
-                                        coverBottomFrac = coverBottomFrac,
+                                        coverBottomFrac = coverBottomFracProvider(),
                                         scope = scope,
                                         padTopPx = mapPadTopPx,
                                         padRightPx = mapPadRightPx
@@ -3127,8 +3159,8 @@ private fun MeshSheetBody(
                         }
                     } else {
                         items(shownList, key = { it.publicKey }, contentType = { "node" }) { node ->
-                            val lowKey = node.publicKey.lowercase(Locale.ROOT)
-                            val isYours = TidyRuleManager.isYours(snapshot, savedPasswordKeys, node)
+                            val lowKey = node.lowerKey
+                            val isYours = lowKey in yoursKeys
                             val isSignedIn = snapshot.logins[lowKey]?.ok == true
                             val isNotOnRadio = lowKey in snapshot.removedContacts
                             val batType = batteryTypesByKey[lowKey]
@@ -3307,7 +3339,7 @@ private fun androidx.compose.foundation.layout.BoxScope.MeshProfilePullSheet(
                 val visPx = profileSheetFracAnim.value * totalHeightPx
                 translationY = (fullSheetHPx - visPx).coerceAtLeast(0f)
             }
-            .shadow(14.dp, profileSheetShape, clip = false)
+            .sheetTopScrim(isDark = c.isDark)
     }
     Column(modifier = containerMod) {
         if (!sidePanelMode) {
@@ -4784,58 +4816,139 @@ private fun mapGroupSizeDp(count: Int): Float = when {
 private fun mapPinScale(androidZoom: Double): Float =
     (0.5 + ((androidZoom - 1.0) - 10.0) / 6.0).toFloat().coerceIn(0.5f, 1.0f)
 
-private data class MapDrawnItem(
+private class PlacedMapNode(
+    val contact: ContactRecord,
+    val lowerKey: String,
+    val name: String,
+    val mercatorY: Double,
+    val labelOrder: Int
+)
+
+private class MapDrawnItem(
     val x: Float,
     val y: Float,
     val r: Float,
-    val members: List<ContactRecord>
-)
+    val isSelected: Boolean,
+    val single: PlacedMapNode?,
+    val group: List<ContactRecord>?
+) {
+    val isGroup: Boolean get() = group != null && group.size > 1
+    val labelOrder: Int get() = single?.labelOrder ?: Int.MAX_VALUE
+}
 
-private data class MapLabelBox(
-    val x0: Float,
-    val y0: Float,
-    val x1: Float,
-    val y1: Float
-)
-
-/** Spatial grid for O(1) map label collision checks (`Boxes` in `nodeCanvas.ts:200-222`). */
+/**
+ * Allocation-free flat spatial grid for O(1) map label collision checks (`Boxes` in `nodeCanvas.ts`).
+ * Stores box bounds in parallel primitive `FloatArray`s and cell lists as a flat linked list over a
+ * small `(cols * rows)` viewport grid (zero `MapLabelBox` / `Long` / `HashMap` allocations per frame).
+ */
 private class MapLabelGrid(private val cellSize: Float) {
-    private val cells = HashMap<Long, MutableList<MapLabelBox>>()
+    private val invCell = 1f / cellSize
+    private var cols = 1
+    private var rows = 1
+    private var heads = IntArray(1) { -1 }
 
-    private inline fun forEachCell(b: MapLabelBox, block: (Long) -> Unit) {
-        val x0 = kotlin.math.floor((b.x0 / cellSize).toDouble()).toInt()
-        val x1 = kotlin.math.floor((b.x1 / cellSize).toDouble()).toInt()
-        val y0 = kotlin.math.floor((b.y0 / cellSize).toDouble()).toInt()
-        val y1 = kotlin.math.floor((b.y1 / cellSize).toDouble()).toInt()
-        for (cx in x0..x1) {
-            for (cy in y0..y1) {
-                block((cx.toLong() shl 24) xor (cy.toLong() and 0xFFFFFFL))
+    private var bx0 = FloatArray(256)
+    private var by0 = FloatArray(256)
+    private var bx1 = FloatArray(256)
+    private var by1 = FloatArray(256)
+    private var boxCount = 0
+
+    private var entryBox = IntArray(512)
+    private var entryNext = IntArray(512)
+    private var entryCount = 0
+
+    fun reset(viewW: Float, viewH: Float) {
+        val wantCols = (kotlin.math.ceil((viewW * invCell).toDouble()).toInt() + 2).coerceAtLeast(2)
+        val wantRows = (kotlin.math.ceil((viewH * invCell).toDouble()).toInt() + 2).coerceAtLeast(2)
+        val total = wantCols * wantRows
+        if (heads.size < total) {
+            heads = IntArray(total) { -1 }
+        } else {
+            heads.fill(-1, 0, total)
+        }
+        cols = wantCols
+        rows = wantRows
+        boxCount = 0
+        entryCount = 0
+    }
+
+    private fun clampCol(v: Float): Int {
+        val c = kotlin.math.floor((v * invCell).toDouble()).toInt() + 1
+        return c.coerceIn(0, cols - 1)
+    }
+
+    private fun clampRow(v: Float): Int {
+        val r = kotlin.math.floor((v * invCell).toDouble()).toInt() + 1
+        return r.coerceIn(0, rows - 1)
+    }
+
+    fun add(x0: Float, y0: Float, x1: Float, y1: Float) {
+        val id = boxCount
+        if (id >= bx0.size) {
+            val next = bx0.size * 2
+            bx0 = bx0.copyOf(next)
+            by0 = by0.copyOf(next)
+            bx1 = bx1.copyOf(next)
+            by1 = by1.copyOf(next)
+        }
+        bx0[id] = x0
+        by0[id] = y0
+        bx1[id] = x1
+        by1[id] = y1
+        boxCount = id + 1
+
+        val c0 = clampCol(x0)
+        val c1 = clampCol(x1)
+        val r0 = clampRow(y0)
+        val r1 = clampRow(y1)
+        for (ry in r0..r1) {
+            val rowOff = ry * cols
+            for (cx in c0..c1) {
+                val cell = rowOff + cx
+                val e = entryCount
+                if (e >= entryBox.size) {
+                    val next = entryBox.size * 2
+                    entryBox = entryBox.copyOf(next)
+                    entryNext = entryNext.copyOf(next)
+                }
+                entryBox[e] = id
+                entryNext[e] = heads[cell]
+                heads[cell] = e
+                entryCount = e + 1
             }
         }
     }
 
-    fun add(b: MapLabelBox) {
-        forEachCell(b) { key ->
-            cells.getOrPut(key) { ArrayList(4) }.add(b)
-        }
-    }
-
-    fun hits(b: MapLabelBox): Boolean {
-        val x0 = kotlin.math.floor((b.x0 / cellSize).toDouble()).toInt()
-        val x1 = kotlin.math.floor((b.x1 / cellSize).toDouble()).toInt()
-        val y0 = kotlin.math.floor((b.y0 / cellSize).toDouble()).toInt()
-        val y1 = kotlin.math.floor((b.y1 / cellSize).toDouble()).toInt()
-        for (cx in x0..x1) {
-            for (cy in y0..y1) {
-                val list = cells[(cx.toLong() shl 24) xor (cy.toLong() and 0xFFFFFFL)] ?: continue
-                for (i in 0 until list.size) {
-                    val t = list[i]
-                    if (b.x0 < t.x1 && b.x1 > t.x0 && b.y0 < t.y1 && b.y1 > t.y0) return true
+    fun hits(x0: Float, y0: Float, x1: Float, y1: Float): Boolean {
+        val c0 = clampCol(x0)
+        val c1 = clampCol(x1)
+        val r0 = clampRow(y0)
+        val r1 = clampRow(y1)
+        for (ry in r0..r1) {
+            val rowOff = ry * cols
+            for (cx in c0..c1) {
+                var e = heads[rowOff + cx]
+                while (e >= 0) {
+                    val id = entryBox[e]
+                    if (x0 < bx1[id] && x1 > bx0[id] && y0 < by1[id] && y1 > by0[id]) return true
+                    e = entryNext[e]
                 }
             }
         }
         return false
     }
+}
+
+private val DRAWN_ITEM_Z_COMPARATOR = Comparator<MapDrawnItem> { a, b ->
+    if (a.isSelected != b.isSelected) {
+        if (a.isSelected) 1 else -1
+    } else {
+        a.y.compareTo(b.y)
+    }
+}
+
+private val LABEL_ORDER_COMPARATOR = Comparator<MapDrawnItem> { a, b ->
+    a.labelOrder.compareTo(b.labelOrder)
 }
 
 private data class MapPinGlyph(val text: String, val isEmoji: Boolean)
@@ -5469,28 +5582,64 @@ private fun MeshMapCanvas(
             for (k in overlay.numbers.keys) add(k.lowercase(Locale.US))
         }
     }
-    val placedNodes = remember(nodes, snapshot.contacts, apartKeys) {
+    val selLowerStable = remember(selectedNodeKey) { selectedNodeKey?.lowercase(Locale.US) }
+    val placedNodes = remember(nodes, snapshot.contacts, apartKeys, overlay.numbers, heardKeys, selLowerStable) {
         val seen = HashSet<String>(nodes.size + apartKeys.size)
-        val out = ArrayList<ContactRecord>(nodes.size + apartKeys.size)
+        val raw = ArrayList<ContactRecord>(nodes.size + apartKeys.size)
         for (n in nodes) {
-            if (hasValidPosition(n.lat, n.lon) && seen.add(n.publicKey.lowercase(Locale.US))) {
-                out.add(n)
+            if (hasValidPosition(n.lat, n.lon) && seen.add(n.lowerKey)) {
+                raw.add(n)
             }
         }
         if (apartKeys.isNotEmpty()) {
             for (ct in snapshot.contacts) {
-                val lk = ct.publicKey.lowercase(Locale.US)
+                val lk = ct.lowerKey
                 if (lk in apartKeys && hasValidPosition(ct.lat, ct.lon) && seen.add(lk)) {
-                    out.add(ct)
+                    raw.add(ct)
                 }
             }
+        }
+        // Pre-sort once by label priority (selected -> numbered/heard -> most recent) so panning
+        // never runs boxed Comparator + HashMap/Set lookups inside `Canvas.onDraw`.
+        fun priorityRank(ct: ContactRecord): Int {
+            val lk = ct.lowerKey
+            return when {
+                selLowerStable != null && lk == selLowerStable -> 2
+                overlay.numbers.containsKey(lk) || lk in heardKeys -> 1
+                else -> 0
+            }
+        }
+        raw.sortWith { a, b ->
+            val ra = priorityRank(a)
+            val rb = priorityRank(b)
+            if (ra != rb) rb.compareTo(ra) else b.heardAtMs.compareTo(a.heardAtMs)
+        }
+        val out = ArrayList<PlacedMapNode>(raw.size)
+        for (i in 0 until raw.size) {
+            val ct = raw[i]
+            out.add(
+                PlacedMapNode(
+                    contact = ct,
+                    lowerKey = ct.lowerKey,
+                    name = ct.name.ifBlank { ct.publicKey.take(8) },
+                    mercatorY = unitMercatorY(ct.lat),
+                    labelOrder = i
+                )
+            )
         }
         out
     }
 
-    // Per-node color swatch & glyph caches (zero per-frame OKLCH / emoji regex allocation while panning/zooming).
+    // Per-node color swatch, glyph, and measured label width caches (zero per-frame OKLCH / emoji / measureText / formatAgo churn).
     val swatchCache = remember { HashMap<String, Pair<Int, Int>>() }
     val glyphCache = remember { HashMap<String, MapPinGlyph>() }
+    val nameWidthCache = remember(density, mapLcdScale, isLcdLook) { HashMap<String, Float>() }
+    val answeredNameWidthCache = remember(density, mapLcdScale, isLcdLook) { HashMap<String, Float>() }
+    val whenWidthCache = remember(density, mapLcdScale, isLcdLook) { HashMap<String, Float>() }
+    val whenTextCache = remember { HashMap<Long, String>() }
+    val whenTextBucketRef = remember { LongArray(1) { Long.MIN_VALUE } }
+    val whenTextLangRef = remember { arrayOf("") }
+    val labelGrid = remember(density) { MapLabelGrid(64f * density) }
 
     fun nodeSwatch(name: String): Pair<Int, Int> =
         swatchCache.getOrPut(name) { avatarBgColor(name).toArgb() to avatarFgColor(name).toArgb() }
@@ -5641,61 +5790,79 @@ private fun MeshMapCanvas(
      * - When [doGroup] is true: clusters non-[apart] nodes within 44dp; [apart] nodes stay ungrouped.
      */
     fun buildDrawnItems(
-        w: Float,
-        h: Float,
-        cLat: Double,
-        cLon: Double,
-        z: Double,
+        proj: dev.cm4ker.meshnet.app.ui.components.MapCameraProjection,
         doGroup: Boolean,
-        list: List<ContactRecord>,
+        list: List<PlacedMapNode>,
         apart: Set<String>,
         selKey: String?,
-        maxY: Float = h + 30f * density
+        maxY: Float = proj.viewH + 30f * density
     ): List<MapDrawnItem> {
-        val mapZoom = z.coerceIn(3.0, 18.5)
-        val pinR = if (doGroup) pinPx else pinPx * mapPinScale(mapZoom)
+        val w = proj.viewW
+        val pinR = if (doGroup) pinPx else pinPx * mapPinScale(proj.zoom)
         val out = ArrayList<MapDrawnItem>(list.size)
 
         if (!doGroup) {
-            for (n in list) {
-                val pt = camera.project(n.lat, n.lon, w, h, density)
+            for (i in 0 until list.size) {
+                val node = list[i]
+                val n = node.contact
+                val pt = proj.projectMercator(n.lon, node.mercatorY)
                 val px = pt.x
                 val py = pt.y
                 if (px < -240f * density || px > w + 30f * density || py < -30f * density || py > maxY) continue
-                val isSel = selKey != null && n.publicKey.equals(selKey, ignoreCase = true)
-                out.add(MapDrawnItem(px, py, if (isSel) pinPx else pinR, listOf(n)))
+                val isSel = selKey != null && node.lowerKey == selKey
+                out.add(MapDrawnItem(px, py, if (isSel) pinPx else pinR, isSel, node, null))
             }
         } else {
             val threshold = 44f * density
-            val grouped = ArrayList<MutableList<Pair<Offset, ContactRecord>>>()
-            for (n in list) {
-                val pt = camera.project(n.lat, n.lon, w, h, density)
+            val grouped = ArrayList<MutableList<Pair<Offset, PlacedMapNode>>>()
+            for (i in 0 until list.size) {
+                val node = list[i]
+                val n = node.contact
+                val pt = proj.projectMercator(n.lon, node.mercatorY)
                 val px = pt.x
                 val py = pt.y
-                if (n.publicKey.lowercase(Locale.US) in apart) {
+                if (node.lowerKey in apart) {
                     if (px >= -240f * density && px <= w + 30f * density && py >= -30f * density && py <= maxY) {
-                        out.add(MapDrawnItem(px, py, pinPx, listOf(n)))
+                        val isSel = selKey != null && node.lowerKey == selKey
+                        out.add(MapDrawnItem(px, py, pinPx, isSel, node, null))
                     }
                     continue
                 }
                 val existing = grouped.firstOrNull { grp -> hypot(grp[0].first.x - px, grp[0].first.y - py) < threshold }
-                if (existing != null) existing.add(Offset(px, py) to n)
-                else grouped.add(mutableListOf(Offset(px, py) to n))
+                if (existing != null) existing.add(Offset(px, py) to node)
+                else grouped.add(mutableListOf(Offset(px, py) to node))
             }
-            for (grp in grouped) {
-                val avgX = grp.map { it.first.x }.average().toFloat()
-                val avgY = grp.map { it.first.y }.average().toFloat()
+            for (gIdx in 0 until grouped.size) {
+                val grp = grouped[gIdx]
+                var sumX = 0f
+                var sumY = 0f
+                for (i in 0 until grp.size) {
+                    sumX += grp[i].first.x
+                    sumY += grp[i].first.y
+                }
+                val avgX = sumX / grp.size
+                val avgY = sumY / grp.size
                 if (avgX < -240f * density || avgX > w + 30f * density || avgY < -30f * density || avgY > maxY) continue
-                val members = grp.map { it.second }
-                val r = if (members.size > 1) mapGroupSizeDp(members.size) * density / 2f else pinPx
-                out.add(MapDrawnItem(avgX, avgY, r, members))
+                if (grp.size == 1) {
+                    val node = grp[0].second
+                    val isSel = selKey != null && node.lowerKey == selKey
+                    out.add(MapDrawnItem(avgX, avgY, pinPx, isSel, node, null))
+                } else {
+                    val members = ArrayList<ContactRecord>(grp.size)
+                    var hasSel = false
+                    for (i in 0 until grp.size) {
+                        val node = grp[i].second
+                        if (selKey != null && node.lowerKey == selKey) hasSel = true
+                        members.add(node.contact)
+                    }
+                    val r = mapGroupSizeDp(members.size) * density / 2f
+                    out.add(MapDrawnItem(avgX, avgY, r, hasSel, null, members))
+                }
             }
         }
 
         // South over north, selected pin/group always on top (nodeCanvas.ts:390-391)
-        out.sortWith(compareBy<MapDrawnItem>({ item ->
-            selKey != null && item.members.any { it.publicKey.equals(selKey, ignoreCase = true) }
-        }, { it.y }))
+        out.sortWith(DRAWN_ITEM_Z_COMPARATOR)
         return out
     }
 
@@ -5734,10 +5901,26 @@ private fun MeshMapCanvas(
         }
     }
 
-    Box(modifier = modifier.clipToBounds()) {
+    // Clip strictly to the visible area above the pull-sheet at the container level so dragging the
+    // sheet clips the map on GPU without invalidating or re-recording `Canvas.onDraw`.
+    Box(
+        modifier = modifier
+            .clipToBounds()
+            .drawWithContent {
+                val visBottom = visibleBottomPxProvider().coerceIn(0f, size.height)
+                if (visBottom > 1f) {
+                    clipRect(0f, 0f, size.width, visBottom) {
+                        this@drawWithContent.drawContent()
+                    }
+                }
+            }
+    ) {
+    // Give the map Canvas its own HWUI RenderNode via `graphicsLayer()` so sibling overlays
+    // (such as SelfRadioPulseOverlay) never invalidate or re-record the map DisplayList.
     Canvas(
         modifier = Modifier
             .fillMaxSize()
+            .graphicsLayer()
             .clipToBounds()
             .mapGestures(
                 camera = camera,
@@ -5782,11 +5965,13 @@ private fun MeshMapCanvas(
                         var nearestRep: ContactRecord? = null
                         var bestD = snapR
 
+                        val proj = camera.snapshotProjection(w, h, density, minZoom = 3.0, maxZoom = 18.5)
+
                         // 1. Check `"self"` beacon: dropping onto self snaps to self (removes a dragged hop!)
                         val curSelf = currentSelf
                         var hitSelf = false
                         if (curSelf != null && hasValidPosition(curSelf.lat, curSelf.lon)) {
-                            val sp = camera.project(curSelf.lat, curSelf.lon, w, h, density)
+                            val sp = proj.project(curSelf.lat, curSelf.lon)
                             val sd = hypot(endPos.x - sp.x, endPos.y - sp.y)
                             if (sd < bestD) {
                                 bestD = sd
@@ -5795,9 +5980,10 @@ private fun MeshMapCanvas(
                         }
 
                         // 2. Check individual repeaters
-                        for (n in currentNodes) {
+                        for (node in currentNodes) {
+                            val n = node.contact
                             if (n.type != 2) continue
-                            val pt = camera.project(n.lat, n.lon, w, h, density)
+                            val pt = proj.projectMercator(n.lon, node.mercatorY)
                             val d = hypot(endPos.x - pt.x, endPos.y - pt.y)
                             if (d < bestD) {
                                 bestD = d
@@ -5809,24 +5995,20 @@ private fun MeshMapCanvas(
                         // 3. Also snap onto grouped cluster circles, picking a repeater inside if present
                         if (currentGrouping) {
                             val items = buildDrawnItems(
-                                w = w,
-                                h = h,
-                                cLat = camera.lat,
-                                cLon = camera.lon,
-                                z = camera.zoom,
+                                proj = proj,
                                 doGroup = true,
                                 list = currentNodes,
                                 apart = currentApart,
                                 selKey = currentSelectedKey
                             )
                             for (item in items) {
-                                if (item.members.size <= 1) continue
+                                val members = item.group ?: continue
                                 val d = hypot(endPos.x - item.x, endPos.y - item.y)
                                 if (d <= item.r + 18f * density && d < bestD) {
-                                    val repInCluster = item.members
+                                    val repInCluster = members
                                         .filter { it.type == 2 }
                                         .minByOrNull { r ->
-                                            val rp = camera.project(r.lat, r.lon, w, h, density)
+                                            val rp = proj.project(r.lat, r.lon)
                                             hypot(endPos.x - rp.x, endPos.y - rp.y)
                                         }
                                     if (repInCluster != null) {
@@ -5846,12 +6028,9 @@ private fun MeshMapCanvas(
                     dragFinger = null
                 },
                 onTap = { tapOffset, w, h ->
+                    val proj = camera.snapshotProjection(w, h, density, minZoom = 3.0, maxZoom = 18.5)
                     val items = buildDrawnItems(
-                        w = w,
-                        h = h,
-                        cLat = camera.lat,
-                        cLon = camera.lon,
-                        z = camera.zoom,
+                        proj = proj,
                         doGroup = currentGrouping,
                         list = currentNodes,
                         apart = currentApart,
@@ -5864,20 +6043,21 @@ private fun MeshMapCanvas(
                     for (item in items) {
                         val d = hypot(tapOffset.x - item.x, tapOffset.y - item.y)
                         if (d > item.r + slop) continue
-                        if (item.members.size == 1) singles.add(item)
+                        if (!item.isGroup) singles.add(item)
                         if (d < bestDist) {
                             bestDist = d
                             best = item
                         }
                     }
                     if (best != null) {
-                        if (best.members.size > 1) {
-                            currentOnSelectGroup(best.members)
+                        val grp = best.group
+                        if (grp != null && grp.size > 1) {
+                            currentOnSelectGroup(grp)
                         } else {
                             // Even with grouping off, pins stacked on the exact same spot (< 4dp) open the chooser together.
                             val stacked = singles.filter { hypot(it.x - best.x, it.y - best.y) < 4f * density }
-                            if (stacked.size > 1) currentOnSelectGroup(stacked.map { it.members[0] })
-                            else currentOnSelect(best.members[0])
+                            if (stacked.size > 1) currentOnSelectGroup(stacked.mapNotNull { it.single?.contact })
+                            else best.single?.contact?.let(currentOnSelect)
                         }
                     } else {
                         // Hit-test tappable overlay lines (route legs, hears & neighbour links)
@@ -5974,23 +6154,24 @@ private fun MeshMapCanvas(
 
         val w = size.width
         val h = size.height
-        val visBottom = visibleBottomPxProvider().coerceIn(0f, h)
-        if (visBottom <= 1f) return@Canvas
+        val visBottom = h
+        if (w <= 1f || h <= 1f) return@Canvas
 
-        val camLat = camera.lat
-        val camLon = camera.lon
-        val mapZoom = camera.zoom.coerceIn(3.0, 18.5)
+        // Snapshot all 4 camera state values once per draw frame so per-node loops perform zero Compose snapshot reads.
+        val proj = camera.snapshotProjection(w, h, density, minZoom = 3.0, maxZoom = 18.5)
+        val camLat = proj.camLat
+        val camLon = proj.camLon
+        val mapZoom = proj.zoom
         val selLower = selectedNodeKey?.lowercase(Locale.US)
         val nowMs = System.currentTimeMillis()
         val nowSec = nowMs / 1000L
 
-        fun project(lat: Double, lon: Double): Offset = camera.project(lat, lon, w, h, density)
+        fun project(lat: Double, lon: Double): Offset = proj.project(lat, lon)
 
         val nativeCanvas = drawContext.canvas.nativeCanvas
         nativeCanvas.save()
-        nativeCanvas.clipRect(0f, 0f, w, visBottom)
         try {
-        drawRect(mapBg, size = androidx.compose.ui.geometry.Size(w, visBottom))
+        drawRect(mapBg, size = androidx.compose.ui.geometry.Size(w, h))
 
         OsmTileCache.drawMapTiles(
             nativeCanvas = nativeCanvas,
@@ -6004,21 +6185,21 @@ private fun MeshMapCanvas(
             isDark = c.isDark,
             dst = dstRect,
             src = srcRect,
-            bearingDeg = camera.bearing,
-            visibleBottomPx = visBottom
+            bearingDeg = proj.bearing,
+            visibleBottomPx = h
         )
         val hasLocalSurvey = displayedSurvey != null && displayedSurvey.points.isNotEmpty()
-        val camBearing = camera.bearing
-        val rotated = abs(camBearing) >= 0.05
-        val bearingRad = if (rotated) Math.toRadians(-camBearing) else 0.0
-        val rotCos = if (rotated) cos(bearingRad).toFloat() else 1f
-        val rotSin = if (rotated) sin(bearingRad).toFloat() else 0f
-        val worldScale = 2.0.pow(mapZoom)
-        val worldPx = 256.0 * density * worldScale
-        val camMx = unitMercatorX(camLon)
-        val camMy = unitMercatorY(camLat)
-        val halfW = w / 2f
-        val halfH = h / 2f
+        val camBearing = proj.bearing
+        val rotated = proj.rotated
+        val bearingRad = proj.bearingRad
+        val rotCos = proj.cosB
+        val rotSin = proj.sinB
+        val worldScale = proj.worldScale
+        val worldPx = proj.worldPx
+        val camMx = proj.camMx
+        val camMy = proj.camMy
+        val halfW = proj.halfW
+        val halfH = proj.halfH
 
         // Precompute flat-top hexagon unit corner directions for single highlighted/current hexes
         for (k in 0 until 6) {
@@ -6351,29 +6532,33 @@ private fun MeshMapCanvas(
             drawCircle(c.accent, radius = 8f * density, center = finger)
         }
 
-        // Placed node markers or grouped cluster bubbles (`nodeCanvas.ts:379-572`), culled to visible region above sheet
-        val drawn = buildDrawnItems(w, h, camLat, camLon, mapZoom, grouping, placedNodes, apartKeys, selLower, maxY = visBottom + 30f * density)
+        // Placed node markers or grouped cluster bubbles (`nodeCanvas.ts:379-572`)
+        val drawn = buildDrawnItems(proj, grouping, placedNodes, apartKeys, selLower, maxY = h + 30f * density)
 
         // Spatial grid for non-overlapping labels (status bar + OSM attribution + top-right controls + pins + self beacon reserved first!)
-        val taken = MapLabelGrid(64f * density)
+        val taken = labelGrid
+        taken.reset(w, h)
         if (topSafePx > 0f) {
-            taken.add(MapLabelBox(0f, 0f, w, topSafePx + 4f * density))
+            taken.add(0f, 0f, w, topSafePx + 4f * density)
         }
         // Reserve top-left OSM attribution pill area so labels never draw over `© участники OpenStreetMap`
-        taken.add(MapLabelBox(0f, topSafePx, 200f * density, topSafePx + 24f * density))
+        taken.add(0f, topSafePx, 200f * density, topSafePx + 24f * density)
         // Reserve top-right floating controls strip so labels never bleed under buttons
-        taken.add(MapLabelBox((w - 58f * density).coerceAtLeast(0f), topSafePx, w, topSafePx + 240f * density))
-        for (item in drawn) {
-            taken.add(MapLabelBox(item.x - item.r, item.y - item.r, item.x + item.r, item.y + item.r))
+        taken.add((w - 58f * density).coerceAtLeast(0f), topSafePx, w, topSafePx + 240f * density)
+        for (i in 0 until drawn.size) {
+            val item = drawn[i]
+            taken.add(item.x - item.r, item.y - item.r, item.x + item.r, item.y + item.r)
         }
         if (selfPos != null) {
-            taken.add(MapLabelBox(selfPos.x - pinPx, selfPos.y - pinPx, selfPos.x + pinPx, selfPos.y + pinPx))
+            taken.add(selfPos.x - pinPx, selfPos.y - pinPx, selfPos.x + pinPx, selfPos.y + pinPx)
         }
 
         // 1. Draw all pins & cluster bubbles
-        for (item in drawn) {
-            if (item.members.size > 1) {
-                val hasSelected = selLower != null && item.members.any { it.publicKey.equals(selLower, ignoreCase = true) }
+        for (i in 0 until drawn.size) {
+            val item = drawn[i]
+            val groupMembers = item.group
+            if (groupMembers != null && groupMembers.size > 1) {
+                val hasSelected = item.isSelected
                 val r = item.r
                 // Outer glow or selection ring
                 shapeStrokePaint.color = if (hasSelected) accentArgb else groupGlowArgb
@@ -6390,17 +6575,18 @@ private fun MeshMapCanvas(
                 // Count text
                 val fm = clusterCountPaint.fontMetrics
                 val cy = item.y - (fm.ascent + fm.descent) / 2f
-                nativeCanvas.drawText(item.members.size.toString(), item.x, cy, clusterCountPaint)
+                nativeCanvas.drawText(groupMembers.size.toString(), item.x, cy, clusterCountPaint)
             } else {
-                val ct = item.members[0]
-                val lk = ct.publicKey.lowercase(Locale.US)
-                val heardSec = (computeHeardAtMs(ct) ?: 0L) / 1000L
+                val node = item.single ?: continue
+                val ct = node.contact
+                val lk = node.lowerKey
+                val heardSec = ct.heardAtSecs
                 val ageSec = if (heardSec > 0L) (nowSec - heardSec).coerceAtLeast(0L) else Long.MAX_VALUE
                 val fresh = mapNodeFreshness(ct.type, ageSec)
                 val stale = fresh == MapNodeFreshness.STALE
-                val isSelected = selLower != null && lk == selLower
+                val isSelected = item.isSelected
                 val isRepeater = ct.type == 2
-                val nameKey = ct.name.ifBlank { ct.publicKey.take(8) }
+                val nameKey = node.name
                 val (swatchFill, swatchInk) = nodeSwatch(nameKey)
                 val bodyArgb = if (isRepeater) textArgb else swatchFill
                 val scale = (item.r / pinPx).coerceIn(0.45f, 1.2f)
@@ -6543,55 +6729,78 @@ private fun MeshMapCanvas(
             }
         }
 
-        // 2. Select non-overlapping labels by priority (selected -> numbered/heard -> most recent)
-        val singles = drawn.filter { it.members.size == 1 }
-        fun rank(ct: ContactRecord): Int {
-            val lk = ct.publicKey.lowercase(Locale.US)
-            return when {
-                selLower != null && lk == selLower -> 2
-                overlay.numbers.containsKey(lk) || lk in heardKeys -> 1
-                else -> 0
-            }
+        // 2. Select non-overlapping labels by precomputed priority order (`labelOrder`)
+        val singles = ArrayList<MapDrawnItem>(drawn.size)
+        for (i in 0 until drawn.size) {
+            val d = drawn[i]
+            if (d.single != null) singles.add(d)
         }
-        val sortedSingles = singles.sortedWith(
-            compareByDescending<MapDrawnItem> { rank(it.members[0]) }
-                .thenByDescending { (computeHeardAtMs(it.members[0]) ?: 0L) }
-        )
-        val labels = ArrayList<MapPinLabel>(sortedSingles.size)
-        for (item in sortedSingles) {
+        singles.sortWith(LABEL_ORDER_COMPARATOR)
+        val nowBucket = nowMs / 30_000L
+        val activeLang = OmmeshI18n.currentLang
+        if (whenTextBucketRef[0] != nowBucket || whenTextLangRef[0] != activeLang) {
+            whenTextCache.clear()
+            whenTextBucketRef[0] = nowBucket
+            whenTextLangRef[0] = activeLang
+        }
+        val justNowStr = OmmeshI18n.t("common.justNow")
+        val mapNowStr = OmmeshI18n.t("mesh.map.now")
+        val labels = ArrayList<MapPinLabel>(singles.size)
+        for (i in 0 until singles.size) {
+            val item = singles[i]
             if (item.y < minLabelY) continue
-            val ct = item.members[0]
-            val lk = ct.publicKey.lowercase(Locale.US)
-            val heardSec = (computeHeardAtMs(ct) ?: 0L) / 1000L
+            val node = item.single ?: continue
+            val ct = node.contact
+            val lk = node.lowerKey
+            val heardSec = ct.heardAtSecs
             val ageSec = if (heardSec > 0L) (nowSec - heardSec).coerceAtLeast(0L) else Long.MAX_VALUE
             val fresh = mapNodeFreshness(ct.type, ageSec)
-            val name = ct.name.ifBlank { ct.publicKey.take(8) }
+            val name = node.name
             val whenText = if (heardSec > 0L) {
-                val ago = formatAgo(heardSec, nowMs)
-                val justNow = OmmeshI18n.t("common.justNow")
-                " · ${if (ago == justNow) OmmeshI18n.t("mesh.map.now") else ago}"
+                whenTextCache.getOrPut(heardSec) {
+                    val ago = formatAgo(heardSec, nowMs)
+                    " · ${if (ago == justNowStr) mapNowStr else ago}"
+                }
             } else ""
             val answered = lk in heardKeys
-            labelFillPaint.textSize = (if (answered) 12f else 11f) * density * mapLcdScale
-            labelFillPaint.typeface = if (answered) mapUiBoldTypeface else mapUiTypeface
-            labelFillPaint.isFakeBoldText = answered && !isLcdLook
-            val nameW = labelFillPaint.measureText(name)
-            labelFillPaint.textSize = 11f * density * mapLcdScale
-            labelFillPaint.typeface = mapUiTypeface
-            labelFillPaint.isFakeBoldText = false
-            val whenW = if (whenText.isNotEmpty()) labelFillPaint.measureText(whenText) else 0f
+            val nameW = if (answered) {
+                answeredNameWidthCache.getOrPut(name) {
+                    labelFillPaint.textSize = 12f * density * mapLcdScale
+                    labelFillPaint.typeface = mapUiBoldTypeface
+                    labelFillPaint.isFakeBoldText = !isLcdLook
+                    labelFillPaint.measureText(name)
+                }
+            } else {
+                nameWidthCache.getOrPut(name) {
+                    labelFillPaint.textSize = 11f * density * mapLcdScale
+                    labelFillPaint.typeface = mapUiTypeface
+                    labelFillPaint.isFakeBoldText = false
+                    labelFillPaint.measureText(name)
+                }
+            }
+            val whenW = if (whenText.isNotEmpty()) {
+                whenWidthCache.getOrPut(whenText) {
+                    labelFillPaint.textSize = 11f * density * mapLcdScale
+                    labelFillPaint.typeface = mapUiTypeface
+                    labelFillPaint.isFakeBoldText = false
+                    labelFillPaint.measureText(whenText)
+                }
+            } else 0f
             val hasNum = overlay.numbers.containsKey(lk)
             val left = item.x + (if (hasNum) 19f * density else item.r + 4f * density)
-            val box = MapLabelBox(left, item.y - 8f * density, left + nameW + whenW, item.y + 8f * density)
-            val isSel = selLower != null && lk == selLower
-            if (!isSel && taken.hits(box)) continue
-            taken.add(box)
+            val bx0 = left
+            val by0 = item.y - 8f * density
+            val bx1 = left + nameW + whenW
+            val by1 = item.y + 8f * density
+            val isSel = item.isSelected
+            if (!isSel && taken.hits(bx0, by0, bx1, by1)) continue
+            taken.add(bx0, by0, bx1, by1)
             labels.add(MapPinLabel(item, ct, name, whenText, fresh, left, nameW))
         }
 
         // 3. Draw non-overlapping labels with crisp 3dp bg halo (`nodeCanvas.ts:437-459`)
         for (lbl in labels) {
-            val lk = lbl.contact.publicKey.lowercase(Locale.US)
+            val lk = lbl.contact.lowerKey
             val answered = lk in heardKeys
             val aside = heardKeys.isNotEmpty() && !answered && (selLower == null || lk != selLower)
             val textSize = (if (answered) 12f else 11f) * density * mapLcdScale
@@ -6710,9 +6919,8 @@ private fun MeshMapCanvas(
                 val baseline = mp.y - (fm.ascent + fm.descent) / 2f
                 val nameLeft = mp.x + (if (phoneMoving) 18f else 13f) * density
                 val pW = labelFillPaint.measureText(phoneName)
-                val pBox = MapLabelBox(nameLeft, mp.y - 8f * density, nameLeft + pW, mp.y + 8f * density)
-                if (!taken.hits(pBox)) {
-                    taken.add(pBox)
+                if (!taken.hits(nameLeft, mp.y - 8f * density, nameLeft + pW, mp.y + 8f * density)) {
+                    taken.add(nameLeft, mp.y - 8f * density, nameLeft + pW, mp.y + 8f * density)
                     nativeCanvas.drawText(phoneName, nameLeft, baseline, labelStrokePaint)
                     nativeCanvas.drawText(phoneName, nameLeft, baseline, labelFillPaint)
                 }
@@ -6739,8 +6947,7 @@ private fun MeshMapCanvas(
                 val baseline = selfPos.y - (fm.ascent + fm.descent) / 2f
                 val nameLeft = selfPos.x + 15f * density
                 val sW = labelFillPaint.measureText(selfName)
-                val sBox = MapLabelBox(nameLeft, selfPos.y - 8f * density, nameLeft + sW, selfPos.y + 8f * density)
-                if (!taken.hits(sBox)) {
+                if (!taken.hits(nameLeft, selfPos.y - 8f * density, nameLeft + sW, selfPos.y + 8f * density)) {
                     nativeCanvas.drawText(selfName, nameLeft, baseline, labelStrokePaint)
                     nativeCanvas.drawText(selfName, nameLeft, baseline, labelFillPaint)
                 }
@@ -6767,10 +6974,10 @@ private fun MeshMapCanvas(
 }
 
 /**
- * Isolated 50dp GPU-property pulse for "Моё радио" (uses `graphicsLayer` scale/alpha/translation on a
- * tiny 50dp circle instead of a full-screen Canvas, clips strictly to `visBottom`, redraws the crisp
- * 14dp self dot on top of the expanding pulse so the pulse never washes out the dot, and pauses
- * completely when the sheet is expanded or scrolling).
+ * Lightweight expanding pulse for "Моё радио" drawn directly onto a single `Canvas` with
+ * `drawCircle(accentColor.copy(alpha = ...))` (zero `graphicsLayer { alpha }` `saveLayer` FBO
+ * switches, zero `BoxWithConstraints`). Ticks at a gentle ~24 FPS with a calm rest between pulses
+ * so idle power and Mali-G71 GPU load stay near zero instead of pinning RenderThread at 60 FPS.
  */
 @Composable
 private fun SelfRadioPulseOverlay(
@@ -6788,68 +6995,42 @@ private fun SelfRadioPulseOverlay(
     }
     if (paused) return
     val density = LocalDensity.current.density
-    val pulseState = rememberInfiniteTransition(label = "selfRadioPulse").animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2_400, easing = LinearOutSlowInEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "selfPulse"
-    )
-    BoxWithConstraints(
-        modifier = modifier.drawWithContent {
-            val visBottom = visibleBottomPxProvider().coerceIn(0f, size.height)
-            if (visBottom > 1f) {
-                clipRect(0f, 0f, size.width, visBottom) {
-                    this@drawWithContent.drawContent()
-                }
+    val pulseProgress = remember { mutableFloatStateOf(-1f) }
+    LaunchedEffect(Unit) {
+        val stepMs = 42L // ~24 fps during the expanding wave
+        val pulseDurationMs = 1_800L
+        val restDurationMs = 1_600L
+        while (true) {
+            var elapsed = 0L
+            while (elapsed <= pulseDurationMs) {
+                val linear = (elapsed.toFloat() / pulseDurationMs.toFloat()).coerceIn(0f, 1f)
+                pulseProgress.floatValue = LinearOutSlowInEasing.transform(linear)
+                delay(stepMs)
+                elapsed += stepMs
             }
+            pulseProgress.floatValue = -1f
+            delay(restDurationMs)
         }
-    ) {
-        val viewW = constraints.maxWidth.toFloat()
-        val viewH = constraints.maxHeight.toFloat()
-        val baseRadiusDp = 24.dp
-        val halfPx = with(LocalDensity.current) { baseRadiusDp.toPx() }
-        val dotHalfPx = with(LocalDensity.current) { 7.dp.toPx() }
-        Box(
-            modifier = Modifier
-                .size(baseRadiusDp * 2)
-                .graphicsLayer {
-                    val visBottom = visibleBottomPxProvider().coerceIn(0f, viewH)
-                    val pos = camera.project(lat, lon, viewW, viewH, density)
-                    if (pos.y > visBottom + 24f * density || pos.y < -24f * density) {
-                        alpha = 0f
-                        return@graphicsLayer
-                    }
-                    val t = pulseState.value
-                    val scale = (11f * (0.6f + 1.6f * t)) / 24f
-                    translationX = pos.x - halfPx
-                    translationY = pos.y - halfPx
-                    scaleX = scale
-                    scaleY = scale
-                    alpha = (0.38f * (1f - t)).coerceIn(0f, 0.38f)
-                }
-                .background(accentColor, CircleShape)
-        )
-        // Re-stamp crisp 14dp self dot on top of the pulse so pulse stays visually underneath the dot
-        Box(
-            modifier = Modifier
-                .size(14.dp)
-                .graphicsLayer {
-                    val visBottom = visibleBottomPxProvider().coerceIn(0f, viewH)
-                    val pos = camera.project(lat, lon, viewW, viewH, density)
-                    if (pos.y > visBottom + 10f * density || pos.y < -10f * density) {
-                        alpha = 0f
-                        return@graphicsLayer
-                    }
-                    translationX = pos.x - dotHalfPx
-                    translationY = pos.y - dotHalfPx
-                    alpha = 1f
-                }
-                .background(bgColor, CircleShape)
-                .padding(2.5.dp)
-                .background(accentColor, CircleShape)
-        )
+    }
+    Canvas(modifier = modifier.graphicsLayer()) {
+        val t = pulseProgress.floatValue
+        if (t < 0f) return@Canvas
+        val visBottom = visibleBottomPxProvider().coerceIn(0f, size.height)
+        if (visBottom <= 1f) return@Canvas
+        val pos = camera.project(lat, lon, size.width, size.height, density)
+        val maxR = 25f * density
+        if (pos.x < -maxR || pos.x > size.width + maxR || pos.y < -maxR || pos.y > visBottom + maxR) return@Canvas
+        val radiusPx = (11f * (0.6f + 1.6f * t)) * density
+        val alpha = (0.38f * (1f - t)).coerceIn(0f, 0.38f)
+        if (alpha > 0.005f) {
+            drawCircle(
+                color = accentColor.copy(alpha = alpha),
+                radius = radiusPx,
+                center = pos
+            )
+            // Re-stamp crisp 14dp self dot on top so the expanding wave stays underneath it.
+            drawCircle(color = bgColor, radius = 7f * density, center = pos)
+            drawCircle(color = accentColor, radius = 4.5f * density, center = pos)
+        }
     }
 }

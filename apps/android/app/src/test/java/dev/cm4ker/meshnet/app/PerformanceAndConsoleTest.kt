@@ -217,4 +217,25 @@ class PerformanceAndConsoleTest {
         assertFalse(outcome.timedOut)
         assertEquals("> 868.731,62.5,7,7", outcome.reply)
     }
+
+    @Test
+    fun mapCameraProjectionMatchesCameraProjectAcrossBearingsAndAntimeridian() {
+        val cam = dev.cm4ker.meshnet.app.ui.components.MapCameraState(54.99, 73.37, 11.4)
+        for (bearing in doubleArrayOf(0.0, 37.5, 180.0, 275.2)) {
+            cam.bearing = bearing
+            val proj = cam.snapshotProjection(1080f, 2340f, 3f)
+            val points = listOf(
+                54.99 to 73.37,
+                55.12 to 73.58,
+                54.81 to 73.11,
+                55.0 to -179.5
+            )
+            for ((lat, lon) in points) {
+                val expected = cam.project(lat, lon, 1080f, 2340f, 3f)
+                val actual = proj.project(lat, lon)
+                assertEquals("X mismatch at bearing=$bearing", expected.x, actual.x, 0.05f)
+                assertEquals("Y mismatch at bearing=$bearing", expected.y, actual.y, 0.05f)
+            }
+        }
+    }
 }

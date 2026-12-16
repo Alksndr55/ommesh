@@ -63,8 +63,8 @@ object TidyRuleManager {
 
     fun isNodeType(type: Int): Boolean = type == 2 || type == 3 || type == 4
 
-    /** Canonical Rust `heard_at` in ms (`meshcore_domain::tidy::contact_heard_at_ms`). */
-    fun heardAtMs(contact: ContactRecord): Long = DomainHelpers.contactHeardAtMs(contact)
+    /** Canonical `heard_at` in ms (`meshcore_domain::tidy::contact_heard_at_ms`). */
+    fun heardAtMs(contact: ContactRecord): Long = contact.heardAtMs
 
     /** Canonical Rust `last_word` in ms (`meshcore_domain::tidy::contact_last_word_ms`). */
     fun lastWordMs(contact: ContactRecord, nowMs: Long = System.currentTimeMillis()): Long =
