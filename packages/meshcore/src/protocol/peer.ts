@@ -10,6 +10,8 @@ export const PEER_KEEP = 2;
 export const PEER_SAVED = 3;
 export const KEEP_MIRRORS = 1;
 export const KEEP_VERSION = 2;
+/** First phone relay that can route a tracked text's standard OK/SENT reply. */
+export const TX_QUEUE_RELAY_VERSION = 3;
 
 export function peerKeep(): Uint8Array {
   return wasm.peerKeep();

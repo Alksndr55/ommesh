@@ -8,6 +8,7 @@ import { openProfile } from "../lib/nav.js";
 import { heardAt } from "../lib/nodes.js";
 import { session, useSession } from "../lib/session.js";
 import { ReactionNames } from "./Reactions.js";
+import { transmissionNotice } from "../i18n/errors.js";
 import { locale, t } from "../i18n/index.js";
 import { tx } from "../i18n/rich.js";
 
@@ -38,8 +39,11 @@ export function MessageDetails({
   const chain = (from: string, hashes: string[], to: string) => <HopChain from={from} hashes={hashes} to={to} contacts={contacts} pick={pick} onPick={setPick} />;
   const relay = (hash: string) => <Relay hash={hash} contacts={contacts} pick={pick} onPick={setPick} />;
 
+  const notice = transmissionNotice(message);
   let body: ReactNode = null;
-  if (assembly && partRecords && partRecords.length > 0) {
+  if (notice) {
+    body = <span className="details-lead">{notice}</span>;
+  } else if (assembly && partRecords && partRecords.length > 0) {
     const byId = new Map(partRecords.map((r) => [r.id, r]));
     const lead =
       assembly.status === "complete"
@@ -130,8 +134,8 @@ export function MessageDetails({
   const facts = out
     ? [
         message.original ? `${bytes} · ${t("chats.details.lookalikes", { count: utf8Length(message.original) })}` : bytes,
-        message.roundTripMs ? t("chats.details.ackIn", { seconds: (message.roundTripMs / 1000).toFixed(1) }) : null,
-        message.attempt > 0 ? t("chats.details.attempts", { count: message.attempt + 1 }) : null,
+        !notice && message.roundTripMs ? t("chats.details.ackIn", { seconds: (message.roundTripMs / 1000).toFixed(1) }) : null,
+        !notice && message.attempt > 0 ? t("chats.details.attempts", { count: message.attempt + 1 }) : null,
       ]
     : [
         // A stamp on another day than it came, as a radio that lost its clock gives, carries its date.
@@ -143,7 +147,7 @@ export function MessageDetails({
         bytes,
       ];
 
-  const candidates = pick ? candidatesOfHash(pick, contacts) : [];
+  const candidates = !notice && pick ? candidatesOfHash(pick, contacts) : [];
   return (
     <div className="msg-details" onClick={(e) => e.stopPropagation()}>
       {body}

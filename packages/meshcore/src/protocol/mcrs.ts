@@ -29,6 +29,8 @@ export const McrsSub = {
   AclPage: 0x04,
   Screen: 0x05,
   AlertFocus: 0x07,
+  TxQueue: 0x09,
+  TxQueueSend: 0x0a,
 } as const;
 
 export const McepFeatureId = {
@@ -54,7 +56,10 @@ export const McepFeatureId = {
   AlertExtLed: 0x14,
   AlertFocus: 0x15,
   AlertReminder: 0x16,
+  TxQueue: 0x17,
 } as const;
+
+export const TxQueueState = { Waiting: 1, Sent: 2, Expired: 3, Failed: 4 } as const;
 
 export const McrsCap = {
   Screen: 1 << 0,

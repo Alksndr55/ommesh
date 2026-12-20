@@ -23,6 +23,13 @@ pub const SUB_PEER_DATA_WAITING: u8 = MCRS_SUB_PEER_DATA_WAITING;
 pub const SUB_ACL_PAGE: u8 = MCRS_SUB_ACL_PAGE;
 pub const SUB_ALERT_FOCUS: u8 = 0x07;
 
+pub const SUB_TX_QUEUE: u8 = 0x09;
+pub const SUB_TX_QUEUE_SEND: u8 = 0x0A;
+pub const TX_QUEUE_WAITING: u8 = 1;
+pub const TX_QUEUE_SENT: u8 = 2;
+pub const TX_QUEUE_EXPIRED: u8 = 3;
+pub const TX_QUEUE_FAILED: u8 = 4;
+
 // MCEP v4 versioned feature IDs: (u8 id, u8 version) pairs in SUB_INFO.
 pub const FEAT_SCREEN: u8 = 0x01;
 pub const FEAT_LED: u8 = 0x02;
@@ -46,6 +53,7 @@ pub const FEAT_ALERT_PIEZO: u8 = 0x13;
 pub const FEAT_ALERT_EXT_LED: u8 = 0x14;
 pub const FEAT_ALERT_FOCUS: u8 = 0x15;
 pub const FEAT_ALERT_REMINDER: u8 = 0x16;
+pub const FEAT_TX_QUEUE: u8 = 0x17;
 
 // Legacy MCRS v1..v3 capability bits (synthesized from MCEP v4 features for old callers).
 pub const CAP_SCREEN: u32 = 1 << 0;

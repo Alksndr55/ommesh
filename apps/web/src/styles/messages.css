@@ -591,6 +591,11 @@ button.react-chip {
     display: none;
   }
 }
+.msg-failure {
+  margin-top: 4px;
+  text-align: end;
+  font-size: var(--text-xs);
+}
 .msg-retry {
   display: inline-flex;
   align-items: center;

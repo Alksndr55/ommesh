@@ -9,7 +9,7 @@
  * phone do not mix.
  */
 
-import { MeshCoreClient, MeshCoreError, noRoom, TimeoutError, type TextSendResult } from "./client.js";
+import { MeshCoreClient, MeshCoreError, noRoom, TimeoutError, type TextSendResult, type TrackedText } from "./client.js";
 import { ByteReader, bytesEqual, fromHex, pathByteLength, toHex, unixNow } from "./protocol/bytes.js";
 import { neighbourSearchMs, replyBudgetMs, sealedBytes, traceBudgetMs, type AirtimeRadio, type ReplySize } from "./protocol/airtime.js";
 import {
@@ -60,6 +60,9 @@ import {
   hasMcepFeature,
   isMeshCoreRsVersion,
   McepFeatureId,
+  mcepFeatureVersion,
+  McrsRole,
+  TxQueueState,
   McrsCap,
   McrsSub,
   parseCliAlertStatus,
@@ -68,8 +71,27 @@ import {
   type McrsInfo,
   type PeerDataFrame,
 } from "./protocol/mcrs.js";
-import { KEEP_VERSION, peerEntry, peerKeep, peerSaved, READ_MARK_PREFIX, readMarkOf, readMarkValue, textHash, type PeerSide, type ReadMark } from "./protocol/peer.js";
+import { KEEP_VERSION, TX_QUEUE_RELAY_VERSION, peerEntry, peerKeep, peerSaved, READ_MARK_PREFIX, readMarkOf, readMarkValue, textHash, type PeerSide, type ReadMark } from "./protocol/peer.js";
 import type { Transport } from "./transport.js";
+
+export const TxQueueError = {
+  Full: "Очередь радио заполнена",
+  Expired: "Не передано: эфир не освободился за 60 секунд",
+  Failed: "Радио не смогло передать сообщение",
+  Unknown: "Статус передачи неизвестен",
+  Disconnected: "Радио отключилось: статус передачи неизвестен",
+} as const;
+
+interface RadioText extends TrackedText {
+  deadline: number;
+  timer?: ReturnType<typeof setTimeout>;
+}
+
+// Records restored from storage or after deletion no longer have a live
+// request. Retrying them without confirmation could put two copies on air.
+function interruptedSend(m: MessageRecord): MessageRecord {
+  return m.status === "sending" ? { ...m, status: "failed", error: TxQueueError.Unknown, retryPlan: null } : m;
+}
 
 export interface ContactRecord {
   /** Hex of the 32-byte key; the identity everywhere in this app. */
@@ -1627,6 +1649,11 @@ export class MeshSession {
   private hidden: (message: MessageRecord) => boolean = () => false;
   /** Reactions from a blocked sender (`setHidden`): they never mark a chat unread. */
   private hiddenReaction: (conversation: string, by: string) => boolean = () => false;
+  private readonly radioTexts = new Map<string, RadioText>();
+  // Each link has its own sequence. A phone and a desktop may send in the same millisecond.
+  private nextRadioToken = Math.floor(Math.random() * 0x80000000);
+  private channelsChecked = false;
+  private relayVersion: number | null = null;
   private ackTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /** Reactions to messages not here yet: a mesh does not keep order, and the message may come next. */
   private pendingReactions: PendingReaction[] = [];
@@ -1976,6 +2003,8 @@ export class MeshSession {
     }
     const client = new MeshCoreClient(transport, { ...(this.trace ? { trace: this.trace } : {}), now: () => this.now() });
     this.client = client;
+    this.channelsChecked = false;
+    this.relayVersion = null;
     // While it connects again, the radio and its history stay in sight, so the
     // chats stay on screen rather than giving way to the connect screen.
     const staying = this.held
@@ -2003,6 +2032,7 @@ export class MeshSession {
     client.onClose((reason) => {
       if (this.client !== client) return;
       this.client = null;
+      this.closeRadioTexts();
       for (const timer of this.ackTimers.values()) clearTimeout(timer);
       this.ackTimers.clear();
       // A message whose window was still running is left as it was: with the
@@ -2082,15 +2112,17 @@ export class MeshSession {
       this.retryTimer = setInterval(() => void this.sweepRetries(), RETRY_SWEEP_MS);
       (this.retryTimer as { unref?: () => void }).unref?.();
       this.resumeRetryPlans();
-      // What arrived while the app was away comes first, then what waited to go
-      // out, then whatever the radio may have changed. A channel message names
-      // its channel by index, so it needs no fresh channel list; a message from a
-      // contact the radio added meanwhile is tied to it once contacts are read.
+      // A slot can have a different key after a disconnect. Verify the channel
+      // list before releasing its outbox, including messages typed during sync.
       await this.syncMessages();
       if (hasMcrsCap(mcrs, McrsCap.PeerData)) await this.syncPeerData();
-      void this.flushQueue();
+      if (!this.state.messages.some((m) => m.status === "queued" && parseConversation(m.conversation).kind === "channel")) {
+        void this.flushQueue();
+      }
       await this.refreshContacts();
       await this.refreshChannels();
+      this.channelsChecked = true;
+      void this.flushQueue();
       await this.readAutoAdd(client);
       await this.readRepeatFreqs(client);
       await this.readRegion(client);
@@ -2178,6 +2210,11 @@ export class MeshSession {
       });
       const history = await Promise.race([this.storage.load(key), late]);
       if (this.unreadHistory === key) this.unreadHistory = null;
+      // Only a stored write is interrupted. Live sends may still be in progress
+      // when a late history read succeeds and is merged with the current session.
+      if (history?.messages?.some((m) => m.status === "sending")) {
+        return { ...history, messages: history.messages.map(interruptedSend) };
+      }
       return history;
     } catch (error) {
       this.unreadHistory = key;
@@ -4707,7 +4744,10 @@ export class MeshSession {
       const timer = this.silenceTimers.get(id);
       if (timer) clearTimeout(timer);
       this.silenceTimers.delete(id);
-      if (message.status === "unheard") patch.status = "sent";
+      // The relay can be faster than our first TX status poll. Keep polling so
+      // the phone can still mirror this send to the other app.
+      if (message.status === "unheard" || (message.status === "sending" && this.radioTexts.get(id)?.started
+          && parseConversation(message.conversation).kind === "channel")) patch.status = "sent";
       if (message.retryPlan) patch.retryPlan = null;
     }
     this.patchMessage(id, patch);
@@ -4727,7 +4767,7 @@ export class MeshSession {
   async sendText(conversation: string, text: string, options: { original?: string; flood?: boolean; replyTo?: string } = {}): Promise<MessageRecord> {
     const target = parseConversation(conversation);
     if (target.kind === "prefix") throw new Error("this sender is not in the contacts yet");
-    const client = this.isReady ? this.client : null;
+    const client = this.isReady && (target.kind !== "channel" || this.channelsChecked) ? this.client : null;
     const now = this.now();
     const message: MessageRecord = {
       id: newId(now),
@@ -4775,6 +4815,7 @@ export class MeshSession {
         const client = this.isReady ? this.client : null;
         const next = this.state.messages.find((m) => m.status === "queued");
         if (!client || !next) return;
+        if (!this.channelsChecked && parseConversation(next.conversation).kind === "channel") return;
         // A retry keeps its stamp, except on a channel, where the same stamp is the same packet (see `retry`).
         const keep = next.attempt > 0 && parseConversation(next.conversation).kind !== "channel";
         const timestamp = keep ? next.timestamp : Math.max(Math.floor(this.now() / 1000), last + 1, next.timestamp + (next.attempt > 0 ? 1 : 0));
@@ -4826,6 +4867,7 @@ export class MeshSession {
     const gone = this.state.messages.filter((m) => drop.has(m.id));
     if (!gone.length) return [];
     for (const message of gone) {
+      this.forgetRadioText(message.id);
       for (const timers of [this.ackTimers, this.silenceTimers]) {
         const timer = timers.get(message.id);
         if (timer) clearTimeout(timer);
@@ -4839,7 +4881,7 @@ export class MeshSession {
   /** Puts back what `deleteMessages` took out, as it was; one that is here again already stays as it is. */
   restoreMessages(messages: readonly MessageRecord[]): void {
     const here = new Set(this.state.messages.map((m) => m.id));
-    const back = messages.filter((m) => !here.has(m.id));
+    const back = messages.filter((m) => !here.has(m.id)).map(interruptedSend);
     if (back.length) this.set({ messages: [...this.state.messages, ...back] });
   }
 
@@ -4851,10 +4893,11 @@ export class MeshSession {
   async retry(id: string): Promise<void> {
     const message = this.state.messages.find((m) => m.id === id);
     if (!message || message.direction !== "out") throw new Error("not an outgoing message");
+    if (this.radioTexts.has(id)) return;
     const attempt = message.attempt + 1;
     const flood = this.retryFloods(message);
     const past = message.ackTag === null ? {} : { pastAckTags: [...(message.pastAckTags ?? []), message.ackTag] };
-    if (!this.isReady) {
+    if (!this.isReady || (!this.channelsChecked && parseConversation(message.conversation).kind === "channel")) {
       // It goes again with the queue, once the radio is back.
       this.patchMessage(id, { status: "queued", error: null, attempt, ackTag: null, roundTripMs: null, route: null, flood: flood ? true : null, ...past });
       return;
@@ -4899,6 +4942,70 @@ export class MeshSession {
     return target.kind === "contact" && !this.routeSetByHand(target.key);
   }
 
+  private trackRadioText(id: string): RadioText | undefined {
+    if (this.relayVersion !== null && this.relayVersion < TX_QUEUE_RELAY_VERSION) return;
+    const info = this.state.mcrs;
+    if (!info || info.version < 4 || info.role !== McrsRole.Companion || mcepFeatureVersion(info, McepFeatureId.TxQueue) !== 1) return;
+    const token = (this.nextRadioToken++ | 0x80000000) >>> 0;
+    const wait = { token, started: false, deadline: this.now() + 70_000 };
+    this.radioTexts.set(id, wait);
+    return wait;
+  }
+
+  private forgetRadioText(id: string): void {
+    const wait = this.radioTexts.get(id);
+    if (wait?.timer !== undefined) clearTimeout(wait.timer);
+    this.radioTexts.delete(id);
+  }
+
+  private closeRadioTexts(): void {
+    for (const [id, wait] of this.radioTexts) {
+      this.forgetRadioText(id);
+      const m = this.state.messages.find((entry) => entry.id === id);
+      if (!m || m.status !== "sending") continue;
+      // Only a first attempt still entirely local may go out after checking the old key.
+      if (!wait.started && m.attempt === 0 && !m.echoes.length && parseConversation(m.conversation).kind === "channel"
+          && this.state.chatKeys[m.conversation] !== undefined) {
+        for (const [payload, watch] of this.echoWatch) if (watch.id === id) this.echoWatch.delete(payload);
+        this.patchMessage(id, { status: "queued", error: null });
+      } else {
+        this.patchMessage(id, { status: "failed", error: TxQueueError.Disconnected, retryPlan: null });
+      }
+    }
+  }
+
+  /** OK/SENT only admits a Queue60 send. No ACK or echo timeout runs until TX. */
+  private awaitRadioTx(client: MeshCoreClient, id: string, wait: RadioText | undefined, sent: () => void): void {
+    if (!wait) return sent();
+    if (this.radioTexts.get(id) !== wait) return;
+    const fail = (error: string) => {
+      this.forgetRadioText(id);
+      if (this.state.messages.find((m) => m.id === id)?.status === "sending") {
+        this.patchMessage(id, { status: "failed", error, retryPlan: null });
+      }
+    };
+    const poll = async () => {
+      if (this.radioTexts.get(id) !== wait) return;
+      if (this.now() >= wait.deadline) return fail(TxQueueError.Unknown);
+      const state = await client.txQueueStatus(wait.token).catch(() => null);
+      // A matching ACK, disconnect or removal may have won the race.
+      if (this.radioTexts.get(id) !== wait) return;
+      switch (state) {
+        case null: // transient error or someone else's status
+        case TxQueueState.Waiting:
+          wait.timer = setTimeout(poll, 1000);
+          return;
+        case TxQueueState.Sent:
+          this.forgetRadioText(id);
+          return sent();
+        case TxQueueState.Expired: return fail(TxQueueError.Expired);
+        case TxQueueState.Failed: return fail(TxQueueError.Failed);
+        default: return fail(TxQueueError.Unknown);
+      }
+    };
+    wait.timer = setTimeout(poll, 600);
+  }
+
   /** `dropRoute`, when given, is why a contact's route is dropped before the send, so that it floods. */
   private async transmit(
     client: MeshCoreClient,
@@ -4906,6 +5013,7 @@ export class MeshSession {
     target: ReturnType<typeof parseConversation>,
     dropRoute: string | false = false,
   ): Promise<void> {
+    const wait = this.trackRadioText(message.id);
     try {
       if (target.kind === "channel") {
         // A slot with no channel sends with the all-zero key, for every radio around to read (see KEYLESS_INDEX).
@@ -4915,17 +5023,17 @@ export class MeshSession {
           client.sendChannelTextMessage(target.index, message.text, {
             timestamp: message.timestamp,
             ...(this.state.self ? { senderName: this.state.self.name } : {}),
-          }),
+          }, wait),
         );
-        // No copy of a message this long can reach us, so silence says nothing of it:
-        // it is neither called unheard nor sent again by a loop (#84).
-        if (this.canHearRelays(message)) {
-          this.patchMessage(message.id, { status: "sent" });
-          this.armSilence(message.id);
-        } else {
-          this.patchMessage(message.id, { status: "sent", retryPlan: null });
-        }
-        return;
+        return this.awaitRadioTx(client, message.id, wait, () => {
+          // A message too long for relays cannot come back (#84).
+          if (this.canHearRelays(message)) {
+            this.patchMessage(message.id, { status: "sent" });
+            this.armSilence(message.id);
+          } else {
+            this.patchMessage(message.id, { status: "sent", retryPlan: null });
+          }
+        });
       }
       if (target.kind !== "contact") throw new Error("unreachable");
       const contact = this.state.contacts[target.key];
@@ -4948,12 +5056,20 @@ export class MeshSession {
       const result = await client.sendTextMessage(fromHex(contact.prefix), message.text, {
         attempt: long && message.attempt > 3 ? message.attempt & 3 : message.attempt,
         timestamp: message.timestamp,
-      });
+      }, wait);
       // An earlier try's acknowledgement came while this one was going out: the text is there already.
       if (this.state.messages.find((m) => m.id === message.id)?.status === "delivered") return;
-      this.armAck(message.id, result, result.flood ? null : route);
+      const path = result.flood ? null : route;
+      if (wait && this.radioTexts.get(message.id) === wait) {
+        this.patchMessage(message.id, { flood: result.flood, route: path, ackTag: result.ackTag || null });
+      }
+      this.awaitRadioTx(client, message.id, wait, () => this.armAck(message.id, result, path));
     } catch (error) {
-      this.patchMessage(message.id, { status: "failed", error: (error as Error).message });
+      if (wait && this.radioTexts.get(message.id) !== wait) return;
+      this.forgetRadioText(message.id);
+      const reason = wait && noRoom(error) ? TxQueueError.Full : (error as Error).message;
+      this.patchMessage(message.id, { status: "failed", error: reason, ...(wait ? { retryPlan: null } : {}) });
+      if (wait && noRoom(error)) throw new Error(reason, { cause: error });
       throw error;
     }
   }
@@ -4963,14 +5079,23 @@ export class MeshSession {
    * the copies repeaters send back can be told from everyone else's packets.
    * Done before the send: the first echo can be back within a second.
    */
-  private async watchEchoes(message: MessageRecord, channelIndex: number): Promise<void> {
+  private async watchEchoes(message: MessageRecord, channelIndex: number, mirrored = false): Promise<void> {
     const channel = this.state.channels.find((c) => c.index === channelIndex);
     if (!channel || !this.state.self) return;
     try {
       const payload = await groupTextPayload(fromHex(channel.secret), message.timestamp, this.state.self.name, message.text);
       const now = this.now();
       this.pruneWatch(now);
-      this.echoWatch.set(toHex(payload), { id: message.id, at: now, incoming: false });
+      const hex = toHex(payload);
+      this.echoWatch.set(hex, { id: message.id, at: now, incoming: false });
+      if (mirrored) {
+        for (const h of this.heard) {
+          if (h.hex === hex && h.packet.payloadType === PayloadType.GroupText &&
+              h.packet.path.length > 0 && now - h.at <= HEARD_WINDOW_MS) {
+            this.addEcho(message.id, h.packet.path, h.snr);
+          }
+        }
+      }
     } catch (error) {
       this.log("echo", `cannot work out the payload: ${(error as Error).message}`);
     }
@@ -5263,7 +5388,7 @@ export class MeshSession {
           this.patchMessage(id, { status: "sent" });
           if (fresh) {
             const message = this.state.messages.find((m) => m.id === id);
-            if (message) void this.watchEchoes(message, index);
+            if (message) void this.watchEchoes(message, index, true);
           }
           this.armSilence(id);
         });
@@ -7213,6 +7338,7 @@ export class MeshSession {
         return;
       }
       case "peerHello":
+        this.relayVersion = frame.version;
         this.startKeeping(frame.version);
         if (this.state.peer !== frame.side) {
           this.set({ peer: frame.side });
@@ -7225,12 +7351,25 @@ export class MeshSession {
         return;
       case "sendConfirmed": {
         // The latest try's acknowledgement, or a late one of an earlier try: either way the text arrived.
-        const message = this.state.messages.find((m) => m.direction === "out" && (m.ackTag === frame.ackTag || m.pastAckTags?.includes(frame.ackTag)));
+        // The confirmation carries no recipient. As in the native client, never
+        // assign a zero tag or choose arbitrarily between two matching texts.
+        if (!frame.ackTag) return;
+        const matches = this.state.messages.filter((m) => m.direction === "out" &&
+          (m.ackTag === frame.ackTag || m.pastAckTags?.includes(frame.ackTag) ||
+            this.radioTexts.get(m.id)?.ackTag === frame.ackTag));
+        if (matches.length > 1) return;
+        const message = matches[0];
         if (message) {
+          const wait = this.radioTexts.get(message.id);
+          if (wait) {
+            this.forgetRadioText(message.id);
+            // An early ACK proves both transmission and delivery.
+            this.patchMessage(message.id, { status: "sent", ackTag: message.ackTag ?? frame.ackTag });
+          }
           const timer = this.ackTimers.get(message.id);
           if (timer) clearTimeout(timer);
           this.ackTimers.delete(message.id);
-          this.patchMessage(message.id, { status: "delivered", roundTripMs: frame.roundTripMs, retryPlan: null });
+          this.patchMessage(message.id, { status: "delivered", roundTripMs: frame.roundTripMs, retryPlan: null, error: null });
           // Only the one it went to could read it and acknowledge it.
           const target = parseConversation(message.conversation);
           if (target.kind === "contact") this.heardFrom(target.key, this.now());

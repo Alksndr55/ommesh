@@ -244,6 +244,15 @@ fn channel_slot_mismatch_is_stray_until_our_slot_arrives() {
 
 #[test]
 fn shared_radio_filters_sent_by_ack_tag_unless_relayed() {
+    check_shared_radio_tag(false);
+}
+
+#[test]
+fn shared_radio_filters_tracked_text_by_inner_ack_tag() {
+    check_shared_radio_tag(true);
+}
+
+fn check_shared_radio_tag(tracked: bool) {
     let mut client = MeshCoreClient::new(0, ClientConfig::default());
     let self_pk = vec![5u8; 32];
     let (start_id, _) = client.enqueue_app_start("test");
@@ -254,6 +263,13 @@ fn shared_radio_filters_sent_by_ack_tag_unless_relayed() {
 
     let cmd = commands::send_text_message(&key()[..6], "hi", TXT_TYPE_PLAIN, 0, 1_700_000_000).unwrap();
     let own_tag = text_tag(&cmd, Some(&self_pk)).unwrap();
+    let cmd = if tracked {
+        let mut wrapped = vec![CMD_MCRS, 0x0A, 1, 2, 3, 4];
+        wrapped.extend_from_slice(&cmd);
+        wrapped
+    } else {
+        cmd
+    };
     let (send_id, _) = client.enqueue_send_text_message(cmd, 30);
     client.on_write_done(send_id);
 
