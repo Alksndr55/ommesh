@@ -31,6 +31,8 @@
 
 use std::collections::VecDeque;
 
+use meshcore_protocol::mcrs::{SUB_TX_QUEUE, SUB_TX_QUEUE_SEND, TX_QUEUE_SENT, TX_QUEUE_WAITING};
+
 use crate::codes::*;
 use crate::frames::entry_key;
 use crate::{Client, Effect, Timer};
@@ -86,12 +88,26 @@ struct Command {
     write: Option<i64>,
 }
 
+/// Queue60 admission is not a transmission. Keep the legacy mirror until the sender's
+/// status query (or an early DM confirmation) proves the text went on air.
+struct QueuedMirror {
+    sender: Client,
+    token: [u8; 4],
+    text: Vec<u8>,
+    answer: Vec<u8>,
+}
+
+/// Bound abandoned requests even if the client stops polling. The companion tracks
+/// eight queued transmissions plus the last 32 results.
+const QUEUED_MIRROR_LIMIT: usize = 40;
+
 /// Maximum automatic retries for a timed-out queue drain triggered by a push signal (#158).
 const MAX_DRAIN_RETRIES: u8 = 3;
 
 pub(crate) struct Mux {
     attached: [bool; Client::COUNT],
     queue: VecDeque<Command>,
+    queued_mirrors: VecDeque<QueuedMirror>,
     in_flight: Option<Command>,
     /// Set once the contact list in flight has begun to come.
     streaming: bool,
@@ -134,6 +150,7 @@ impl Mux {
         Mux {
             attached: [false; Client::COUNT],
             queue: VecDeque::new(),
+            queued_mirrors: VecDeque::new(),
             in_flight: None,
             streaming: false,
             flight: 0,
@@ -229,6 +246,7 @@ impl Mux {
     /// Its waiting commands are dropped; one in flight is still answered, to nobody.
     pub fn detach(&mut self, client: Client) {
         self.attached[client.index()] = false;
+        self.queued_mirrors.retain(|m| m.sender != client);
         self.hand_back(client, false, false);
         let (dropped, kept): (VecDeque<Command>, VecDeque<Command>) =
             std::mem::take(&mut self.queue)
@@ -437,6 +455,7 @@ impl Mux {
     /// The core's own do not wait for the radio's return: what they asked is stale by then.
     pub fn radio_down(&mut self) {
         self.radio_ready = false;
+        self.queued_mirrors.clear();
         self.drain_retries = 0;
         self.drain_peer_retries = 0;
         if self
@@ -479,6 +498,18 @@ impl Mux {
                 self.drain_peer_from_push = true;
                 self.drain_peer();
             } else {
+                if code == PUSH_SEND_CONFIRMED && frame.len() >= 9 && frame[1..5] != [0; 4] {
+                    // This ACK can end the sender's polling. Deliver the mirror first so
+                    // the peer already has the text when it sees the same confirmation.
+                    let mut matches = self.queued_mirrors.iter().enumerate().filter(|(_, m)| {
+                        m.answer[0] == RESP_SENT && m.answer.get(2..6) == Some(&frame[1..5])
+                    });
+                    if let Some((i, _)) = matches.next() {
+                        if matches.next().is_none() {
+                            self.finish_mirror(i, true);
+                        }
+                    }
+                }
                 for client in Client::ALL {
                     if self.is_attached(client) {
                         self.tell(client, frame.to_vec());
@@ -701,6 +732,38 @@ impl Mux {
 
     /// A text, channel datagram, or channel slot change the radio took from one client, told to the others.
     fn mirror(&mut self, command: &[u8], answer: &[u8], sender: Client) {
+        if let Some(text) = tracked_text(command) {
+            if self.is_attached(sender)
+                && text.len() < 256
+                && matches!(
+                    (text[0], answer[0]),
+                    (CMD_SEND_TXT_MSG, RESP_SENT) | (CMD_SEND_CHANNEL_TXT_MSG, RESP_OK)
+                )
+            {
+                let token = [command[2], command[3], command[4], command[5]];
+                self.queued_mirrors.retain(|m| m.token != token);
+                if self.queued_mirrors.len() >= QUEUED_MIRROR_LIMIT {
+                    self.queued_mirrors.pop_front();
+                }
+                self.queued_mirrors.push_back(QueuedMirror {
+                    sender,
+                    token,
+                    text: text.to_vec(),
+                    answer: answer.to_vec(),
+                });
+            }
+            return;
+        }
+        if queue_poll(command) {
+            if answer.len() == 9 && answer.starts_with(command) && answer[8] != TX_QUEUE_WAITING {
+                if let Some(i) = self.queued_mirrors.iter().position(|m| {
+                    m.sender == sender && m.token == command[4..8]
+                }) {
+                    self.finish_mirror(i, answer[8] == TX_QUEUE_SENT);
+                }
+            }
+            return;
+        }
         let taken = match command[0] {
             CMD_SEND_TXT_MSG => answer[0] == RESP_SENT,
             CMD_SEND_CHANNEL_TXT_MSG | CMD_SEND_CHANNEL_DATA | CMD_SET_CHANNEL => {
@@ -714,6 +777,18 @@ impl Mux {
         if !taken || command.len() >= 256 {
             return;
         }
+        self.emit_mirror(command, answer, sender);
+    }
+
+    fn finish_mirror(&mut self, index: usize, sent: bool) {
+        if let Some(m) = self.queued_mirrors.remove(index) {
+            if sent {
+                self.emit_mirror(&m.text, &m.answer, m.sender);
+            }
+        }
+    }
+
+    fn emit_mirror(&mut self, command: &[u8], answer: &[u8], sender: Client) {
         let frame = [&[PUSH_MIRROR, command.len() as u8][..], command, answer].concat();
         let mut kept = false;
         for client in Client::ALL {
@@ -874,11 +949,31 @@ pub fn patience(frame: &[u8]) -> (i64, bool) {
     }
 }
 
+fn tracked_text(command: &[u8]) -> Option<&[u8]> {
+    if !command.starts_with(&[CMD_MCRS, SUB_TX_QUEUE_SEND]) {
+        return None;
+    }
+    match command.get(6..)? {
+        text @ [CMD_SEND_TXT_MSG | CMD_SEND_CHANNEL_TXT_MSG, TXT_TYPE_PLAIN, ..] => Some(text),
+        _ => None,
+    }
+}
+
+fn queue_poll(command: &[u8]) -> bool {
+    // Older four-byte mailbox probes use this subcode too.
+    command.len() == 8 && command.starts_with(&[CMD_MCRS, SUB_TX_QUEUE, 1, 0])
+}
+
 /// Whether a command takes an answer other than an error, as `expect` and `accepts` in
 /// `client.ts` have it: one of the kinds it is answered with, and where the answer names what
 /// it is about, what the command asked, so that another app's read of slot 3 does not pass for
 /// a client's read of slot 1. A command not listed takes any.
 pub fn takes(command: &[u8], answer: &[u8]) -> bool {
+    if queue_poll(command) {
+        return answer.len() == 9 && answer.starts_with(command);
+    }
+    // Tracked sends reply with the inner command's SENT/OK, not an MCRS frame.
+    let command = tracked_text(command).unwrap_or(command);
     let code = answer[0];
     let kinds: &[u8] = match command[0] {
         CMD_GET_CHANNEL => return code == RESP_CHANNEL_INFO && command.get(1) == answer.get(1),
@@ -1940,6 +2035,99 @@ mod tests {
         assert_eq!(rig.radio, v(&[&[CMD_MCRS, 0], &[5]]));
         assert_eq!(rig.page, v(&[&[RESP_MCRS, 1, 9], &[RESP_MCRS, 0, 1]]));
         assert_eq!(rig.computer, v(&[&[RESP_MCRS, 1, 9]]));
+    }
+
+    #[test]
+    fn tracked_channel_releases_the_next_command_but_mirrors_only_after_tx() {
+        let mut rig = Rig::new();
+        rig.attach(Page).attach(Computer).up().radio_says(NO_MORE).clear();
+        let text = [CMD_SEND_CHANNEL_TXT_MSG, TXT_TYPE_PLAIN, 0, 1, 2, 3, 4, b'a'];
+        let send = [&[CMD_MCRS, SUB_TX_QUEUE_SEND, 9, 8, 7, 6][..], &text].concat();
+        let poll = [CMD_MCRS, SUB_TX_QUEUE, 1, 0, 9, 8, 7, 6];
+        let status = |state| [&poll[..], &[state]].concat();
+        assert!(!takes(&send, &[RESP_SENT]));
+        assert!(!takes(&send, &[RESP_MCRS, SUB_TX_QUEUE_SEND]));
+        rig.client_says(Page, &send).client_says(Page, &poll).radio_says(OK);
+        assert_eq!(rig.radio, v(&[&send, &poll]), "no command timeout");
+        assert_eq!(rig.page, v(&[OK]));
+        assert!(rig.computer.is_empty(), "admission is not TX");
+        rig.radio_says(&status(TX_QUEUE_WAITING));
+        assert!(rig.computer.is_empty());
+        rig.client_says(Page, &poll).radio_says(&status(TX_QUEUE_SENT));
+        let mirror = [&[PUSH_MIRROR, text.len() as u8][..], &text, OK].concat();
+        assert_eq!(rig.computer, v(&[&mirror]), "legacy mirror with no envelope");
+        rig.client_says(Page, &poll).radio_says(&status(TX_QUEUE_SENT));
+        assert_eq!(rig.computer.len(), 1);
+    }
+
+    #[test]
+    fn tracked_dm_mirrors_before_early_ack_and_only_once() {
+        let mut rig = Rig::new();
+        rig.attach(Page).attach(Computer).up().radio_says(NO_MORE).clear();
+        let text = [CMD_SEND_TXT_MSG, TXT_TYPE_PLAIN, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, b'x'];
+        let send = [&[CMD_MCRS, SUB_TX_QUEUE_SEND, 1, 2, 3, 4][..], &text].concat();
+        let poll = [CMD_MCRS, SUB_TX_QUEUE, 1, 0, 1, 2, 3, 4];
+        let sent = [RESP_SENT, 0, 10, 11, 12, 13, 0, 1, 0, 0];
+        let mut ack = [PUSH_SEND_CONFIRMED, 9, 11, 12, 13, 8, 0, 0, 0];
+        assert!(!takes(&send, OK));
+        rig.client_says(Computer, &send).radio_says(&sent);
+        assert!(rig.page.is_empty());
+        assert_eq!(rig.computer, v(&[&sent]));
+        rig.radio_says(&ack);
+        assert_eq!(rig.page, v(&[&ack]), "unrelated ACK");
+        ack[1] = 10;
+        rig.clear().client_says(Computer, &poll).radio_says(&ack);
+        let mirror = [&[PUSH_MIRROR, text.len() as u8][..], &text, &sent].concat();
+        assert_eq!(rig.page, v(&[&mirror, &ack]));
+        assert_eq!(rig.computer, v(&[&ack]));
+        rig.radio_says(&[&poll[..], &[TX_QUEUE_SENT]].concat());
+        assert_eq!(rig.page.len(), 2);
+    }
+
+    #[test]
+    fn tracked_dm_never_uses_an_empty_or_ambiguous_ack_for_a_mirror() {
+        let mut rig = Rig::new();
+        rig.attach(Page).attach(Computer).up().radio_says(NO_MORE).clear();
+        for (token, tag) in [(1, 0), (2, 11), (3, 11)] {
+            let send = [
+                CMD_MCRS, SUB_TX_QUEUE_SEND, token, 0, 0, 0,
+                CMD_SEND_TXT_MSG, TXT_TYPE_PLAIN, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, token,
+            ];
+            rig.client_says(Page, &send)
+                .radio_says(&[RESP_SENT, 0, tag, 0, 0, 0, 0, 1, 0, 0]);
+        }
+        for tag in [0, 11] {
+            let ack = [PUSH_SEND_CONFIRMED, tag, 0, 0, 0, 8, 0, 0, 0];
+            rig.clear().radio_says(&ack);
+            assert_eq!(rig.computer, v(&[&ack]), "only the confirmation goes through");
+        }
+        rig.mux.radio_down();
+        assert!(rig.mux.queued_mirrors.is_empty());
+    }
+
+    #[test]
+    fn tracked_mirrors_ignore_other_tokens_and_drop_failed_sends() {
+        use meshcore_protocol::mcrs::TX_QUEUE_EXPIRED;
+
+        let mut rig = Rig::new();
+        rig.attach(Page).up().radio_says(NO_MORE).clear();
+        let send = [CMD_MCRS, SUB_TX_QUEUE_SEND, 1, 0, 0, 0, 3, 0, 0, 1, 2, 3, 4, b'x'];
+        let poll = [CMD_MCRS, SUB_TX_QUEUE, 1, 0, 1, 0, 0, 0];
+        let status = |token, state| [RESP_MCRS, SUB_TX_QUEUE, 1, 0, token, 0, 0, 0, state];
+        assert!(!takes(&poll, &status(2, TX_QUEUE_SENT)));
+        assert!(!takes(&poll, &poll));
+        // The older four-byte mailbox command shares this subcode.
+        assert!(takes(&poll[..4], &[RESP_MCRS, SUB_TX_QUEUE, 0]));
+        rig.client_says(Page, &send).radio_says(OK).client_says(Page, &poll);
+        rig.radio_says(&status(2, TX_QUEUE_SENT)).radio_says(&status(1, TX_QUEUE_EXPIRED));
+        rig.client_says(Page, &poll).radio_says(&status(1, TX_QUEUE_SENT));
+        assert!(rig.mux.kept(Computer).is_empty());
+        rig.client_says(Page, &send).radio_says(&[RESP_ERR, ERR_TABLE_FULL]);
+        rig.client_says(Page, &poll).radio_says(&status(1, TX_QUEUE_SENT));
+        assert!(rig.mux.kept(Computer).is_empty());
+        rig.client_says(Page, &send).radio_says(OK);
+        rig.client_says(Page, &poll).radio_says(&status(1, TX_QUEUE_SENT));
+        assert_eq!(rig.mux.kept(Computer).len(), 1, "kept for an offline peer");
     }
 
     #[test]

@@ -543,8 +543,8 @@ class DemoTransportTest {
                 .filter { it.client == Client.COMPUTER }
             assertTrue("Computer should receive RESP_SELF_INFO", compFrames.any { (it.frame[0].toInt() and 0xFF) == 0x05 })
             assertTrue(
-                "Computer should receive PEER_HELLO (0xF1, 0x00, v2, Computer=1)",
-                compFrames.any { it.frame.contentEquals(byteArrayOf(0xF1.toByte(), 0x00, 0x02, 0x01)) }
+                "Computer should receive PEER_HELLO (0xF1, 0x00, v3, Computer=1)",
+                compFrames.any { it.frame.contentEquals(byteArrayOf(0xF1.toByte(), 0x00, 0x03, 0x01)) }
             )
             demo.close()
         } finally {

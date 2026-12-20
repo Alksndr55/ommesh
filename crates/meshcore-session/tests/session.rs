@@ -6037,6 +6037,31 @@ fn tracked_text_requires_companion_queue_v1_not_legacy_capability_bits() {
 }
 
 #[test]
+fn queue60_requires_a_capable_phone_relay_on_this_connection_only() {
+    let now = 1_730_000_500_000;
+    for version in [1, 2, 3] {
+        let mut session = MeshSession::new("Ommesh");
+        queue_handshake(&mut session, now);
+        let hello = session.on_frame(&[PEER, PEER_HELLO, version, 1], now + 1);
+        ack_writes(&mut session, &hello, now + 1);
+        let send = session.send_channel(0, "through phone", now + 2);
+        let cmd = &sent_frames(&send)[0].1;
+        if version < 3 {
+            assert_eq!(cmd[0], CMD_SEND_CHANNEL_TXT_MSG);
+        } else {
+            assert_eq!(&cmd[..2], &[CMD_MCRS, 10]);
+        }
+        ack_writes(&mut session, &send, now + 2);
+        session.on_frame(&[RESP_OK], now + 3);
+        session.disconnect(None, now + 4);
+        queue_handshake(&mut session, now + 5);
+        assert_eq!(session.peer_side(), None);
+        let send = session.send_channel(0, "direct connection", now + 6);
+        assert_eq!(&sent_frames(&send)[0].1[..2], &[CMD_MCRS, 10]);
+    }
+}
+
+#[test]
 fn tracked_channel_disconnect_only_requeues_text_still_in_local_fifo() {
     let now = 1_730_000_500_000;
     let mut s = MeshSession::new("Ommesh");

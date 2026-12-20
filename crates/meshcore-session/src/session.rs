@@ -18,6 +18,7 @@ use meshcore_protocol::{
         CONTACT_FLAG_TELEMETRY_LOCATION, CTL_NODE_DISCOVER_RESP, MAX_FRAME_SIZE,
         OUT_PATH_UNKNOWN, PUB_KEY_PREFIX_SIZE, REACTION_DATA_TYPE, STATS_TYPE_CORE,
         STATS_TYPE_PACKETS, STATS_TYPE_RADIO, TXT_TYPE_CLI_DATA, TXT_TYPE_PLAIN,
+        TX_QUEUE_RELAY_VERSION,
     },
     commands,
     frames::{
@@ -1694,6 +1695,7 @@ pub struct MeshSession {
     probed_empty_channels: HashSet<u8>,
     verified_channels: HashSet<u8>, // queried on this link, never restored from storage
     peer: Option<PeerSide>,
+    peer_version: u8,
     peer_keeping: Option<PeerKeeping>,
     peer_ready_emitted: bool,
     peer_backlog: Vec<(String, Vec<u8>)>,
@@ -1820,6 +1822,7 @@ impl MeshSession {
             probed_empty_channels: HashSet::new(),
             verified_channels: HashSet::new(),
             peer: None,
+            peer_version: 0,
             peer_keeping: None,
             peer_ready_emitted: false,
             peer_backlog: Vec::new(),
@@ -2278,6 +2281,7 @@ impl MeshSession {
             self.wifi_pending_disconnected = true;
         }
         self.peer = None;
+        self.peer_version = 0;
         self.peer_keeping = None;
         self.peer_ready_emitted = false;
         self.peer_backlog.clear();
@@ -2407,6 +2411,7 @@ impl MeshSession {
             self.wifi_pending_disconnected = true;
         }
         self.peer = None;
+        self.peer_version = 0;
         self.peer_keeping = None;
         self.peer_ready_emitted = false;
         self.peer_backlog.clear();
@@ -9834,6 +9839,7 @@ impl MeshSession {
                 (false, false)
             }
             Frame::PeerHello { version, side } => {
+                self.peer_version = version;
                 self.start_keeping(version, now_ms, out);
                 let mut changed = false;
                 if self.peer != Some(side) {
@@ -13272,6 +13278,11 @@ impl MeshSession {
     }
 
     fn track_radio_text(&mut self, id: &str, conversation: &str, cmd: Vec<u8>, now_ms: i64) -> Vec<u8> {
+        // A v1/v2 phone passes the radio's features through but cannot match
+        // the SENT/OK reply to the tracked command. Use legacy text on that link.
+        if self.peer.is_some() && self.peer_version < TX_QUEUE_RELAY_VERSION {
+            return cmd;
+        }
         // Queue tracking is versioned independently of the older MCRS capability bits.
         if self.client.is_none() || !self.mcrs.as_ref().is_some_and(|info| {
             info.version >= 4 && info.role == ROLE_COMPANION

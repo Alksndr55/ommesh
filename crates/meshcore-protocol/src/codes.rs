@@ -169,7 +169,9 @@ pub const PEER_HELLO: u8 = 0;
 pub const PEER_ENTRY: u8 = 1;
 pub const PEER_KEEP: u8 = 2;
 pub const PEER_SAVED: u8 = 3;
-pub const PEER_VERSION: u8 = 2;
+pub const PEER_VERSION: u8 = 3;
+/// First relay that understands tracked sends and waits for TX before mirroring.
+pub const TX_QUEUE_RELAY_VERSION: u8 = 3;
 pub const KEEP_MIRRORS: u8 = 1;
 pub const KEEP_VERSION: u8 = 2;
 
