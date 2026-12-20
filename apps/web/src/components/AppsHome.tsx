@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { McrsCap } from "@meshnet/meshcore";
+import { hasMcepFeature, hasMcrsCap, McepFeatureId, McrsCap } from "@meshnet/meshcore";
 import { pickText } from "@ommesh/miniapp-sdk";
 import { language, t } from "../i18n/index.js";
 import {
@@ -42,7 +42,10 @@ export function AppsHome({ selected }: { selected: string | "store" | null }) {
   const loc = language() === "ru" ? "ru" : "en";
 
   const installedList = Object.values(miniApps.installed).sort((a, b) => a.installedAt - b.installedAt);
-  const supportsPeerData = state.status !== "ready" || ((state.mcrs?.caps ?? 0) & McrsCap.PeerData) !== 0;
+  const supportsPeerData =
+    state.status !== "ready" ||
+    hasMcepFeature(state.mcrs, McepFeatureId.PeerData) ||
+    hasMcrsCap(state.mcrs, McrsCap.PeerData);
   const updateCount = countCatalogUpdates(miniApps.installed, catalog.items);
 
   const waitingItems = installedList

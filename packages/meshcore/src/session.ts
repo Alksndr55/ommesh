@@ -53,7 +53,21 @@ import {
   type SeriesSummary,
 } from "./protocol/frames.js";
 import type { LppReading } from "./protocol/lpp.js";
-import { hasMcrsCap, isMeshCoreRsVersion, McrsCap, McrsSub, readMcrsInfo, type McrsInfo, type PeerDataFrame } from "./protocol/mcrs.js";
+import {
+  formatCliAlertPreview,
+  formatCliSetAlert,
+  hasMcrsCap,
+  hasMcepFeature,
+  isMeshCoreRsVersion,
+  McepFeatureId,
+  McrsCap,
+  McrsSub,
+  parseCliAlertStatus,
+  readMcrsInfo,
+  type CompanionAlertStatus,
+  type McrsInfo,
+  type PeerDataFrame,
+} from "./protocol/mcrs.js";
 import { KEEP_VERSION, peerEntry, peerKeep, peerSaved, READ_MARK_PREFIX, readMarkOf, readMarkValue, textHash, type PeerSide, type ReadMark } from "./protocol/peer.js";
 import type { Transport } from "./transport.js";
 
@@ -575,8 +589,18 @@ export interface SessionState {
   peer: PeerSide | null;
   /** The radio's Wi-Fi (MeshCore 1.18); null when it has none, or before it is read. */
   wifi: RadioWifi | null;
+  /** Companion-local sound & light alerts (MCEP v4 `ALERTS` feature, via quiet CLI). */
+  companionAlerts: RadioCompanionAlerts | null;
   /** The sensors asked to send their readings by themselves (MeshCore 1.18), by key. */
   pushes: Record<string, PushWatch>;
+}
+
+export interface RadioCompanionAlerts {
+  piezoSupported: boolean;
+  extLedSupported: boolean;
+  focusSupported: boolean;
+  reminderSupported: boolean;
+  status: CompanionAlertStatus | null;
 }
 
 /** What survives a disconnect, per radio. */
@@ -982,7 +1006,9 @@ export function pathOf(hashes: string[]): { outPathLen: number; outPath: string 
 
 /** A route as one string, so two can be compared: its length byte and the hashes it holds. */
 export function routeKey(outPathLen: number, outPath: string): string {
-  return outPathLen === 0xff ? "none" : `${outPathLen}:${outPath.slice(0, pathByteLength(outPathLen) * 2)}`;
+  if (outPathLen === 0xff) return "none";
+  if ((outPathLen & 63) === 0) return "0:";
+  return `${outPathLen}:${outPath.slice(0, pathByteLength(outPathLen) * 2)}`;
 }
 
 /**
@@ -1139,12 +1165,49 @@ function joinLists<T>(stored: Record<string, T[]> | undefined, later: Record<str
  * start): the messages it lacks, the radio's contacts and channels as read since, the unread counts
  * of both, the readings and console lines after the stored ones.
  */
+function mergeReactions(
+  stored: readonly MessageReaction[] | undefined,
+  later: readonly MessageReaction[] | undefined,
+): MessageReaction[] | undefined {
+  if (!later?.length) return stored ? [...stored] : undefined;
+  if (!stored?.length) return [...later];
+  const merged = [...stored];
+  for (const r of later) {
+    const idx = merged.findIndex((existing) => existing.by === r.by);
+    if (idx < 0) {
+      merged.push(r);
+    } else if (r.at >= merged[idx]!.at) {
+      merged[idx] = r;
+    }
+  }
+  return merged;
+}
+
 export function mergeHistory(stored: PersistedState, later: PersistedState): PersistedState {
   const same = (m: MessageRecord) => [m.conversation, m.direction, m.timestamp, m.senderPrefix, m.text].join("\n");
-  const ids = new Set(stored.messages.map((m) => m.id));
-  const seen = new Set(stored.messages.map(same));
-  const added = later.messages.filter((m) => !ids.has(m.id) && !seen.has(same(m)));
-  const messages = added.length ? [...stored.messages, ...added].sort((a, b) => a.receivedAt - b.receivedAt) : stored.messages;
+  const byId = new Map<string, number>();
+  const bySame = new Map<string, number>();
+  const base = stored.messages.map((m, i) => {
+    byId.set(m.id, i);
+    bySame.set(same(m), i);
+    return m;
+  });
+  const added: MessageRecord[] = [];
+  let updated = false;
+  for (const m of later.messages) {
+    const idx = byId.get(m.id) ?? bySame.get(same(m));
+    if (idx === undefined) {
+      added.push(m);
+    } else if (m.reactions?.length) {
+      const existing = base[idx]!;
+      const reactions = mergeReactions(existing.reactions, m.reactions);
+      if (reactions) {
+        base[idx] = { ...existing, reactions };
+        updated = true;
+      }
+    }
+  }
+  const messages = added.length ? [...base, ...added].sort((a, b) => a.receivedAt - b.receivedAt) : updated ? base : stored.messages;
 
   const contacts = { ...stored.contacts };
   for (const [key, fresh] of Object.entries(later.contacts)) {
@@ -1305,6 +1368,7 @@ const EMPTY: SessionState = {
   sharedAt: null,
   peer: null,
   wifi: null,
+  companionAlerts: null,
   pushes: {},
 };
 
@@ -1529,6 +1593,10 @@ export class MeshSession {
   private readonly trace: SessionOptions["trace"];
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
   private saveChain: Promise<void> = Promise.resolve();
+  private wifiPendingRadioKey: string | null = null;
+  private wifiPendingSinceMs: number | null = null;
+  private wifiPendingUptime: { atMs: number; uptimeSecs: number } | null = null;
+  private wifiPendingDisconnected = false;
   /** The radio whose stored history could not be read at connect: nothing is written over it until it can be. */
   private unreadHistory: string | null = null;
   /** The next read of a history that could not be read, and how many reads failed in a row. */
@@ -1906,7 +1974,15 @@ export class MeshSession {
     this.client = client;
     // While it connects again, the radio and its history stay in sight, so the
     // chats stay on screen rather than giving way to the connect screen.
-    const staying = this.held ? { self: this.state.self, device: this.state.device, mcrs: this.state.mcrs, ...this.held.history } : {};
+    const staying = this.held
+      ? {
+          self: this.state.self,
+          device: this.state.device,
+          mcrs: this.state.mcrs,
+          ...(this.wifiPendingRadioKey === this.held.key && this.state.wifi ? { wifi: this.state.wifi } : {}),
+          ...this.held.history,
+        }
+      : {};
     this.set({
       ...EMPTY,
       ...staying,
@@ -1942,6 +2018,9 @@ export class MeshSession {
       this.marksTold.clear();
       this.peerBacklog = [];
       this.keeping = null;
+      if (this.state.wifi?.pending) {
+        this.wifiPendingDisconnected = true;
+      }
       this.set({ status: "closed", syncing: false, connectStep: null, peer: null, error: reason ? reason.message : this.state.error });
       this.log("link", reason ? `link dropped: ${reason.message}` : "disconnected");
     });
@@ -1967,8 +2046,19 @@ export class MeshSession {
       if (this.unreadHistory === key) this.readHistoryLater(key);
       else this.stopHistoryRetry();
       this.contactsKnown = persisted && (persisted.contactsCursor > 0 || Object.keys(persisted.contacts).length > 0) ? key : null;
-      this.set({ device, mcrs, self, ...this.restored(persisted), autoAdd: null, repeatFreqs: null, region: null, contactsFull: false, removing: null });
-      this.log("link", `connected to ${self.name} (${device.firmwareVersion}${mcrs ? `, MCRS v${mcrs.version}` : ""})`);
+      const samePendingRadio = this.wifiPendingRadioKey === key && this.wifiPendingSinceMs !== null;
+      if (!samePendingRadio) {
+        this.wifiPendingRadioKey = null;
+        this.wifiPendingSinceMs = null;
+        this.wifiPendingUptime = null;
+        this.wifiPendingDisconnected = false;
+      }
+      const restoredWifi = samePendingRadio
+        ? (this.state.wifi ?? { ssid: null, enabled: true, connected: false, ip: null, pending: true })
+        : null;
+      this.set({ device, mcrs, self, ...this.restored(persisted), wifi: restoredWifi, autoAdd: null, repeatFreqs: null, region: null, contactsFull: false, removing: null, companionAlerts: null });
+      const extLabel = mcrs ? `, ${mcrs.version >= 4 ? "MCEP" : "MCRS"} v${mcrs.version}` : "";
+      this.log("link", `connected to ${self.name} (${device.firmwareVersion}${extLabel})`);
 
       await this.syncClock();
       // Ready once the radio has answered and its history is back: the link is
@@ -2895,7 +2985,9 @@ export class MeshSession {
     if (!Number.isInteger(size) || size < 1 || size > 4 || hashes.some((h) => h.length !== size * 2 || !/^[0-9a-f]+$/.test(h)) || hashes.length > 63 || hashes.length * size > 64) {
       throw new Error("not a route the radio can hold");
     }
-    const outPathLen = hashes.length | ((size - 1) << 6);
+    // A direct 0-hop route has no hashes regardless of pathHashMode; encoding mode bits in a
+    // 0-hop outPathLen (e.g. 0x40 in 2-byte hash mode) mismatches radio/Rust normalization (#139).
+    const outPathLen = hashes.length === 0 ? 0 : hashes.length | ((size - 1) << 6);
     // Kept at the radio's full width, as it hands contacts back.
     const outPath = hashes.join("").padEnd(128, "0");
     if (options.learnedAt !== undefined) {
@@ -4303,12 +4395,15 @@ export class MeshSession {
     if (!self) throw new Error("not connected");
     const hash = await messageHash(message.text, message.timestamp);
     let watched = false;
+    let watchKey: string | null = null;
     if (target.kind === "channel") {
       const stamp = Math.max(Math.floor(this.now() / 1000), this.reactionStamp + 1);
       this.reactionStamp = stamp;
       const data = encodeReaction({ target: hash, emoji: emoji ?? "", by: self.name, stamp });
-      if (emoji) watched = await this.watchReaction(id, target.index, emoji, data);
-      else this.stopReactionWatch(id);
+      if (emoji) {
+        watchKey = await this.watchReaction(id, target.index, emoji, data);
+        watched = watchKey !== null;
+      } else this.stopReactionWatch(id);
       await this.inChannelRegion(client, target.index, () => client.sendChannelData(target.index, REACTION_DATA_TYPE, data));
     } else if (target.kind === "contact") {
       const contact = this.state.contacts[target.key];
@@ -4318,26 +4413,30 @@ export class MeshSession {
     } else {
       return;
     }
-    this.putReaction(id, emoji ?? "", null, true, watched);
+    const heard = watchKey ? (this.reactionWatch.get(watchKey)?.paths.length ?? 0) : 0;
+    this.putReaction(id, emoji ?? "", null, true, watched, heard);
+    if (heard > 0) this.stopReactionWatch(id);
   }
 
   /**
    * Works out the packet our reaction makes, as for a message (`watchEchoes`),
    * and gives a repeater the same window to be heard sending it on. Nothing
    * goes again by itself: ours goes faded, and a tap sends it once more.
-   * Whether it is watched: a channel with no key here is not.
+   * Returns the watched payload hex, or null when the channel has no key here.
    */
-  private async watchReaction(id: string, channelIndex: number, emoji: string, data: Uint8Array): Promise<boolean> {
+  private async watchReaction(id: string, channelIndex: number, emoji: string, data: Uint8Array): Promise<string | null> {
     const secret = this.channelSecret(channelIndex);
-    if (!secret) return false;
+    if (!secret) return null;
+    let hex: string;
     try {
       const payload = await groupDataPayload(secret, REACTION_DATA_TYPE, data);
       const now = this.now();
       for (const [key, watch] of this.reactionWatch) if (now - watch.at > ECHO_WINDOW_MS) this.reactionWatch.delete(key);
-      this.reactionWatch.set(toHex(payload), { id, emoji, at: now, paths: [] });
+      hex = toHex(payload);
+      this.reactionWatch.set(hex, { id, emoji, at: now, paths: [] });
     } catch (error) {
       this.log("echo", `cannot work out the reaction's packet: ${(error as Error).message}`);
-      return false;
+      return null;
     }
     // Ours already on the message, sent again or put by the other app, waits from now.
     this.patchOurReaction(id, emoji, { relays: 0, unheard: false });
@@ -4348,7 +4447,7 @@ export class MeshSession {
     }, SILENCE_MS);
     (timer as { unref?: () => void }).unref?.();
     this.reactionTimers.set(id, timer);
-    return true;
+    return hex;
   }
 
   private stopReactionWatch(id: string): void {
@@ -4461,7 +4560,7 @@ export class MeshSession {
    * Someone else's reaction to one of our messages arrives unread unless they
    * are hidden or only sent the same emoji again.
    */
-  private putReaction(id: string, emoji: string, by: string | null, replaces: boolean, watched = false): void {
+  private putReaction(id: string, emoji: string, by: string | null, replaces: boolean, watched = false, initialRelays = 0): void {
     const message = this.state.messages.find((m) => m.id === id);
     if (!message) return;
     const prior = message.reactions ?? [];
@@ -4474,7 +4573,7 @@ export class MeshSession {
     }
     if (emoji) {
       const unread = message.direction === "out" && by !== null && !this.hiddenReaction(message.conversation, by);
-      reactions = [...reactions, { emoji, by, at: this.now(), ...(unread ? { unread: true } : {}), ...(watched ? { relays: 0 } : {}) }];
+      reactions = [...reactions, { emoji, by, at: this.now(), ...(unread ? { unread: true } : {}), ...(watched ? { relays: initialRelays } : {}) }];
     } else if (reactions.length === prior.length) {
       return;
     }
@@ -5799,6 +5898,11 @@ export class MeshSession {
     return this.need().getCustomVars();
   }
 
+  /** Writes a radio custom variable (such as `gps` -> `"0"` or `"1"`). */
+  setCustomVar(name: string, value: string): Promise<void> {
+    return this.need().setCustomVar(name, value);
+  }
+
   /**
    * Runs a console line on the connected radio itself (protocol 14, or a SmartUI radio that
    * answers the same command). It keeps the same log as a node's console, under the radio's own
@@ -5851,6 +5955,11 @@ export class MeshSession {
       this.log("error", `Wi-Fi not read: ${(error as Error).message}`);
     }
     try {
+      await this.readCompanionAlerts(client);
+    } catch (error) {
+      this.log("error", `companion alerts not read: ${(error as Error).message}`);
+    }
+    try {
       await this.syncTimeZone(client);
     } catch (error) {
       this.log("error", `time zone not set: ${(error as Error).message}`);
@@ -5879,15 +5988,74 @@ export class MeshSession {
     return (this.state.device?.firmwareVerCode ?? 0) >= 14;
   }
 
+  private async checkWifiRebootConfirmed(client: MeshCoreClient): Promise<boolean> {
+    if (!this.state.wifi?.pending) return false;
+    try {
+      const frame = await client.getStats(StatsType.Core);
+      if (frame.kind !== "statsCore") return false;
+      const nowMs = this.now();
+      const uptimeSecs = frame.uptimeSecs;
+      const sinceMs = this.wifiPendingSinceMs ?? nowMs;
+      const elapsedSinceChangeSecs = Math.max(0, Math.floor((nowMs - sinceMs) / 1000));
+      let confirmed = false;
+      if (this.wifiPendingUptime && nowMs >= this.wifiPendingUptime.atMs) {
+        const elapsedSinceBaseSecs = Math.floor((nowMs - this.wifiPendingUptime.atMs) / 1000);
+        const expected = this.wifiPendingUptime.uptimeSecs + elapsedSinceBaseSecs;
+        const uptimeDropped = uptimeSecs < this.wifiPendingUptime.uptimeSecs || uptimeSecs + 5 < expected;
+        confirmed = uptimeDropped && uptimeSecs <= elapsedSinceChangeSecs + 5;
+      } else if (!this.wifiPendingUptime) {
+        if (!this.wifiPendingDisconnected) {
+          this.wifiPendingUptime = { atMs: nowMs, uptimeSecs };
+        } else {
+          confirmed = elapsedSinceChangeSecs >= 3 && uptimeSecs + 2 < elapsedSinceChangeSecs;
+        }
+      }
+      if (confirmed) {
+        this.wifiPendingRadioKey = null;
+        this.wifiPendingSinceMs = null;
+        this.wifiPendingUptime = null;
+        this.wifiPendingDisconnected = false;
+        const cur = this.state.wifi;
+        if (cur?.pending) this.set({ wifi: { ...cur, pending: false } });
+        return true;
+      }
+      if (!this.wifiPendingDisconnected) {
+        this.wifiPendingUptime = { atMs: nowMs, uptimeSecs };
+      }
+    } catch {
+      // Unconfirmed reboot: keep pending banner so the user can retry.
+    }
+    return false;
+  }
+
+  private async markWifiPending(client: MeshCoreClient): Promise<void> {
+    this.wifiPendingRadioKey = this.state.self?.key ?? null;
+    this.wifiPendingSinceMs = this.now();
+    this.wifiPendingDisconnected = false;
+    this.wifiPendingUptime = null;
+    try {
+      const frame = await client.getStats(StatsType.Core);
+      if (frame.kind === "statsCore" && !this.wifiPendingDisconnected) {
+        this.wifiPendingUptime = { atMs: this.now(), uptimeSecs: frame.uptimeSecs };
+      }
+    } catch {
+      // Fall back to elapsed-since-change verification if core stats are unavailable now.
+    }
+  }
+
   /**
    * The radio's Wi-Fi as its console tells it (MeshCore 1.18), into `wifi`:
    * null when the radio has no console or was built without Wi-Fi. What was
-   * written since the radio last started stays marked as waiting for a restart.
+   * written since the radio last started stays marked as waiting for a restart
+   * until a confirmed reboot resets the radio's uptime (#194).
    */
   async readWifi(client = this.need()): Promise<RadioWifi | null> {
-    if (!this.hasOwnCli()) {
+    if (!this.hasOwnCli() || (this.state.mcrs && !hasMcepFeature(this.state.mcrs, McepFeatureId.Wifi, 1))) {
       this.set({ wifi: null });
       return null;
+    }
+    if (this.state.wifi?.pending && this.wifiPendingDisconnected) {
+      await this.checkWifiRebootConfirmed(client);
     }
     const ssid = await this.quietCli(client, "get wifi.ssid");
     if (ssid === null) {
@@ -5928,6 +6096,7 @@ export class MeshSession {
     this.log("wifi", `network set to ${ssid}; used from the radio's next start`);
     const wifi = this.state.wifi;
     this.set({ wifi: wifi ? { ...wifi, ssid, pending: true } : { ssid, enabled: true, connected: false, ip: null, pending: true } });
+    await this.markWifiPending(client);
   }
 
   /** Turns the radio's Wi-Fi on or off from its next start. */
@@ -5937,6 +6106,91 @@ export class MeshSession {
     this.log("wifi", `Wi-Fi ${on ? "on" : "off"} from the radio's next start`);
     const wifi = this.state.wifi;
     if (wifi) this.set({ wifi: { ...wifi, enabled: on, pending: true } });
+    await this.markWifiPending(client);
+  }
+
+  /**
+   * Companion-local sound & light alert settings over quiet CLI (`get alert`),
+   * gated by MCEP v4 `McepFeatureId.Alerts`.
+   */
+  async readCompanionAlerts(client = this.need()): Promise<RadioCompanionAlerts | null> {
+    const mcrs = this.state.mcrs;
+    if (!this.hasOwnCli() || !hasMcepFeature(mcrs, McepFeatureId.Alerts, 1)) {
+      this.set({ companionAlerts: null });
+      return null;
+    }
+    const base: RadioCompanionAlerts = {
+      piezoSupported: hasMcepFeature(mcrs, McepFeatureId.AlertPiezo, 1),
+      extLedSupported: hasMcepFeature(mcrs, McepFeatureId.AlertExtLed, 1),
+      focusSupported: hasMcepFeature(mcrs, McepFeatureId.AlertFocus, 1),
+      reminderSupported: hasMcepFeature(mcrs, McepFeatureId.AlertReminder, 1),
+      status: this.state.companionAlerts?.status ?? null,
+    };
+    const reply = await this.quietCli(client, "get alert");
+    const status = reply ? parseCliAlertStatus(reply) : null;
+    const next: RadioCompanionAlerts = { ...base, status };
+    this.set({ companionAlerts: next });
+    return next;
+  }
+
+  /** Applies companion alert profile (+ optional reminder) via quiet CLI and reads back to verify. */
+  async applyCompanionAlerts(draft: {
+    led: number;
+    tone: number;
+    pattern: number;
+    start: number;
+    end: number;
+    outputs: number;
+    reminderMinutes?: number | null;
+  }): Promise<CompanionAlertStatus> {
+    const client = this.need();
+    const cmd = formatCliSetAlert(
+      draft.led,
+      draft.tone,
+      draft.pattern,
+      draft.start,
+      draft.end,
+      draft.outputs,
+      draft.reminderMinutes,
+    );
+    if (!cmd) throw new Error("invalid companion alert settings");
+    const reply = await this.quietCli(client, cmd);
+    if (reply === null) throw new Error("radio rejected alert settings");
+    const refreshed = await this.readCompanionAlerts(client);
+    if (!refreshed?.status) throw new Error("radio did not confirm alert settings");
+    return refreshed.status;
+  }
+
+  /** Plays a one-shot preview of draft companion alert settings without saving. */
+  async previewCompanionAlerts(draft: {
+    led: number;
+    tone: number;
+    pattern: number;
+    outputs: number;
+  }): Promise<void> {
+    const client = this.need();
+    const cmd = formatCliAlertPreview(draft.led, draft.tone, draft.pattern, draft.outputs);
+    if (!cmd) throw new Error("invalid companion alert preview");
+    const reply = await this.quietCli(client, cmd);
+    if (reply === null) throw new Error("radio rejected alert preview");
+  }
+
+  /** Silences any currently sounding/blinking companion alert immediately. */
+  async stopCompanionAlerts(): Promise<void> {
+    const client = this.need();
+    await this.quietCli(client, "alert stop");
+  }
+
+  /** Reports focused private chat pubkey (or null) over BLE MCEP `0x70 0x07` to mute active-chat beeps. */
+  async setCompanionAlertFocus(publicKeyHex: string | null): Promise<void> {
+    if (!this.client || this.state.link?.kind !== "ble") return;
+    if (!hasMcepFeature(this.state.mcrs, McepFeatureId.AlertFocus, 1)) return;
+    const payload = publicKeyHex && /^[0-9a-f]{64}$/i.test(publicKeyHex) ? fromHex(publicKeyHex) : undefined;
+    try {
+      await this.client.mcrs(McrsSub.AlertFocus, payload);
+    } catch {
+      // Best-effort focus hint; never break chat navigation.
+    }
   }
 
   /**

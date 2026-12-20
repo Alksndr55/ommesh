@@ -69,6 +69,7 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.cm4ker.meshnet.app.model.ContactRecord
+import dev.cm4ker.meshnet.app.model.NeighbourRecord
 import dev.cm4ker.meshnet.app.model.NodeSettingRecord
 import dev.cm4ker.meshnet.app.model.RemoteJobRecord
 import dev.cm4ker.meshnet.app.model.SelfInfo
@@ -198,6 +199,74 @@ object NodeAdminHelpers {
         val airtime = loraAirtimeMs(40, self.bandwidthHz, self.spreadingFactor, self.codingRate)
         if (airtime <= 0.0) return 12_000L
         return min(60_000.0, 1500.0 + 20.0 * airtime).roundToLong()
+    }
+
+    data class NeighbourSearchOutcome(
+        val answered: Set<String>,
+        /** Prefixes that answered and were not in the prior list, or `null` when that cannot be told. */
+        val fresh: Set<String>?,
+        val heard: Int,
+        /** After a reset, how many previously listed neighbours did not answer, or `null` when that cannot be told. */
+        val gone: Int?
+    )
+
+    /**
+     * Evaluates which neighbours answered `discover.neighbors` (exact port of
+     * `packages/meshcore/src/session.ts::searchNeighbours` and `resetNeighbours`).
+     */
+    fun evaluateNeighbourSearch(
+        reset: Boolean,
+        priorRows: List<NeighbourRecord>?,
+        priorTotal: Int,
+        afterRows: List<NeighbourRecord>,
+        afterTotal: Int,
+        elapsedSinceCallMs: Long
+    ): NeighbourSearchOutcome {
+        val priorKnown = priorRows?.map { it.prefixHex.lowercase() }?.toSet()
+        if (reset) {
+            val answered = afterRows.map { it.prefixHex.lowercase() }.toSet()
+            val beforeWhole = priorRows != null && priorRows.size >= priorTotal
+            val afterWhole = afterRows.size >= afterTotal
+            val fresh = if (beforeWhole) answered - priorKnown.orEmpty() else null
+            val gone = if (beforeWhole && afterWhole) priorKnown.orEmpty().count { it !in answered } else null
+            return NeighbourSearchOutcome(
+                answered = answered,
+                fresh = fresh,
+                heard = afterTotal,
+                gone = gone
+            )
+        }
+        // The repeater says how long ago it heard each, by its own clock. It called them a
+        // moment before its reply reached us, however long that reply took on the way back.
+        val sinceSecs = ceil(elapsedSinceCallMs.coerceAtLeast(0L) / 1000.0).toLong() + 3L
+        val answered = afterRows
+            .filter { it.heardSecsAgo <= sinceSecs }
+            .map { it.prefixHex.lowercase() }
+            .toSet()
+        val outside = if (priorKnown != null) answered - priorKnown else emptySet()
+        val whole = priorRows != null && priorRows.size >= priorTotal
+        val fresh = if (priorRows != null && (whole || outside.size <= afterTotal - priorTotal)) outside else null
+        return NeighbourSearchOutcome(
+            answered = answered,
+            fresh = fresh,
+            heard = answered.size,
+            gone = null
+        )
+    }
+
+    /**
+     * Formats how long ago a neighbour was heard: exact seconds under a minute
+     * so fresh `discover.neighbors` answers stand out from older entries.
+     */
+    fun formatNeighbourHeardAgo(
+        heardAtMs: Long,
+        nowMs: Long = System.currentTimeMillis(),
+        lang: String = OmmeshI18n.currentLang
+    ): String {
+        val deltaMs = (nowMs - heardAtMs).coerceAtLeast(0L)
+        if (deltaMs < 1_000L) return OmmeshI18n.t("common.justNow", lang = lang)
+        if (deltaMs < 60_000L) return OmmeshI18n.t("common.seconds", "count" to (deltaMs / 1000L).toInt(), lang = lang)
+        return formatAgoMs(heardAtMs, nowMs)
     }
 
     data class SeriesSummary(
@@ -448,10 +517,12 @@ fun NodeNeighboursScreen(
     var searchWasReset by remember(key) { mutableStateOf(false) }
     var searchEndsAtMs by remember(key) { mutableLongStateOf(0L) }
     var searchNowMs by remember(key) { mutableLongStateOf(0L) }
-    var searchBeforePrefixes by remember(key) { mutableStateOf<Set<String>>(emptySet()) }
     var searchDoneHeard by remember(key) { mutableStateOf<Int?>(null) }
-    var searchFreshPrefixes by remember(key) { mutableStateOf<Set<String>>(emptySet()) }
-    var searchGoneCount by remember(key) { mutableIntStateOf(0) }
+    var searchAnsweredPrefixes by remember(key) { mutableStateOf<Set<String>>(emptySet()) }
+    var searchFreshPrefixes by remember(key) { mutableStateOf<Set<String>?>(null) }
+    var searchGoneCount by remember(key) { mutableStateOf<Int?>(null) }
+    var searchOutcomeAtMs by remember(key) { mutableLongStateOf(0L) }
+    var keepOutcomeOnNextLoad by remember(key) { mutableStateOf(false) }
     var searchCalled by remember(key) { mutableStateOf(true) }
     var searchError by remember(key) { mutableStateOf<String?>(null) }
 
@@ -460,6 +531,14 @@ fun NodeNeighboursScreen(
     val isBusyForNode = snapshot.remoteActive?.key.equals(key, ignoreCase = true)
     val pageBusy = isBusyForNode && snapshot.remoteActive?.label == "neighbours"
     val moreBusy = isBusyForNode && snapshot.remoteActive?.label == "more neighbours"
+
+    LaunchedEffect(meta?.atMs) {
+        val at = meta?.atMs ?: 0L
+        if (keepOutcomeOnNextLoad && at > searchOutcomeAtMs) {
+            searchOutcomeAtMs = at
+            keepOutcomeOnNextLoad = false
+        }
+    }
 
     LaunchedEffect(searchRunning, searchEndsAtMs) {
         if (!searchRunning) return@LaunchedEffect
@@ -474,11 +553,15 @@ fun NodeNeighboursScreen(
         if (!online || searchRunning) return
         order = 0
         searchWasReset = reset
-        val beforeSet = latestSnapshot.nodeNeighbours[key].orEmpty().map { it.prefixHex.lowercase() }.toSet()
-        searchBeforePrefixes = beforeSet
+        val priorMeta = latestSnapshot.nodeNeighboursMeta[key]
+        val priorRows = if (priorMeta != null) latestSnapshot.nodeNeighbours[key].orEmpty() else null
+        val priorTotal = priorMeta?.total ?: 0
         searchDoneHeard = null
-        searchFreshPrefixes = emptySet()
-        searchGoneCount = 0
+        searchAnsweredPrefixes = emptySet()
+        searchFreshPrefixes = null
+        searchGoneCount = null
+        searchOutcomeAtMs = 0L
+        keepOutcomeOnNextLoad = false
         searchCalled = true
         searchError = null
         searchRunning = true
@@ -517,10 +600,9 @@ fun NodeNeighboursScreen(
                             if ((latestSnapshot.nodeNeighboursMeta[key]?.atMs ?: 0L) > beforeMetaAt) break
                             delay(150)
                         }
-                        val afterRows = latestSnapshot.nodeNeighbours[key].orEmpty()
-                        val afterSet = afterRows.map { it.prefixHex.lowercase() }.toSet()
-                        searchDoneHeard = afterRows.size
-                        searchGoneCount = (beforeSet - afterSet).size
+                        val afterMeta = latestSnapshot.nodeNeighboursMeta[key]
+                        searchDoneHeard = 0
+                        searchOutcomeAtMs = afterMeta?.atMs ?: System.currentTimeMillis()
                         return@launch
                     }
                     searchError = when {
@@ -530,7 +612,8 @@ fun NodeNeighboursScreen(
                     }
                     return@launch
                 }
-                searchEndsAtMs = System.currentTimeMillis() + waitMs
+                val calledAtMs = System.currentTimeMillis()
+                searchEndsAtMs = calledAtMs + waitMs
                 delay(waitMs)
                 val beforeMetaAt = latestSnapshot.nodeNeighboursMeta[key]?.atMs ?: 0L
                 onRequestNeighbours(10, 0, 0)
@@ -539,16 +622,34 @@ fun NodeNeighboursScreen(
                     if ((latestSnapshot.nodeNeighboursMeta[key]?.atMs ?: 0L) > beforeMetaAt) break
                     delay(150)
                 }
+                val afterMeta = latestSnapshot.nodeNeighboursMeta[key]
+                if (afterMeta == null || afterMeta.atMs <= beforeMetaAt) {
+                    searchError = OmmeshI18n.t("node.neighbours.noReply", "seconds" to 12L, lang = lang)
+                    return@launch
+                }
                 val afterRows = latestSnapshot.nodeNeighbours[key].orEmpty()
-                val afterSet = afterRows.map { it.prefixHex.lowercase() }.toSet()
-                searchDoneHeard = afterRows.size
-                searchFreshPrefixes = if (reset) emptySet() else (afterSet - beforeSet)
-                searchGoneCount = if (reset) (beforeSet - afterSet).size else 0
+                val evaluated = NodeAdminHelpers.evaluateNeighbourSearch(
+                    reset = reset,
+                    priorRows = priorRows,
+                    priorTotal = priorTotal,
+                    afterRows = afterRows,
+                    afterTotal = afterMeta.total,
+                    elapsedSinceCallMs = afterMeta.atMs - calledAtMs
+                )
+                searchDoneHeard = evaluated.heard
+                searchAnsweredPrefixes = evaluated.answered
+                searchFreshPrefixes = evaluated.fresh
+                searchGoneCount = evaluated.gone
+                searchOutcomeAtMs = afterMeta.atMs
             } finally {
                 searchRunning = false
             }
         }
     }
+
+    val outcomeActive = !searchRunning && searchDoneHeard != null && (meta?.atMs ?: 0L) <= searchOutcomeAtMs
+    val activeAnswered = if (outcomeActive && !searchWasReset) searchAnsweredPrefixes else emptySet()
+    val activeFresh = if (outcomeActive) searchFreshPrefixes.orEmpty() else emptySet()
 
     fun snrFraction(snr: Double): Float =
         (((snr.coerceIn(NEIGHBOUR_SNR_LOW, NEIGHBOUR_SNR_HIGH) - NEIGHBOUR_SNR_LOW) /
@@ -586,6 +687,9 @@ fun NodeNeighboursScreen(
                     if (!online || pageBusy || moreBusy || searchRunning) return@OmmeshSegmentedControl
                     val nextOrder = id.toIntOrNull() ?: 0
                     order = nextOrder
+                    keepOutcomeOnNextLoad = false
+                    searchDoneHeard = null
+                    searchError = null
                     onRequestNeighbours(10, 0, nextOrder)
                 },
                 modifier = Modifier.fillMaxWidth()
@@ -619,7 +723,12 @@ fun NodeNeighboursScreen(
                     itemVerticalAlignment = Alignment.CenterVertically
                 ) {
                     OmmeshButton(
-                        onClick = { onRequestNeighbours(10, 0, order) },
+                        onClick = {
+                            keepOutcomeOnNextLoad = false
+                            searchDoneHeard = null
+                            searchError = null
+                            onRequestNeighbours(10, 0, order)
+                        },
                         size = OmmeshButtonSize.SM,
                         busy = pageBusy,
                         enabled = online && !searchRunning
@@ -645,7 +754,7 @@ fun NodeNeighboursScreen(
             // Admin search strip (`neighbours.css:34-120`)
             if (admin) {
                 val stripShape = c.shape(8.dp)
-                if (!searchRunning && searchDoneHeard == null && searchError.isNullOrBlank()) {
+                if (!searchRunning && !outcomeActive && searchError.isNullOrBlank()) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -735,6 +844,7 @@ fun NodeNeighboursScreen(
                     val heard = searchDoneHeard ?: 0
                     val isGood = heard > 0 && !(searchWasReset && !searchCalled)
                     val stripBg = if (isGood) c.successSubtle else c.warningSubtle
+                    val freshSet = searchFreshPrefixes
                     val summaryLine = when {
                         searchWasReset && !searchCalled -> i18n("node.reset.done")
                         heard == 0 && searchWasReset -> i18n("node.reset.nobody", "seconds" to waitSecs)
@@ -742,17 +852,18 @@ fun NodeNeighboursScreen(
                         searchWasReset -> i18n("node.reset.answered", count = heard)
                         else -> {
                             val base = i18n("node.search.answered", count = heard)
-                            val freshTxt = if (searchFreshPrefixes.isNotEmpty()) {
-                                i18n("node.search.fresh", count = searchFreshPrefixes.size)
-                            } else {
-                                i18n("node.search.noneNew")
+                            val freshTxt = when {
+                                freshSet == null -> null
+                                freshSet.isNotEmpty() -> i18n("node.search.fresh", count = freshSet.size)
+                                else -> i18n("node.search.noneNew")
                             }
-                            "$base · $freshTxt"
+                            if (freshTxt != null) "$base · $freshTxt" else base
                         }
                     }
+                    val gone = searchGoneCount ?: 0
                     val detailLine = when {
                         searchWasReset && !searchCalled -> i18n("node.reset.notCalled")
-                        searchWasReset && searchGoneCount > 0 -> i18n("node.reset.gone", count = searchGoneCount)
+                        searchWasReset && gone > 0 -> i18n("node.reset.gone", count = gone)
                         heard == 0 -> i18n("node.search.nobodyWhy")
                         else -> null
                     }
@@ -824,14 +935,16 @@ fun NodeNeighboursScreen(
                         val known = snapshot.contacts.firstOrNull {
                             it.publicKey.lowercase().startsWith(pref)
                         }
-                        val isFresh = pref in searchFreshPrefixes
+                        val isFresh = pref in activeFresh
+                        val isReplied = !isFresh && pref in activeAnswered
                         val snrColor = when {
                             r.snr >= 0.0 -> c.success
                             r.snr >= -6.0 -> c.warning
                             else -> c.danger
                         }
                         val snrSign = if (r.snr > 0) "+" else ""
-                        val heardAgoMs = System.currentTimeMillis() - r.heardSecsAgo * 1000L
+                        val listAtMs = meta?.atMs?.takeIf { it > 0L } ?: System.currentTimeMillis()
+                        val heardAgoMs = listAtMs - r.heardSecsAgo * 1000L
 
                         Row(
                             modifier = Modifier
@@ -863,11 +976,31 @@ fun NodeNeighboursScreen(
                                         modifier = Modifier.weight(1f, fill = false)
                                     )
                                     if (isFresh) {
-                                        OmmeshStatusPill(text = i18n("node.search.new"), tone = OmmeshPillTone.OK)
+                                        Text(
+                                            text = i18n("node.search.new"),
+                                            color = c.accentContrast,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            modifier = Modifier
+                                                .clip(c.shape(4.dp))
+                                                .background(c.accent)
+                                                .padding(horizontal = 5.dp, vertical = 1.dp)
+                                        )
+                                    } else if (isReplied) {
+                                        Text(
+                                            text = i18n("node.search.replied"),
+                                            color = c.success,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            modifier = Modifier
+                                                .clip(c.shape(4.dp))
+                                                .background(c.successSubtle)
+                                                .padding(horizontal = 5.dp, vertical = 1.dp)
+                                        )
                                     }
                                 }
                                 Text(
-                                    text = "${if (known != null) pref else i18n("node.notInContacts")} · ${formatAgoMs(heardAgoMs)}",
+                                    text = "${if (known != null) pref else i18n("node.notInContacts")} · ${NodeAdminHelpers.formatNeighbourHeardAgo(heardAgoMs, lang = lang)}",
                                     color = c.textMuted,
                                     fontSize = 12.sp,
                                     maxLines = 1,
@@ -943,7 +1076,10 @@ fun NodeNeighboursScreen(
                 ) {
                     if (more > 0) {
                         OmmeshButton(
-                            onClick = { onRequestNeighbours(10, rows.size, meta?.order ?: order) },
+                            onClick = {
+                                if (outcomeActive) keepOutcomeOnNextLoad = true
+                                onRequestNeighbours(10, rows.size, meta?.order ?: order)
+                            },
                             size = OmmeshButtonSize.SM,
                             busy = moreBusy,
                             enabled = online && !searchRunning

@@ -33,6 +33,16 @@ impl Radio {
         self.core().on_disk()
     }
 
+    /// Snapshot of currently kept per-client inboxes.
+    pub fn inboxes(&self) -> Vec<Inbox> {
+        self.core().inboxes()
+    }
+
+    /// Appends per-client frames into the active inboxes and persists them immediately (#160).
+    pub fn import_inboxes(&self, extra: Vec<Inbox>) -> Vec<Effect> {
+        self.core().import_inboxes(extra)
+    }
+
     pub fn attach(&self, client: Client) -> Vec<Effect> {
         self.core().attach(client)
     }

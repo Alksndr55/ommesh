@@ -135,12 +135,17 @@ class MultiRadioTest {
     }
 
     @Test
-    fun bleRelayInboxDbFilenameIsIsolatedPerRadioAddress() {
-        assertEquals("relay_inboxes.db", BleRelayServer.inboxDbFileName(null))
-        assertEquals("relay_inboxes_aa_bb_cc_dd_ee_ff.db", BleRelayServer.inboxDbFileName("AA:BB:CC:DD:EE:FF"))
+    fun bleRelayInboxDbFilenameIsIsolatedPerVerifiedRadioKey() {
+        assertNull(BleRelayServer.inboxDbFileNameForKey(null))
+        assertNull(BleRelayServer.inboxDbFileNameForKey(""))
+        assertNull(BleRelayServer.inboxDbFileNameForKey("not-a-valid-key"))
+        assertEquals(
+            "relay_inboxes_key_$keyA.db",
+            BleRelayServer.inboxDbFileNameForKey(keyA.uppercase())
+        )
         assertNotEquals(
-            BleRelayServer.inboxDbFileName("AA:BB:CC:DD:EE:01"),
-            BleRelayServer.inboxDbFileName("AA:BB:CC:DD:EE:02")
+            BleRelayServer.inboxDbFileNameForKey(keyA),
+            BleRelayServer.inboxDbFileNameForKey(keyB)
         )
     }
 

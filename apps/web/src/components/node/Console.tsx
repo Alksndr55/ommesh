@@ -19,7 +19,28 @@ import { CommandList } from "./CommandHelp.js";
 import { SignIn } from "./SignIn.js";
 
 /** Commands that take a node down, move it, or lock people out. */
-const DANGEROUS = /^(reboot|clkreboot|erase|start ota|fw (update|install|rollback|wifi|ble)\b|poweroff|shutdown|set radio |set pin |password |set prv\.key|set guest\.password|setperm |set wifi\.(ssid|pwd) |set fw\.(root|owner) |set room )/;
+const DANGEROUS = /^(reboot|clkreboot|erase|start ota|fw (update|install|rollback|wifi|ble|tcp)\b|poweroff|shutdown|set radio |set pin |password |set prv\.key|set guest\.password|setperm |set wifi\.(ssid|pwd) |set fw\.(root|owner) |set room )/;
+
+const autoProbedMcrs = new Set<string>();
+
+function inferRemoteIsRs(entries: readonly ConsoleEntry[], ownerFirmware: string | undefined, hasNodeMcrs: boolean): boolean {
+  if (hasNodeMcrs || isMeshCoreRsVersion(ownerFirmware)) return true;
+  for (const entry of entries) {
+    const reply = entry.reply?.trim() ?? "";
+    if (!reply) continue;
+    const lowerReply = reply.toLowerCase();
+    const cmd = entry.command.trim().toLowerCase();
+    if (lowerReply.includes("ommesh-fw")) return true;
+    if ((cmd === "ver" || cmd === "fw" || cmd === "fw info" || cmd === "mcrs") && (lowerReply.includes("-rs") || lowerReply.includes("mcrs") || lowerReply.includes("mcep"))) {
+      return true;
+    }
+    const isFwOrMcrs = cmd === "fw" || cmd === "mcrs" || cmd.startsWith("fw ") || cmd.startsWith("get fw.") || cmd.startsWith("set fw.");
+    if (isFwOrMcrs && entry.status === "done" && !lowerReply.startsWith("unknown") && !lowerReply.startsWith("error: unknown")) {
+      return true;
+    }
+  }
+  return false;
+}
 
 /** When the app started; the console keeps what came before it. */
 const STARTED = Date.now();
@@ -76,8 +97,21 @@ export function Console(props: { contact: ContactRecord } | { own: true }) {
     contact === null
       ? { mcrs: state.mcrs, isRs: isMeshCoreRsVersion(state.device?.firmwareVersion) }
       : !person
-        ? { mcrs: state.nodeMcrs[key] ?? null, isRs: isMeshCoreRsVersion(state.ownerInfo[key]?.firmware) }
+        ? {
+            mcrs: state.nodeMcrs[key] ?? null,
+            isRs: inferRemoteIsRs(entries, state.ownerInfo[key]?.firmware, Boolean(state.nodeMcrs[key])),
+          }
         : {};
+
+  useEffect(() => {
+    if (!contact || person || !online || !key) return;
+    if (!state.logins[key]?.ok || state.nodeMcrs[key]) return;
+    const ownerFw = state.ownerInfo[key]?.firmware;
+    if (ownerFw && !isMeshCoreRsVersion(ownerFw)) return;
+    if (autoProbedMcrs.has(key)) return;
+    autoProbedMcrs.add(key);
+    void session.requestNodeMcrs(key).catch(() => undefined);
+  }, [contact, person, online, key, state.logins[key]?.ok, Boolean(state.nodeMcrs[key]), state.ownerInfo[key]?.firmware]);
 
   /** A sign-in by flood with the saved password, or the sheet to type one. */
   const relearn = async () => {

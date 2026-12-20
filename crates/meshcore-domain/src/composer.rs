@@ -435,11 +435,20 @@ pub fn quote_of(text: &str, later: &[String], place_fallback: &str) -> String {
 /// Splits an oversized text between words into parts that each fit `budget` UTF-8 bytes
 /// with their ` (i/N)` suffix. Matches `apps/web/src/lib/composer.ts` `splitParts`.
 pub fn split_parts(text: &str, budget: usize) -> Vec<String> {
+    split_parts_with_group(text, budget, None)
+}
+
+/// Splits an oversized text into parts fitting `budget` UTF-8 bytes, optionally attaching a
+/// 3-byte invisible group marker right before ` (i/N)` so interleaved split messages from the
+/// same sender stay separate when reassembled (#128).
+pub fn split_parts_with_group(text: &str, budget: usize, group_id: Option<u8>) -> Vec<String> {
+    let marker = group_id.map(crate::multipart::group_marker);
+    let marker_str = marker.map(|c| c.to_string()).unwrap_or_default();
     for n in 2..16usize {
         let mut parts: Vec<String> = Vec::new();
         let mut current = String::new();
         let room = |parts_len: usize| -> i64 {
-            budget as i64 - format!(" ({}/{n})", parts_len + 1).len() as i64
+            budget as i64 - format!("{marker_str} ({}/{n})", parts_len + 1).len() as i64
         };
 
         // Tokenize like `text.split(/(\s+)/)`
@@ -495,7 +504,7 @@ pub fn split_parts(text: &str, budget: usize) -> Vec<String> {
             return parts
                 .into_iter()
                 .enumerate()
-                .map(|(idx, p)| format!("{p} ({}/{total})", idx + 1))
+                .map(|(idx, p)| format!("{p}{marker_str} ({}/{total})", idx + 1))
                 .collect();
         }
     }

@@ -24,6 +24,35 @@ export function getKeyboardState(): KeyboardState {
   return keyboardState;
 }
 
+/** Whether an on-screen soft keyboard is currently open. */
+export function isSoftKeyboardOpen(): boolean {
+  if (keyboardState.open) return true;
+  if (nativeKeyboardActive || typeof window === "undefined") return false;
+  if (typeof document !== "undefined" && document.documentElement.classList.contains("keyboard-open")) return true;
+  const vv = window.visualViewport;
+  if (!vv) return false;
+  const coarse = typeof window.matchMedia === "function" && window.matchMedia("(pointer: coarse)").matches;
+  return coarse && window.innerHeight - vv.height - vv.offsetTop >= 120;
+}
+
+/**
+ * Whether pressing Enter in the chat composer should send (or insert a newline on Ctrl/Alt/Meta)
+ * rather than letting the textarea insert a newline.
+ *
+ * Desktop (`!touch`) always sends on plain Enter. On touch devices (tablets / phones), an on-screen
+ * keyboard keeps Enter as a newline, while a connected physical/Bluetooth keyboard (no soft
+ * keyboard open, hardware `Enter` / `NumpadEnter` code) sends on plain Enter (#148).
+ */
+export function hardwareEnterSends(
+  event: { key: string; code?: string; shiftKey: boolean; isComposing?: boolean },
+  touch: boolean,
+  softKeyboardOpen = isSoftKeyboardOpen(),
+): boolean {
+  if (event.key !== "Enter" || event.shiftKey || event.isComposing) return false;
+  if (!touch) return true;
+  return !softKeyboardOpen && (event.code === "Enter" || event.code === "NumpadEnter");
+}
+
 /** Subscribes to soft-keyboard open/height updates on iOS, Android and mobile browsers. */
 export function subscribeKeyboard(listener: (state: KeyboardState) => void): () => void {
   keyboardListeners.add(listener);

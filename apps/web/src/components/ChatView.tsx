@@ -26,6 +26,7 @@ import { parseFormat, plainText, type FormatNode } from "../lib/textFormat.js";
 import { useWide } from "../lib/layout.js";
 import { shownText, useShownText } from "../lib/lookalikes.js";
 import { copiedText, toggled } from "../lib/messagePick.js";
+import { foldMultipartMessages, type AssembledGroup } from "../lib/multipart.js";
 import { canShareText, shareText } from "../lib/saveFile.js";
 import { replyHead, sourceOf, type ReplyHead } from "../lib/replySource.js";
 import { EMPTY_MATCHES, searchInChat, searchTerm, type Sender } from "../lib/messageSearch.js";
@@ -103,7 +104,15 @@ export function ChatView({ conversation, chrome, infoOpen, onInfo }: { conversat
   const blocks = useBlocks();
   const [unfolded, setUnfolded] = useState<ReadonlySet<string>>(() => new Set());
   const sight = useMemo(() => inSight(all, isHidden, unfolded), [all, blocks, unfolded]);
-  const messages = sight.messages;
+  // Reassemble incoming split messages (#128) in order with live A2 gaps while parts are still on the air.
+  const [assemblyTick, setAssemblyTick] = useState(0);
+  const folded = useMemo(() => foldMultipartMessages(sight.messages, Date.now()), [sight.messages, assemblyTick]);
+  useEffect(() => {
+    if (!folded.hasAssembling) return;
+    const timer = setInterval(() => setAssemblyTick((n) => n + 1), 1000);
+    return () => clearInterval(timer);
+  }, [folded.hasAssembling]);
+  const messages = folded.messages;
   const { byId, indexById } = useMemo(() => {
     const byId = new Map<string, MessageRecord>();
     const indexById = new Map<string, number>();
@@ -114,7 +123,7 @@ export function ChatView({ conversation, chrome, infoOpen, onInfo }: { conversat
     }
     return { byId, indexById };
   }, [messages]);
-  const stripsAfter = useMemo(() => new Map(sight.runs.map((r) => [r.after, r])), [sight.runs]);
+  const stripsAfter = useMemo(() => new Map(sight.runs.map((r) => [r.after ? (folded.anchorOf.get(r.after) ?? r.after) : null, r])), [sight.runs, folded.anchorOf]);
   const toggleRun = useCallback((id: string) => {
     setUnfolded((was) => {
       const next = new Set(was);
@@ -736,9 +745,15 @@ export function ChatView({ conversation, chrome, infoOpen, onInfo }: { conversat
       }
     : undefined;
   const deletePicked = () => {
-    const gone = session.deleteMessages(pickedNow.current);
+    const expanded: string[] = [];
+    for (const id of pickedNow.current) {
+      expanded.push(id);
+      const group = folded.byAnchor.get(id);
+      if (group) expanded.push(...group.hiddenIds);
+    }
+    const gone = session.deleteMessages(expanded);
     setChosen([]);
-    if (gone.length) toast(t("chats.pick.deleted", { count: gone.length }), "", { label: t("common.undo"), run: () => session.restoreMessages(gone) });
+    if (gone.length) toast(t("chats.pick.deleted", { count: pickedNow.current.length }), "", { label: t("common.undo"), run: () => session.restoreMessages(gone) });
   };
   const one = pickedIds.length === 1 ? byId.get(pickedIds[0]!) : undefined;
   const replyPicked =
@@ -967,6 +982,7 @@ export function ChatView({ conversation, chrome, infoOpen, onInfo }: { conversat
                   onBlock={voice && blockIdOf(m) ? blockOrNot : undefined}
                   blocked={sight.shown.has(m.id)}
                   freshReactions={freshReacts.get(m.id)}
+                  assembly={folded.byAnchor.get(m.id)}
                 />
                 )}
                 {strip ? <HiddenStrip run={strip} open={unfolded.has(strip.id)} onToggle={toggleRun} /> : null}
@@ -1342,13 +1358,15 @@ interface MessageProps {
   blocked: boolean;
   /** Unread reaction emoji that just came into sight on this message, pulsed once. */
   freshReactions: ReadonlySet<string> | undefined;
+  /** Reassembled incoming multi-part metadata (#128), when this bubble folds split parts. */
+  assembly: AssembledGroup | undefined;
 }
 
 /**
  * One bubble. Memoised: a message arriving, or an echo of one, changes one record, and the
  * other bubbles of a long conversation have nothing new to draw.
  */
-const Message = memo(function Message({ message, at, lead, showSender, avatar, me, peer, onReply: replyTo, onSource, onWho, contacts, mark, current, faded, flash, selecting, picked, onPick, onBlock, blocked, freshReactions }: MessageProps) {
+const Message = memo(function Message({ message, at, lead, showSender, avatar, me, peer, onReply: replyTo, onSource, onWho, contacts, mark, current, faded, flash, selecting, picked, onPick, onBlock, blocked, freshReactions, assembly }: MessageProps) {
   const out = message.direction === "out";
   // The emoji a name blocked on the channel put on it are left off.
   useBlocks();
@@ -1373,11 +1391,13 @@ const Message = memo(function Message({ message, at, lead, showSender, avatar, m
   const bad = out && (message.status === "unheard" || (looping && !direct) || gaveUp);
   const retryable = out && (message.status === "unheard" || message.status === "unconfirmed" || message.status === "failed");
   const flood = retryable && session.retryFloods(message);
+  const assembling = assembly !== undefined && assembly.status !== "complete";
+  const incomplete = assembly !== undefined && assembly.status === "incomplete";
   // One to three emoji and nothing else: large, with no bubble (#41), unless turned off in Appearance.
-  // A red one keeps its bubble for the strip.
+  // A red or assembling bubble keeps its frame.
   // Latin twins among Cyrillic letters read as Cyrillic, letter for letter, unless turned off.
   const text = useShownText(message.text);
-  const jumbo = bad || !large ? 0 : emojiOnly(text);
+  const jumbo = bad || assembling || !large ? 0 : emojiOnly(text);
   // One place and nothing else to it but words: a map with them under it.
   // A place in the line a reply quotes is the answered message's, and does not make this one a place.
   const placed = useMemo(() => (jumbo ? null : placeMessage(text, quoteHeadLength(text))), [jumbo, text]);
@@ -1447,8 +1467,17 @@ const Message = memo(function Message({ message, at, lead, showSender, avatar, m
 
   const relayTitle = relays.length && contacts ?t("chats.chat.relayedBy", { count: relays.length, names: relays.map((r) => nameOfHash(r.hash, contacts) ?? r.hash).join(", ") }) : undefined;
 
+  const partBadge = assembly ? (
+    <span className={["msg-parts-badge", incomplete ? "warn" : assembling ? "live" : ""].join(" ").trim()}>
+      {assembly.status === "complete"
+        ? t("chats.multipart.badgeComplete", { total: assembly.total })
+        : t("chats.multipart.badgePartial", { received: assembly.received, total: assembly.total })}
+    </span>
+  ) : null;
+
   const meta = (
     <span className="msg-meta">
+      {partBadge}
       {tech ? <span className="msg-tech">{tech} ·</span> : null}
       <span>{timeOfDay(at)}</span>
       {/* A red bubble carries its state in the strip below; a tick beside it would say the opposite. */}
@@ -1477,7 +1506,7 @@ const Message = memo(function Message({ message, at, lead, showSender, avatar, m
           ref={bubble}
           role="button"
           tabIndex={0}
-          className={[jumbo ? `jumbo jumbo-${jumbo}` : "bubble", placed ? "place-msg" : "", bad ? "bad" : "", current ? "msg-current" : "", flash ? "msg-flash" : ""].join(" ")}
+          className={[jumbo ? `jumbo jumbo-${jumbo}` : "bubble", placed ? "place-msg" : "", bad ? "bad" : "", assembling ? "assembling" : "", incomplete ? "incomplete" : "", current ? "msg-current" : "", flash ? "msg-flash" : ""].join(" ")}
           onClick={() => {
             // A click that ends a text selection is not a tap.
             if (String(window.getSelection?.() ?? "").length > 0) return;
@@ -1497,15 +1526,62 @@ const Message = memo(function Message({ message, at, lead, showSender, avatar, m
           title={relayTitle}
           {...(selecting ? holdOff : press)}
         >
-          {showSender && message.sender ? <SenderName name={message.sender} /> : null}
-          {placed ? <PlaceBody place={placed.place} mine={out} /> : null}
-          {placed ? (
-            placed.place.label || placed.caption ? <span className="msg-text place-caption">{richText([placed.place.label, placed.caption].filter(Boolean).join("\n"), me, mark, showPlace)}</span> : null
+          {assembling && assembly ? (
+            <>
+              <div className="asm-head">
+                {showSender && message.sender ? <SenderName name={message.sender} /> : <span />}
+                <span className={["asm-state", incomplete ? "warn" : ""].join(" ").trim()}>
+                  {incomplete
+                    ? t("chats.multipart.incomplete")
+                    : t("chats.multipart.assembling", { seconds: Math.max(1, Math.ceil(assembly.remainingMs / 1000)) })}
+                </span>
+              </div>
+              <div className="asm-bars" aria-hidden="true">
+                {assembly.present.map((got, idx) => (
+                  <span key={idx} className={["asm-bar", got ? "got" : incomplete ? "miss" : "wait"].join(" ")} />
+                ))}
+              </div>
+              <span className="msg-text">
+                {assembly.pieces.map((piece, idx) => {
+                  if (piece.kind === "gap") {
+                    const label = incomplete
+                      ? piece.from === piece.to
+                        ? t("chats.multipart.missingOne", { index: piece.from, total: assembly.total })
+                        : t("chats.multipart.missingRange", { from: piece.from, to: piece.to, total: assembly.total })
+                      : piece.from === piece.to
+                        ? t("chats.multipart.waitingOne", { index: piece.from, total: assembly.total })
+                        : t("chats.multipart.waitingRange", { from: piece.from, to: piece.to, total: assembly.total });
+                    return (
+                      <span key={idx} className={["asm-gap", incomplete ? "miss" : ""].join(" ").trim()}>
+                        {incomplete ? <AlertIcon size={12} /> : <span className="asm-gap-dot" aria-hidden="true" />}
+                        <span>{label}</span>
+                      </span>
+                    );
+                  }
+                  const pieceText = shownText(piece.text);
+                  const pieceHead = idx === 0 ? replyHead(pieceText) : null;
+                  return (
+                    <Fragment key={idx}>
+                      {pieceHead ? <ReplyHeadText head={pieceHead} me={me} mark={mark} onTap={selecting ? undefined : () => onSource(message)} /> : null}
+                      {richText(pieceHead ? pieceText.slice(pieceHead.length) : pieceText, me, mark, showPlace, previews ? linkMark : undefined)}
+                    </Fragment>
+                  );
+                })}
+              </span>
+            </>
           ) : (
-            <span className="msg-text">
-              {head ? <ReplyHeadText head={head} me={me} mark={mark} onTap={selecting ? undefined : () => onSource(message)} /> : null}
-              {richText(head ? text.slice(head.length) : text, me, mark, showPlace, previews ? linkMark : undefined)}
-            </span>
+            <>
+              {showSender && message.sender ? <SenderName name={message.sender} /> : null}
+              {placed ? <PlaceBody place={placed.place} mine={out} /> : null}
+              {placed ? (
+                placed.place.label || placed.caption ? <span className="msg-text place-caption">{richText([placed.place.label, placed.caption].filter(Boolean).join("\n"), me, mark, showPlace)}</span> : null
+              ) : (
+                <span className="msg-text">
+                  {head ? <ReplyHeadText head={head} me={me} mark={mark} onTap={selecting ? undefined : () => onSource(message)} /> : null}
+                  {richText(head ? text.slice(head.length) : text, me, mark, showPlace, previews ? linkMark : undefined)}
+                </span>
+              )}
+            </>
           )}
           {previews && !placed && !jumbo ? <LinkCards text={message.text} message={message.id} /> : null}
           {reactions?.length ? (

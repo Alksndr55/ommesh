@@ -121,29 +121,47 @@
   color: var(--success);
 }
 /* A neighbour the search found that the list did not hold: lit for a moment, marked while the outcome stands. */
-.nb-new {
+.nb-new,
+.nb-replied {
   margin-left: 6px;
   padding: 1px 5px;
   border-radius: var(--radius);
-  background: var(--accent);
-  color: var(--accent-contrast);
   font-size: var(--text-xs);
   font-weight: 500;
   vertical-align: 1px;
 }
+.nb-new {
+  background: var(--accent);
+  color: var(--accent-contrast);
+}
+.nb-replied {
+  background: var(--success-subtle);
+  color: var(--success);
+}
 @media (prefers-reduced-motion: no-preference) {
   .nb-page-row.fresh {
     animation: nb-fresh 4s ease-out;
+  }
+  .nb-page-row.replied {
+    animation: nb-replied 4s ease-out;
   }
 }
 @media (prefers-reduced-motion: reduce) {
   .nb-page-row.fresh {
     background: var(--accent-subtle);
   }
+  .nb-page-row.replied {
+    background: var(--success-subtle);
+  }
 }
 @keyframes nb-fresh {
   from {
     background: var(--accent-subtle);
+  }
+}
+@keyframes nb-replied {
+  from {
+    background: var(--success-subtle);
   }
 }
 .tool .list-rows.nb-rows {

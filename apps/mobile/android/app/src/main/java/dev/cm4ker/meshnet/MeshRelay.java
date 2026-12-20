@@ -192,12 +192,11 @@ final class MeshRelay {
      * runs so only while frames go to the radio, and eases off once they stop, as far as the radio
      * itself asked.
      */
-    private long briskAt = 0;
-    private static final long BRISK_MS = 15_000;
-    /** Asked again after this while frames go: the radio's own ask, once the link is encrypted, can come after ours. */
-    private static final long REASK_MS = 2_000;
+    private boolean brisk = false;
+    private static final long BRISK_MS = 30_000;
     private final Runnable ease = () -> {
-        briskAt = 0;
+        if (!brisk) return;
+        brisk = false;
         if (radio != null) radio.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_LOW_POWER);
     };
     /** Discoveries that came back without the UART service; tried again a few times, a second apart. */
@@ -955,10 +954,12 @@ final class MeshRelay {
     private void quicken() {
         main.removeCallbacks(ease);
         if (radio == null) return;
-        main.postDelayed(ease, BRISK_MS);
-        long now = SystemClock.elapsedRealtime();
-        if (now - briskAt < REASK_MS) return;
-        if (radio.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)) briskAt = now;
+        if (!brisk && radio.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)) {
+            brisk = true;
+        }
+        if (brisk) {
+            main.postDelayed(ease, BRISK_MS);
+        }
     }
 
     @SuppressWarnings("deprecation") // setValue and the one-argument write are what Android before 13 has.
@@ -1026,7 +1027,7 @@ final class MeshRelay {
         main.removeCallbacks(rediscover);
         main.removeCallbacks(subscribeTimeout);
         main.removeCallbacks(ease);
-        briskAt = 0;
+        brisk = false;
         mtuAsked = false;
         discoveries = 0;
         radioSubscribed = false;

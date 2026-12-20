@@ -160,7 +160,7 @@ export function battery(mv: number): string {
 }
 
 /** What a cell is made of. The radio reports only its voltage. */
-export type Chemistry = "liion" | "linear" | "lifepo4" | "naion" | "lto2s";
+export type Chemistry = "liion" | "linear" | "lifepo4" | "naion" | "lto1s" | "lto2s";
 
 /**
  * A node's cell, or none at all (#107): a node run straight from mains or a panel, often with

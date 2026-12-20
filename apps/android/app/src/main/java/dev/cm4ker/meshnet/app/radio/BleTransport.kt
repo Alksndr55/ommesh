@@ -23,7 +23,6 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
-import android.os.SystemClock
 import androidx.core.location.LocationManagerCompat
 import dev.cm4ker.meshnet.app.text.OmmeshI18n
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -328,13 +327,44 @@ object BleScanner {
 }
 
 /**
+ * Tracks whether the BLE link has already been boosted to `CONNECTION_PRIORITY_HIGH` so we
+ * never spam redundant `requestConnectionPriority(HIGH)` calls (and `LL_CONNECTION_UPDATE_IND`
+ * procedures) while active, and avoid waking an idle `BALANCED` link for lone passive RX frames.
+ */
+internal class BlePriorityTracker {
+    var isHigh: Boolean = false
+        private set
+
+    fun onActivity(boostIfIdle: Boolean, forceReassert: Boolean = false): Boolean {
+        if (isHigh && !forceReassert) return false
+        if (!isHigh && !boostIfIdle) return false
+        return true
+    }
+
+    fun markHighApplied() {
+        isHigh = true
+    }
+
+    fun onIdleTimeout(): Boolean {
+        if (!isHigh) return false
+        isHigh = false
+        return true
+    }
+
+    fun reset() {
+        isHigh = false
+    }
+}
+
+/**
  * Direct Android BLE GATT client for MeshCore Nordic UART Service.
  *
  * Includes:
  * - Explicit bonding (`createBond`) before CCCD subscribe and on auth/encryption errors (40s wait).
- * - Service discovery retries (up to 5x, 1s apart) and hung-CCCD retries (6s timeout, up to 3x).
+ * - Service discovery retries and one fresh GATT before any application writes.
  * - Dynamic connection priority boost (`CONNECTION_PRIORITY_HIGH` while active, dropping to
- *   `CONNECTION_PRIORITY_BALANCED` after 15s idle).
+ *   `CONNECTION_PRIORITY_BALANCED` after 30s idle; never re-requested redundantly while already
+ *   high, and passive incoming notifications while idle stay balanced).
  * - Live Bluetooth adapter state observation and typed localized errors.
  */
 @SuppressLint("MissingPermission")
@@ -359,11 +389,11 @@ class BleTransport(
 
     private var closed = false
     private var ready = false
-    private var mtuAsked = false
+    private val hello = BleHelloGate<BluetoothGatt, BluetoothGattDescriptor>()
     private var discoveryStarted = false
     private var discoverRetries = 0
-    private var subscribeRetries = 0
     private var remakingGatt = false
+    private var reopenRunnable: Runnable? = null
     private var writeRetries = 0
 
     private var bondingAttempted = false
@@ -372,21 +402,40 @@ class BleTransport(
     private var unregisterAdapterReceiver: (() -> Unit)? = null
     private var releaseConnectPermit: (() -> Unit)? = null
 
-    private var lastHighPriorityAtMs = 0L
+    private val priorityTracker = BlePriorityTracker()
 
-    private val mtuTimeout = Runnable {
-        val g = gatt ?: return@Runnable
-        if (!closed && mtuAsked && !discoveryStarted) {
-            mtuAsked = false
-            discoveryStarted = true
-            g.discoverServices()
+    private val mtuTimeout = object : Runnable {
+        override fun run() {
+            val g = gatt ?: return
+            if (closed || ready || discoveryStarted) return
+            // A PIN prompt currently shown by Android can pause MTU exchange; keep waiting while bonding.
+            if (runCatching { g.device.bondState }.getOrNull() == BluetoothDevice.BOND_BONDING) {
+                main.postDelayed(this, MTU_TIMEOUT_MS)
+                return
+            }
+            retryOrFailHandshake(mtuFailure())
         }
+    }
+
+    private val requestLinkMtu = Runnable {
+        val g = gatt ?: return@Runnable
+        if (closed || ready || discoveryStarted) return@Runnable
+        // Give encryption a chance to settle. Do not start a parallel priority update.
+        // A false return can still be followed by the shared ACL's callback.
+        val accepted = try {
+            g.requestMtu(512)
+        } catch (se: SecurityException) {
+            failWith(BleConnectPermissionException(se))
+            return@Runnable
+        }
+        main.removeCallbacks(mtuTimeout)
+        main.postDelayed(mtuTimeout, if (accepted) MTU_TIMEOUT_MS else BleHelloGate.LATE_MTU_MS)
     }
 
     private val rediscoverRunnable = Runnable {
         val g = gatt ?: return@Runnable
         if (!closed && !ready) {
-            g.discoverServices()
+            startServiceDiscovery(g)
         }
     }
 
@@ -399,7 +448,7 @@ class BleTransport(
                 main.postDelayed(this, SUBSCRIBE_TIMEOUT_MS)
                 return
             }
-            retryOrFailSubscribe()
+            retryOrFailHandshake()
         }
     }
 
@@ -407,8 +456,7 @@ class BleTransport(
     private var bondPollRunnable: Runnable? = null
 
     private val easePriorityRunnable = Runnable {
-        lastHighPriorityAtMs = 0L
-        if (!closed) {
+        if (priorityTracker.onIdleTimeout() && !closed) {
             runCatching { gatt?.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_BALANCED) }
         }
     }
@@ -488,6 +536,7 @@ class BleTransport(
                 return
             }
             gatt = next
+            hello.reset(next)
         } catch (se: SecurityException) {
             failWith(BleConnectPermissionException(se))
         } catch (t: Throwable) {
@@ -522,14 +571,27 @@ class BleTransport(
         }
     }
 
-    private fun quickenPriority(g: BluetoothGatt?) {
-        main.removeCallbacks(easePriorityRunnable)
-        if (g == null || closed) return
-        main.postDelayed(easePriorityRunnable, PRIORITY_IDLE_MS)
-        val now = SystemClock.elapsedRealtime()
-        if (lastHighPriorityAtMs != 0L && now - lastHighPriorityAtMs < PRIORITY_REASK_MS) return
-        if (runCatching { g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH) }.getOrDefault(false)) {
-            lastHighPriorityAtMs = now
+    private fun quickenPriority(
+        g: BluetoothGatt?,
+        boostIfIdle: Boolean = true,
+        forceReassert: Boolean = false
+    ) {
+        if (g == null || closed) {
+            main.removeCallbacks(easePriorityRunnable)
+            return
+        }
+        val shouldRequestHigh = priorityTracker.onActivity(
+            boostIfIdle = boostIfIdle,
+            forceReassert = forceReassert
+        )
+        if (shouldRequestHigh) {
+            if (runCatching { g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH) }.getOrDefault(false)) {
+                priorityTracker.markHighApplied()
+            }
+        }
+        if (priorityTracker.isHigh) {
+            main.removeCallbacks(easePriorityRunnable)
+            main.postDelayed(easePriorityRunnable, PRIORITY_IDLE_MS)
         }
     }
 
@@ -675,44 +737,106 @@ class BleTransport(
     @Suppress("DEPRECATION")
     private fun subscribeToTx(g: BluetoothGatt, tx: BluetoothGattCharacteristic) {
         if (closed || g !== gatt) return
-        g.setCharacteristicNotification(tx, true)
         val cccd = tx.getDescriptor(BleScanner.CCCD)
         if (cccd == null) {
-            markReady(g)
+            retryOrFailHandshake("NUS TX CCCD")
+            return
+        }
+        val localEnabled = try {
+            g.setCharacteristicNotification(tx, true)
+        } catch (se: SecurityException) {
+            failWith(BleConnectPermissionException(se))
+            return
+        }
+        if (!hello.expectCccd(g, cccd, localEnabled)) {
+            retryOrFailHandshake("NUS TX CCCD")
             return
         }
         main.removeCallbacks(subscribeTimeout)
         main.postDelayed(subscribeTimeout, SUBSCRIBE_TIMEOUT_MS)
-        val started = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            g.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) == BluetoothStatusCodes.SUCCESS
-        } else {
-            cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-            g.writeDescriptor(cccd)
+        val started = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                g.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) == BluetoothStatusCodes.SUCCESS
+            } else {
+                cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                g.writeDescriptor(cccd)
+            }
+        } catch (se: SecurityException) {
+            main.removeCallbacks(subscribeTimeout)
+            failWith(BleConnectPermissionException(se))
+            return
         }
         if (!started) {
             main.removeCallbacks(subscribeTimeout)
-            retryOrFailSubscribe()
+            retryOrFailHandshake("NUS TX CCCD write")
         }
     }
 
-    private fun retryOrFailSubscribe() {
+    private fun mtuFailure(): String {
+        val detail = hello.rejection ?: "MTU=${hello.mtu ?: "?"}"
+        return "BLE $detail, min=${BleHelloGate.MIN_MTU}"
+    }
+
+    private fun writeMtuFailure(g: BluetoothGatt, frameSize: Int): String =
+        if (hello.canStart(g)) {
+            val negotiated = hello.mtu ?: 0
+            "BLE MTU=$negotiated, maxFrame=${(negotiated - 3).coerceAtLeast(0)}, frame=$frameSize"
+        } else {
+            "${mtuFailure()}, frame=$frameSize"
+        }
+
+    private fun startServiceDiscovery(g: BluetoothGatt): Boolean =
+        try {
+            g.discoverServices()
+        } catch (se: SecurityException) {
+            failWith(BleConnectPermissionException(se))
+            false
+        }
+
+    private fun discoverWhenReady(g: BluetoothGatt) {
+        if (discoveryStarted || !hello.canDiscover(g)) return
+        main.removeCallbacks(requestLinkMtu)
+        main.removeCallbacks(mtuTimeout)
+        discoveryStarted = true
+        if (!startServiceDiscovery(g) && !closed) retryOrFailHandshake("GATT")
+    }
+
+    private fun failHandshake(reason: String?) {
+        if (reason != null) {
+            failWith(TransportException("${OmmeshI18n.t("connect.error.linkDropped")} ($reason)"))
+        } else {
+            failWith(
+                TransportTimeoutException(
+                    OmmeshI18n.t(
+                        "connect.error.noAnswer",
+                        "what" to deviceName,
+                        "seconds" to ((SUBSCRIBE_TIMEOUT_MS * (MAX_SUBSCRIBE_RETRIES + 1)) / 1000L).toInt()
+                    )
+                )
+            )
+        }
+    }
+
+    private fun retryOrFailHandshake(reason: String? = null) {
         if (closed || ready) return
-        if (++subscribeRetries <= MAX_SUBSCRIBE_RETRIES) {
+        // At most one fresh GATT for an incompatible or unconfirmed link. No command has run.
+        if (hello.takeRetry()) {
             val old = gatt
             val device = old?.device
             if (device == null) {
-                failWith(
-                    TransportTimeoutException(
-                        OmmeshI18n.t("connect.error.noAnswer", "what" to deviceName, "seconds" to 18)
-                    )
-                )
+                failHandshake(reason)
                 return
             }
             remakingGatt = true
+            reopenRunnable?.let { main.removeCallbacks(it) }
+            reopenRunnable = null
+            main.removeCallbacks(requestLinkMtu)
             main.removeCallbacks(mtuTimeout)
             main.removeCallbacks(rediscoverRunnable)
             main.removeCallbacks(subscribeTimeout)
-            mtuAsked = false
+            main.removeCallbacks(easePriorityRunnable)
+            priorityTracker.reset()
+            hello.reset()
             discoveryStarted = false
             discoverRetries = 0
             rxChar = null
@@ -720,32 +844,46 @@ class BleTransport(
             gatt = null
             runCatching { old.disconnect() }
             runCatching { old.close() }
-            main.postDelayed({
+            val reopen = Runnable {
+                reopenRunnable = null
                 remakingGatt = false
                 if (!closed) connectGattInternal(device)
-            }, 250L)
+            }
+            reopenRunnable = reopen
+            main.postDelayed(reopen, BleHelloGate.REOPEN_DELAY_MS)
         } else {
-            failWith(
-                TransportTimeoutException(
-                    OmmeshI18n.t(
-                        "connect.error.noAnswer",
-                        "what" to deviceName,
-                        "seconds" to ((SUBSCRIBE_TIMEOUT_MS * MAX_SUBSCRIBE_RETRIES) / 1000L).toInt()
-                    )
-                )
-            )
+            failHandshake(reason)
         }
     }
 
     private fun markReady(g: BluetoothGatt) {
         if (closed || ready || g !== gatt) return
+        if (!hello.canStart(g)) {
+            retryOrFailHandshake(mtuFailure())
+            return
+        }
         main.removeCallbacks(subscribeTimeout)
-        subscribeRetries = 0
         ready = true
         releaseConnectPermit?.invoke()
         releaseConnectPermit = null
-        quickenPriority(g)
+        // Re-assert HIGH once after fresh pairing in case the peripheral pushed slow params during bonding.
+        quickenPriority(g, boostIfIdle = true, forceReassert = bondingAttempted)
         onConnectedCb?.invoke()
+        // The session and optional relay mux can consume notifications only now.
+        while (!closed && ready && g === gatt) {
+            val frame = hello.pollEarlyFrame(g) ?: break
+            onFrameCb?.invoke(frame)
+        }
+    }
+
+    private fun receiveNotification(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, frame: ByteArray) {
+        if (closed || g !== gatt || characteristic.uuid != BleScanner.NUS_TX) return
+        if (!ready) {
+            if (!hello.holdEarlyFrame(g, frame)) retryOrFailHandshake("NUS TX before CCCD")
+            return
+        }
+        quickenPriority(g, boostIfIdle = false)
+        onFrameCb?.invoke(frame)
     }
 
     @Suppress("DEPRECATION")
@@ -759,6 +897,11 @@ class BleTransport(
             pumpWrites()
             return
         }
+        if (!hello.canWrite(g, next.data.size)) {
+            next.cb(false, writeMtuFailure(g, next.data.size))
+            main.post { pumpWrites() }
+            return
+        }
         quickenPriority(g)
         writing = next
         // Prefer WRITE_TYPE_DEFAULT (with response): MeshCore Nordic UART RX requires BLE encryption/bonding.
@@ -767,12 +910,19 @@ class BleTransport(
         } else {
             BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
         }
-        val started = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            g.writeCharacteristic(rx, next.data, writeType) == BluetoothStatusCodes.SUCCESS
-        } else {
-            rx.writeType = writeType
-            rx.value = next.data
-            g.writeCharacteristic(rx)
+        val started = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                g.writeCharacteristic(rx, next.data, writeType) == BluetoothStatusCodes.SUCCESS
+            } else {
+                rx.writeType = writeType
+                rx.value = next.data
+                g.writeCharacteristic(rx)
+            }
+        } catch (se: SecurityException) {
+            writing = null
+            writeQueue.addFirst(next)
+            failWith(BleConnectPermissionException(se))
+            return
         }
         if (started) {
             main.removeCallbacks(writeTimeout)
@@ -803,16 +953,12 @@ class BleTransport(
             main.post {
                 if (closed || g !== gatt) return@post
                 if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
+                    if (!hello.connect(g)) return@post
                     discoverRetries = 0
-                    mtuAsked = true
-                    discoveryStarted = false
-                    quickenPriority(g)
-                    if (g.requestMtu(512)) {
-                        main.postDelayed(mtuTimeout, MTU_TIMEOUT_MS)
+                    if (hello.canDiscover(g)) {
+                        discoverWhenReady(g)
                     } else {
-                        mtuAsked = false
-                        discoveryStarted = true
-                        g.discoverServices()
+                        main.postDelayed(requestLinkMtu, BleHelloGate.MTU_SETTLE_MS)
                     }
                 } else {
                     if (remakingGatt) return@post
@@ -831,22 +977,30 @@ class BleTransport(
 
         override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
             main.post {
-                if (closed || g !== gatt || !mtuAsked || discoveryStarted) return@post
-                mtuAsked = false
-                discoveryStarted = true
-                main.removeCallbacks(mtuTimeout)
-                g.discoverServices()
+                if (closed || g !== gatt) return@post
+                hello.onMtu(g, mtu, status == BluetoothGatt.GATT_SUCCESS, status)
+                if (ready && !hello.canStart(g)) {
+                    // No replay of outstanding writes on a changed link.
+                    failWith(TransportException("${OmmeshI18n.t("connect.error.linkDropped")} (${mtuFailure()})"))
+                    return@post
+                }
+                if (!discoveryStarted && hello.isConnected(g) && hello.rejection != null && !hello.canDiscover(g)) {
+                    // Out-of-order callbacks from this ACL can still report a valid shared MTU.
+                    main.removeCallbacks(mtuTimeout)
+                    main.postDelayed(mtuTimeout, BleHelloGate.LATE_MTU_MS)
+                }
+                discoverWhenReady(g)
             }
         }
 
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
             main.post {
-                if (closed || ready || g !== gatt) return@post
+                if (closed || ready || g !== gatt || !discoveryStarted) return@post
                 if (isAuthOrEncryptionError(status)) {
                     val bondState = runCatching { g.device.bondState }.getOrDefault(BluetoothDevice.BOND_NONE)
                     if (!bondingAttempted && bondState != BluetoothDevice.BOND_BONDED) {
                         startBonding(g) {
-                            if (!closed && g === gatt) g.discoverServices()
+                            if (!closed && g === gatt) startServiceDiscovery(g)
                         }
                     } else {
                         failWith(
@@ -890,7 +1044,7 @@ class BleTransport(
         override fun onDescriptorWrite(g: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
             main.post {
                 if (closed || ready || g !== gatt) return@post
-                if (descriptor.uuid != BleScanner.CCCD) return@post
+                if (!hello.onCccd(g, descriptor, status == BluetoothGatt.GATT_SUCCESS)) return@post
                 main.removeCallbacks(subscribeTimeout)
                 when {
                     status == BluetoothGatt.GATT_SUCCESS -> markReady(g)
@@ -908,7 +1062,7 @@ class BleTransport(
                             )
                         }
                     }
-                    else -> retryOrFailSubscribe()
+                    else -> retryOrFailHandshake("NUS TX CCCD ($status)")
                 }
             }
         }
@@ -954,12 +1108,7 @@ class BleTransport(
             value: ByteArray
         ) {
             val copy = value.clone()
-            main.post {
-                if (!closed && g === gatt && characteristic.uuid == BleScanner.NUS_TX) {
-                    quickenPriority(g)
-                    onFrameCb?.invoke(copy)
-                }
-            }
+            main.post { receiveNotification(g, characteristic, copy) }
         }
 
         @Deprecated("Deprecated in API 33")
@@ -970,20 +1119,19 @@ class BleTransport(
         ) {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
                 val bytes = characteristic.value?.clone() ?: return
-                main.post {
-                    if (!closed && g === gatt && characteristic.uuid == BleScanner.NUS_TX) {
-                        quickenPriority(g)
-                        onFrameCb?.invoke(bytes)
-                    }
-                }
+                main.post { receiveNotification(g, characteristic, bytes) }
             }
         }
     }
 
     private fun clearTimersAndReceivers() {
-        mtuAsked = false
+        hello.reset()
+        reopenRunnable?.let { main.removeCallbacks(it) }
+        reopenRunnable = null
+        remakingGatt = false
+        main.removeCallbacks(requestLinkMtu)
         discoveryStarted = false
-        lastHighPriorityAtMs = 0L
+        priorityTracker.reset()
         main.removeCallbacks(mtuTimeout)
         main.removeCallbacks(rediscoverRunnable)
         main.removeCallbacks(subscribeTimeout)
@@ -1020,13 +1168,12 @@ class BleTransport(
         private const val WRITE_TIMEOUT_MS = 45_000L
         const val PAIR_TIMEOUT_MS = 40_000L
         const val BOND_POLL_MS = 1_000L
-        const val MTU_TIMEOUT_MS = 2_000L
+        const val MTU_TIMEOUT_MS = 4_000L
         const val DISCOVER_RETRY_MS = 1_000L
         const val MAX_DISCOVER_RETRIES = 5
         const val SUBSCRIBE_TIMEOUT_MS = 6_000L
-        const val MAX_SUBSCRIBE_RETRIES = 3
-        const val PRIORITY_IDLE_MS = 15_000L
-        const val PRIORITY_REASK_MS = 2_000L
+        const val MAX_SUBSCRIBE_RETRIES = 1
+        const val PRIORITY_IDLE_MS = 30_000L
         private const val MAX_WRITE_RETRIES = 50
         private const val WRITE_RETRY_MS = 20L
         private const val GATT_AUTH_FAIL = 137

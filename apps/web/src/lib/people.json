@@ -8,16 +8,20 @@
     "picture": "people/Alksndr55.png"
   },
   {
+    "login": "AVA55",
+    "picture": "people/AVA55.jpg"
+  },
+  {
     "login": "DyGygg",
     "picture": "people/DyGygg.jpg"
   },
   {
-    "login": "Wandering79",
-    "picture": "people/Wandering79.jpg"
+    "login": "codex",
+    "picture": "people/codex.png"
   },
   {
-    "login": "AVA55",
-    "picture": "people/AVA55.jpg"
+    "login": "Wandering79",
+    "picture": "people/Wandering79.jpg"
   },
   {
     "login": "vadyamba46",
@@ -28,12 +32,12 @@
     "picture": "people/Scripton55.png"
   },
   {
-    "login": "eugenyk74",
-    "picture": "people/eugenyk74.png"
-  },
-  {
     "login": "LekSPS",
     "picture": "people/LekSPS.png"
+  },
+  {
+    "login": "eugenyk74",
+    "picture": "people/eugenyk74.png"
   },
   {
     "login": "YaziAranea",

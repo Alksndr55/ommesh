@@ -212,6 +212,18 @@ test("meshcore-rs commands stay hidden on upstream targets and filter by capabil
   // Older -rs build without McrsInfo falls back cleanly to v1 commands via isRs.
   assert.ok(suggest("fw ", "radio", 12, { isRs: true }).chips.some((c) => c.label === "fw check"));
   assert.ok(suggest("set dyncr", "node", 12, { isRs: true }).chips.some((c) => c.label === "on"));
+
+  // #202 & #195: Ommesh FW hides MeshCoreTel's `set wifi.powersaving`, offers `wifi.ps` / `wifi ps`,
+  // and includes `fw info`, `fw help`, `fw cancel`, and Wi-Fi-gated `fw tcp`.
+  assert.ok(suggest("set wi", "node", 12).chips.some((c) => c.label === "set wifi.powersaving"));
+  assert.ok(!nodeSuggest("set wi").includes("set wifi.powersaving"));
+  assert.ok(nodeSuggest("set wi").includes("set wifi.ps"));
+  assert.deepEqual(nodeSuggest("wifi ps "), ["0", "1"]);
+  for (const cmd of ["fw info", "fw help", "fw cancel", "fw tcp"]) {
+    assert.ok(suggest("fw ", "node", 20, { mcrs: repeaterMcrs }).chips.some((c) => c.label === cmd), `repeater missing ${cmd}`);
+  }
+  assert.ok(!radioSuggest("get fw").includes("get fw.serve"), "companion never sees repeater-only fw.serve");
+  assert.ok(!radioSuggest("fw ").includes("fw tcp"), "no Wifi cap -> fw tcp hidden");
 });
 
 test("consoleAssist keeps value hints in flow and hides the floating list on blur or dismiss", () => {

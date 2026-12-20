@@ -186,6 +186,28 @@ fn mcrs_and_frames_decode() {
     let info = read_mcrs_info(&info_raw).unwrap();
     assert_eq!(info.product_version, "0.9.0");
     assert!(has_mcrs_cap(Some(&info), CAP_PEER_DATA));
+    assert!(info.has_feature(meshcore_protocol::mcrs::FEAT_PEER_DATA, 1));
+
+    // MCEP v4 wire format (versioned feature list, no legacy u32 caps on wire)
+    let mut v4_raw = vec![SUB_INFO, 4, BOARD_HELTEC_V4, ROLE_COMPANION];
+    v4_raw.extend_from_slice(&42u32.to_le_bytes());
+    v4_raw.push(11);
+    v4_raw.extend_from_slice(b"ommesh-fw 1");
+    v4_raw.push(3); // 3 features
+    v4_raw.extend_from_slice(&[
+        meshcore_protocol::mcrs::FEAT_PEER_DATA, 1,
+        meshcore_protocol::mcrs::FEAT_ALERTS, 1,
+        meshcore_protocol::mcrs::FEAT_ALERT_PIEZO, 1,
+    ]);
+    let v4 = read_mcrs_info(&v4_raw).unwrap();
+    assert_eq!(v4.version, 4);
+    assert_eq!(v4.counter, 42);
+    assert_eq!(v4.product_version, "ommesh-fw 1");
+    assert_eq!(v4.features.len(), 3);
+    assert!(v4.has_feature(meshcore_protocol::mcrs::FEAT_ALERTS, 1));
+    assert!(v4.has_feature(meshcore_protocol::mcrs::FEAT_ALERT_PIEZO, 1));
+    assert!(!v4.has_feature(meshcore_protocol::mcrs::FEAT_ALERT_EXT_LED, 1));
+    assert!(has_mcrs_cap(Some(&v4), CAP_PEER_DATA));
 
     let body = encode_send_peer_data_body(&[1, 2, 3, 4, 5, 6], 256, &[9, 8], 0, 1000).unwrap();
     assert_eq!(body.len(), 1 + 4 + 6 + 2 + 2);
@@ -245,4 +267,38 @@ fn packet_and_peer_helpers() {
     assert_eq!(peer_entry("r:ch:0", &[1, 2]).unwrap()[0], PEER);
     let mark = ReadMark { timestamp: 123, hash: text_hash("hi") };
     assert_eq!(read_mark_of(&read_mark_value(mark)), Some(mark));
+}
+
+#[test]
+fn device_query_mcrs_probe_recognizes_only_expected_firmware_hints() {
+    use meshcore_protocol::mcrs::should_probe_mcrs_info;
+    for version in [
+        "v1.17.1-rs",
+        "v1.18.0-rs ",
+        "ommesh-fw",
+        "ommesh-fw 1",
+        "ommesh-fw D325",
+        "ommesh-fw D328",
+        "ommesh-fw-D328",
+        "Ommesh-FW D328",
+        "ommesh-fw D320-rs",
+        "ommesh-fw D320LBTW-r",
+        "ommesh-fw D320LBTWXY",
+    ] {
+        assert!(is_meshcore_rs_version(Some(version)), "{version}");
+        assert!(should_probe_mcrs_info(version), "{version}");
+    }
+    for version in [
+        "",
+        "v1.17.1",
+        "v1.18.0",
+        "v1.18.0-81dbae5",
+        "MeshCore v1.19",
+        "MeshCore D320LBTW-r",
+        "ommesh-fwfoo",
+        "custom ommesh-fw D325",
+    ] {
+        assert!(!is_meshcore_rs_version(Some(version)), "{version}");
+        assert!(!should_probe_mcrs_info(version), "{version}");
+    }
 }

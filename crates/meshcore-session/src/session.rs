@@ -27,9 +27,10 @@ use meshcore_protocol::{
     group::{group_data_payload, group_text_payload, heard_group_text_payload, relays_audible},
     lpp::{LppReading, LPP_CHANNEL_SELF},
     mcrs::{
-        encode_send_peer_data_body, has_mcrs_cap, is_meshcore_rs_version, read_mcrs_info,
+        encode_send_peer_data_body, has_mcrs_cap, read_mcrs_info, should_probe_mcrs_info,
         read_peer_data_frame, read_peer_data_sent, McrsInfo, CAP_PEER_DATA, SUB_INFO,
-        SUB_PEER_DATA_WAITING, SUB_SEND_PEER_DATA, SUB_SYNC_PEER_DATA, CAP_TX_QUEUE, SUB_TX_QUEUE, SUB_TX_QUEUE_SEND,
+        SUB_PEER_DATA_WAITING, SUB_SEND_PEER_DATA, SUB_SYNC_PEER_DATA,
+        FEAT_TX_QUEUE, ROLE_COMPANION, SUB_TX_QUEUE, SUB_TX_QUEUE_SEND,
         TX_QUEUE_WAITING, TX_QUEUE_SENT, TX_QUEUE_EXPIRED, TX_QUEUE_FAILED,
     },
     packet::{
@@ -64,6 +65,10 @@ use crate::peer_data_guard::{
 use crate::routing_engine::{
     RoutingCmd, RoutingCtx, RoutingEngine, RoutingStats, RoutingTimerToken,
 };
+
+#[path = "companion_alerts.rs"]
+mod companion_alerts;
+pub use companion_alerts::AlertStatus;
 
 pub fn contact_conversation(key_hex: &str) -> String {
     format!("c:{}", key_hex.to_ascii_lowercase())
@@ -593,6 +598,8 @@ pub struct RegionSurveySnapshot {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MetaSnapshot {
+    #[serde(default, skip_deserializing)]
+    pub alerts: AlertStatus,
     /// Live response generations, not saved acknowledgements or device capabilities.
     #[serde(default, skip_deserializing)]
     pub radio_self_reads: u64,
@@ -704,6 +711,7 @@ pub struct MetaSnapshot {
 impl Default for MetaSnapshot {
     fn default() -> Self {
         Self {
+            alerts: Default::default(),
             radio_self_reads: 0,
             radio_device_reads: 0,
             status: SessionStatus::Disconnected,
@@ -1146,8 +1154,17 @@ enum QuietCliKind {
     WifiSetSsid { ssid: String, password: String },
     WifiSetPwd { ssid: String },
     WifiSetEnabled { on: bool },
-    TzGet { target_hours: i32 },
-    TzSet { target_hours: i32 },
+    TzGet { phone_offset_min: i32 },
+    TzSet { target_min: i32 },
+    TzVerify { target_min: i32 },
+    AlertGet { link: u32 },
+    AlertSet {
+        link: u32,
+        expected_profile: Option<[u8; 7]>,
+        expected_reminder: Option<u16>,
+    },
+    AlertPreview { link: u32 },
+    AlertStop { link: u32 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1242,7 +1259,8 @@ enum PendingOp {
     SendReaction {
         conversation: String,
         message_id: String,
-        prev_reactions: Vec<ReactionRecord>,
+        prev_own: Option<ReactionRecord>,
+        sent_emoji: String,
         watch_channel: Option<(u8, String, Vec<u8>)>,
     },
     SendAdvert,
@@ -1349,7 +1367,7 @@ const MAX_AIR_PACKETS: usize = 80;
 const CONSOLE_LIMIT: usize = 200;
 const REACTION_WAIT_MS: i64 = 60_000;
 const MAX_PENDING_REACTIONS: usize = 64;
-const REACTION_REACH: usize = 200;
+const REACTION_REACH: usize = 2000;
 const MAX_SEEN_PEER_DATA: usize = 256;
 const MAX_PEER_DATA_DEFERS: u8 = 6;
 const REGION_ANSWER_BYTES: usize = 48;
@@ -1511,7 +1529,6 @@ struct RadioQueuedText {
     token: u32,
     deadline: i64,
     completion: Option<(PendingOp, Vec<Frame>)>,
-    early_ack: Option<(u32, u32)>,
 }
 
 // A radio confirmation contains only a short tag, not a contact or message ID.
@@ -1562,6 +1579,7 @@ fn claim_ack(owners: &mut AckOwners, tag: u32, active_peer_matches: usize) -> Ac
 }
 
 pub struct MeshSession {
+    alerts: AlertStatus,
     radio_self_reads: u64,
     radio_device_reads: u64,
     app_name: String,
@@ -1618,6 +1636,9 @@ pub struct MeshSession {
     active_resync: Option<ActiveResync>,
     removed_contacts: BTreeMap<String, RemovedContactRecord>,
     wifi_state: Option<RadioWifiRecord>,
+    wifi_pending_since_ms: Option<i64>,
+    wifi_pending_uptime: Option<(i64, u32)>,
+    wifi_pending_disconnected: bool,
     sensor_series: BTreeMap<String, SensorSeriesRecord>,
     sensor_watches: BTreeMap<String, SensorWatchRecord>,
     contacts_cursor: u32,
@@ -1650,6 +1671,7 @@ pub struct MeshSession {
     error: Option<String>,
     pending: HashMap<RequestId, PendingOp>,
     ack_owners: AckOwners,
+    incoming_fingerprints: HashMap<String, HashSet<(u32, u64)>>,
     peer_data_guard: PeerDataGuard,
     peer_data_in_flight: HashMap<String, OutboundPeerData>,
     peer_data_queues: HashMap<String, VecDeque<OutboundPeerData>>,
@@ -1666,6 +1688,7 @@ pub struct MeshSession {
     next_tag: u32,
     cli_tag: u8,
     draining_messages: bool,
+    message_check_pending: bool,
     draining_peer_data: bool,
     sync_channels_remaining: u8,
     probed_empty_channels: HashSet<u8>,
@@ -1682,6 +1705,7 @@ pub struct MeshSession {
 impl MeshSession {
     pub fn new(app_name: impl Into<String>) -> Self {
         Self {
+            alerts: Default::default(),
             radio_self_reads: 0,
             radio_device_reads: 0,
             app_name: app_name.into(),
@@ -1738,6 +1762,9 @@ impl MeshSession {
             active_resync: None,
             removed_contacts: BTreeMap::new(),
             wifi_state: None,
+            wifi_pending_since_ms: None,
+            wifi_pending_uptime: None,
+            wifi_pending_disconnected: false,
             sensor_series: BTreeMap::new(),
             sensor_watches: BTreeMap::new(),
             contacts_cursor: 0,
@@ -1770,6 +1797,7 @@ impl MeshSession {
             error: None,
             pending: HashMap::new(),
             ack_owners: AckOwners::new(),
+            incoming_fingerprints: HashMap::new(),
             peer_data_guard: PeerDataGuard::default(),
             peer_data_in_flight: HashMap::new(),
             peer_data_queues: HashMap::new(),
@@ -1786,6 +1814,7 @@ impl MeshSession {
             next_tag: 1,
             cli_tag: 0x42,
             draining_messages: false,
+            message_check_pending: false,
             draining_peer_data: false,
             sync_channels_remaining: 0,
             probed_empty_channels: HashSet::new(),
@@ -1869,6 +1898,7 @@ impl MeshSession {
     }
 
     pub fn restore(&mut self, snapshot: SessionSnapshot) {
+        self.alerts = Default::default();
         self.verified_channels.clear();
         self.self_info = snapshot.self_info;
         if let Some(ref si) = self.self_info {
@@ -1887,6 +1917,7 @@ impl MeshSession {
         }
         self.messages = snapshot.messages;
         self.ack_owners.clear();
+        self.incoming_fingerprints.clear();
         for (conv, list) in self.messages.iter_mut() {
             for msg in list.iter_mut() {
                 if msg.status == MessageStatus::Sending {
@@ -1896,6 +1927,12 @@ impl MeshSession {
                     }
                 }
                 index_message_acks(&mut self.ack_owners, conv, msg);
+                if let Some(fp) = incoming_message_fingerprint(conv, msg) {
+                    self.incoming_fingerprints
+                        .entry(conv.clone())
+                        .or_default()
+                        .insert(fp);
+                }
                 msg.next_retry_at = None;
             }
         }
@@ -1986,6 +2023,12 @@ impl MeshSession {
                 if !dst.iter().any(|existing| existing.id == m.id) {
                     out.push(SessionEffect::MessageAdded { message: m.clone() });
                     index_message_acks(&mut self.ack_owners, &conv, &m);
+                    if let Some(fp) = incoming_message_fingerprint(&conv, &m) {
+                        self.incoming_fingerprints
+                            .entry(conv.clone())
+                            .or_default()
+                            .insert(fp);
+                    }
                     dst.push(m);
                 }
             }
@@ -2054,6 +2097,7 @@ impl MeshSession {
         let channels: Vec<ChannelRecord> = self.channels.values().cloned().collect();
         let (unread_reaction_counts, unread_reaction_msg_ids) = self.compute_unread_reactions();
         MetaSnapshot {
+            alerts: self.alerts.clone(),
             radio_self_reads: self.radio_self_reads,
             radio_device_reads: self.radio_device_reads,
             status: self.status,
@@ -2194,6 +2238,7 @@ impl MeshSession {
         self.remote_active = None;
         self.remote_timer_id = None;
         self.mcrs = None;
+        self.alerts = Default::default();
         self.flood_region_loaded = false;
         self.cleared_temp_flood_scope = false;
         self.active_region_survey = None;
@@ -2224,10 +2269,14 @@ impl MeshSession {
         }
         self.who_hears.listening = false;
         self.draining_messages = false;
+        self.message_check_pending = false;
         self.draining_peer_data = false;
         self.sync_channels_remaining = 0;
         self.probed_empty_channels.clear();
         self.verified_channels.clear();
+        if self.wifi_state.as_ref().is_some_and(|w| w.pending) {
+            self.wifi_pending_disconnected = true;
+        }
         self.peer = None;
         self.peer_keeping = None;
         self.peer_ready_emitted = false;
@@ -2257,9 +2306,45 @@ impl MeshSession {
         out
     }
 
+    // on_close fails both the in-flight request and everything behind it.
+    // Only first attempts still inside the FIFO can safely return to the
+    // outbox. The next link must verify the original channel key again.
+    fn requeue_unsent_channels(&mut self, client: &MeshCoreClient, out: &mut Vec<SessionEffect>) {
+        let mut unsent = HashSet::new();
+        for id in client.unsent_ids() {
+            let Some(PendingOp::SendChannel { conversation, message_id }) = self.pending.get(&id) else {
+                continue;
+            };
+            let Some(row) = self.messages.get_mut(conversation)
+                .and_then(|rows| rows.iter_mut().rev().find(|row| row.id == *message_id))
+            else {
+                continue;
+            };
+            if row.direction != MessageDirection::Out || row.status != MessageStatus::Sending
+                || row.attempt != 0 || row.channel_fingerprint.is_none() || !row.echoes.is_empty()
+            {
+                continue;
+            }
+            row.status = MessageStatus::Queued;
+            row.error = Some("Waiting for the radio to confirm the channel.".into());
+            // The local FIFO never handed this request to the radio. A new
+            // token is assigned only after the next link verifies the channel.
+            self.radio_queued_text.remove(message_id);
+            unsent.insert(row.id.clone());
+            out.push(SessionEffect::MessageUpdated { message: row.clone() });
+            self.pending.remove(&id);
+        }
+        if !unsent.is_empty() {
+            self.echo_watch.retain(|_, entry| !unsent.contains(&entry.message_id));
+            self.echo_watch_order.retain(|key| self.echo_watch.contains_key(key));
+            out.push(SessionEffect::PersistRequired);
+        }
+    }
+
     pub fn disconnect(&mut self, reason: Option<String>, now_ms: i64) -> Vec<SessionEffect> {
         let mut out = Vec::new();
         if let Some(mut client) = self.client.take() {
+            self.requeue_unsent_channels(&client, &mut out);
             let client_effects = client.on_close(reason.clone());
             self.translate_client_effects(client_effects, now_ms, &mut out);
         }
@@ -2275,6 +2360,7 @@ impl MeshSession {
         self.remote_active = None;
         self.remote_timer_id = None;
         self.mcrs = None;
+        self.alerts = Default::default();
         self.flood_region_loaded = false;
         self.cleared_temp_flood_scope = false;
         self.active_region_survey = None;
@@ -2312,10 +2398,14 @@ impl MeshSession {
         }
         self.who_hears.listening = false;
         self.draining_messages = false;
+        self.message_check_pending = false;
         self.draining_peer_data = false;
         self.sync_channels_remaining = 0;
         self.probed_empty_channels.clear();
         self.verified_channels.clear();
+        if self.wifi_state.as_ref().is_some_and(|w| w.pending) {
+            self.wifi_pending_disconnected = true;
+        }
         self.peer = None;
         self.peer_keeping = None;
         self.peer_ready_emitted = false;
@@ -2376,6 +2466,7 @@ impl MeshSession {
         self.self_info = None;
         self.device_info = None;
         self.mcrs = None;
+        self.alerts = Default::default();
         self.battery = None;
         self.contacts.clear();
         self.channels.clear();
@@ -2417,6 +2508,9 @@ impl MeshSession {
         self.active_resync = None;
         self.removed_contacts.clear();
         self.wifi_state = None;
+        self.wifi_pending_since_ms = None;
+        self.wifi_pending_uptime = None;
+        self.wifi_pending_disconnected = false;
         self.sensor_series.clear();
         self.sensor_watches.clear();
         self.contacts_cursor = 0;
@@ -2428,6 +2522,7 @@ impl MeshSession {
         self.reaction_watch.clear();
         self.reaction_watch_order.clear();
         self.ack_owners.clear();
+        self.incoming_fingerprints.clear();
         self.pending_reactions.clear();
         self.focused = None;
         self.error = None;
@@ -3313,6 +3408,9 @@ impl MeshSession {
         for (conv, msg_id) in held_retries {
             self.execute_auto_retry(&conv, &msg_id, now_ms, out);
         }
+        if self.wifi_state.as_ref().is_some_and(|w| w.pending) {
+            self.enqueue_stats_core_if_idle(now_ms, out);
+        }
     }
 
     fn channel_fingerprint(&self, index: u8) -> Option<String> {
@@ -3954,6 +4052,7 @@ impl MeshSession {
     pub fn delete_conversation(&mut self, conversation: &str) -> Vec<SessionEffect> {
         let mut out = Vec::new();
         let removed_msgs = self.messages.remove(conversation).is_some();
+        self.incoming_fingerprints.remove(conversation);
         let removed_unread = self.unread.remove(conversation).is_some();
         self.marks_told.remove(conversation);
         self.pending_marks.remove(conversation);
@@ -4365,19 +4464,21 @@ impl MeshSession {
             return out;
         };
 
-        let Some((target_hash, can_react, prev_reactions, existing_same)) = self
+        let Some((target_hash, can_react, prev_own, existing_same)) = self
             .messages
             .get(conversation)
             .and_then(|list| list.iter().find(|m| m.id == message_id))
             .map(|msg| {
-                let same = msg
+                let prev_own = msg
                     .reactions
                     .iter()
-                    .any(|r| (r.mine || r.by == me) && r.emoji == emoji);
+                    .find(|r| r.mine || r.by == me)
+                    .cloned();
+                let same = prev_own.as_ref().is_some_and(|r| r.emoji == emoji);
                 (
                     message_hash(&msg.text, msg.timestamp),
                     self.can_react_to(conversation, msg),
-                    msg.reactions.clone(),
+                    prev_own,
                     same,
                 )
             })
@@ -4506,7 +4607,8 @@ impl MeshSession {
                     PendingOp::SendReaction {
                         conversation: conversation.to_string(),
                         message_id: message_id.to_string(),
-                        prev_reactions,
+                        prev_own,
+                        sent_emoji: wire_emoji.to_string(),
                         watch_channel,
                     },
                     now_ms,
@@ -4520,7 +4622,8 @@ impl MeshSession {
                 PendingOp::SendReaction {
                     conversation: conversation.to_string(),
                     message_id: message_id.to_string(),
-                    prev_reactions,
+                    prev_own,
+                    sent_emoji: wire_emoji.to_string(),
                     watch_channel: None,
                 },
             );
@@ -5616,15 +5719,19 @@ impl MeshSession {
         out
     }
 
-    /// Syncs the radio's screen timezone offset (`tz.offset`, whole hours -12..=+14, MeshCore 1.18)
-    /// when it differs from `tz_offset_min` (e.g. +360 for UTC+6).
+    /// Syncs the radio's screen timezone (not its UTC clock). Fractional-capable
+    /// radios use quarter hours; legacy integer replies retain whole-hour rounding.
     pub fn sync_time_zone(&mut self, tz_offset_min: i32, now_ms: i64) -> Vec<SessionEffect> {
         let mut out = Vec::new();
         if !self.has_own_cli() {
             return out;
         }
-        let target_hours = ((tz_offset_min as f64 / 60.0).round() as i32).clamp(-12, 14);
-        self.enqueue_quiet_cli("get tz.offset", QuietCliKind::TzGet { target_hours }, now_ms, &mut out);
+        self.enqueue_quiet_cli(
+            "get tz.offset",
+            QuietCliKind::TzGet { phone_offset_min: tz_offset_min.clamp(-720, 840) },
+            now_ms,
+            &mut out,
+        );
         out
     }
 
@@ -5791,8 +5898,89 @@ impl MeshSession {
             }
             return out;
         }
+        if self.wifi_state.as_ref().is_some_and(|w| w.pending) && self.wifi_pending_disconnected {
+            self.enqueue_stats_core_if_idle(now_ms, &mut out);
+        }
         self.enqueue_quiet_cli("get wifi.ssid", QuietCliKind::WifiSsid, now_ms, &mut out);
         out
+    }
+
+    fn enqueue_stats_core_if_idle(&mut self, now_ms: i64, out: &mut Vec<SessionEffect>) {
+        if self
+            .pending
+            .values()
+            .any(|op| matches!(op, PendingOp::GetStatsCore))
+        {
+            return;
+        }
+        let Some(client) = self.client.as_mut() else {
+            return;
+        };
+        let (id, effs) = client.enqueue(RequestSpec::one(
+            "getStatsCore",
+            commands::get_stats(STATS_TYPE_CORE),
+            FrameKind::StatsCore,
+        ));
+        self.pending.insert(id, PendingOp::GetStatsCore);
+        self.translate_client_effects(effs, now_ms, out);
+    }
+
+    fn mark_wifi_pending(&mut self, now_ms: i64, out: &mut Vec<SessionEffect>) {
+        self.wifi_pending_since_ms = Some(now_ms);
+        self.wifi_pending_disconnected = false;
+        self.wifi_pending_uptime = self
+            .own_stats
+            .uptime_secs
+            .and_then(|u| (self.own_stats.at_ms > 0).then_some((self.own_stats.at_ms, u)));
+        self.enqueue_stats_core_if_idle(now_ms, out);
+    }
+
+    fn check_wifi_reboot_confirmed(
+        &mut self,
+        now_ms: i64,
+        uptime_secs: u32,
+        out: &mut Vec<SessionEffect>,
+    ) -> bool {
+        if !self.wifi_state.as_ref().is_some_and(|w| w.pending) {
+            return false;
+        }
+        let since_ms = self.wifi_pending_since_ms.unwrap_or(now_ms);
+        let elapsed_since_change_secs = ((now_ms - since_ms).max(0) / 1000) as u64;
+        let confirmed = match self.wifi_pending_uptime {
+            Some((base_ms, base_uptime)) if now_ms >= base_ms => {
+                let elapsed_since_base_secs = ((now_ms - base_ms) / 1000) as u64;
+                let expected = u64::from(base_uptime) + elapsed_since_base_secs;
+                let uptime_dropped = u64::from(uptime_secs) < u64::from(base_uptime)
+                    || u64::from(uptime_secs) + 5 < expected;
+                uptime_dropped && u64::from(uptime_secs) <= elapsed_since_change_secs + 5
+            }
+            Some(_) => false,
+            None => {
+                if !self.wifi_pending_disconnected {
+                    self.wifi_pending_uptime = Some((now_ms, uptime_secs));
+                    false
+                } else {
+                    elapsed_since_change_secs >= 3
+                        && u64::from(uptime_secs) + 2 < elapsed_since_change_secs
+                }
+            }
+        };
+        if confirmed {
+            if let Some(w) = self.wifi_state.as_mut() {
+                w.pending = false;
+            }
+            self.wifi_pending_since_ms = None;
+            self.wifi_pending_uptime = None;
+            self.wifi_pending_disconnected = false;
+            if self.has_own_cli() {
+                self.enqueue_quiet_cli("get wifi.ssid", QuietCliKind::WifiSsid, now_ms, out);
+            }
+            return true;
+        }
+        if !self.wifi_pending_disconnected {
+            self.wifi_pending_uptime = Some((now_ms, uptime_secs));
+        }
+        false
     }
 
     /// Reads the radio's Wi-Fi password (`get wifi.pwd`, MeshCore 1.18) into `wifi_state.password`.
@@ -7728,11 +7916,7 @@ impl MeshSession {
                     TX_QUEUE_SENT => {
                         if let Some(wait) = self.radio_queued_text.remove(&message_id) {
                             if let Some((op, frames)) = wait.completion {
-                                let result = self.handle_completed(op, frames, now_ms, out);
-                                if let Some((ack_tag, round_trip_ms)) = wait.early_ack {
-                                    self.handle_push(Frame::SendConfirmed { ack_tag, round_trip_ms }, now_ms, out);
-                                }
-                                return result;
+                                return self.handle_completed(op, frames, now_ms, out);
                             }
                         }
                     }
@@ -7744,6 +7928,7 @@ impl MeshSession {
             }
             PendingOp::AppStart => {
                 if let Some(Frame::SelfInfo { info }) = frames.into_iter().next() {
+                    self.alerts_link_started();
                     let rec = SelfInfoRecord::from(&info);
                     let pk = rec.public_key.clone();
                     self.self_info = Some(rec);
@@ -7760,7 +7945,8 @@ impl MeshSession {
             PendingOp::DeviceQuery => {
                 if let Some(Frame::DeviceInfo { info }) = frames.into_iter().next() {
                     let max_channels = info.max_channels.clamp(1, 64);
-                    let is_mcrs = is_meshcore_rs_version(Some(&info.firmware_version));
+                    let is_mcrs = should_probe_mcrs_info(&info.firmware_version);
+                    if !is_mcrs { self.alerts_discovered(None); }
                     self.device_info = Some(info);
                     if is_mcrs {
                         if let Some(client) = self.client.as_mut() {
@@ -7878,12 +8064,15 @@ impl MeshSession {
             }
             PendingOp::SyncNextMessage => {
                 let Some(frame) = frames.into_iter().next() else {
-                    self.draining_messages = false;
+                    self.finish_message_drain(now_ms, out);
                     return (false, false);
                 };
                 match frame {
                     Frame::NoMoreMessages => {
-                        self.draining_messages = false;
+                        self.finish_message_drain(now_ms, out);
+                        if self.draining_messages {
+                            return (false, false);
+                        }
                         // Clear any temporary per-channel flood scope left behind by a dropped link.
                         if !self.cleared_temp_flood_scope
                             && self
@@ -8836,7 +9025,8 @@ impl MeshSession {
                 if let Some(Frame::StatsCore { uptime_secs, .. }) = frames.into_iter().next() {
                     self.own_stats.uptime_secs = Some(uptime_secs);
                     self.own_stats.at_ms = now_ms;
-                    return (true, false);
+                    let cleared = self.check_wifi_reboot_confirmed(now_ms, uptime_secs, out);
+                    return (true, cleared);
                 }
                 (false, false)
             }
@@ -8882,6 +9072,7 @@ impl MeshSession {
                 if let Some(Frame::Mcrs { payload, .. }) = frames.into_iter().next() {
                     if let Some(info) = read_mcrs_info(&payload) {
                         let supports_pd = has_mcrs_cap(Some(&info), CAP_PEER_DATA);
+                        self.alerts_discovered(Some(&info));
                         self.mcrs = Some(info);
                         if supports_pd && !self.draining_peer_data {
                             self.draining_peer_data = true;
@@ -8890,7 +9081,8 @@ impl MeshSession {
                         return (true, true);
                     }
                 }
-                (false, false)
+                self.alerts_discovery_failed();
+                (true, false)
             }
             PendingOp::SyncPeerData => {
                 if let Some(Frame::Mcrs { payload, .. }) = frames.into_iter().next() {
@@ -8970,7 +9162,8 @@ impl MeshSession {
             }
             PendingOp::ResyncDevice => {
                 if let Some(Frame::DeviceInfo { info }) = frames.into_iter().next() {
-                    let is_mcrs = is_meshcore_rs_version(Some(&info.firmware_version));
+                    let is_mcrs = should_probe_mcrs_info(&info.firmware_version);
+                    if !is_mcrs { self.alerts_discovered(None); }
                     let has_repeat = info.repeat_enabled.is_some();
                     let fw = info.firmware_ver_code;
                     self.device_info = Some(info);
@@ -9102,6 +9295,7 @@ impl MeshSession {
                         text,
                         ..
                     } => {
+                        self.note_peer_taken();
                         if txt_type == TXT_TYPE_CLI_DATA {
                             self.ingest_contact_cli_data(sender_prefix, text, timestamp, now_ms, out);
                         } else {
@@ -9131,6 +9325,7 @@ impl MeshSession {
                         text,
                         ..
                     } => {
+                        self.note_peer_taken();
                         self.ingest_channel_message(
                             channel_index,
                             text,
@@ -9153,6 +9348,7 @@ impl MeshSession {
                         data,
                         ..
                     } => {
+                        self.note_peer_taken();
                         self.ensure_channel_fetched(channel_index, now_ms, out);
                         if data_type == REACTION_DATA_TYPE {
                             if let Some(r) = decode_reaction(&data) {
@@ -9217,7 +9413,13 @@ impl MeshSession {
         out: &mut Vec<SessionEffect>,
     ) -> (bool, bool) {
         let is_timeout = matches!(error, ClientError::Timeout { .. });
-        let msg = error.to_string();
+        let msg = if matches!(op, PendingOp::SendChannel { .. })
+            && matches!(error, ClientError::TransportClosed { .. } | ClientError::Timeout { .. })
+        {
+            format!("{error} (delivery unknown, retrying may send a duplicate)")
+        } else {
+            error.to_string()
+        };
         match op {
             PendingOp::RadioQueueStatus { message_id, token } => {
                 if self.radio_queued_text.get(&message_id).is_some_and(|w| w.token == token) {
@@ -9231,6 +9433,7 @@ impl MeshSession {
                 (true, false)
             }
             PendingOp::DeviceQuery => {
+                self.alerts_discovery_failed();
                 // Older firmware may not answer deviceQuery; continue syncing with default channels.
                 self.enqueue_channels_and_sync(DEFAULT_MAX_CHANNELS, now_ms, out);
                 if self.status == SessionStatus::Syncing
@@ -9268,7 +9471,7 @@ impl MeshSession {
                 (false, false)
             }
             PendingOp::SyncNextMessage => {
-                self.draining_messages = false;
+                self.finish_message_drain(now_ms, out);
                 (false, false)
             }
             PendingOp::SendDirect {
@@ -9302,14 +9505,34 @@ impl MeshSession {
             PendingOp::SendReaction {
                 conversation,
                 message_id,
-                prev_reactions,
+                prev_own,
+                sent_emoji,
                 ..
             } => {
+                let me = self
+                    .self_info
+                    .as_ref()
+                    .map(|s| s.name.as_str())
+                    .unwrap_or("");
                 if let Some(list) = self.messages.get_mut(&conversation) {
                     if let Some(m) = list.iter_mut().rev().find(|m| m.id == message_id) {
-                        m.reactions = prev_reactions;
-                        out.push(SessionEffect::MessageUpdated { message: m.clone() });
-                        out.push(SessionEffect::StateChanged);
+                        let still_matches = match m
+                            .reactions
+                            .iter()
+                            .find(|r| r.mine || (!me.is_empty() && r.by == me))
+                        {
+                            Some(cur) => !sent_emoji.is_empty() && cur.emoji == sent_emoji,
+                            None => sent_emoji.is_empty(),
+                        };
+                        if still_matches {
+                            m.reactions
+                                .retain(|r| !(r.mine || (!me.is_empty() && r.by == me)));
+                            if let Some(prev) = prev_own {
+                                m.reactions.push(prev);
+                            }
+                            out.push(SessionEffect::MessageUpdated { message: m.clone() });
+                            out.push(SessionEffect::StateChanged);
+                        }
                     }
                 }
                 out.push(SessionEffect::Log {
@@ -9427,7 +9650,7 @@ impl MeshSession {
                 );
                 (false, false)
             }
-            PendingOp::GetMcrsInfo => (false, false),
+            PendingOp::GetMcrsInfo => { self.alerts_discovery_failed(); (true,false) },
             PendingOp::GetDefaultFloodScope => {
                 self.flood_region = None;
                 self.flood_region_loaded = false;
@@ -9601,10 +9824,11 @@ impl MeshSession {
     ) -> (bool, bool) {
         match frame {
             Frame::MsgWaiting => {
-                // During Connecting, handshake hasn't queued GetContacts yet;
-                // enqueue_channels_and_sync will drain all waiting messages once contacts are synced.
-                if self.status != SessionStatus::Connecting && !self.draining_messages {
-                    self.draining_messages = true;
+                // A notification can race an empty reply already on its way from the radio.
+                // Coalesce the burst; a normal continuation also satisfies this check.
+                if self.draining_messages {
+                    self.message_check_pending = true;
+                } else {
                     self.enqueue_sync_next(now_ms, out);
                 }
                 (false, false)
@@ -9655,18 +9879,6 @@ impl MeshSession {
             } => {
                 let peer_matches = self.peer_data_in_flight.values()
                     .filter(|entry| entry.ack_tags.contains(&ack_tag)).take(2).count();
-                if peer_matches == 0 {
-                    if let Some(Some((_, id))) = self.ack_owners.get(&ack_tag) {
-                        if let Some(wait) = self.radio_queued_text.get_mut(id) {
-                            if wait.completion.as_ref().and_then(|(_, frames)| frames.first())
-                                .is_some_and(|frame| matches!(frame, Frame::Sent { ack_tag: tag, .. } if *tag == ack_tag))
-                            {
-                                wait.early_ack = Some((ack_tag, round_trip_ms));
-                                return (false, false);
-                            }
-                        }
-                    }
-                }
                 let (conv, msg_id) = match claim_ack(&mut self.ack_owners, ack_tag, peer_matches) {
                     AckRecipient::Ignore => return (false, false),
                     AckRecipient::PeerData => {
@@ -9675,6 +9887,13 @@ impl MeshSession {
                     }
                     AckRecipient::Message(conv, id) => (conv, id),
                 };
+                // A matched confirmation can beat the next status poll. Commit
+                // the send metadata now so a link loss cannot lose the ACK.
+                if let Some(wait) = self.radio_queued_text.remove(&msg_id) {
+                    if let Some((op, frames)) = wait.completion {
+                        self.handle_completed(op, frames, now_ms, out);
+                    }
+                }
                 let Some(msg) = self.messages.get_mut(&conv)
                     .and_then(|list| list.iter_mut().rev().find(|m| m.id == msg_id)) else {
                     return (false, false);
@@ -10477,10 +10696,23 @@ impl MeshSession {
         self.translate_client_effects(eff, now_ms, out);
     }
 
+    fn finish_message_drain(&mut self, now_ms: i64, out: &mut Vec<SessionEffect>) {
+        self.draining_messages = false;
+        if std::mem::take(&mut self.message_check_pending) {
+            self.enqueue_sync_next(now_ms, out);
+        }
+    }
+
     fn enqueue_sync_next(&mut self, now_ms: i64, out: &mut Vec<SessionEffect>) {
-        let Some(client) = self.client.as_mut() else {
+        // The initial handshake schedules its own drain after the contact and channel reads.
+        if !matches!(self.status, SessionStatus::Syncing | SessionStatus::Ready) {
+            return;
+        }
+        let Some(client) = self.client.as_mut().filter(|c| !c.is_closed()) else {
             return;
         };
+        self.draining_messages = true;
+        self.message_check_pending = false;
         let (id, eff) = client.enqueue_sync_next_message();
         self.pending.insert(id, PendingOp::SyncNextMessage);
         self.translate_client_effects(eff, now_ms, out);
@@ -12222,6 +12454,7 @@ impl MeshSession {
                             password: None,
                         });
                     }
+                    self.mark_wifi_pending(now_ms, out);
                     return (true, false);
                 }
                 (false, false)
@@ -12247,34 +12480,45 @@ impl MeshSession {
                             password: None,
                         });
                     }
+                    self.mark_wifi_pending(now_ms, out);
                     return (true, false);
                 }
                 (false, false)
             }
-            QuietCliKind::TzGet { target_hours } => {
-                if let Some(raw) = reply {
-                    let val = extract_cli_value(&raw);
-                    if let Ok(theirs) = val.parse::<i32>() {
-                        if theirs != target_hours {
-                            let cmd = format!("set tz.offset {target_hours}");
-                            self.enqueue_quiet_cli(
-                                &cmd,
-                                QuietCliKind::TzSet { target_hours },
-                                now_ms,
-                                out,
-                            );
-                        }
+            QuietCliKind::TzGet { phone_offset_min } => {
+                if let Some((current_min, supports_quarters)) = reply.as_deref().and_then(parse_timezone_reply) {
+                    let step = if supports_quarters { 15 } else { 60 };
+                    let target_min = ((f64::from(phone_offset_min) / f64::from(step)).round() as i32) * step;
+                    if current_min != target_min {
+                        let cmd = format!("set tz.offset {}", format_timezone_hours(target_min));
+                        self.enqueue_quiet_cli(&cmd, QuietCliKind::TzSet { target_min }, now_ms, out);
                     }
                 }
                 (false, false)
             }
-            QuietCliKind::TzSet { target_hours } => {
-                if reply.is_some() {
-                    out.push(SessionEffect::Log {
-                        line: format!("radio time zone set to {target_hours} h"),
-                    });
+            QuietCliKind::TzSet { target_min } => {
+                if reply.as_deref().is_some_and(|raw| extract_cli_value(raw).eq_ignore_ascii_case("OK")) {
+                    self.enqueue_quiet_cli("get tz.offset", QuietCliKind::TzVerify { target_min }, now_ms, out);
+                } else {
+                    out.push(SessionEffect::Log { line: "radio time zone update not accepted".into() });
                 }
                 (false, false)
+            }
+            QuietCliKind::TzVerify { target_min } => {
+                let current = reply.as_deref().and_then(parse_timezone_reply).map(|(minutes, _)| minutes);
+                let line = if current == Some(target_min) {
+                    format!("radio time zone set to {} h", format_timezone_hours(target_min))
+                } else {
+                    "radio time zone update not confirmed".into()
+                };
+                out.push(SessionEffect::Log { line });
+                (false, false)
+            }
+            kind @ (QuietCliKind::AlertGet { .. }
+            | QuietCliKind::AlertSet { .. }
+            | QuietCliKind::AlertPreview { .. }
+            | QuietCliKind::AlertStop { .. }) => {
+                self.handle_alert_quiet_cli(kind, reply, now_ms, out)
             }
         }
     }
@@ -12495,6 +12739,29 @@ impl MeshSession {
                 Some(name.to_string())
             }
         };
+        // A sender that heard no acknowledgement sends the same message again,
+        // stamp and all, and the radio hands up every copy that arrives; a phone's
+        // relay also hands a message again when it was not told it was saved.
+        let fp = incoming_fingerprint(timestamp, room_author_prefix.as_deref(), &text);
+        if self
+            .incoming_fingerprints
+            .get(&conversation)
+            .is_some_and(|set| set.contains(&fp))
+            && self.messages.get(&conversation).is_some_and(|list| {
+                list.iter().rev().any(|m| {
+                    m.timestamp == timestamp
+                        && m.direction == MessageDirection::In
+                        && m.room_author_prefix == room_author_prefix
+                        && m.text == text
+                })
+            })
+        {
+            let who = sender_name.as_deref().unwrap_or(&prefix_hex);
+            out.push(SessionEffect::Log {
+                line: format!("another copy of a message from {who}, sent again"),
+            });
+            return false;
+        }
         let id = self.alloc_msg_id(now_ms);
         let record = MessageRecord {
             room_author_prefix,
@@ -12529,6 +12796,10 @@ impl MeshSession {
             .entry(conversation.clone())
             .or_default()
             .push(record.clone());
+        self.incoming_fingerprints
+            .entry(conversation.clone())
+            .or_default()
+            .insert(fp);
         out.push(SessionEffect::MessageAdded { message: record });
         self.record_incoming_unread(&conversation, out);
         self.check_pending_read_mark(&conversation, timestamp, &msg_text, now_ms, out);
@@ -12595,6 +12866,29 @@ impl MeshSession {
                 out,
             );
         }
+        // A phone's relay hands a message again when it was not told it was saved;
+        // the radio itself never hands one up twice, as it drops a packet it has
+        // heard before. Check the O(1) fingerprint index before scanning exact fields.
+        let fp = incoming_fingerprint(timestamp, sender_name.as_deref(), &text);
+        if self
+            .incoming_fingerprints
+            .get(&conversation)
+            .is_some_and(|set| set.contains(&fp))
+            && self.messages.get(&conversation).is_some_and(|list| {
+                list.iter().rev().any(|m| {
+                    m.timestamp == timestamp
+                        && m.direction == MessageDirection::In
+                        && m.sender_name == sender_name
+                        && m.text == text
+                })
+            })
+        {
+            let who = sender_name.as_deref().unwrap_or("someone");
+            out.push(SessionEffect::Log {
+                line: format!("another copy of a message from {who} in {conversation}, set aside"),
+            });
+            return false;
+        }
         let id = self.alloc_msg_id(now_ms);
         let record = MessageRecord {
             room_author_prefix: None,
@@ -12629,6 +12923,10 @@ impl MeshSession {
             .entry(conversation.clone())
             .or_default()
             .push(record.clone());
+        self.incoming_fingerprints
+            .entry(conversation.clone())
+            .or_default()
+            .insert(fp);
         out.push(SessionEffect::MessageAdded { message: record });
         self.record_incoming_unread(&conversation, out);
         self.check_pending_read_mark(&conversation, timestamp, &msg_text, now_ms, out);
@@ -12912,11 +13210,27 @@ impl MeshSession {
         }
         let prefix_conv = prefix_conversation(&full_key_hex[..prefix_len]);
         let full_conv = contact_conversation(full_key_hex);
-        if let Some(mut orphaned) = self.messages.remove(&prefix_conv) {
+        let mut skipped_duplicates: u32 = 0;
+        self.incoming_fingerprints.remove(&prefix_conv);
+        if let Some(orphaned) = self.messages.remove(&prefix_conv) {
             out.push(SessionEffect::ConversationCleared {
                 conversation: prefix_conv.clone(),
             });
-            for msg in &mut orphaned {
+            let target = self.messages.entry(full_conv.clone()).or_default();
+            let target_fps = self.incoming_fingerprints.entry(full_conv.clone()).or_default();
+            for mut msg in orphaned {
+                let fp = incoming_message_fingerprint(&full_conv, &msg);
+                let is_dup = fp.is_some_and(|k| target_fps.contains(&k))
+                    && target.iter().rev().any(|existing| {
+                        existing.timestamp == msg.timestamp
+                            && existing.direction == MessageDirection::In
+                            && existing.room_author_prefix == msg.room_author_prefix
+                            && existing.text == msg.text
+                    });
+                if is_dup {
+                    skipped_duplicates = skipped_duplicates.saturating_add(1);
+                    continue;
+                }
                 msg.conversation = full_conv.clone();
                 if msg.direction == MessageDirection::In
                     && msg.room_author_prefix.is_none()
@@ -12924,12 +13238,14 @@ impl MeshSession {
                 {
                     msg.sender_name = Some(name.to_string());
                 }
+                if let Some(k) = fp {
+                    target_fps.insert(k);
+                }
                 out.push(SessionEffect::MessageAdded {
                     message: msg.clone(),
                 });
+                target.push(msg);
             }
-            let target = self.messages.entry(full_conv.clone()).or_default();
-            target.extend(orphaned);
             target.sort_by_key(|m| (m.received_at, m.timestamp));
         }
         if let Some(count) = self.unread.remove(&prefix_conv) {
@@ -12937,15 +13253,18 @@ impl MeshSession {
                 conversation: prefix_conv.clone(),
                 count: 0,
             });
-            let next_count = {
-                let e = self.unread.entry(full_conv.clone()).or_insert(0);
-                *e += count;
-                *e
-            };
-            out.push(SessionEffect::UnreadChanged {
-                conversation: full_conv.clone(),
-                count: next_count,
-            });
+            let migrated = count.saturating_sub(skipped_duplicates);
+            if migrated > 0 {
+                let next_count = {
+                    let e = self.unread.entry(full_conv.clone()).or_insert(0);
+                    *e += migrated;
+                    *e
+                };
+                out.push(SessionEffect::UnreadChanged {
+                    conversation: full_conv.clone(),
+                    count: next_count,
+                });
+            }
         }
         if self.focused.as_deref() == Some(prefix_conv.as_str()) {
             self.focused = Some(full_conv);
@@ -12953,7 +13272,11 @@ impl MeshSession {
     }
 
     fn track_radio_text(&mut self, id: &str, conversation: &str, cmd: Vec<u8>, now_ms: i64) -> Vec<u8> {
-        if self.client.is_none() || !has_mcrs_cap(self.mcrs.as_ref(), CAP_TX_QUEUE) {
+        // Queue tracking is versioned independently of the older MCRS capability bits.
+        if self.client.is_none() || !self.mcrs.as_ref().is_some_and(|info| {
+            info.version >= 4 && info.role == ROLE_COMPANION
+                && info.feature_version(FEAT_TX_QUEUE) == Some(1)
+        }) {
             return cmd;
         }
         self.radio_queue_sequence = self.radio_queue_sequence.wrapping_add(1);
@@ -12962,7 +13285,7 @@ impl MeshSession {
             .wrapping_add(self.radio_queue_sequence) | 0x80000000;
         self.radio_queued_text.insert(id.into(), RadioQueuedText {
             conversation: conversation.into(), token, deadline: now_ms.saturating_add(70_000),
-            completion: None, early_ack: None,
+            completion: None,
         });
         let mut wrapped = vec![CMD_MCRS, SUB_TX_QUEUE_SEND];
         wrapped.extend_from_slice(&token.to_le_bytes());
@@ -14222,6 +14545,38 @@ impl MeshSession {
     }
 }
 
+fn incoming_message_fingerprint(conversation: &str, msg: &MessageRecord) -> Option<(u32, u64)> {
+    if msg.direction != MessageDirection::In {
+        return None;
+    }
+    let who = if conversation.starts_with("ch:") {
+        msg.sender_name.as_deref()
+    } else {
+        msg.room_author_prefix.as_deref()
+    };
+    Some(incoming_fingerprint(msg.timestamp, who, &msg.text))
+}
+
+fn incoming_fingerprint(timestamp: u32, who: Option<&str>, text: &str) -> (u32, u64) {
+    // 64-bit FNV-1a over (who, 0x00, text); hash hits are always verified against exact fields.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let feed = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    if let Some(w) = who {
+        feed(&mut h, &[1]);
+        feed(&mut h, w.as_bytes());
+    } else {
+        feed(&mut h, &[0]);
+    }
+    feed(&mut h, &[0]);
+    feed(&mut h, text.as_bytes());
+    (timestamp, h)
+}
+
 fn prepare_cli_command(draft: &str) -> String {
     let trimmed = draft.trim();
     if trimmed.is_empty() {
@@ -14289,6 +14644,46 @@ fn is_cli_error_reply(reply: &str) -> bool {
         || lower.starts_with("unknown ")
         || lower.starts_with("invalid ")
         || lower.contains("cannot go backwards")
+}
+
+/// Returns signed minutes and whether this radio reports fractional hours.
+fn parse_timezone_reply(reply: &str) -> Option<(i32, bool)> {
+    let val = extract_cli_value(reply);
+    let negative = val.starts_with('-');
+    let digits = val.strip_prefix(['-', '+']).unwrap_or(&val);
+    let (whole, fraction) = match digits.split_once('.') {
+        Some((whole, fraction)) => (whole, Some(fraction)),
+        None => (digits, None),
+    };
+    if whole.is_empty() || !whole.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let hours: i32 = whole.parse().ok()?;
+    if hours > 14 {
+        return None;
+    }
+    let minutes = match fraction {
+        None | Some("0" | "00") => 0,
+        Some("25") => 15,
+        Some("5" | "50") => 30,
+        Some("75") => 45,
+        _ => return None,
+    };
+    let offset = (hours * 60 + minutes) * if negative { -1 } else { 1 };
+    (-720..=840).contains(&offset).then_some((offset, fraction.is_some()))
+}
+
+fn format_timezone_hours(minutes: i32) -> String {
+    let sign = if minutes < 0 { "-" } else { "" };
+    let abs = minutes.abs();
+    let fraction = match abs % 60 {
+        0 => "",
+        15 => ".25",
+        30 => ".5",
+        45 => ".75",
+        _ => unreachable!("timezone rounded to a quarter hour"),
+    };
+    format!("{sign}{}{fraction}", abs / 60)
 }
 
 fn extract_cli_value(reply: &str) -> String {

@@ -23,6 +23,7 @@ export const BATTERY_TYPES: { value: BatteryType; label?: string; name?: Key; hi
   { value: "linear", name: "radio.battery.linear", hint: "radio.battery.linearHint" },
   { value: "lifepo4", label: "LiFePO4", hint: "radio.battery.lifepo4Hint" },
   { value: "naion", label: "Na-ion", hint: "radio.battery.naionHint" },
+  { value: "lto1s", label: "LTO 1S", hint: "radio.battery.lto1sHint" },
   { value: "lto2s", label: "LTO 2S", hint: "radio.battery.lto2sHint" },
   { value: "none", name: "radio.battery.none", hint: "radio.battery.noneHint" },
 ];

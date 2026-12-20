@@ -2,7 +2,7 @@ import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { ByteWriter, fromHex, fromUtf8, toHex } from "./protocol/bytes.js";
 import { AdvType, Cmd, ContactFlag, ErrCode, Push, ReqType, Resp, TxtType } from "./protocol/codes.js";
-import { MCRS_VERSION, McrsBoard, McrsCap, McrsRole, McrsSub } from "./protocol/mcrs.js";
+import { MCRS_VERSION, McepFeatureId, McrsBoard, McrsCap, McrsRole, McrsSub } from "./protocol/mcrs.js";
 import { groupDataPayload, groupTextPayload, heardGroupTextPayload } from "./protocol/group.js";
 import { crockford, decodeReaction, encodeReaction, messageHash, REACTION_DATA_TYPE } from "./protocol/reaction.js";
 import { PEER_ENTRY, PEER_HELLO, peerEntry, peerKeep, peerSaved, readMarkOf, readMarkValue, textHash } from "./protocol/peer.js";
@@ -44,6 +44,8 @@ class ScriptedRadio extends BaseTransport {
   console = false;
   /** The protocol its firmware says it speaks: 13 is MeshCore 1.17, 14 is 1.18. */
   protocol = 13;
+  /** Uptime reported by `Cmd.GetStats` core stats (seconds). */
+  uptimeSecs = 7200;
   /** What its own console answers, line by line, besides `get tx`; and every line it was given. */
   cli: Record<string, string> = {};
   cliLines: string[] = [];
@@ -220,7 +222,7 @@ class ScriptedRadio extends BaseTransport {
       case Cmd.SetOtherParams:
         return [new Uint8Array([Resp.Ok])];
       case Cmd.GetStats:
-        if (frame[1] === 0) return [new ByteWriter().u8(Resp.Stats).u8(0).u16(4100).u32(7200).u16(2).u8(16).toBytes()];
+        if (frame[1] === 0) return [new ByteWriter().u8(Resp.Stats).u8(0).u16(4100).u32(this.uptimeSecs).u16(2).u8(16).toBytes()];
         if (frame[1] === 2) return [new ByteWriter().u8(Resp.Stats).u8(2).u32(900).u32(40).u32(30).u32(10).u32(700).u32(200).u32(5).toBytes()];
         return [new ByteWriter().u8(Resp.Stats).u8(1).u16(-115 & 0xffff).i8(-90).i8(28).u32(120).u32(3400).toBytes()];
       case Cmd.RunCliCommand: {
@@ -464,6 +466,46 @@ test("Wi-Fi settings are written together and wait for the radio's next start", 
   await session.setWifiEnabled(false);
   assert.equal(radio.cliLines.at(-1), "set wifi.enabled 0");
   await assert.rejects(session.setWifiNetwork("x".repeat(33), ""), /1 to 32/);
+  await session.disconnect();
+});
+
+test("Wi-Fi pending banner clears only after a confirmed reboot (#194)", async () => {
+  let clock = 1_750_000_000_000;
+  const session = new MeshSession({ now: () => clock, zoneOffsetMin: () => 120 });
+
+  const first = wifiRadio();
+  first.uptimeSecs = 500;
+  await session.connect(first);
+  await settle();
+  await session.setWifiNetwork("Office 5G", "two words");
+  assert.equal(session.getState().wifi?.pending, true);
+
+  // Sending reboot command alone must NOT clear pending.
+  clock += 1_000;
+  await session.reboot();
+  assert.equal(session.getState().wifi?.pending, true);
+
+  // Ordinary disconnect + reconnect WITHOUT reboot (uptime kept growing) keeps pending = true.
+  clock += 1_000;
+  await session.disconnect();
+  clock += 8_000;
+  const noReboot = wifiRadio();
+  noReboot.uptimeSecs = 510;
+  await session.connect(noReboot);
+  await settle();
+  assert.equal(session.getState().wifi?.pending, true, "BLE drop without reboot keeps pending");
+
+  // Confirmed reboot (uptime dropped to 4s) clears pending and refreshes Wi-Fi state.
+  clock += 1_000;
+  await session.disconnect();
+  clock += 8_000;
+  const rebooted = wifiRadio();
+  rebooted.uptimeSecs = 4;
+  rebooted.cli["get wifi.ssid"] = "> Office 5G";
+  await session.connect(rebooted);
+  await settle();
+  assert.equal(session.getState().wifi?.pending, false, "confirmed reboot clears pending");
+  assert.equal(session.getState().wifi?.ssid, "Office 5G");
   await session.disconnect();
 });
 
@@ -3241,6 +3283,61 @@ test("a reaction goes out as a channel datagram naming the message by its hash, 
   await session.disconnect();
 });
 
+test("replacing our delivered emoji keeps other participants' reactions and mergeHistory keeps both sides' reactions (#144)", async () => {
+  const { radio, session, id, hash } = await withAlice();
+  const hear = async (data: Uint8Array) => {
+    radio.queue.push(channelDataFrame(0, REACTION_DATA_TYPE, data));
+    radio.push(new Uint8Array([Push.MsgWaiting]));
+    await tick(10);
+  };
+  await hear(encodeReaction({ target: hash, emoji: "🔥", by: "Bob", stamp: 1_700_000_100 }));
+  await hear(encodeReaction({ target: hash, emoji: "😂", by: "Carol", stamp: 1_700_000_101 }));
+  await session.react(id, "👍");
+  // Simulate repeater echo (delivered) then replace our delivered emoji with another.
+  const firstFrame = radio.sent.filter((f) => f[0] === Cmd.SendChannelData).at(-1)!;
+  const secret = fromHex(session.getState().channels[0]!.secret);
+  radio.push(heardPacket(6, [0x79], await groupDataPayload(secret, REACTION_DATA_TYPE, firstFrame.subarray(5))));
+  await tick(10);
+  await session.react(id, "❤️");
+  assert.deepEqual(reactionsOf(session, id), [
+    ["🔥", "Bob"],
+    ["😂", "Carol"],
+    ["❤️", null],
+  ]);
+
+  // Merging persisted history with newer reactions on the same message keeps every participant's reaction.
+  const baseMsg = session.getState().messages.find((m) => m.id === id)!;
+  const emptyState: PersistedState = {
+    contacts: {},
+    contactsCursor: 0,
+    removed: {},
+    channels: [],
+    chatKeys: {},
+    messages: [],
+    unread: {},
+    logins: {},
+    statusHistory: {},
+    batteryHistory: {},
+    readingHistory: {},
+    consoles: {},
+    channelRegions: {},
+    pushes: {},
+  };
+  const merged = mergeHistory(
+    { ...emptyState, messages: [{ ...baseMsg, reactions: [{ emoji: "👍", by: null, at: 10 }, { emoji: "🔥", by: "Bob", at: 11 }] }] },
+    { ...emptyState, messages: [{ ...baseMsg, reactions: [{ emoji: "❤️", by: null, at: 20 }, { emoji: "😂", by: "Carol", at: 21 }] }] },
+  );
+  assert.deepEqual(
+    (merged.messages[0]?.reactions ?? []).map((r) => [r.emoji, r.by]),
+    [
+      ["❤️", null],
+      ["🔥", "Bob"],
+      ["😂", "Carol"],
+    ],
+  );
+  await session.disconnect();
+});
+
 test("our reaction no repeater sends on goes faded after the window; one heard, or sent again, is not", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
   const radio = new ScriptedRadio();
@@ -3586,7 +3683,21 @@ test("a path's hashes are read at the size its length byte gives, and routes com
   assert.deepEqual(pathHashes(2, "3fa1"), ["3f", "a1"]);
   assert.deepEqual(pathHashes(0x42, "3f01a102"), ["3f01", "a102"]);
   assert.equal(routeKey(2, "3fa1".padEnd(128, "0")), "2:3fa1");
+  assert.equal(routeKey(0, "".padEnd(128, "0")), "0:");
+  assert.equal(routeKey(0x40, "".padEnd(128, "0")), "0:");
   assert.equal(routeKey(0xff, ""), "none");
+});
+
+test("setting a direct route in 2-byte route hash mode writes outPathLen 0 (#139)", async () => {
+  const { radio, session } = await nodeSession();
+  await session.setPathHashMode(1);
+  assert.equal(session.getState().device?.pathHashMode, 1);
+  await session.setRoute(HILL_KEY, []);
+  const write = radio.sent.filter((f) => f[0] === Cmd.AddUpdateContact).at(-1)!;
+  assert.equal(write[35], 0);
+  assert.equal(session.getState().contacts[HILL_KEY]?.outPathLen, 0);
+  assert.ok(session.routeSetByHand(HILL_KEY));
+  await session.disconnect();
 });
 
 test("a trace goes out and back along the path, and resolves with every hop's SNR", async () => {
@@ -4461,7 +4572,47 @@ test("meshcore-rs companion reports MCRS version, build and capabilities at conn
     counter: 168,
     caps,
     productVersion: "0.9.0",
+    features: [
+      { id: McepFeatureId.Screen, version: 1 },
+      { id: McepFeatureId.Led, version: 1 },
+      { id: McepFeatureId.Wifi, version: 1 },
+      { id: McepFeatureId.Ota, version: 1 },
+      { id: McepFeatureId.TimeSync, version: 1 },
+    ],
   });
+  await session.disconnect();
+});
+
+test("ommesh-fw companion without -rs suffix probes MCEP v4 and enables peerData", async () => {
+  const radio = new ScriptedRadio();
+  radio.protocol = 14;
+  radio.firmwareVersionOverride = "ommesh-fw D328";
+  const verBytes = new TextEncoder().encode("ommesh-fw D328");
+  radio.mcrsInfoPayload = new ByteWriter()
+    .u8(McrsSub.Info)
+    .u8(4)
+    .u8(McrsBoard.HeltecV4)
+    .u8(McrsRole.Companion)
+    .u32(328)
+    .u8(verBytes.length)
+    .bytes(verBytes)
+    .u8(2)
+    .u8(McepFeatureId.Screen)
+    .u8(1)
+    .u8(McepFeatureId.PeerData)
+    .u8(1)
+    .toBytes();
+  const session = new MeshSession({ now: () => 1_700_000_000_000 });
+  await session.connect(radio);
+  const mcrs = session.getState().mcrs;
+  assert.ok(mcrs, "ommesh-fw companion without -rs suffix must still probe MCEP SUB_INFO");
+  assert.equal(mcrs.version, 4);
+  assert.equal(mcrs.productVersion, "ommesh-fw D328");
+  assert.ok((mcrs.caps & McrsCap.PeerData) !== 0, "MCEP v4 PeerData feature synthesizes CAP_PEER_DATA");
+  assert.ok(
+    radio.sent.some((f) => f[0] === Cmd.Mcrs && f[1] === McrsSub.SyncPeerData),
+    "connect drains queued peerData packets on ommesh-fw",
+  );
   await session.disconnect();
 });
 
@@ -4506,6 +4657,11 @@ test("requestNodeMcrs queries a remote repeater over LoRa and forgetNode clears 
     counter: 170,
     caps,
     productVersion: "0.9.0",
+    features: [
+      { id: McepFeatureId.Ota, version: 1 },
+      { id: McepFeatureId.TimeSync, version: 1 },
+      { id: McepFeatureId.Powersaving, version: 1 },
+    ],
     at: 1_700_000_000_000,
   });
   assert.deepEqual(session.getState().nodeMcrs[bobKey], info);

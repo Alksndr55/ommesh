@@ -74,6 +74,7 @@ import dev.cm4ker.meshnet.app.location.hasValidCoords
 import dev.cm4ker.meshnet.app.model.ContactRecord
 import dev.cm4ker.meshnet.app.model.DomainHelpers
 import dev.cm4ker.meshnet.app.model.LppReadingRecord
+import dev.cm4ker.meshnet.app.model.McepFeatures
 import dev.cm4ker.meshnet.app.model.OwnStats
 import dev.cm4ker.meshnet.app.model.RemovedContactRecord
 import dev.cm4ker.meshnet.app.model.SessionSnapshot
@@ -2679,7 +2680,14 @@ internal fun PrivacySubPage(
     }
 
     val followStatus = followMap[self.publicKey] ?: FollowPhoneManager.statusOf(self.publicKey)
-    val radioHasGps = followStatus.gps == true || snapshot.customVars["gps"] == "1"
+    val mcrsAllowsGps = snapshot.mcrs == null || snapshot.mcrs.hasFeature(McepFeatures.GPS)
+    val radioGpsVarOn = snapshot.customVars["gps"] == "1"
+    val radioHasGps = FollowPhoneManager.radioGpsActive(snapshot.customVars, snapshot.mcrs) ||
+        (followStatus.gps == true && mcrsAllowsGps)
+    val showRadioGpsToggle = radioHasGps ||
+        radioGpsVarOn ||
+        (snapshot.mcrs?.hasFeature(McepFeatures.GPS) == true) ||
+        (snapshot.mcrs == null && snapshot.customVars.containsKey("gps"))
     val following = appPrefs.followPhone(self.publicKey) && !radioHasGps
 
     var latText by remember(self.lat, self.lon) {
@@ -2741,6 +2749,18 @@ internal fun PrivacySubPage(
         title = i18n("radio.privacy.location"),
         note = i18n("radio.privacy.nameNote")
     ) {
+        if (showRadioGpsToggle) {
+            OmmeshSwitchRow(
+                label = i18n("radio.position.radioGps"),
+                hint = i18n("radio.position.radioGpsHint"),
+                checked = radioGpsVarOn,
+                disabled = !online || controller == null,
+                onCheckedChange = { on ->
+                    controller?.setCustomVar("gps", if (on) "1" else "0")
+                }
+            )
+            OmmeshRowDivider()
+        }
         Box(modifier = Modifier.settingFlashTarget("privacy.follow")) {
             OmmeshSwitchRow(
                 label = i18n("radio.position.follow"),
@@ -3373,7 +3393,7 @@ internal fun AdvancedSubPage(
                 onClick = {
                     controller?.syncOwnClock()
                     controller?.syncTimeZone()
-                    onShowToast(OmmeshI18n.t("radio.advanced.clockSet"))
+                    onShowToast(OmmeshI18n.t("radio.advanced.clockSyncRequested"))
                 }
             )
         }

@@ -26,8 +26,10 @@ import android.os.ParcelUuid
 import android.util.Log
 import androidx.core.content.ContextCompat
 import dev.cm4ker.meshnet.app.text.OmmeshI18n
+import dev.cm4ker.meshnet.app.session.RadioDbStore
 import dev.cm4ker.meshnet.core.Client
 import dev.cm4ker.meshnet.core.Effect
+import dev.cm4ker.meshnet.core.Inbox
 import dev.cm4ker.meshnet.core.Radio
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -82,6 +84,7 @@ class BleRelayServer {
     private val main = Handler(Looper.getMainLooper())
     private var appContext: Context? = null
     private var radioAddress: String? = null
+    private var verifiedRadioKey: String? = null
     private var radioName: String = ""
 
     private var onSendToRadioCb: ((ByteArray, (Boolean, String?) -> Unit) -> Unit)? = null
@@ -121,13 +124,16 @@ class BleRelayServer {
         onSendToRadio: (ByteArray, (Boolean, String?) -> Unit) -> Unit,
         onPageFrame: (ByteArray) -> Unit,
         onPageWriteDone: (writeId: Long, ok: Boolean, error: String?) -> Unit,
-        slotId: String = DEFAULT_SLOT_ID
+        slotId: String = DEFAULT_SLOT_ID,
+        expectedRadioKey: String? = null
     ) {
         val ctx = context.applicationContext
+        val normExpectedKey = normalizeRadioKey(expectedRadioKey)
         runOnMain {
             appContext = ctx
             val addressChanged = this.radioAddress != null && !this.radioAddress.equals(radioAddress, ignoreCase = true)
-            if (addressChanged) {
+            val keyChanged = normExpectedKey != null && this.verifiedRadioKey != null && normExpectedKey != this.verifiedRadioKey
+            if (addressChanged || keyChanged) {
                 unpublish()
                 dropComputerInternal(resumeAdvertising = false)
                 core?.let { r ->
@@ -138,6 +144,7 @@ class BleRelayServer {
                 }
                 core = null
                 activeDbName = null
+                verifiedRadioKey = null
             } else {
                 // Reconnecting to the same radio: hand back any un-saved page messages cleanly.
                 core?.let { r ->
@@ -149,6 +156,9 @@ class BleRelayServer {
             ownerSlot = slotId
             _ownerSlotId.value = slotId
             this.radioAddress = radioAddress
+            if (normExpectedKey != null) {
+                this.verifiedRadioKey = normExpectedKey
+            }
             if (radioName.isNotBlank()) {
                 this.radioName = radioName
                 _ownerRadioName.value = radioName
@@ -159,7 +169,7 @@ class BleRelayServer {
             radioAttached = true
             sharingWanted = share
 
-            ensureCore(ctx, radioAddress)
+            ensureCore(ctx, verifiedKey = this.verifiedRadioKey)
             watchAdapter(ctx)
             core?.let { r ->
                 runEffects(r.attach(Client.PAGE))
@@ -171,6 +181,19 @@ class BleRelayServer {
             } else {
                 disableSharingInternal()
             }
+        }
+    }
+
+    /**
+     * Binds the active BLE relay inbox store to a radio public key verified from `RESP_SELF_INFO`
+     * (#160). Never mixes rows from a different node or from the legacy unowned `relay_inboxes.db`.
+     */
+    fun confirmRadioKey(radioKey: String, slotId: String = DEFAULT_SLOT_ID) {
+        val normKey = normalizeRadioKey(radioKey) ?: return
+        runOnMain {
+            if (ownerSlot != slotId || !radioAttached) return@runOnMain
+            val ctx = appContext ?: return@runOnMain
+            bindVerifiedRadioKeyInternal(ctx, normKey)
         }
     }
 
@@ -267,6 +290,7 @@ class BleRelayServer {
             radioAttached = false
             sharingWanted = false
             radioAddress = null
+            verifiedRadioKey = null
             ownerSlot = null
             _ownerSlotId.value = null
             _ownerRadioName.value = null
@@ -293,13 +317,19 @@ class BleRelayServer {
     }
 
     /** Feeds an inbound frame from the physical MeshCore radio into the Rust relay mux. */
-    fun onRadioFrame(frame: ByteArray) {
+    fun onRadioFrame(frame: ByteArray, stillCurrent: () -> Boolean = { true }) {
         if (frame.isEmpty()) return
         val copy = frame.clone()
         runOnMain {
-            if (!radioAttached) return@runOnMain
+            // The BLE callback can post to main immediately before this mux is attached to a
+            // different transport. Recheck its source when the posted frame is delivered.
+            if (!radioAttached || !stillCurrent()) return@runOnMain
             val r = core ?: return@runOnMain
             runEffects(r.fromRadio(copy))
+            val selfKey = RadioDbStore.extractSelfInfoPublicKeyHex(copy)?.let(::normalizeRadioKey)
+            if (selfKey != null && selfKey != verifiedRadioKey) {
+                appContext?.let { ctx -> bindVerifiedRadioKeyInternal(ctx, selfKey) }
+            }
         }
     }
 
@@ -363,21 +393,69 @@ class BleRelayServer {
         }
     }
 
-    private fun ensureCore(ctx: Context, address: String? = radioAddress) {
-        val wantedFile = inboxDbFileName(address)
+    private fun bindVerifiedRadioKeyInternal(ctx: Context, normKey: String) {
+        val wantedFile = inboxDbFileNameForKey(normKey) ?: return
+        if (verifiedRadioKey == normKey && activeDbName == wantedFile && core != null) return
+
+        val wasUnverifiedMemory = verifiedRadioKey == null && activeDbName == MEMORY_DB_NAME
+        val seedInboxes: List<Inbox> = if (wasUnverifiedMemory) {
+            core?.let { r -> runCatching { r.inboxes() }.getOrDefault(emptyList()) } ?: emptyList()
+        } else {
+            // Different verified key on the same BLE address: never carry over the old node's rows.
+            dropComputerInternal(resumeAdvertising = sharingWanted)
+            emptyList()
+        }
+
+        core?.let { r ->
+            runCatching { r.detach(Client.COMPUTER) }
+            runCatching { r.detach(Client.PAGE) }
+            runCatching { r.radioDown() }
+            runCatching { r.close() }
+        }
+        core = null
+        activeDbName = null
+        verifiedRadioKey = normKey
+
+        ensureCore(ctx, verifiedKey = normKey, seedInboxes = seedInboxes)
+        core?.let { r ->
+            runEffects(r.attach(Client.PAGE))
+            if (computer != null) {
+                runEffects(r.attach(Client.COMPUTER))
+            }
+            if (radioAttached) {
+                runEffects(r.radioUp())
+            }
+        }
+    }
+
+    private fun ensureCore(
+        ctx: Context,
+        verifiedKey: String? = verifiedRadioKey,
+        seedInboxes: List<Inbox> = emptyList()
+    ) {
+        val wantedFile = inboxDbFileNameForKey(verifiedKey) ?: MEMORY_DB_NAME
         if (core != null && activeDbName == wantedFile) return
         core?.let { r ->
             runCatching { r.close() }
         }
         core = null
         activeDbName = wantedFile
-        val dbPath = runCatching {
-            File(ctx.noBackupFilesDir, wantedFile).path
-        }.getOrElse { ":memory:" }
-        core = runCatching {
+        val dbPath = if (wantedFile == MEMORY_DB_NAME) {
+            MEMORY_DB_NAME
+        } else {
+            runCatching {
+                File(ctx.noBackupFilesDir, wantedFile).path
+            }.getOrElse { MEMORY_DB_NAME }
+        }
+        val created = runCatching {
             Radio(dbPath, ByteArray(0), ByteArray(0), emptyList())
         }.getOrElse {
-            Radio(":memory:", ByteArray(0), ByteArray(0), emptyList())
+            activeDbName = MEMORY_DB_NAME
+            Radio(MEMORY_DB_NAME, ByteArray(0), ByteArray(0), emptyList())
+        }
+        core = created
+        if (seedInboxes.any { it.frames.isNotEmpty() }) {
+            runEffects(created.importInboxes(seedInboxes))
         }
     }
 
@@ -798,13 +876,23 @@ class BleRelayServer {
 
     companion object {
         private const val TAG = "BleRelayServer"
-        private const val DATABASE_FILE = "relay_inboxes.db"
+        private const val MEMORY_DB_NAME = ":memory:"
         const val DEFAULT_SLOT_ID = "default"
-        private val UNSAFE_DB_CHARS = Regex("[^a-z0-9_-]")
+        private val HEX_64 = Regex("^[0-9a-f]{64}$")
 
-        internal fun inboxDbFileName(radioAddress: String?): String {
-            val clean = radioAddress?.trim()?.lowercase()?.let { UNSAFE_DB_CHARS.replace(it, "_") }?.trim('_')
-            return if (clean.isNullOrEmpty()) DATABASE_FILE else "relay_inboxes_$clean.db"
+        internal fun normalizeRadioKey(radioKey: String?): String? {
+            val clean = radioKey?.trim()?.lowercase() ?: return null
+            return clean.takeIf { HEX_64.matches(it) }
+        }
+
+        /**
+         * Returns the per-node inbox database filename for a verified 64-hex node public key,
+         * or `null` when no verified key is known (in which case `:memory:` is used instead of
+         * any shared legacy database, #160).
+         */
+        internal fun inboxDbFileNameForKey(radioKey: String?): String? {
+            val clean = normalizeRadioKey(radioKey) ?: return null
+            return "relay_inboxes_key_$clean.db"
         }
         private const val MAX_NOTIFY_TRIES = 50
         private const val NOTIFY_RETRY_MS = 20L

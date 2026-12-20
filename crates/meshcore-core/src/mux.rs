@@ -86,6 +86,9 @@ struct Command {
     write: Option<i64>,
 }
 
+/// Maximum automatic retries for a timed-out queue drain triggered by a push signal (#158).
+const MAX_DRAIN_RETRIES: u8 = 3;
+
 pub(crate) struct Mux {
     attached: [bool; Client::COUNT],
     queue: VecDeque<Command>,
@@ -97,8 +100,12 @@ pub(crate) struct Mux {
     radio_ready: bool,
     draining: bool,
     drain_again: bool,
+    drain_from_push: bool,
+    drain_retries: u8,
     draining_peer: bool,
     drain_peer_again: bool,
+    drain_peer_from_push: bool,
+    drain_peer_retries: u8,
     inboxes: [Vec<Vec<u8>>; Client::COUNT],
     /// Incoming MCRS v2 peer-data frames per client, separate from text inboxes.
     peer_inboxes: [VecDeque<Vec<u8>>; Client::COUNT],
@@ -133,8 +140,12 @@ impl Mux {
             radio_ready: false,
             draining: false,
             drain_again: false,
+            drain_from_push: false,
+            drain_retries: 0,
             draining_peer: false,
             drain_peer_again: false,
+            drain_peer_from_push: false,
+            drain_peer_retries: 0,
             inboxes,
             peer_inboxes: Default::default(),
             keeping: [false; Client::COUNT],
@@ -149,6 +160,25 @@ impl Mux {
 
     pub fn inbox(&self, client: Client) -> &[Vec<u8>] {
         &self.inboxes[client.index()]
+    }
+
+    /// Merges frames read during an unverified startup handshake into this verified node's
+    /// per-client inboxes without discarding already-persisted rows (#160).
+    pub fn import_inboxes(&mut self, extra: Vec<(Client, Vec<Vec<u8>>)>) {
+        let mut any = false;
+        for (client, frames) in extra {
+            for frame in frames {
+                self.add(frame, client);
+                any = true;
+            }
+            if !self.inbox(client).is_empty() && self.is_attached(client) {
+                self.tell(client, vec![PUSH_MSG_WAITING]);
+            }
+        }
+        if any {
+            self.events.push(Event::Added);
+            self.events.push(Event::InboxesChanged);
+        }
     }
 
     /// The inbox as it is saved: the messages taken and not yet saved by the client first, as
@@ -396,6 +426,8 @@ impl Mux {
 
     pub fn radio_up(&mut self) {
         self.radio_ready = true;
+        self.drain_retries = 0;
+        self.drain_peer_retries = 0;
         // Whatever arrived while nobody read the queue.
         self.drain();
         self.pump();
@@ -405,12 +437,16 @@ impl Mux {
     /// The core's own do not wait for the radio's return: what they asked is stale by then.
     pub fn radio_down(&mut self) {
         self.radio_ready = false;
+        self.drain_retries = 0;
+        self.drain_peer_retries = 0;
         if self
             .in_flight
             .as_ref()
             .is_some_and(|c| c.source == Source::Queue)
         {
             self.draining = false;
+            self.drain_again = false;
+            self.drain_from_push = false;
         }
         if self
             .in_flight
@@ -418,6 +454,8 @@ impl Mux {
             .is_some_and(|c| c.source == Source::PeerQueue)
         {
             self.draining_peer = false;
+            self.drain_peer_again = false;
+            self.drain_peer_from_push = false;
         }
         self.queue.retain(|c| c.source != Source::Core);
         self.in_flight = None;
@@ -429,8 +467,16 @@ impl Mux {
         let Some(&code) = frame.first() else { return };
         if is_push(code) {
             if code == PUSH_MSG_WAITING {
+                if !self.draining {
+                    self.drain_retries = 0;
+                }
+                self.drain_from_push = true;
                 self.drain();
             } else if code == PUSH_MCRS && frame.get(1) == Some(&MCRS_SUB_PEER_DATA_WAITING) {
+                if !self.draining_peer {
+                    self.drain_peer_retries = 0;
+                }
+                self.drain_peer_from_push = true;
                 self.drain_peer();
             } else {
                 for client in Client::ALL {
@@ -484,6 +530,7 @@ impl Mux {
         }
         match command.source {
             Source::Queue => {
+                self.drain_retries = 0;
                 if is_message(code) {
                     self.keep(frame);
                     self.queue.push_back(Command {
@@ -496,10 +543,13 @@ impl Mux {
                     if self.drain_again {
                         self.drain_again = false;
                         self.drain();
+                    } else {
+                        self.drain_from_push = false;
                     }
                 }
             }
             Source::PeerQueue => {
+                self.drain_peer_retries = 0;
                 if code == RESP_MCRS && frame.get(1) == Some(&MCRS_SUB_SYNC_PEER_DATA) && frame.len() > 2 {
                     self.keep_peer(frame);
                     self.queue.push_back(Command {
@@ -512,6 +562,8 @@ impl Mux {
                     if self.drain_peer_again {
                         self.drain_peer_again = false;
                         self.drain_peer();
+                    } else {
+                        self.drain_peer_from_push = false;
                     }
                 }
             }
@@ -546,8 +598,40 @@ impl Mux {
             return;
         };
         match command.source {
-            Source::Queue => self.draining = false,
-            Source::PeerQueue => self.draining_peer = false,
+            Source::Queue => {
+                self.draining = false;
+                let should_retry = self.drain_again || self.drain_from_push;
+                if self.radio_ready && should_retry && self.drain_retries < MAX_DRAIN_RETRIES {
+                    self.drain_retries += 1;
+                    self.drain_again = false;
+                    self.draining = true;
+                    self.queue.push_back(Command {
+                        source: Source::Queue,
+                        frame: vec![CMD_SYNC_NEXT_MESSAGE],
+                        write: None,
+                    });
+                } else {
+                    self.drain_again = false;
+                    self.drain_from_push = false;
+                }
+            }
+            Source::PeerQueue => {
+                self.draining_peer = false;
+                let should_retry = self.drain_peer_again || self.drain_peer_from_push;
+                if self.radio_ready && should_retry && self.drain_peer_retries < MAX_DRAIN_RETRIES {
+                    self.drain_peer_retries += 1;
+                    self.drain_peer_again = false;
+                    self.draining_peer = true;
+                    self.queue.push_back(Command {
+                        source: Source::PeerQueue,
+                        frame: vec![CMD_MCRS, MCRS_SUB_SYNC_PEER_DATA],
+                        write: None,
+                    });
+                } else {
+                    self.drain_peer_again = false;
+                    self.drain_peer_from_push = false;
+                }
+            }
             Source::Core => self.events.push(Event::Unanswered),
             Source::Client(_) => {}
         }
@@ -1859,6 +1943,13 @@ mod tests {
     }
 
     #[test]
+    fn companion_alert_focus_matches_mcep_subopcode_in_mux() {
+        use meshcore_protocol::alerts::FOCUS_SUB;
+        assert!(takes(&[CMD_MCRS, FOCUS_SUB], &[RESP_MCRS, FOCUS_SUB]));
+        assert!(!takes(&[CMD_MCRS, FOCUS_SUB], &[RESP_MCRS, 0]));
+    }
+
+    #[test]
     fn set_channel_is_mirrored_to_the_other_client_when_accepted() {
         let mut rig = Rig::new();
         rig.attach(Page)
@@ -1885,5 +1976,61 @@ mod tests {
         rig.clear();
         rig.client_says(Computer, &cmd).radio_says(&[RESP_ERR, 1]);
         assert!(rig.page.is_empty(), "error answers are never mirrored");
+    }
+
+    #[test]
+    fn drain_retries_after_timeout_when_push_msg_waiting_arrived() {
+        let mut rig = Rig::new();
+        rig.attach(Page).up().radio_says(NO_MORE).clear();
+        rig.timers.clear();
+
+        // Radio signals PUSH_MSG_WAITING twice while the first CMD_SYNC_NEXT_MESSAGE is in flight.
+        rig.radio_says(&[PUSH_MSG_WAITING]);
+        rig.radio_says(&[PUSH_MSG_WAITING]);
+        assert_eq!(rig.radio, v(&[SYNC]), "first read goes out");
+
+        // First read times out -> mux must automatically retry CMD_SYNC_NEXT_MESSAGE (#158).
+        rig.timeout();
+        assert_eq!(
+            rig.radio,
+            v(&[SYNC, SYNC]),
+            "drain retries after timeout instead of losing drain_again"
+        );
+
+        // Retry succeeds and delivers the queued message.
+        rig.radio_says(MESSAGE);
+        assert_eq!(rig.mux.inbox(Page).to_vec(), v(&[MESSAGE]));
+        assert_eq!(rig.radio, v(&[SYNC, SYNC, SYNC]));
+        rig.radio_says(NO_MORE);
+    }
+
+    #[test]
+    fn drain_timeout_retries_are_bounded_and_reset_on_fresh_push() {
+        let mut rig = Rig::new();
+        rig.attach(Page).up().radio_says(NO_MORE).clear();
+        rig.timers.clear();
+
+        rig.radio_says(&[PUSH_MSG_WAITING]);
+        assert_eq!(rig.radio.len(), 1);
+
+        // Exhaust MAX_DRAIN_RETRIES timeouts; one extra timeout must not send another read.
+        for expected in 2..=(usize::from(MAX_DRAIN_RETRIES) + 1) {
+            rig.timeout();
+            assert_eq!(rig.radio.len(), expected);
+        }
+        rig.timeout();
+        assert_eq!(
+            rig.radio.len(),
+            usize::from(MAX_DRAIN_RETRIES) + 1,
+            "retries stop after MAX_DRAIN_RETRIES"
+        );
+
+        // A fresh PUSH_MSG_WAITING later starts a fresh bounded retry cycle.
+        rig.clear();
+        rig.timers.clear();
+        rig.radio_says(&[PUSH_MSG_WAITING]);
+        assert_eq!(rig.radio, v(&[SYNC]));
+        rig.timeout();
+        assert_eq!(rig.radio, v(&[SYNC, SYNC]));
     }
 }

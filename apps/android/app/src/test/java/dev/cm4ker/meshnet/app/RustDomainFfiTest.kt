@@ -451,6 +451,30 @@ class RustDomainFfiTest {
         assertEquals(nowMs - 3_600_000L, droppedAdvertRepeater.lastWordMs(nowMs))
         assertEquals(nowMs - 3_600_000L, droppedAdvertRepeater.heardAtMs)
 
+        // Pure-Kotlin cached ContactRecord.heardAtMs must match Rust domain_contact_heard_at_ms identically.
+        val edgeCases = listOf(
+            slowClockRepeater,
+            droppedAdvertRepeater,
+            fastClockStale,
+            favStale,
+            ContactRecord(
+                publicKey = "55".repeat(32), type = 1, flags = 0, outPathLen = 255, outPath = "",
+                name = "NoMod", lastAdvert = 1_700_000_000L, lat = 0.0, lon = 0.0, lastMod = 0L, lastHeardAt = null
+            ),
+            ContactRecord(
+                publicKey = "66".repeat(32), type = 1, flags = 0, outPathLen = 255, outPath = "",
+                name = "NegativeHeard", lastAdvert = 0L, lat = 0.0, lon = 0.0, lastMod = 0L, lastHeardAt = -5_000L
+            ),
+            ContactRecord(
+                publicKey = "77".repeat(32), type = 2, flags = 0, outPathLen = 255, outPath = "",
+                name = "MaxUint32", lastAdvert = UInt.MAX_VALUE.toLong() + 100L, lat = 0.0, lon = 0.0,
+                lastMod = UInt.MAX_VALUE.toLong(), lastHeardAt = null
+            )
+        )
+        for (ct in edgeCases) {
+            assertEquals("heardAtMs mismatch for ${ct.name}", DomainHelpers.contactHeardAtMs(ct), ct.heardAtMs)
+        }
+
         // Silent-node hiding in Rust also honours lastHeardAt.
         val filtered = DomainHelpers.filterAndSortNodes(
             contacts = listOf(slowClockRepeater, droppedAdvertRepeater, fastClockStale),

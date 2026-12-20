@@ -214,6 +214,7 @@
   "search.nobodyWhy": "Neighbours with relaying off stay silent, and each answers no more than four searches in two minutes.",
   "search.again": "Search again",
   "search.new": "new",
+  "search.replied": "answered",
   "search.oldFirmware": "This repeater's firmware cannot search for neighbours; it needs an update.",
   "search.refused": "The repeater answered: {reply}",
   "reset.button": "Reset…",

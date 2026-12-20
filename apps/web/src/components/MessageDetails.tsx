@@ -3,6 +3,7 @@ import type { ContactRecord, MessageEcho, MessageRecord } from "@meshnet/meshcor
 import { candidatesOfHash, spreadOf } from "../lib/echoes.js";
 import { ago, utf8Length } from "../lib/format.js";
 import { quality } from "../lib/los.js";
+import type { AssembledGroup } from "../lib/multipart.js";
 import { openProfile } from "../lib/nav.js";
 import { heardAt } from "../lib/nodes.js";
 import { session, useSession } from "../lib/session.js";
@@ -17,7 +18,19 @@ import { tx } from "../i18n/rich.js";
  * it went; the chains of relays open on a tap. `clockOff` says the chat shows
  * when it came, the sender's stamp being off.
  */
-export function MessageDetails({ message, peer, clockOff = false }: { message: MessageRecord; peer: string; clockOff?: boolean }) {
+export function MessageDetails({
+  message,
+  peer,
+  clockOff = false,
+  assembly,
+  partRecords,
+}: {
+  message: MessageRecord;
+  peer: string;
+  clockOff?: boolean;
+  assembly?: AssembledGroup | undefined;
+  partRecords?: readonly MessageRecord[] | undefined;
+}) {
   const { contacts } = useSession();
   const [pick, setPick] = useState<string | null>(null);
   const out = message.direction === "out";
@@ -26,7 +39,54 @@ export function MessageDetails({ message, peer, clockOff = false }: { message: M
   const relay = (hash: string) => <Relay hash={hash} contacts={contacts} pick={pick} onPick={setPick} />;
 
   let body: ReactNode = null;
-  if (out && channel) {
+  if (assembly && partRecords && partRecords.length > 0) {
+    const byId = new Map(partRecords.map((r) => [r.id, r]));
+    const lead =
+      assembly.status === "complete"
+        ? t("chats.multipart.detailsComplete", { total: assembly.total })
+        : t("chats.multipart.detailsPartial", { received: assembly.received, total: assembly.total });
+    body = (
+      <>
+        <span className="details-lead">{lead}</span>
+        <div className="asm-parts">
+          {assembly.parts.map((part) => {
+            const rec = byId.get(part.messageId);
+            const firstEcho = rec?.echoes[0];
+            const path = firstEcho?.path ?? [];
+            const snr = firstEcho?.snr ?? rec?.snr ?? null;
+            const outOfOrder = part.arrivalOrder !== part.index;
+            return (
+              <div className="asm-part-row" key={part.messageId}>
+                <span className={["asm-part-idx", outOfOrder ? "late" : ""].join(" ").trim()}>
+                  {part.index}/{assembly.total}
+                </span>
+                <div className="asm-part-path">
+                  <span className="asm-part-relays">
+                    {path.length > 0 ? (
+                      path.map((hash, j) => (
+                        <Fragment key={j}>
+                          {j > 0 ? <span className="sep"> › </span> : null}
+                          {relay(hash)}
+                        </Fragment>
+                      ))
+                    ) : rec && rec.hops !== null && rec.hops > 0 ? (
+                      <span className="muted">{t("chats.chat.hops", { count: rec.hops })}</span>
+                    ) : (
+                      <span className="muted">{t("chats.details.heardDirect")}</span>
+                    )}
+                  </span>
+                  <span className="asm-part-time">
+                    {clock(part.receivedAtMs)} · {t("chats.multipart.arrivedOrder", { order: part.arrivalOrder })}
+                  </span>
+                </div>
+                <Snr snr={snr} />
+              </div>
+            );
+          })}
+        </div>
+      </>
+    );
+  } else if (out && channel) {
     body = message.echoes.some((e) => e.path.length > 0) ? <Spread echoes={message.echoes} relay={relay} /> : <Unheard message={message} />;
   } else if (out) {
     if (message.flood) {

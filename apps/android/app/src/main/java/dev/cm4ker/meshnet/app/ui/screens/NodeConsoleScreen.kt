@@ -78,6 +78,7 @@ import dev.cm4ker.meshnet.app.model.ContactRecord
 import dev.cm4ker.meshnet.app.model.LoginRecord
 import dev.cm4ker.meshnet.app.model.McrsInfo
 import dev.cm4ker.meshnet.app.model.RemoteJobRecord
+import dev.cm4ker.meshnet.app.model.isMcepFirmwareVersion
 import dev.cm4ker.meshnet.app.text.CliCatalog
 import dev.cm4ker.meshnet.app.text.CliCommand
 import dev.cm4ker.meshnet.app.text.CliGroup
@@ -114,6 +115,39 @@ import java.util.Locale
 import java.util.TimeZone
 
 private const val MAX_PASSWORD_BYTES = 15
+
+/**
+ * Infers whether a remote repeater/room runs Ommesh FW / meshcore-rs even before `nodeMcrs`
+ * metadata arrives (#195): from known `nodeMcrs`, `ownerInfo.firmware`, or successful console
+ * replies (e.g. `ver` reporting `ommesh-fw`/`-rs`, or a `fw`/`get fw.*`/`mcrs` reply).
+ */
+internal fun inferRemoteIsRs(
+    entries: List<ConsoleEntryRecord>,
+    ownerFirmware: String?,
+    hasNodeMcrs: Boolean
+): Boolean {
+    if (hasNodeMcrs || isMcepFirmwareVersion(ownerFirmware)) return true
+    for (entry in entries) {
+        val reply = entry.reply?.trim().orEmpty()
+        if (reply.isEmpty()) continue
+        val lowerReply = reply.lowercase(Locale.ROOT)
+        val cmd = entry.command.trim().lowercase(Locale.ROOT)
+        if (lowerReply.contains("ommesh-fw")) return true
+        if ((cmd == "ver" || cmd == "fw" || cmd == "fw info" || cmd == "mcrs") &&
+            (lowerReply.contains("-rs") || lowerReply.contains("mcrs") || lowerReply.contains("mcep"))
+        ) {
+            return true
+        }
+        val isFwOrMcrsCmd = cmd == "fw" || cmd == "mcrs" ||
+            cmd.startsWith("fw ") || cmd.startsWith("get fw.") || cmd.startsWith("set fw.")
+        if (isFwOrMcrsCmd && entry.status == "done" &&
+            !lowerReply.startsWith("unknown") && !lowerReply.startsWith("error: unknown")
+        ) {
+            return true
+        }
+    }
+    return false
+}
 
 fun aclRoleNameRu(role: Int?): String = when (role?.and(3)) {
     3 -> OmmeshI18n.t("node.role.admin").replaceFirstChar { it.uppercaseChar() }
@@ -421,6 +455,7 @@ fun NodeConsoleScreen(
     login: LoginRecord? = null,
     onSendLogin: ((String) -> Unit)? = null,
     onRelearnReturnPath: ((String) -> Unit)? = null,
+    onAutoProbeMcrs: (() -> Unit)? = null,
     onShowToast: ((String) -> Unit)? = null
 ) {
     val c = LocalOmmeshColors.current
@@ -448,6 +483,12 @@ fun NodeConsoleScreen(
     var relearnSuccessAtMs by remember(nodeKey) { mutableLongStateOf(0L) }
     var relearnBannerMsg by remember(nodeKey) { mutableStateOf<String?>(null) }
     val screenOpenedAtMs = remember(nodeKey) { System.currentTimeMillis() }
+
+    LaunchedEffect(nodeKey, online, login?.ok, mcrs == null) {
+        if (!own && !person && online && login?.ok == true && mcrs == null && onAutoProbeMcrs != null) {
+            onAutoProbeMcrs()
+        }
+    }
 
     LaunchedEffect(login?.atMs, login?.ok, relearning, relearnStartedAtMs) {
         if (!relearning || relearnStartedAtMs <= 0L) return@LaunchedEffect

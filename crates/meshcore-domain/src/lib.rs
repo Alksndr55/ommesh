@@ -20,6 +20,7 @@ pub mod coverage;
 pub mod format;
 pub mod history;
 pub mod los;
+pub mod multipart;
 pub mod node_order;
 pub mod omapp;
 pub mod place;

@@ -12,6 +12,7 @@ import dev.cm4ker.meshnet.app.model.MessageDirection
 import dev.cm4ker.meshnet.app.model.MessageEcho
 import dev.cm4ker.meshnet.app.model.MessageRecord
 import dev.cm4ker.meshnet.app.model.MessageStatus
+import dev.cm4ker.meshnet.app.model.NeighbourRecord
 import dev.cm4ker.meshnet.app.model.SelfInfo
 import dev.cm4ker.meshnet.app.model.SensorSeriesChannel
 import dev.cm4ker.meshnet.app.model.SensorSeriesPoint
@@ -252,5 +253,124 @@ class Wave3cParityTest {
         val (ruTitle, ruLine) = surveyNotificationText(survey, SurveyPhase.WAIT, emptyMap())
         assertTrue("Expected RU title, got: $ruTitle", ruTitle.contains("Идёт замер") && ruTitle.contains("1 точка"))
         assertTrue("Expected RU heard line, got: $ruLine", ruLine.contains("Репитер 11223344") && ruLine.contains("дБ"))
+    }
+
+    @Test
+    fun neighbourSearchEvaluatesAnsweredAndFreshMatchingWeb() {
+        val prior = listOf(
+            NeighbourRecord("151db2c7", 900L, 10.0),
+            NeighbourRecord("e5dd3e87", 1200L, 12.5),
+            NeighbourRecord("dff30356", 1600L, 3.0),
+            NeighbourRecord("c5c74e3a", 1680L, -2.75),
+            NeighbourRecord("91855bac", 2040L, 7.5),
+            NeighbourRecord("1ebaa8c1", 2640L, -4.75),
+            NeighbourRecord("7932a369", 3600L, 4.5)
+        )
+        // Only 2 of 7 cached neighbours actually answered within the ~12s search window
+        val after = listOf(
+            NeighbourRecord("151db2c7", 4L, 10.0),
+            NeighbourRecord("e5dd3e87", 9L, 12.5),
+            NeighbourRecord("dff30356", 1620L, 3.0),
+            NeighbourRecord("c5c74e3a", 1700L, -2.75),
+            NeighbourRecord("91855bac", 2060L, 7.5),
+            NeighbourRecord("1ebaa8c1", 2660L, -4.75),
+            NeighbourRecord("7932a369", 3620L, 4.5)
+        )
+        val twoAnswered = NodeAdminHelpers.evaluateNeighbourSearch(
+            reset = false,
+            priorRows = prior,
+            priorTotal = 7,
+            afterRows = after,
+            afterTotal = 7,
+            elapsedSinceCallMs = 12_500L
+        )
+        assertEquals(2, twoAnswered.heard)
+        assertEquals(setOf("151db2c7", "e5dd3e87"), twoAnswered.answered)
+        assertEquals(emptySet<String>(), twoAnswered.fresh)
+        assertNull(twoAnswered.gone)
+
+        // Nobody answered (all entries remain stale)
+        val noneAnswered = NodeAdminHelpers.evaluateNeighbourSearch(
+            reset = false,
+            priorRows = prior,
+            priorTotal = 7,
+            afterRows = prior.map { it.copy(heardSecsAgo = it.heardSecsAgo + 20L) },
+            afterTotal = 7,
+            elapsedSinceCallMs = 12_500L
+        )
+        assertEquals(0, noneAnswered.heard)
+        assertEquals(emptySet<String>(), noneAnswered.answered)
+        assertEquals(emptySet<String>(), noneAnswered.fresh)
+
+        // A brand-new neighbour answered alongside an existing one
+        val withNew = NodeAdminHelpers.evaluateNeighbourSearch(
+            reset = false,
+            priorRows = prior,
+            priorTotal = 7,
+            afterRows = listOf(NeighbourRecord("aabbccdd", 3L, -1.25)) + after,
+            afterTotal = 8,
+            elapsedSinceCallMs = 12_500L
+        )
+        assertEquals(3, withNew.heard)
+        assertEquals(setOf("aabbccdd", "151db2c7", "e5dd3e87"), withNew.answered)
+        assertEquals(setOf("aabbccdd"), withNew.fresh)
+
+        // Prior list had not been loaded -> cannot claim "none new"
+        val noPrior = NodeAdminHelpers.evaluateNeighbourSearch(
+            reset = false,
+            priorRows = null,
+            priorTotal = 0,
+            afterRows = after,
+            afterTotal = 7,
+            elapsedSinceCallMs = 12_500L
+        )
+        assertEquals(2, noPrior.heard)
+        assertNull(noPrior.fresh)
+
+        // Partial prior list (only 2 of 12 fetched) and total did not grow -> fresh is unknown
+        val partialPrior = NodeAdminHelpers.evaluateNeighbourSearch(
+            reset = false,
+            priorRows = prior.take(2),
+            priorTotal = 12,
+            afterRows = listOf(
+                NeighbourRecord("aabbccdd", 2L, -4.0),
+                NeighbourRecord("151db2c7", 1L, 10.0)
+            ),
+            afterTotal = 12,
+            elapsedSinceCallMs = 12_000L
+        )
+        assertEquals(2, partialPrior.heard)
+        assertNull(partialPrior.fresh)
+
+        // Reset: all returned entries answered, fresh & gone computed against complete prior list
+        val afterReset = NodeAdminHelpers.evaluateNeighbourSearch(
+            reset = true,
+            priorRows = prior.take(3),
+            priorTotal = 3,
+            afterRows = listOf(
+                NeighbourRecord("aabbccdd", 2L, -4.0),
+                NeighbourRecord("151db2c7", 1L, 10.0)
+            ),
+            afterTotal = 2,
+            elapsedSinceCallMs = 12_000L
+        )
+        assertEquals(2, afterReset.heard)
+        assertEquals(setOf("aabbccdd", "151db2c7"), afterReset.answered)
+        assertEquals(setOf("aabbccdd"), afterReset.fresh)
+        assertEquals(2, afterReset.gone)
+    }
+
+    @Test
+    fun neighbourHeardAgoShowsExactSecondsUnderMinute() {
+        val now = 1_700_000_000_000L
+        OmmeshI18n.setLanguageOverride(OmmeshI18n.LANG_RU)
+        assertEquals("только что", NodeAdminHelpers.formatNeighbourHeardAgo(now - 500L, now, OmmeshI18n.LANG_RU))
+        assertEquals("7 с", NodeAdminHelpers.formatNeighbourHeardAgo(now - 7_000L, now, OmmeshI18n.LANG_RU))
+        assertEquals("27 мин", NodeAdminHelpers.formatNeighbourHeardAgo(now - 27 * 60_000L, now, OmmeshI18n.LANG_RU))
+
+        OmmeshI18n.setLanguageOverride(OmmeshI18n.LANG_EN)
+        assertEquals("just now", NodeAdminHelpers.formatNeighbourHeardAgo(now - 500L, now, OmmeshI18n.LANG_EN))
+        assertEquals("7 s", NodeAdminHelpers.formatNeighbourHeardAgo(now - 7_000L, now, OmmeshI18n.LANG_EN))
+        assertEquals("27 min", NodeAdminHelpers.formatNeighbourHeardAgo(now - 27 * 60_000L, now, OmmeshI18n.LANG_EN))
     }
 }

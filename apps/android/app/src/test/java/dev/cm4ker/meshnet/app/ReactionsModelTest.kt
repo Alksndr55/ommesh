@@ -1,5 +1,7 @@
 package dev.cm4ker.meshnet.app
 
+import dev.cm4ker.meshnet.app.model.McepFeature
+import dev.cm4ker.meshnet.app.model.McepFeatures
 import dev.cm4ker.meshnet.app.model.McrsInfo
 import dev.cm4ker.meshnet.app.model.MessageEcho
 import dev.cm4ker.meshnet.app.model.MessageRecord
@@ -7,6 +9,7 @@ import dev.cm4ker.meshnet.app.model.MessageStatus
 import dev.cm4ker.meshnet.app.model.ReactionRecord
 import dev.cm4ker.meshnet.app.model.SessionSnapshot
 import dev.cm4ker.meshnet.app.model.groupReactions
+import dev.cm4ker.meshnet.app.model.isMcepFirmwareVersion
 import dev.cm4ker.meshnet.app.model.ownReactionEmoji
 import dev.cm4ker.meshnet.app.ui.screens.isMessageFromBlockedSender
 import dev.cm4ker.meshnet.core.FfiMessage
@@ -224,5 +227,35 @@ class ReactionsModelTest {
         assertFalse(SessionSnapshot(mcrs = McrsInfo(version = 2, caps = 0L)).supportsMiniApps)
         assertTrue(SessionSnapshot(mcrs = McrsInfo(version = 2, caps = peerDataCap)).supportsMiniApps)
         assertTrue(SessionSnapshot(mcrs = McrsInfo(version = 3, caps = peerDataCap or 1L)).supportsMiniApps)
+        assertTrue(
+            SessionSnapshot(
+                mcrs = McrsInfo(
+                    version = 4,
+                    caps = 0L,
+                    productVersion = "ommesh-fw D328",
+                    features = listOf(McepFeature(McepFeatures.PEER_DATA, 1))
+                )
+            ).supportsMiniApps
+        )
+    }
+
+    @Test
+    fun detectsOmmeshFwAndLegacyRsFirmwareVersions() {
+        for (v in listOf(
+            "ommesh-fw",
+            "ommesh-fw 1",
+            "ommesh-fw D325",
+            "ommesh-fw D328",
+            "ommesh-fw-D328",
+            "Ommesh-FW D328",
+            "ommesh-fw D320-rs",
+            "v1.18.0-rs",
+            "v1.18.0-rs "
+        )) {
+            assertTrue("expected true for $v", isMcepFirmwareVersion(v))
+        }
+        for (v in listOf(null, "", "v1.17.1", "v1.18.0", "MeshCore v1.19", "ommesh-fwfoo")) {
+            assertFalse("expected false for $v", isMcepFirmwareVersion(v))
+        }
     }
 }

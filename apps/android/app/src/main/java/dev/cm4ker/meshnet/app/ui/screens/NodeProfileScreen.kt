@@ -52,6 +52,7 @@ import dev.cm4ker.meshnet.app.model.ContactRecord
 import dev.cm4ker.meshnet.app.model.LoginRecord
 import dev.cm4ker.meshnet.app.model.SelfInfo
 import dev.cm4ker.meshnet.app.model.SessionSnapshot
+import dev.cm4ker.meshnet.app.model.isMcepFirmwareVersion
 import dev.cm4ker.meshnet.app.routing.MeasuredLeg
 import dev.cm4ker.meshnet.app.routing.RoutingEngine
 import dev.cm4ker.meshnet.app.service.MessageNotifier
@@ -927,7 +928,7 @@ fun NodeProfileScreen(
             readingHistory.values.any { it.size > 1 }
         val showMcrsAsk = signedIn &&
             (contact.type == 2 || contact.type == 3) &&
-            (ownerInfo == null || ownerInfo.firmware.trim().endsWith("-rs")) &&
+            (ownerInfo == null || isMcepFirmwareVersion(ownerInfo.firmware)) &&
             onRequestNodeMcrs != null
 
         ModalBottomSheet(

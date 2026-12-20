@@ -4,6 +4,8 @@ import android.Manifest
 import android.content.Context
 import android.content.SharedPreferences
 import android.graphics.Bitmap
+import android.view.KeyCharacterMap
+import android.view.KeyEvent as AndroidKeyEvent
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -111,6 +113,11 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -180,12 +187,17 @@ import dev.cm4ker.meshnet.app.model.ownReactionEmoji
 import dev.cm4ker.meshnet.app.routing.routeSubtitleRu
 import dev.cm4ker.meshnet.app.session.AppSettingsStore
 import dev.cm4ker.meshnet.app.session.OmmeshAppPrefs
+import dev.cm4ker.meshnet.app.text.AssembledGroup
 import dev.cm4ker.meshnet.app.text.BodySegment
 import dev.cm4ker.meshnet.app.text.ComposerCost
 import dev.cm4ker.meshnet.app.text.ComposerEngine
 import dev.cm4ker.meshnet.app.text.ComposerFormatChoice
+import dev.cm4ker.meshnet.app.text.FoldedMultipart
 import dev.cm4ker.meshnet.app.text.LocalOmmeshLang
 import dev.cm4ker.meshnet.app.text.MentionQuery
+import dev.cm4ker.meshnet.app.text.MultipartAssembler
+import dev.cm4ker.meshnet.app.text.MultipartAssemblyStatus
+import dev.cm4ker.meshnet.app.text.MultipartBodyPiece
 import dev.cm4ker.meshnet.app.text.OmmeshI18n
 import dev.cm4ker.meshnet.app.text.SharedDomainText
 import dev.cm4ker.meshnet.app.text.TextFormat
@@ -388,7 +400,8 @@ private data class PreparedMessageRow(
     val jumboCount: Int,
     val place: PlaceMessageResult?,
     val hasRich: Boolean,
-    val linkUrls: List<String>
+    val linkUrls: List<String>,
+    val assembly: AssembledGroup? = null
 )
 
 /** Jumbo emoji sizing matching Web's `.jumbo-1/2/3` (`1 -> 52sp`, `2 -> 40sp`, `3 -> 32sp`). */
@@ -582,6 +595,7 @@ private class ConversationDerivedState(
     val previewsAutoLoad: Boolean,
     val effectiveBackground: String,
     val messages: List<MessageRecord>,
+    val foldedMultipart: FoldedMultipart,
     val isChannel: Boolean,
     val isPrefixOnly: Boolean,
     val targetContact: ContactRecord?,
@@ -988,7 +1002,8 @@ private class ConversationActions(
             day == nextDay &&
             next.id != derived.firstUnreadMsgId
 
-        var parsed = derived.bodyCache.get(msg.id)
+        val cacheKey = "${msg.id}\u0000${msg.text.hashCode()}"
+        var parsed = derived.bodyCache.get(cacheKey)
         if (parsed == null) {
             val shown = if (derived.appPrefs.readCyrillic) SharedDomainText.decodeLookalikes(msg.text) else msg.text
             val replyHead = parseReplyHead(shown)
@@ -1012,7 +1027,7 @@ private class ConversationActions(
                 linkUrls = linkUrls,
                 timeStr = fastFormatHhMm(msg.timestamp, tz)
             )
-            derived.bodyCache.put(msg.id, parsed)
+            derived.bodyCache.put(cacheKey, parsed)
         }
         val dayLabel = if (showDay) {
             derived.dayLabelCache.getOrPut(day) { formatDayLabel(msg.timestamp) }
@@ -1031,7 +1046,8 @@ private class ConversationActions(
             jumboCount = parsed.jumboCount,
             place = parsed.place,
             hasRich = parsed.hasRich,
-            linkUrls = parsed.linkUrls
+            linkUrls = parsed.linkUrls,
+            assembly = derived.foldedMultipart.byAnchor[msg.id]
         )
     }
 
@@ -1355,7 +1371,20 @@ private fun rememberConversationDerived(
     }
 
     val flowMessages = config.messagesFlow?.collectAsState()?.value
-    val messages: List<MessageRecord> = flowMessages ?: snapshot.messages[conversationId].orEmpty()
+    val rawMessages: List<MessageRecord> = flowMessages ?: snapshot.messages[conversationId].orEmpty()
+    // Reassemble incoming split messages (#128) via Rust meshcore-domain; tick once a second only while assembling.
+    var assemblyTick by remember(conversationId) { mutableIntStateOf(0) }
+    val foldedMultipart = remember(rawMessages, assemblyTick) {
+        MultipartAssembler.foldMessages(rawMessages, System.currentTimeMillis())
+    }
+    LaunchedEffect(foldedMultipart.hasAssembling) {
+        if (!foldedMultipart.hasAssembling) return@LaunchedEffect
+        while (true) {
+            delay(1000L)
+            assemblyTick += 1
+        }
+    }
+    val messages: List<MessageRecord> = foldedMultipart.messages
     val isChannel = conversationId.startsWith("ch:")
     val isPrefixOnly = conversationId.startsWith("p:")
     val contactKeyLower = remember(conversationId) {
@@ -1629,6 +1658,7 @@ private fun rememberConversationDerived(
         previewsAutoLoad = previewsAutoLoad,
         effectiveBackground = effectiveBackground,
         messages = messages,
+        foldedMultipart = foldedMultipart,
         isChannel = isChannel,
         isPrefixOnly = isPrefixOnly,
         targetContact = targetContact,
@@ -3334,7 +3364,7 @@ private fun ConversationComposerSection(
         )
     }
     val splitCount = remember(composer.overLimit, composer.packedBody, composer.textBudget) {
-        if (composer.overLimit) ComposerEngine.splitParts(composer.packedBody, composer.textBudget).size else 0
+        if (composer.overLimit) ComposerEngine.splitPartsGrouped(composer.packedBody, composer.textBudget, 0).size else 0
     }
 
     // Footer: PickBar / FindBar / 4 Read-only footers / Composer
@@ -3401,11 +3431,14 @@ private fun ConversationComposerSection(
                         enabled = pickedMessages.isNotEmpty(),
                         modifier = Modifier.weight(1f)
                     ) {
-                        val snapshotDeleted = pickedMessages.toList()
+                        val snapshotDeleted = pickedMessages.flatMap { m ->
+                            derived.foldedMultipart.partRecords[m.id] ?: listOf(m)
+                        }
+                        val deletedBubbleCount = pickedMessages.size
                         ui.exitSelecting()
                         snapshotDeleted.forEach { callbacks.onDeleteMessage(it.id) }
                         overlay.showToast(
-                            title = OmmeshI18n.t("chats.pick.deleted", count = snapshotDeleted.size, lang = lang),
+                            title = OmmeshI18n.t("chats.pick.deleted", count = deletedBubbleCount, lang = lang),
                             actionLabel = if (callbacks.onUndoDeleteMessages != null) OmmeshI18n.t("common.undo", lang = lang) else null,
                             onAction = callbacks.onUndoDeleteMessages?.let { undo -> { undo(snapshotDeleted) } }
                         )
@@ -3684,7 +3717,11 @@ private fun ConversationComposerSection(
                                         }
                                         if (composer.overLimit && longLink == null && splitCount >= 2) {
                                             ComposerRecoveryChip(label = i18n("chats.composer.sendIn", "count" to splitCount)) {
-                                                val parts = ComposerEngine.splitParts(composer.packedBody, composer.textBudget)
+                                                val parts = ComposerEngine.splitPartsGrouped(
+                                                    composer.packedBody,
+                                                    composer.textBudget,
+                                                    ComposerEngine.nextSplitGroupId()
+                                                )
                                                 val p = place
                                                 val firstLead = composer.mentionPrefix + if (p != null) {
                                                     if (p.source != PlaceSource.POINT) PlaceDraftStore.rememberRough(context, radioKey, conversationId, p.rough)
@@ -3782,6 +3819,45 @@ private fun ConversationComposerSection(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .focusRequester(overlay.composerFocusRequester)
+                                            .onPreviewKeyEvent { event ->
+                                                val native = event.nativeKeyEvent
+                                                when (
+                                                    classifyHardwareEnter(
+                                                        keyCode = native.keyCode,
+                                                        action = native.action,
+                                                        deviceId = native.deviceId,
+                                                        isShiftPressed = event.isShiftPressed,
+                                                        isCtrlPressed = event.isCtrlPressed,
+                                                        isAltPressed = event.isAltPressed,
+                                                        isMetaPressed = event.isMetaPressed
+                                                    )
+                                                ) {
+                                                    HardwareEnterAction.SEND -> {
+                                                        val canSend = !composer.uploading &&
+                                                            !composer.nothing &&
+                                                            !(place != null && !place.isReady()) &&
+                                                            !composer.overLimit
+                                                        if (canSend) {
+                                                            actions.sendWire(composer, raw = false, flood = false)
+                                                        }
+                                                        true
+                                                    }
+                                                    HardwareEnterAction.INSERT_NEWLINE -> {
+                                                        val start = draft.selection.min.coerceIn(0, draft.text.length)
+                                                        val end = draft.selection.max.coerceIn(start, draft.text.length)
+                                                        val nextText = draft.text.substring(0, start) + "\n" + draft.text.substring(end)
+                                                        ui.draft = TextFieldValue(nextText, selection = TextRange(start + 1))
+                                                        val cleanDraft = if (ui.autoQuoteLine.isNotEmpty() && nextText.startsWith(ui.autoQuoteLine)) {
+                                                            nextText.removePrefix(ui.autoQuoteLine)
+                                                        } else {
+                                                            nextText
+                                                        }
+                                                        callbacks.onDraftChange(cleanDraft)
+                                                        true
+                                                    }
+                                                    HardwareEnterAction.IGNORE -> false
+                                                }
+                                            }
                                             .onFocusChanged { st ->
                                                 if (st.isFocused && place?.open == true) {
                                                     PlaceDraftStore.update(context, radioKey, conversationId) { it.copy(open = false) }
@@ -4108,6 +4184,7 @@ private fun ConversationHoldMenuOverlay(
                     picked = false,
                     revealedSpoilers = ui.revealedSpoilersByMsg[lpMsg.id].orEmpty(),
                     onRevealSpoilerIndex = {},
+                    assembly = derived.foldedMultipart.byAnchor[lpMsg.id],
                     onToggleReaction = {},
                     onRetryReaction = {},
                     onPeekReaction = {},
@@ -4330,8 +4407,8 @@ private fun ConversationHoldMenuOverlay(
                                     danger = true,
                                     onClick = {
                                         overlay.dismissHoldMenu()
-                                        val deleted = listOf(lpMsg)
-                                        callbacks.onDeleteMessage(lpMsg.id)
+                                        val deleted = derived.foldedMultipart.partRecords[lpMsg.id] ?: listOf(lpMsg)
+                                        deleted.forEach { callbacks.onDeleteMessage(it.id) }
                                         overlay.showToast(
                                             title = OmmeshI18n.t("chats.pick.deleted", count = 1, lang = lang),
                                             actionLabel = if (callbacks.onUndoDeleteMessages != null) OmmeshI18n.t("common.undo", lang = lang) else null,
@@ -4412,7 +4489,10 @@ private fun ConversationDialogsAndSheets(
     // Full MessageDetails sheet (`MessageDetails.tsx` 1-to-1)
     val inspectedMsg = overlay.inspectedMsg
     if (inspectedMsg != null) {
-        val detailMsg = derived.messages.lastOrNull { it.id == inspectedMsg.id } ?: inspectedMsg
+        val anchorId = derived.foldedMultipart.anchorOf[inspectedMsg.id] ?: inspectedMsg.id
+        val detailMsg = derived.messages.lastOrNull { it.id == anchorId } ?: inspectedMsg
+        val detailAssembly = derived.foldedMultipart.byAnchor[anchorId]
+        val detailParts = derived.foldedMultipart.partRecords[anchorId].orEmpty()
         val peerForDetail = if (derived.isChannel) {
             detailMsg.senderName?.ifBlank { null } ?: derived.title
         } else derived.title
@@ -4432,7 +4512,9 @@ private fun ConversationDialogsAndSheets(
                 copyToClipboard(context, "message", txt)
                 overlay.showToast(OmmeshI18n.t("common.copied", lang = lang))
             },
-            onDismiss = { overlay.inspectedMsg = null }
+            onDismiss = { overlay.inspectedMsg = null },
+            assembly = detailAssembly,
+            partRecords = detailParts
         )
     }
 
@@ -5019,7 +5101,8 @@ private fun MessageRow(
     val looping = isMessageRetryLooping(msg)
     val gaveUp = isDirectMessageGaveUp(msg, isDirect)
     val isBad = isOut && (msg.status == MessageStatus.FAILED || msg.status == MessageStatus.UNHEARD || (looping && !isDirect) || gaveUp)
-    val jumboCount = if (largeEmoji && !isBad && !looping) row.jumboCount else 0
+    val isAssembling = row.assembly != null && row.assembly.status != MultipartAssemblyStatus.COMPLETE
+    val jumboCount = if (largeEmoji && !isBad && !looping && !isAssembling) row.jumboCount else 0
     var replyDragPx by remember(msg.id) { mutableFloatStateOf(0f) }
     val hapticFired = remember(msg.id) { booleanArrayOf(false) }
     val rowCoords = remember { arrayOfNulls<LayoutCoordinates>(1) }
@@ -5299,6 +5382,7 @@ private fun MessageRow(
                 prePlace = row.place,
                 preHasRich = row.hasRich,
                 preLinkUrls = row.linkUrls,
+                assembly = row.assembly,
                 onToggleReaction = onToggleReaction,
                 onRetryReaction = onRetryReaction,
                 onPeekReaction = onPeekReaction,
@@ -5355,6 +5439,7 @@ private fun MessageBubbleSurface(
     prePlace: PlaceMessageResult? = null,
     preHasRich: Boolean? = null,
     preLinkUrls: List<String>? = null,
+    assembly: AssembledGroup? = null,
     onToggleReaction: (String) -> Unit,
     onRetryReaction: (String) -> Unit,
     onPeekReaction: (UiReactionGroup?) -> Unit,
@@ -5379,12 +5464,16 @@ private fun MessageBubbleSurface(
     val isUnheard = isOut && msg.status == MessageStatus.UNHEARD
     val isFailed = isOut && msg.status == MessageStatus.FAILED
     val isBad = isOut && (isFailed || isUnheard || (looping && !isDirect) || gaveUp)
+    val isAssembling = assembly != null && assembly.status != MultipartAssemblyStatus.COMPLETE
+    val isIncomplete = assembly != null && assembly.status == MultipartAssemblyStatus.INCOMPLETE
     val showBottomStrip = isBad || (isOut && looping && msg.nextRetryAt != null)
 
     val bubbleShape = c.shape(16.dp)
     val bubbleBg = when {
         picked -> c.accent
         isBad -> c.bubbleBad
+        isIncomplete -> c.warning.copy(alpha = 0.08f)
+        isAssembling -> c.bubbleIn.copy(alpha = 0.72f)
         isOut -> c.bubbleOut
         else -> c.bubbleIn
     }
@@ -5393,6 +5482,25 @@ private fun MessageBubbleSurface(
     val faintColor = if (picked) c.accentContrast.copy(alpha = 0.7f) else c.bubbleTextFaint
     val accentColor = if (picked) c.accentContrast else c.bubbleAccent
     val dangerColor = if (picked) c.accentContrast else c.bubbleDanger
+    val partsBadgeText = assembly?.let { asm ->
+        if (asm.status == MultipartAssemblyStatus.COMPLETE) {
+            i18n("chats.multipart.badgeComplete", "total" to asm.total)
+        } else {
+            i18n("chats.multipart.badgePartial", "received" to asm.received, "total" to asm.total)
+        }
+    }
+    val partsBadgeBg = when {
+        picked -> c.accentContrast.copy(alpha = 0.16f)
+        isIncomplete -> c.warning.copy(alpha = 0.18f)
+        isAssembling -> accentColor.copy(alpha = 0.15f)
+        else -> textColor.copy(alpha = 0.09f)
+    }
+    val partsBadgeColor = when {
+        picked -> c.accentContrast
+        isIncomplete -> c.warning
+        isAssembling -> accentColor
+        else -> mutedColor
+    }
     val bubbleAccentSubtle = if (picked) Color.Unspecified else c.bubbleAccentSubtle
     val mentionCornerDp = c.radius(4.dp)
     val codeBg = textColor.copy(alpha = 0.13f)
@@ -5487,6 +5595,17 @@ private fun MessageBubbleSurface(
             .then(
                 when {
                     highlightMatch -> Modifier.border(2.dp, c.accent, bubbleShape)
+                    isIncomplete -> Modifier.border(1.dp, c.warning.copy(alpha = 0.55f), bubbleShape)
+                    isAssembling -> Modifier.drawBehind {
+                        val sw = 1.5.dp.toPx()
+                        drawRoundRect(
+                            color = accentColor.copy(alpha = 0.58f),
+                            topLeft = Offset(sw / 2f, sw / 2f),
+                            size = Size(size.width - sw, size.height - sw),
+                            cornerRadius = CornerRadius(cornerPx, cornerPx),
+                            style = Stroke(width = sw, pathEffect = dashEffect)
+                        )
+                    }
                     isUnheard -> Modifier.drawBehind {
                         val sw = 1.5.dp.toPx()
                         drawRoundRect(
@@ -5548,7 +5667,65 @@ private fun MessageBubbleSurface(
                     .then(if (place != null) Modifier.fillMaxWidth() else Modifier)
                     .padding(start = 11.dp, end = 11.dp, top = 6.dp, bottom = 6.dp)
             ) {
-                if (place == null && showSender && !msg.senderName.isNullOrBlank()) {
+                if (place == null && isAssembling && assembly != null) {
+                    // Header: sender name + live assembling countdown / incomplete state
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        if (showSender && !msg.senderName.isNullOrBlank()) {
+                            Text(
+                                text = msg.senderName,
+                                color = if (picked) c.accentContrast else senderNameColor(msg.senderName, c.bubbleIsDark),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier
+                                    .clip(c.shape(4.dp))
+                                    .clickable(onClick = onSenderClick)
+                            )
+                        } else {
+                            Spacer(Modifier.width(1.dp))
+                        }
+                        val stateLabel = if (isIncomplete) {
+                            i18n("chats.multipart.incomplete")
+                        } else {
+                            val secs = ((assembly.remainingMs + 999L) / 1000L).coerceAtLeast(1L)
+                            i18n("chats.multipart.assembling", "seconds" to secs)
+                        }
+                        Text(
+                            text = stateLabel,
+                            color = if (isIncomplete) c.warning else accentColor,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(start = 8.dp)
+                        )
+                    }
+                    // Top segmented bar showing received vs waiting/missing slots 1..N
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        assembly.present.forEach { got ->
+                            val segColor = when {
+                                got -> accentColor
+                                isIncomplete -> c.warning.copy(alpha = 0.65f)
+                                else -> accentColor.copy(alpha = 0.28f)
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(4.dp)
+                                    .clip(c.shape(999.dp))
+                                    .background(segColor)
+                            )
+                        }
+                    }
+                } else if (place == null && showSender && !msg.senderName.isNullOrBlank()) {
                     Text(
                         text = msg.senderName,
                         color = if (picked) c.accentContrast else senderNameColor(msg.senderName, c.bubbleIsDark),
@@ -5622,10 +5799,120 @@ private fun MessageBubbleSurface(
                     }
                 }
 
-                // Message Body composable (handles both inline text & block code/math segments!)
+                // Message Body composable (handles A2 assembling pieces, inline text & block code/math segments!)
                 @Composable
                 fun MessageBodyContent() {
                     if (place != null) return
+                    if (isAssembling && assembly != null) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            assembly.pieces.forEachIndexed { idx, piece ->
+                                when (piece) {
+                                    is MultipartBodyPiece.Gap -> {
+                                        val gapLabel = if (isIncomplete) {
+                                            if (piece.from == piece.to) {
+                                                i18n("chats.multipart.missingOne", "index" to piece.from, "total" to assembly.total)
+                                            } else {
+                                                i18n("chats.multipart.missingRange", "from" to piece.from, "to" to piece.to, "total" to assembly.total)
+                                            }
+                                        } else {
+                                            if (piece.from == piece.to) {
+                                                i18n("chats.multipart.waitingOne", "index" to piece.from, "total" to assembly.total)
+                                            } else {
+                                                i18n("chats.multipart.waitingRange", "from" to piece.from, "to" to piece.to, "total" to assembly.total)
+                                            }
+                                        }
+                                        val gapColor = if (isIncomplete) c.warning else accentColor
+                                        val gapShape = c.shape(8.dp)
+                                        Row(
+                                            modifier = Modifier
+                                                .clip(gapShape)
+                                                .background(gapColor.copy(alpha = 0.12f))
+                                                .drawBehind {
+                                                    val sw = 1.dp.toPx()
+                                                    val cr = 8.dp.toPx()
+                                                    drawRoundRect(
+                                                        color = gapColor.copy(alpha = 0.5f),
+                                                        topLeft = Offset(sw / 2f, sw / 2f),
+                                                        size = Size(size.width - sw, size.height - sw),
+                                                        cornerRadius = CornerRadius(cr, cr),
+                                                        style = Stroke(width = sw, pathEffect = dashEffect)
+                                                    )
+                                                }
+                                                .padding(horizontal = 8.dp, vertical = 3.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                        ) {
+                                            if (isIncomplete) {
+                                                OmmeshIcon(OmmeshIcons.Alert, tint = gapColor, size = 12.dp)
+                                            } else {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(6.dp)
+                                                        .clip(c.shape(999.dp))
+                                                        .background(gapColor)
+                                                )
+                                            }
+                                            Text(
+                                                text = gapLabel,
+                                                color = gapColor,
+                                                fontSize = 11.5.sp,
+                                                lineHeight = 15.sp
+                                            )
+                                        }
+                                    }
+                                    is MultipartBodyPiece.Text -> {
+                                        val pieceText = remember(piece.text, readCyrillic) {
+                                            if (readCyrillic) SharedDomainText.decodeLookalikes(piece.text) else piece.text
+                                        }
+                                        val pieceReplyHead = remember(pieceText, idx) {
+                                            if (idx == 0) parseReplyHead(pieceText) else null
+                                        }
+                                        val pieceBody = pieceReplyHead?.body ?: pieceText
+                                        val pieceAnnotated = remember(
+                                            pieceReplyHead, pieceBody, revealedSpoilers, selfName,
+                                            accentColor, textColor, bubbleAccentSubtle, highlightQuery
+                                        ) {
+                                            buildAnnotatedString {
+                                                if (pieceReplyHead != null) {
+                                                    appendReplyHead(pieceReplyHead, selfName, accentColor, picked, onJumpToQuote)
+                                                    if (pieceBody.isNotEmpty()) {
+                                                        append(if (pieceReplyHead.quote != null) "\n" else pieceReplyHead.gap.ifEmpty { " " })
+                                                    }
+                                                }
+                                                TextFormat.appendFormatted(
+                                                    builder = this,
+                                                    text = pieceBody,
+                                                    selfName = selfName,
+                                                    accentColor = accentColor,
+                                                    accentSubtle = bubbleAccentSubtle,
+                                                    textColor = textColor,
+                                                    codeBg = codeBg,
+                                                    spoilerBg = spoilerBg,
+                                                    spoilerRevealed = false,
+                                                    revealedSpoilers = revealedSpoilers,
+                                                    onRevealSpoilerIndex = onRevealSpoilerIndex,
+                                                    onOpenPlaceMark = openGeoMark,
+                                                    highlightQuery = highlightQuery,
+                                                    highlightBg = highlightBg,
+                                                    annotateSelfMention = true
+                                                )
+                                            }
+                                        }
+                                        if (pieceAnnotated.isNotEmpty()) {
+                                            BubbleRichText(
+                                                text = pieceAnnotated,
+                                                color = textColor,
+                                                style = bodyStyle,
+                                                mentionBg = bubbleAccentSubtle,
+                                                cornerRadiusDp = mentionCornerDp
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        return
+                    }
                     if (hasBlocks && segments != null) {
                         Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                             if (replyHead != null) {
@@ -5736,7 +6023,7 @@ private fun MessageBubbleSurface(
                 val textLen = fullAnnotatedText?.length ?: displayBody.length
                 val hasNewline = hasBlocks || (fullAnnotatedText?.contains('\n') ?: displayBody.contains('\n'))
                 val maxInlineChars = (24f / density.fontScale.coerceAtLeast(1f)).toInt()
-                val inlineMeta = place == null && !hasBlocks && linkUrls.isEmpty() && reactions.isEmpty() &&
+                val inlineMeta = place == null && !isAssembling && !hasBlocks && linkUrls.isEmpty() && reactions.isEmpty() &&
                     textLen <= maxInlineChars && !hasNewline && !showBottomStrip && !directTrying && msg.status != MessageStatus.QUEUED
 
                 if (place == null && inlineMeta) {
@@ -5760,6 +6047,9 @@ private fun MessageBubbleSurface(
                             nextRetryAt = msg.nextRetryAt,
                             isDirectTrying = directTrying,
                             hideOutStatus = isBad,
+                            partsBadgeText = partsBadgeText,
+                            partsBadgeBg = partsBadgeBg,
+                            partsBadgeColor = partsBadgeColor,
                             modifier = Modifier.padding(bottom = 1.dp)
                         )
                     }
@@ -5806,7 +6096,10 @@ private fun MessageBubbleSurface(
                                 maxAttempts = msg.maxAttempts,
                                 nextRetryAt = msg.nextRetryAt,
                                 isDirectTrying = directTrying,
-                                hideOutStatus = isBad
+                                hideOutStatus = isBad,
+                                partsBadgeText = partsBadgeText,
+                                partsBadgeBg = partsBadgeBg,
+                                partsBadgeColor = partsBadgeColor
                             )
                         }
                     )
@@ -5873,6 +6166,9 @@ private fun MessageBubbleSurface(
                             nextRetryAt = msg.nextRetryAt,
                             isDirectTrying = directTrying,
                             hideOutStatus = isBad,
+                            partsBadgeText = partsBadgeText,
+                            partsBadgeBg = partsBadgeBg,
+                            partsBadgeColor = partsBadgeColor,
                             modifier = Modifier
                                 .align(Alignment.End)
                                 .padding(top = 4.dp)
@@ -6047,4 +6343,34 @@ private fun BubbleBodyAndFootLayout(
             )
         }
     }
+}
+
+internal enum class HardwareEnterAction {
+    IGNORE,
+    SEND,
+    INSERT_NEWLINE
+}
+
+/**
+ * Classifies Enter key events on the Android chat composer so a connected hardware/Bluetooth
+ * keyboard sends on plain Enter (while Shift+Enter and Ctrl/Alt/Meta+Enter insert a newline),
+ * without changing the on-screen virtual keyboard's newline behavior (#148).
+ */
+internal fun classifyHardwareEnter(
+    keyCode: Int,
+    action: Int,
+    deviceId: Int,
+    isShiftPressed: Boolean,
+    isCtrlPressed: Boolean,
+    isAltPressed: Boolean,
+    isMetaPressed: Boolean
+): HardwareEnterAction {
+    if (action != AndroidKeyEvent.ACTION_DOWN) return HardwareEnterAction.IGNORE
+    if (keyCode != AndroidKeyEvent.KEYCODE_ENTER && keyCode != AndroidKeyEvent.KEYCODE_NUMPAD_ENTER) {
+        return HardwareEnterAction.IGNORE
+    }
+    if (deviceId == KeyCharacterMap.VIRTUAL_KEYBOARD) return HardwareEnterAction.IGNORE
+    if (isShiftPressed) return HardwareEnterAction.IGNORE
+    if (isCtrlPressed || isAltPressed || isMetaPressed) return HardwareEnterAction.INSERT_NEWLINE
+    return HardwareEnterAction.SEND
 }

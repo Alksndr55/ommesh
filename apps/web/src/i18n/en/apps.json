@@ -53,7 +53,7 @@
   "noticeLevel.toastAll": "{name}: notifications on",
   "noticeLevel.toastSilent": "{name}: notifications silent",
   "noticeLevel.toastOff": "{name}: notifications off",
-  "mcrsMissing": "Your radio firmware does not support MCRS v2 binary peer data. Standalone apps work offline; P2P apps need meshcore-rs v2.",
+  "mcrsMissing": "Your radio firmware does not support MCEP binary peer data. Standalone apps work offline; P2P apps need ommesh-fw.",
   "pickerTitle": "Choose a contact",
   "pickerHint": "{app} asks you to choose a contact for a session.",
   "pickerEmpty": "No people in contacts yet.",

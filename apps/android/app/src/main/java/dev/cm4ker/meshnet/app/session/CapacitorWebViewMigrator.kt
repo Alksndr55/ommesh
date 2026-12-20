@@ -1066,7 +1066,7 @@ object CapacitorMigrationConverter {
     ): Int {
         if (localStorage.isEmpty()) return 0
         var applied = 0
-        val validBatteryTypes = setOf("liion", "linear", "lifepo4", "naion", "lto2s", "none")
+        val validBatteryTypes = setOf("liion", "linear", "lifepo4", "naion", "lto1s", "lto2s", "none")
 
         // Battery chemistry per node (`meshnet.batteryTypes`: { [nodeKey]: BatteryType })
         parseJsonObject(localStorage["meshnet.batteryTypes"])?.let { obj ->

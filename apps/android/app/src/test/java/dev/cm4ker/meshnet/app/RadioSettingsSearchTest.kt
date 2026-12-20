@@ -40,6 +40,7 @@ class RadioSettingsSearchTest {
         online = true,
         firmware = 14,
         hasWifi = true,
+        hasAlerts = true,
         hasGps = true,
         hasConsole = true,
         trustUsed = true,
@@ -74,8 +75,9 @@ class RadioSettingsSearchTest {
     )
 
     @Test
-    fun settingsSubPageCoversAll37WebPages() {
-        assertEquals(37, SettingsSubPage.entries.size)
+    fun settingsSubPageCoversWebPagesAndNativeCompanionAlerts() {
+        assertEquals(37, SettingsSubPage.entries.count { it != SettingsSubPage.COMPANION_ALERTS })
+        assertTrue(SettingsSubPage.COMPANION_ALERTS in SettingsSubPage.entries)
         for (page in SettingsSubPage.entries) {
             assertTrue("titleKey blank for $page", page.titleKey.isNotBlank())
         }
@@ -92,6 +94,7 @@ class RadioSettingsSearchTest {
             online = true,
             firmware = 12,
             hasWifi = false,
+            hasAlerts = false,
             hasGps = false,
             hasConsole = false,
             trustUsed = false,
@@ -103,6 +106,7 @@ class RadioSettingsSearchTest {
         assertFalse("remote requires fw >= 14", "remote" in restrictedIds)
         assertFalse("power.off requires fw >= 14", "power.off" in restrictedIds)
         assertFalse("wifi requires hasWifi", "wifi" in restrictedIds)
+        assertFalse("companionAlerts requires hasAlerts feature", "companionAlerts" in restrictedIds)
         assertFalse("console requires hasConsole", "console" in restrictedIds)
         assertFalse("trusted requires trustUsed", "trusted" in restrictedIds)
         assertFalse("privacy.location requires hasGps", "privacy.location" in restrictedIds)
@@ -114,6 +118,7 @@ class RadioSettingsSearchTest {
         assertTrue("remote" in fullIds)
         assertTrue("power.off" in fullIds)
         assertTrue("wifi" in fullIds)
+        assertTrue("companionAlerts" in fullIds)
         assertTrue("console" in fullIds)
         assertTrue("trusted" in fullIds)
         assertTrue("connection.share" in fullIds)

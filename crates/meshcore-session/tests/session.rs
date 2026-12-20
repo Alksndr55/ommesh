@@ -1,8 +1,8 @@
 use meshcore_protocol::bytes::ByteWriter;
 use meshcore_protocol::codes::*;
 use meshcore_session::{
-    channel_conversation, contact_conversation, MeshSession, MessageDirection, MessageStatus,
-    SessionEffect, SessionStatus,
+    channel_conversation, contact_conversation, prefix_conversation, MeshSession, MessageDirection,
+    MessageStatus, SessionEffect, SessionStatus,
 };
 
 fn build_self_info(name: &str, pub_key: &[u8; 32]) -> Vec<u8> {
@@ -89,10 +89,23 @@ fn ack_writes(session: &mut MeshSession, effects: &[SessionEffect], now_ms: i64)
 }
 
 fn complete_handshake(session: &mut MeshSession, now_ms: i64) {
-    complete_handshake_caps(session, now_ms, 0);
+    handshake_with_channel_key(session, now_ms, &[0x8b; 16]);
 }
 
-fn complete_handshake_caps(session: &mut MeshSession, now_ms: i64, caps: u32) {
+fn handshake_with_channel_key(
+    session: &mut MeshSession,
+    now_ms: i64,
+    key: &[u8; 16],
+) -> Vec<SessionEffect> {
+    handshake_with_info(session, now_ms, key, None)
+}
+
+fn handshake_with_info(
+    session: &mut MeshSession,
+    now_ms: i64,
+    key: &[u8; 16],
+    info: Option<&[u8]>,
+) -> Vec<SessionEffect> {
     let self_key = [0x11u8; 32];
     let alice_key = [0xAAu8; 32];
 
@@ -111,10 +124,11 @@ fn complete_handshake_caps(session: &mut MeshSession, now_ms: i64, caps: u32) {
 
     // DeviceInfo (2 channels) -> queues getChannel(0..2) + syncNextMessage
     let mut device = build_device_info(2);
-    if caps != 0 {
+    if info.is_some() {
+        let version = b"ommesh-fw D336";
         let start = device.len() - 20;
         device[start..].fill(0);
-        device[start..start + 8].copy_from_slice(b"D320a-rs");
+        device[start..start + version.len()].copy_from_slice(version);
     }
     let eff = session.on_frame(&device, now_ms);
     let sends = sent_frames(&eff);
@@ -147,19 +161,16 @@ fn complete_handshake_caps(session: &mut MeshSession, now_ms: i64, caps: u32) {
 
     // DefaultFloodScope (none) -> pumps getChannel(0)
     let mut eff = session.on_frame(&[RESP_DEFAULT_FLOOD_SCOPE, 0], now_ms);
-    if caps != 0 {
+    if let Some(reply) = info {
         assert_eq!(sent_frames(&eff)[0].1, [CMD_MCRS, MCRS_SUB_INFO]);
         ack_writes(session, &eff, now_ms);
-        let mut info = ByteWriter::new();
-        info.u8(RESP_MCRS).u8(MCRS_SUB_INFO).u8(3).u8(9).u8(2)
-            .u32(320).u32(caps).u8(4).bytes(b"D320");
-        eff = session.on_frame(&info.into_bytes(), now_ms);
+        eff = session.on_frame(reply, now_ms);
     }
     assert_eq!(sent_frames(&eff)[0].1[0], CMD_GET_CHANNEL);
     ack_writes(session, &eff, now_ms);
 
     // Channel 0 ("Public") -> pumps getChannel(1)
-    let eff = session.on_frame(&build_channel_info(0, "Public", &[0x8b; 16]), now_ms);
+    let eff = session.on_frame(&build_channel_info(0, "Public", key), now_ms);
     assert_eq!(sent_frames(&eff)[0].1[0], CMD_GET_CHANNEL);
     ack_writes(session, &eff, now_ms);
 
@@ -169,8 +180,9 @@ fn complete_handshake_caps(session: &mut MeshSession, now_ms: i64, caps: u32) {
     ack_writes(session, &eff, now_ms);
 
     // NoMoreMessages
-    session.on_frame(&[RESP_NO_MORE_MESSAGES], now_ms);
+    let eff = session.on_frame(&[RESP_NO_MORE_MESSAGES], now_ms);
     assert_eq!(session.status(), SessionStatus::Ready);
+    eff
 }
 
 #[test]
@@ -402,6 +414,83 @@ fn msg_waiting_during_connecting_does_not_race_ahead_of_contacts() {
     // Push arrives while still in Connecting (before RESP_SELF_INFO)
     let push_eff = session.on_frame(&[PUSH_MSG_WAITING], now + 5);
     assert!(sent_frames(&push_eff).is_empty());
+}
+
+fn ack_inbox_read(session: &mut MeshSession, effects: &[SessionEffect], now: i64) -> u64 {
+    let frames = sent_frames(effects);
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].1, vec![CMD_SYNC_NEXT_MESSAGE]);
+    ack_writes(session, effects, now)
+        .into_iter()
+        .find_map(|e| match e {
+            SessionEffect::SetTimer { timer_id, millis: 8_000 } => Some(timer_id),
+            _ => None,
+        })
+        .expect("inbox response timer")
+}
+
+#[test]
+fn msg_waiting_burst_racing_an_empty_reply_triggers_one_extra_read() {
+    let now = 1_730_000_500_000;
+    let mut session = MeshSession::new("Ommesh");
+    complete_handshake(&mut session, now);
+    let first = session.on_frame(&[PUSH_MSG_WAITING], now + 1);
+    ack_inbox_read(&mut session, &first, now + 2);
+
+    // Android can deliver the notifications and the older empty reply in one batch.
+    let check = session.on_frames_batch(
+        &[vec![PUSH_MSG_WAITING], vec![PUSH_MSG_WAITING], vec![RESP_NO_MORE_MESSAGES]],
+        now + 3,
+    );
+    ack_inbox_read(&mut session, &check, now + 4);
+    assert!(sent_frames(&session.on_frame(&[RESP_NO_MORE_MESSAGES], now + 5)).is_empty());
+}
+
+#[test]
+fn msg_waiting_during_a_message_read_is_satisfied_by_the_normal_continuation() {
+    let now = 1_730_000_500_000;
+    let mut session = MeshSession::new("Ommesh");
+    complete_handshake(&mut session, now);
+    let first = session.on_frame(&[PUSH_MSG_WAITING], now + 1);
+    ack_inbox_read(&mut session, &first, now + 2);
+    assert!(sent_frames(&session.on_frame(&[PUSH_MSG_WAITING], now + 3)).is_empty());
+    let message = build_channel_msg_v3(0, 1_730_000_500, "Alice: hello");
+    let next = session.on_frame(&message, now + 4);
+    ack_inbox_read(&mut session, &next, now + 5);
+    assert!(sent_frames(&session.on_frame(&[RESP_NO_MORE_MESSAGES], now + 6)).is_empty());
+    let snap = session.snapshot();
+    assert_eq!(snap.messages["ch:0"].len(), 1);
+    assert_eq!(snap.messages["ch:0"][0].text, "hello");
+}
+
+#[test]
+fn msg_waiting_survives_one_inbox_timeout_without_starting_a_poll_loop() {
+    let now = 1_730_000_500_000;
+    let mut session = MeshSession::new("Ommesh");
+    complete_handshake(&mut session, now);
+    let first = session.on_frame(&[PUSH_MSG_WAITING], now + 1);
+    let timer = ack_inbox_read(&mut session, &first, now + 2);
+    assert!(sent_frames(&session.on_frame(&[PUSH_MSG_WAITING], now + 3)).is_empty());
+    let check = session.on_timeout(timer, now + 8_002);
+    let second_timer = ack_inbox_read(&mut session, &check, now + 8_003);
+    assert!(sent_frames(&session.on_timeout(second_timer, now + 16_003)).is_empty());
+    let fresh = session.on_frame(&[PUSH_MSG_WAITING], now + 16_004);
+    ack_inbox_read(&mut session, &fresh, now + 16_005);
+}
+
+#[test]
+fn msg_waiting_deferred_check_does_not_survive_disconnect() {
+    let now = 1_730_000_500_000;
+    let mut session = MeshSession::new("Ommesh");
+    complete_handshake(&mut session, now);
+    let first = session.on_frame(&[PUSH_MSG_WAITING], now + 1);
+    let old_timer = ack_inbox_read(&mut session, &first, now + 2);
+    assert!(sent_frames(&session.on_frame(&[PUSH_MSG_WAITING], now + 3)).is_empty());
+    assert!(sent_frames(&session.disconnect(None, now + 4)).is_empty());
+    assert!(sent_frames(&session.on_frame(&[PUSH_MSG_WAITING], now + 5)).is_empty());
+    let ready = handshake_with_channel_key(&mut session, now + 6, &[0x8b; 16]);
+    assert!(sent_frames(&ready).is_empty());
+    assert!(sent_frames(&session.on_timeout(old_timer, now + 8_002)).is_empty());
 }
 
 #[test]
@@ -697,6 +786,92 @@ fn channel_reaction_wire_format_replace_toggle_and_rollback() {
         session.snapshot().messages[&ch_conv][0].reactions.is_empty(),
         "failed send must roll back reaction"
     );
+}
+
+#[test]
+fn failed_reaction_change_rolls_back_only_own_reaction_and_keeps_others() {
+    use meshcore_protocol::reaction::{encode_reaction, message_hash, Reaction};
+
+    let now = 1_750_000_000_000i64;
+    let mut session = MeshSession::new("Ommesh");
+    complete_handshake(&mut session, now);
+    let ch_conv = channel_conversation(0);
+
+    // Send a channel message so we have a message to react to.
+    let eff = session.send_channel(0, "hello everyone", now + 100);
+    ack_writes(&mut session, &eff, now + 100);
+    session.on_frame(&[RESP_OK], now + 110);
+    let msg = session.snapshot().messages[&ch_conv][0].clone();
+    let hash = message_hash(&msg.text, msg.timestamp);
+
+    let make_ch_reaction = |by: &str, emoji: &str, stamp: u32| {
+        let payload = encode_reaction(&Reaction {
+            target: hash.to_vec(),
+            emoji: emoji.into(),
+            by: by.into(),
+            stamp,
+        })
+        .unwrap();
+        let mut w = ByteWriter::new();
+        w.u8(RESP_CHANNEL_DATA_RECV)
+            .i8(24)
+            .u8(0)
+            .u8(0)
+            .u8(0)
+            .u8(1)
+            .u16(REACTION_DATA_TYPE)
+            .u8(payload.len() as u8)
+            .bytes(&payload);
+        w.into_bytes()
+    };
+
+    // Bob reacts first via normal inbox drain.
+    let eff = session.on_frame(&[PUSH_MSG_WAITING], now + 150);
+    ack_writes(&mut session, &eff, now + 150);
+    let eff = session.on_frame(&make_ch_reaction("Bob", "🔥", 1_750_000_001), now + 160);
+    ack_writes(&mut session, &eff, now + 160);
+    session.on_frame(&[RESP_NO_MORE_MESSAGES], now + 170);
+
+    // We put 👍 and it succeeds.
+    let eff1 = session.send_reaction(&ch_conv, &msg.id, "👍", now + 200);
+    ack_writes(&mut session, &eff1, now + 200);
+    session.on_frame(&[RESP_OK], now + 210);
+
+    // Radio signals an incoming message is waiting; while SyncNextMessage is in flight,
+    // user changes 👍 -> ❤️ (queued behind SyncNextMessage).
+    let eff_wait = session.on_frame(&[PUSH_MSG_WAITING], now + 290);
+    ack_writes(&mut session, &eff_wait, now + 290);
+    let eff2 = session.send_reaction(&ch_conv, &msg.id, "❤️", now + 300);
+    ack_writes(&mut session, &eff2, now + 300);
+
+    // Carol's reaction 😂 arrives before our SendReaction runs and fails!
+    let eff_carol = session.on_frame(&make_ch_reaction("Carol", "😂", 1_750_000_002), now + 320);
+    ack_writes(&mut session, &eff_carol, now + 320);
+    let eff_done = session.on_frame(&[RESP_NO_MORE_MESSAGES], now + 330);
+    ack_writes(&mut session, &eff_done, now + 330);
+
+    // Now our SendReaction frame is in flight and the radio rejects it -> must restore 👍
+    // WITHOUT wiping Bob's 🔥 or Carol's 😂 (#144).
+    session.on_frame(&[RESP_ERR, 1], now + 350);
+
+    let reactions = &session.snapshot().messages[&ch_conv][0].reactions;
+    let summary: Vec<(&str, &str, bool)> = reactions
+        .iter()
+        .map(|r| (r.by.as_str(), r.emoji.as_str(), r.mine))
+        .collect();
+    assert!(
+        summary.contains(&("Bob", "🔥", false)),
+        "Bob's reaction must survive rollback: {summary:?}"
+    );
+    assert!(
+        summary.contains(&("Carol", "😂", false)),
+        "Carol's in-flight reaction must survive rollback: {summary:?}"
+    );
+    assert!(
+        summary.contains(&("MyRadio", "👍", true)),
+        "Our previous reaction must be restored: {summary:?}"
+    );
+    assert_eq!(summary.len(), 3);
 }
 
 #[test]
@@ -3068,6 +3243,110 @@ fn routing_cancel_edit_clears_draft_via_ping_and_message_ping_tracks_live_retrie
 }
 
 #[test]
+fn disconnect_only_requeues_channel_text_never_handed_to_transport() {
+    let now = 1_730_000_500_000;
+    let conv = channel_conversation(0);
+    let mut session = MeshSession::new("Ommesh");
+    complete_handshake(&mut session, now);
+
+    // SendFrame may already have reached the radio, even without on_write_done.
+    let first = session.send_channel(0, "uncertain", now + 1);
+    assert_eq!(sent_frames(&first)[0].1[0], CMD_SEND_CHANNEL_TXT_MSG);
+    let second = session.send_channel(0, "still local", now + 2);
+    assert!(sent_frames(&second).is_empty());
+    assert!(sent_frames(&session.disconnect(None, now + 3)).is_empty());
+    let saved = session.snapshot();
+    let rows = &saved.messages[&conv];
+    assert_eq!(rows[0].status, MessageStatus::Failed);
+    assert!(rows[0].error.as_deref().is_some_and(|s| s.contains("delivery unknown")));
+    assert_eq!(rows[1].status, MessageStatus::Queued);
+    assert_eq!(rows[1].attempt, 0);
+
+    let mut resumed = MeshSession::new("Ommesh");
+    resumed.restore(saved);
+    let eff = handshake_with_channel_key(&mut resumed, now + 4, &[0x8b; 16]);
+    let frames = sent_frames(&eff);
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].1[0], CMD_SEND_CHANNEL_TXT_MSG);
+    assert_eq!(frames[0].1[2], 0);
+    assert!(frames[0].1[7..].starts_with(b"still local"));
+    assert!(sent_frames(&ack_writes(&mut resumed, &eff, now + 5)).is_empty());
+    assert!(sent_frames(&resumed.on_frame(&[RESP_OK], now + 6)).is_empty());
+    let done = resumed.snapshot();
+    assert_eq!(done.messages[&conv][0].status, MessageStatus::Failed);
+    assert_eq!(done.messages[&conv][1].status, MessageStatus::Sent);
+}
+
+#[test]
+fn channel_timeout_after_write_is_ambiguous_and_never_automatically_replayed() {
+    let now = 1_730_000_500_000;
+    let conv = channel_conversation(0);
+    let mut session = MeshSession::new("Ommesh");
+    complete_handshake(&mut session, now);
+    let sent = session.send_channel(0, "write succeeded locally", now + 1);
+    let timer = ack_writes(&mut session, &sent, now + 2).into_iter().find_map(|e| match e {
+        SessionEffect::SetTimer { timer_id, millis: 8_000 } => Some(timer_id),
+        _ => None,
+    }).expect("channel response timeout");
+    let expired = session.on_timeout(timer, now + 8_002);
+    assert!(sent_frames(&expired).is_empty());
+    session.disconnect(None, now + 8_003);
+    let saved = session.snapshot();
+    let row = &saved.messages[&conv][0];
+    assert_eq!(row.status, MessageStatus::Failed);
+    assert!(row.error.as_deref().is_some_and(|s| s.contains("delivery unknown")));
+    let mut resumed = MeshSession::new("Ommesh");
+    resumed.restore(saved);
+    let eff = handshake_with_channel_key(&mut resumed, now + 8_004, &[0x8b; 16]);
+    assert!(sent_frames(&eff).is_empty());
+    assert_eq!(resumed.snapshot().messages[&conv][0].status, MessageStatus::Failed);
+}
+
+#[test]
+fn disconnect_keeps_unsent_channel_text_held_when_the_slot_key_changes() {
+    let now = 1_730_000_500_000;
+    let conv = channel_conversation(0);
+    let mut session = MeshSession::new("Ommesh");
+    complete_handshake(&mut session, now);
+    session.send_channel(0, "uncertain", now + 1);
+    let second = session.send_channel(0, "for the original channel", now + 2);
+    assert!(sent_frames(&second).is_empty());
+    let fingerprint = session.snapshot().messages[&conv][1].channel_fingerprint.clone().unwrap();
+    session.disconnect(None, now + 3);
+
+    let eff = handshake_with_channel_key(&mut session, now + 4, &[0x42; 16]);
+    assert!(sent_frames(&eff).is_empty());
+    let snap = session.snapshot();
+    let held = &snap.messages[&conv][1];
+    assert_eq!(held.status, MessageStatus::Queued);
+    assert_eq!(held.channel_fingerprint.as_ref(), Some(&fingerprint));
+    assert!(held.error.as_deref().is_some_and(|s| !s.is_empty()));
+}
+
+#[test]
+fn disconnect_does_not_requeue_a_manual_channel_retry_waiting_in_the_fifo() {
+    let now = 1_730_000_500_000;
+    let conv = channel_conversation(0);
+    let mut session = MeshSession::new("Ommesh");
+    complete_handshake(&mut session, now);
+    session.send_channel(0, "possibly sent", now + 1);
+    session.disconnect(None, now + 2);
+    let id = session.snapshot().messages[&conv][0].id.clone();
+    let eff = handshake_with_channel_key(&mut session, now + 3, &[0x8b; 16]);
+    assert!(sent_frames(&eff).is_empty());
+
+    let blocker = session.send_channel(0, "in flight", now + 4);
+    assert_eq!(sent_frames(&blocker)[0].1[0], CMD_SEND_CHANNEL_TXT_MSG);
+    let retry = session.retry_message(&conv, &id, false, now + 5);
+    assert!(sent_frames(&retry).is_empty());
+    assert_eq!(session.snapshot().messages[&conv][0].attempt, 1);
+    session.disconnect(None, now + 6);
+    assert_eq!(session.snapshot().messages[&conv][0].status, MessageStatus::Failed);
+    let eff = handshake_with_channel_key(&mut session, now + 7, &[0x8b; 16]);
+    assert!(sent_frames(&eff).is_empty());
+}
+
+#[test]
 fn offline_channel_queue_requires_current_link_confirmation_of_the_composed_channel() {
     let now = 1_730_000_500_000;
     let conv = channel_conversation(0);
@@ -4944,6 +5223,716 @@ fn room_author_is_separate_from_conversation_and_only_unique_prefix_gets_a_name(
     }
 }
 
+#[test]
+fn duplicate_incoming_contact_and_channel_messages_are_ignored_while_distinct_timestamps_stay() {
+    let now = 1_730_000_500_000;
+    let mut s = MeshSession::new("Android");
+    complete_handshake(&mut s, now);
+
+    let dm_conv = contact_conversation(&"aa".repeat(32));
+    let ch_conv = channel_conversation(0);
+    let room_key = [0xDD; 32];
+    let room_conv = contact_conversation(&"dd".repeat(32));
+    s.on_frame(
+        &build_contact_frame(PUSH_NEW_ADVERT, "Town Hall", &room_key, ADV_TYPE_ROOM),
+        now + 5,
+    );
+
+    let deliver_contact = |s: &mut MeshSession,
+                           sender: &[u8],
+                           signer: Option<[u8; 4]>,
+                           ts: u32,
+                           text: &str,
+                           at: i64|
+     -> Vec<SessionEffect> {
+        let mut effs = s.on_frame(&[PUSH_MSG_WAITING], at);
+        ack_writes(s, &effs, at);
+        let mut f = ByteWriter::new();
+        f.u8(RESP_CONTACT_MSG_RECV_V3)
+            .i8(20)
+            .zeros(2)
+            .bytes(sender)
+            .u8(0)
+            .u8(if signer.is_some() {
+                TXT_TYPE_SIGNED_PLAIN
+            } else {
+                TXT_TYPE_PLAIN
+            })
+            .u32(ts);
+        if let Some(prefix) = signer {
+            f.bytes(&prefix);
+        }
+        f.string(text);
+        let got = s.on_frame(&f.into_bytes(), at + 1);
+        ack_writes(s, &got, at + 1);
+        effs.extend(got);
+        effs.extend(s.on_frame(&[RESP_NO_MORE_MESSAGES], at + 2));
+        effs
+    };
+
+    let deliver_channel =
+        |s: &mut MeshSession, channel_idx: u8, ts: u32, raw_text: &str, at: i64| -> Vec<SessionEffect> {
+            let mut effs = s.on_frame(&[PUSH_MSG_WAITING], at);
+            ack_writes(s, &effs, at);
+            let mut f = ByteWriter::new();
+            f.u8(RESP_CHANNEL_MSG_RECV_V3)
+                .i8(24)
+                .zeros(2)
+                .u8(channel_idx)
+                .u8(1)
+                .u8(TXT_TYPE_PLAIN)
+                .u32(ts)
+                .string(raw_text);
+            let got = s.on_frame(&f.into_bytes(), at + 1);
+            ack_writes(s, &got, at + 1);
+            effs.extend(got);
+            effs.extend(s.on_frame(&[RESP_NO_MORE_MESSAGES], at + 2));
+            effs
+        };
+
+    // 1. Same DM delivered 3 times at 0s, 10s, 40s (retry / relay replay): only 1 row & 1 MessageAdded.
+    let base_ts = (now / 1000) as u32;
+    let mut dm_added = 0usize;
+    for offset_ms in [0i64, 10_000, 40_000] {
+        let effs = deliver_contact(&mut s, &[0xAA; 6], None, base_ts, "Привет!", now + 100 + offset_ms);
+        dm_added += effs
+            .iter()
+            .filter(|e| matches!(e, SessionEffect::MessageAdded { .. }))
+            .count();
+    }
+    assert_eq!(dm_added, 1, "replayed DM must emit MessageAdded only once");
+    assert_eq!(s.snapshot().messages[&dm_conv].len(), 1);
+    assert_eq!(s.snapshot().unread.get(&dm_conv).copied(), Some(1));
+
+    // Distinct message with identical text and newer timestamp must still be stored.
+    let eff_dm2 = deliver_contact(&mut s, &[0xAA; 6], None, base_ts + 5, "Привет!", now + 50_000);
+    assert_eq!(
+        eff_dm2
+            .iter()
+            .filter(|e| matches!(e, SessionEffect::MessageAdded { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(s.snapshot().messages[&dm_conv].len(), 2);
+    assert_eq!(s.snapshot().unread.get(&dm_conv).copied(), Some(2));
+
+    // 2. Same channel message delivered 3 times at 0s, 10s, 40s: only 1 row & 1 MessageAdded.
+    let mut ch_added = 0usize;
+    for offset_ms in [0i64, 10_000, 40_000] {
+        let effs = deliver_channel(&mut s, 0, base_ts + 10, "Alice: Привет всем", now + 60_000 + offset_ms);
+        ch_added += effs
+            .iter()
+            .filter(|e| matches!(e, SessionEffect::MessageAdded { .. }))
+            .count();
+    }
+    assert_eq!(ch_added, 1, "replayed channel message must emit MessageAdded only once");
+    assert_eq!(s.snapshot().messages[&ch_conv].len(), 1);
+    assert_eq!(s.snapshot().unread.get(&ch_conv).copied(), Some(1));
+
+    // Distinct timestamp or different sender with the same text must both be preserved.
+    deliver_channel(&mut s, 0, base_ts + 15, "Alice: Привет всем", now + 110_000);
+    deliver_channel(&mut s, 0, base_ts + 10, "Bob: Привет всем", now + 111_000);
+    assert_eq!(s.snapshot().messages[&ch_conv].len(), 3);
+    assert_eq!(s.snapshot().unread.get(&ch_conv).copied(), Some(3));
+
+    // 3. Room posts deduplicate per (author prefix, timestamp, text), keeping other authors.
+    let mut room_added = 0usize;
+    for offset_ms in [0i64, 10_000] {
+        let effs = deliver_contact(
+            &mut s,
+            &room_key[..6],
+            Some([0xAA; 4]),
+            base_ts + 20,
+            "ok",
+            now + 120_000 + offset_ms,
+        );
+        room_added += effs
+            .iter()
+            .filter(|e| matches!(e, SessionEffect::MessageAdded { .. }))
+            .count();
+    }
+    assert_eq!(room_added, 1);
+    deliver_contact(&mut s, &room_key[..6], Some([0xBB; 4]), base_ts + 20, "ok", now + 135_000);
+    assert_eq!(s.snapshot().messages[&room_conv].len(), 2);
+}
+
+#[test]
+fn reconcile_prefix_conversation_drops_duplicate_incoming_messages() {
+    let now = 1_730_000_500_000;
+    let mut s = MeshSession::new("Android");
+    complete_handshake(&mut s, now);
+
+    let alice_key = [0xAA; 32];
+    let alice_hex = "aa".repeat(32);
+    let dm_conv = contact_conversation(&alice_hex);
+    let ts = (now / 1000) as u32;
+
+    let deliver = |s: &mut MeshSession, at: i64| {
+        let start = s.on_frame(&[PUSH_MSG_WAITING], at);
+        ack_writes(s, &start, at);
+        let mut f = ByteWriter::new();
+        f.u8(RESP_CONTACT_MSG_RECV_V3)
+            .i8(20)
+            .zeros(2)
+            .bytes(&alice_key[..6])
+            .u8(0)
+            .u8(TXT_TYPE_PLAIN)
+            .u32(ts)
+            .string("Same text");
+        let got = s.on_frame(&f.into_bytes(), at + 1);
+        ack_writes(s, &got, at + 1);
+        s.on_frame(&[RESP_NO_MORE_MESSAGES], at + 2);
+    };
+
+    // First copy stored under full contact conversation.
+    deliver(&mut s, now + 100);
+    assert_eq!(s.snapshot().messages[&dm_conv].len(), 1);
+    assert_eq!(s.snapshot().unread.get(&dm_conv).copied(), Some(1));
+
+    // Remove contact so a replayed copy lands under p:<prefix>, then re-learn contact.
+    let rm = s.remove_contact(&alice_hex, now + 200);
+    ack_writes(&mut s, &rm, now + 200);
+    s.on_frame(&[RESP_OK], now + 210);
+
+    deliver(&mut s, now + 300);
+    let pfx_conv = prefix_conversation(&"aa".repeat(6));
+    assert_eq!(s.snapshot().messages[&pfx_conv].len(), 1);
+
+    s.on_frame(
+        &build_contact_frame(PUSH_NEW_ADVERT, "Alice", &alice_key, ADV_TYPE_CHAT),
+        now + 400,
+    );
+    assert!(!s.snapshot().messages.contains_key(&pfx_conv));
+    assert_eq!(s.snapshot().messages[&dm_conv].len(), 1);
+    assert_eq!(s.snapshot().unread.get(&dm_conv).copied(), Some(1));
+}
+
+fn mcep_v4_handshake(
+    session: &mut MeshSession,
+    features: &[(u8, u8)],
+    role: u8,
+    board: u8,
+    firmware_version: &str,
+    now: i64,
+) -> u32 {
+    let mut eff = session.connect(now);
+    let mut cmds = sent_frames(&eff);
+    for step in 0..70 {
+        let Some((id, cmd)) = cmds.pop() else { break; };
+        let t = now + step;
+        session.on_write_done(id, true, None, t);
+        let reply = match cmd[0] {
+            CMD_APP_START => build_self_info("Bench", &[0x33; 32]),
+            CMD_DEVICE_QUERY => {
+                let mut d = build_device_info(1);
+                d[1..4].copy_from_slice(&[14, 175, 40]);
+                d.extend([0, 0]);
+                let bytes = firmware_version.as_bytes();
+                let n = bytes.len().min(20);
+                d[60..80].fill(0);
+                d[60..60 + n].copy_from_slice(&bytes[..n]);
+                d
+            }
+            CMD_SET_DEVICE_TIME | CMD_SET_FLOOD_SCOPE_KEY => vec![RESP_OK],
+            CMD_GET_BATT_AND_STORAGE => build_batt(4000),
+            CMD_GET_DEFAULT_FLOOD_SCOPE => vec![RESP_DEFAULT_FLOOD_SCOPE, 0],
+            CMD_GET_CONTACTS => {
+                session.on_frame(&[RESP_CONTACTS_START, 0, 0, 0, 0], t);
+                vec![RESP_END_OF_CONTACTS, 0, 0, 0, 0]
+            }
+            CMD_MCRS => {
+                assert_eq!(cmd, vec![CMD_MCRS, MCRS_SUB_INFO]);
+                let mut w = ByteWriter::new();
+                w.u8(RESP_MCRS)
+                    .u8(MCRS_SUB_INFO)
+                    .u8(4)
+                    .u8(board)
+                    .u8(role)
+                    .u32(5);
+                let pv = b"ommesh-fw 1";
+                w.u8(pv.len() as u8).bytes(pv);
+                w.u8(features.len() as u8);
+                for &(fid, fver) in features {
+                    w.u8(fid).u8(fver);
+                }
+                w.into_bytes()
+            }
+            CMD_GET_CHANNEL => build_channel_info(cmd[1], "", &[0; 16]),
+            CMD_SYNC_NEXT_MESSAGE => vec![RESP_NO_MORE_MESSAGES],
+            _ => vec![RESP_ERR, 1],
+        };
+        eff = session.on_frame(&reply, t);
+        cmds.extend(sent_frames(&eff));
+    }
+    assert_eq!(session.status(), SessionStatus::Ready);
+    session.meta_snapshot().alerts.link
+}
+
+fn cli_reply_frame(sent_cmd: &[u8], body: &str) -> Vec<u8> {
+    // Echo `XX|` prefix if the quiet CLI command carries one.
+    assert_eq!(sent_cmd[0], meshcore_protocol::codes::CMD_RUN_CLI_COMMAND);
+    let text = std::str::from_utf8(&sent_cmd[1..]).unwrap();
+    let mut out = vec![meshcore_protocol::codes::RESP_CLI_REPLY];
+    if text.len() > 3 && text.as_bytes()[2] == b'|' {
+        out.extend_from_slice(&text.as_bytes()[..3]);
+    }
+    out.extend_from_slice(body.as_bytes());
+    out
+}
+
+#[test]
+fn companion_alerts_mcep_v4_quiet_cli_and_features() {
+    use meshcore_protocol::alerts::*;
+    use meshcore_protocol::mcrs::*;
+    let t = 1_730_040_000_000;
+    let mut s = MeshSession::new("WIP");
+    let full_feats = [
+        (FEAT_ALERTS, 1),
+        (FEAT_ALERT_PIEZO, 1),
+        (FEAT_ALERT_EXT_LED, 1),
+        (FEAT_ALERT_FOCUS, 1),
+        (FEAT_ALERT_REMINDER, 1),
+    ];
+    let link = mcep_v4_handshake(&mut s, &full_feats, ROLE_COMPANION, BOARD_HELTEC_V4, "ommesh-fw 1-rs", t);
+    let meta = s.meta_snapshot();
+    assert_eq!(meta.alerts.discovery, "supported");
+    assert!(meta.alerts.piezo_supported);
+    assert!(meta.alerts.ext_led_supported);
+    assert!(meta.alerts.focus_supported);
+    assert!(meta.alerts.reminder_supported);
+    assert!(meta.mcrs.as_ref().unwrap().has_feature(FEAT_ALERTS, 1));
+
+    // Refresh via quiet CLI (`get alert`), never polluting own_console
+    let e = s.companion_alerts(link, 7, &[], t + 90);
+    let sent = sent_frames(&e);
+    assert_eq!(sent.len(), 1);
+    let txt = std::str::from_utf8(&sent[0].1[1..]).unwrap();
+    assert!(txt.ends_with("get alert"), "expected get alert CLI, got {txt}");
+    ack_writes(&mut s, &e, t + 90);
+    s.on_frame(
+        &cli_reply_frame(
+            &sent[0].1,
+            "> led:stock tone:bridge pat:tiny quiet:off rem:15m out:0x0F saved:1",
+        ),
+        t + 92,
+    );
+    let st = s.meta_snapshot().alerts;
+    assert_eq!(st.phase, "");
+    assert_eq!(st.report.as_ref().unwrap().outputs, 0x0F);
+    assert_eq!(st.report.as_ref().unwrap().profile, [1, 2, 0, 255, 255, 255, 255]);
+    assert_eq!(st.reminder_report.as_ref().unwrap().minutes, 15);
+    assert!(s.snapshot().consoles.values().all(|v| v.is_empty()), "quiet CLI must not pollute console");
+
+    // Atomic APPLY (mask=3: profile + reminder) sends one `set alert ...`, then chains `get alert`
+    let next_prof = [2u8, 1, 1, 0x64, 5, 0xa4, 1]; // ext, single, two, 23:00-07:00
+    let mut payload = vec![3u8];
+    payload.extend_from_slice(&next_prof);
+    payload.extend_from_slice(&20u16.to_le_bytes());
+    let e = s.companion_alerts(link, 8, &payload, t + 100);
+    let sent = sent_frames(&e);
+    assert_eq!(sent.len(), 1);
+    let txt = std::str::from_utf8(&sent[0].1[1..]).unwrap();
+    assert!(txt.ends_with("set alert ext single two 23:00-07:00 20"), "got {txt}");
+    ack_writes(&mut s, &e, t + 100);
+    let e2 = s.on_frame(&cli_reply_frame(&sent[0].1, "OK"), t + 102);
+    let sent2 = sent_frames(&e2);
+    assert_eq!(sent2.len(), 1);
+    assert!(std::str::from_utf8(&sent2[0].1[1..]).unwrap().ends_with("get alert"));
+    ack_writes(&mut s, &e2, t + 102);
+    s.on_frame(
+        &cli_reply_frame(
+            &sent2[0].1,
+            "> led:ext tone:single pat:two quiet:23:00-07:00 rem:20m out:0x0F saved:1",
+        ),
+        t + 104,
+    );
+    let st = s.meta_snapshot().alerts;
+    assert_eq!(st.phase, "");
+    assert_eq!(st.report.as_ref().unwrap().profile, next_prof);
+    assert_eq!(st.reminder_report.as_ref().unwrap().minutes, 20);
+
+    // Preview via quiet CLI (`alert test ...`) and stop (`alert stop`)
+    let e = s.companion_alerts(link, TEST, &next_prof, t + 110);
+    let sent = sent_frames(&e);
+    assert!(std::str::from_utf8(&sent[0].1[1..]).unwrap().ends_with("alert test ext single two"));
+    ack_writes(&mut s, &e, t + 110);
+    s.on_frame(&cli_reply_frame(&sent[0].1, "OK"), t + 112);
+    assert_eq!(s.meta_snapshot().alerts.phase, "");
+
+    let e = s.companion_alerts(link, SILENCE, &[], t + 120);
+    let sent = sent_frames(&e);
+    assert!(std::str::from_utf8(&sent[0].1[1..]).unwrap().ends_with("alert stop"));
+    ack_writes(&mut s, &e, t + 120);
+    s.on_frame(&cli_reply_frame(&sent[0].1, "OK"), t + 122);
+    assert_eq!(s.meta_snapshot().alerts.phase, "");
+
+    // BLE Focus (`0x70 0x07` + 32-byte key, NO schema byte) works on any piezo board (Heltec V4)
+    let e = s.companion_alerts(link, 4, &[0x44; 32], t + 130);
+    let sent = sent_frames(&e);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].1.len(), 34);
+    assert_eq!(&sent[0].1[..2], &[CMD_MCRS, FOCUS_SUB]);
+    assert_eq!(&sent[0].1[2..], &[0x44; 32]);
+    ack_writes(&mut s, &e, t + 130);
+    s.on_frame(&[RESP_MCRS, FOCUS_SUB], t + 131);
+    let e = s.companion_alerts(link, 4, &[], t + 132);
+    assert_eq!(sent_frames(&e)[0].1, vec![CMD_MCRS, FOCUS_SUB]);
+
+    // Stale link rejected after reconnect
+    s.disconnect(None, t + 140);
+    assert!(s.companion_alerts(link, GET, &[], t + 141).is_empty());
+}
+
+#[test]
+fn companion_alerts_led_only_and_repeater_feature_gating() {
+    use meshcore_protocol::mcrs::*;
+    let t = 1_730_050_000_000;
+    // Heltec Wireless Paper: alerts:1 ONLY (no piezo, no ext LED, no focus, no reminder)
+    let mut s = MeshSession::new("Paper");
+    let link = mcep_v4_handshake(&mut s, &[(FEAT_ALERTS, 1)], ROLE_COMPANION, BOARD_HELTEC_PAPER, "ommesh-fw 1-rs", t);
+    let st = s.meta_snapshot().alerts;
+    assert_eq!(st.discovery, "supported");
+    assert!(!st.piezo_supported);
+    assert!(!st.ext_led_supported);
+    assert!(!st.focus_supported);
+    assert!(!st.reminder_supported);
+    assert!(s.companion_alerts(link, 4, &[1; 32], t + 10).is_empty(), "focus blocked without feature");
+
+    // Repeater: never supported
+    let mut r = MeshSession::new("Rptr");
+    let rlink = mcep_v4_handshake(&mut r, &[(FEAT_OTA, 1)], ROLE_REPEATER, BOARD_HELTEC_V4, "ommesh-fw 1-rs", t);
+    assert_eq!(r.meta_snapshot().alerts.discovery, "unsupported");
+    assert!(r.companion_alerts(rlink, 7, &[], t + 10).is_empty());
+}
+
+fn reply_to_timezone_cli(
+    session: &mut MeshSession,
+    effects: &[SessionEffect],
+    command: &str,
+    reply: &str,
+    now: i64,
+) -> Vec<SessionEffect> {
+    let frames = sent_frames(effects);
+    assert_eq!(frames.len(), 1);
+    let frame = &frames[0].1;
+    assert_eq!(frame[0], CMD_RUN_CLI_COMMAND);
+    let wire = std::str::from_utf8(&frame[1..]).unwrap().trim_end_matches('\0');
+    let (tag, sent_command) = wire.split_once('|').unwrap();
+    assert_eq!(sent_command, command);
+    ack_writes(session, effects, now);
+    let mut response = ByteWriter::new();
+    response.u8(RESP_CLI_REPLY).string(&format!("{tag}|{reply}"));
+    session.on_frame(&response.into_bytes(), now + 1)
+}
+
+#[test]
+fn sync_time_zone_applies_and_verifies_decimal_firmware_offset() {
+    for (phone, before, set, after) in [
+        (360, "> 0.0", "set tz.offset 6", "> 6.0"),
+        (345, "> 6.0", "set tz.offset 5.75", "> 5.75"),
+        (-30, "> 0.0", "set tz.offset -0.5", "> -0.50"),
+        (330, "> 0", "set tz.offset 6", "> 6"),
+    ] {
+        let now = 1_730_000_500_000;
+        let mut session = MeshSession::new("Ommesh");
+        complete_handshake_v18(&mut session, now);
+        let get_effects = session.sync_time_zone(phone, now + 10);
+        let set_effects =
+            reply_to_timezone_cli(&mut session, &get_effects, "get tz.offset", before, now + 10);
+        let verify_effects =
+            reply_to_timezone_cli(&mut session, &set_effects, set, "OK", now + 20);
+        assert!(!verify_effects.iter().any(|e| matches!(e, SessionEffect::Log { line } if line.contains("time zone set"))));
+        let done = reply_to_timezone_cli(&mut session, &verify_effects, "get tz.offset", after, now + 30);
+        assert!(done.iter().any(|e| matches!(e, SessionEffect::Log { line } if line.contains("time zone set"))));
+    }
+}
+
+#[test]
+fn sync_time_zone_does_not_write_when_already_correct_or_unrecognized() {
+    for reported in ["> 6.0", "> +6", "> 6.01", "Unknown setting", "> NaN"] {
+        let now = 1_730_000_500_000;
+        let mut session = MeshSession::new("Ommesh");
+        complete_handshake_v18(&mut session, now);
+        let get_effects = session.sync_time_zone(360, now + 10);
+        let done =
+            reply_to_timezone_cli(&mut session, &get_effects, "get tz.offset", reported, now + 10);
+        assert!(sent_frames(&done).is_empty(), "{reported}");
+    }
+}
+
+#[test]
+fn sync_time_zone_does_not_claim_success_on_rejection_or_wrong_readback() {
+    let now = 1_730_000_500_000;
+    let mut session = MeshSession::new("Ommesh");
+    complete_handshake_v18(&mut session, now);
+    let get = session.sync_time_zone(360, now + 10);
+    let set = reply_to_timezone_cli(&mut session, &get, "get tz.offset", "> 0", now + 10);
+    let rejected = reply_to_timezone_cli(&mut session, &set, "set tz.offset 6", "Error", now + 20);
+    assert!(sent_frames(&rejected).is_empty());
+    assert!(!rejected.iter().any(|e| matches!(e, SessionEffect::Log { line } if line.contains("time zone set"))));
+
+    let get = session.sync_time_zone(360, now + 30);
+    let set = reply_to_timezone_cli(&mut session, &get, "get tz.offset", "> 0.0", now + 30);
+    let read = reply_to_timezone_cli(&mut session, &set, "set tz.offset 6", "OK", now + 40);
+    let mismatch = reply_to_timezone_cli(&mut session, &read, "get tz.offset", "> 0.0", now + 50);
+    assert!(sent_frames(&mismatch).is_empty());
+    assert!(!mismatch.iter().any(|e| matches!(e, SessionEffect::Log { line } if line.contains("time zone set"))));
+}
+
+#[test]
+fn ommesh_fw_without_rs_suffix_probes_mcep_v4_and_enables_peer_data() {
+    use meshcore_protocol::codes::{
+        CMD_MCRS, MCRS_SUB_INFO, MCRS_SUB_SEND_PEER_DATA, MCRS_SUB_SYNC_PEER_DATA, RESP_MCRS,
+    };
+    use meshcore_protocol::mcrs::{BOARD_HELTEC_V4, CAP_PEER_DATA, FEAT_PEER_DATA, ROLE_COMPANION};
+
+    let mut session = MeshSession::new("Ommesh");
+    let now = 1_750_000_000_000i64;
+    let eff = session.connect(now);
+    ack_writes(&mut session, &eff, now);
+    let mut si = ByteWriter::new();
+    si.u8(RESP_SELF_INFO)
+        .u8(ADV_TYPE_CHAT)
+        .i8(20)
+        .i8(22)
+        .bytes(&[0x11; 32])
+        .i32(55_000_000)
+        .i32(73_000_000)
+        .u8(0)
+        .u8(0)
+        .u8(0)
+        .u8(0)
+        .u32(868_731)
+        .u32(62_500)
+        .u8(7)
+        .u8(7)
+        .string("Me");
+    let eff = session.on_frame(&si.into_bytes(), now + 10);
+    ack_writes(&mut session, &eff, now + 10);
+
+    // ommesh-fw D324+ dropped the legacy `-rs` suffix and reports "ommesh-fw D328" (14 bytes).
+    let mut dev = ByteWriter::new();
+    dev.u8(RESP_DEVICE_INFO)
+        .u8(14)
+        .u8(100)
+        .u8(2)
+        .u32(0)
+        .fixed_string("2026-12-12", 12)
+        .fixed_string("Heltec V4", 40)
+        .fixed_string("ommesh-fw D328", 20);
+    let eff = session.on_frame(&dev.into_bytes(), now + 20);
+    ack_writes(&mut session, &eff, now + 20);
+
+    let eff = session.on_frame(&[RESP_OK], now + 25);
+    ack_writes(&mut session, &eff, now + 25);
+    let eff = session.on_frame(&[RESP_CONTACTS_START, 0, 0, 0, 0], now + 30);
+    ack_writes(&mut session, &eff, now + 30);
+    let eff = session.on_frame(&[RESP_END_OF_CONTACTS, 0, 0, 0, 0], now + 35);
+    ack_writes(&mut session, &eff, now + 35);
+    let eff = session.on_frame(&[RESP_BATT_AND_STORAGE, 0x00, 0x0F, 1, 0, 0, 0, 10, 0, 0, 0], now + 40);
+    ack_writes(&mut session, &eff, now + 40);
+    let eff = session.on_frame(&[RESP_DEFAULT_FLOOD_SCOPE, 0, 0], now + 45);
+    // The next command in flight must be CMD_MCRS(SUB_INFO).
+    assert!(
+        sent_frames(&eff).iter().any(|(_, f)| f == &[CMD_MCRS, MCRS_SUB_INFO]),
+        "ommesh-fw without -rs suffix must probe CMD_MCRS(SUB_INFO)"
+    );
+    ack_writes(&mut session, &eff, now + 45);
+
+    // Reply with MCEP v4 SUB_INFO containing FEAT_PEER_DATA = 1.
+    let ver = b"ommesh-fw D328";
+    let mut info = ByteWriter::new();
+    info.u8(RESP_MCRS)
+        .u8(MCRS_SUB_INFO)
+        .u8(4)
+        .u8(BOARD_HELTEC_V4)
+        .u8(ROLE_COMPANION)
+        .u32(328)
+        .u8(ver.len() as u8)
+        .bytes(ver)
+        .u8(1)
+        .u8(FEAT_PEER_DATA)
+        .u8(1);
+    let eff = session.on_frame(&info.into_bytes(), now + 50);
+    ack_writes(&mut session, &eff, now + 50);
+
+    let snap = session.snapshot();
+    let mcrs = snap.mcrs.as_ref().expect("mcrs info populated");
+    assert_eq!(mcrs.version, 4);
+    assert_eq!(mcrs.product_version, "ommesh-fw D328");
+    assert!(mcrs.has_feature(FEAT_PEER_DATA, 1));
+    assert_eq!(mcrs.caps & CAP_PEER_DATA, CAP_PEER_DATA);
+
+    for idx in 0..2u8 {
+        let mut ch = ByteWriter::new();
+        ch.u8(RESP_CHANNEL_INFO).u8(idx).fixed_string("Public", 32).bytes(&[idx + 1; 16]);
+        let eff = session.on_frame(&ch.into_bytes(), now + 55 + idx as i64);
+        ack_writes(&mut session, &eff, now + 55 + idx as i64);
+    }
+    let eff = session.on_frame(&[RESP_NO_MORE_MESSAGES], now + 60);
+    assert!(
+        sent_frames(&eff).iter().any(|(_, f)| f == &[CMD_MCRS, MCRS_SUB_SYNC_PEER_DATA]),
+        "MCEP v4 PeerData feature triggers initial SUB_SYNC_PEER_DATA drain"
+    );
+    ack_writes(&mut session, &eff, now + 60);
+    let eff = session.on_frame(&[RESP_MCRS, MCRS_SUB_SYNC_PEER_DATA], now + 65);
+    ack_writes(&mut session, &eff, now + 65);
+    let eff = session.on_frame(&[RESP_OK], now + 66);
+    ack_writes(&mut session, &eff, now + 66);
+    assert_eq!(session.status(), SessionStatus::Ready);
+
+    let (_pkt_id, eff) = session
+        .send_peer_data("aaaaaaaaaaaa", 0x0100, &[1, 2, 3, 4], 0, now + 100)
+        .expect("send_peer_data works on ommesh-fw");
+    let frames = sent_frames(&eff);
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].1[0], CMD_MCRS);
+    assert_eq!(frames[0].1[1], MCRS_SUB_SEND_PEER_DATA);
+}
+
+#[test]
+fn wifi_pending_clears_only_after_confirmed_reboot_and_rereads_wifi() {
+    let mut session = MeshSession::new("Ommesh");
+    let now = 1_750_000_000_000i64;
+    let key = [0x8bu8; 16];
+
+    let build_stats_core = |uptime_secs: u32| -> Vec<u8> {
+        let mut w = ByteWriter::new();
+        w.u8(RESP_STATS)
+            .u8(STATS_TYPE_CORE)
+            .u16(4100)
+            .u32(uptime_secs)
+            .u16(0)
+            .u8(0);
+        w.into_bytes()
+    };
+
+    let connect_v14_radio = |session: &mut MeshSession, t0: i64| -> Vec<SessionEffect> {
+        let self_key = [0x11u8; 32];
+        let eff = session.connect(t0);
+        ack_writes(session, &eff, t0);
+        let eff = session.on_frame(&build_self_info("WiFiNode", &self_key), t0);
+        ack_writes(session, &eff, t0);
+        let mut dev = ByteWriter::new();
+        dev.u8(RESP_DEVICE_INFO)
+            .u8(14)
+            .u8(50)
+            .u8(2)
+            .u32(123456)
+            .fixed_string("15 Oct 2026", 12)
+            .fixed_string("Heltec V4", 40)
+            .fixed_string("v1.18.0", 20);
+        let eff = session.on_frame(&dev.into_bytes(), t0);
+        ack_writes(session, &eff, t0);
+        let eff = session.on_frame(&[RESP_OK], t0); // setDeviceTime
+        ack_writes(session, &eff, t0);
+        let mut cs = ByteWriter::new();
+        cs.u8(RESP_CONTACTS_START).u32(0);
+        session.on_frame(&cs.into_bytes(), t0);
+        let mut end = ByteWriter::new();
+        end.u8(RESP_END_OF_CONTACTS).u32(1_730_000_010);
+        let eff = session.on_frame(&end.into_bytes(), t0);
+        ack_writes(session, &eff, t0);
+        let eff = session.on_frame(&build_batt(4120), t0);
+        ack_writes(session, &eff, t0);
+        let eff = session.on_frame(&[RESP_DEFAULT_FLOOD_SCOPE, 0], t0);
+        ack_writes(session, &eff, t0);
+        let eff = session.on_frame(&build_channel_info(0, "Public", &key), t0);
+        ack_writes(session, &eff, t0);
+        let eff = session.on_frame(&build_channel_info(1, "", &[0u8; 16]), t0);
+        ack_writes(session, &eff, t0);
+        let eff = session.on_frame(&[RESP_NO_MORE_MESSAGES], t0);
+        ack_writes(session, &eff, t0);
+        // Protocol >= 11 clears any temporary flood scope right after RESP_NO_MORE_MESSAGES.
+        let eff_ok = session.on_frame(&[RESP_OK], t0);
+        ack_writes(session, &eff_ok, t0);
+        assert_eq!(session.status(), SessionStatus::Ready);
+        let mut combined = eff;
+        combined.extend(eff_ok);
+        combined
+    };
+
+    connect_v14_radio(&mut session, now);
+    assert_eq!(session.status(), SessionStatus::Ready);
+
+    // Save Wi-Fi network -> sets wifi.pending = true and requests StatsCore baseline.
+    let eff = session.set_wifi_network("HomeWiFi", "secret123", now + 1_000);
+    let ssid_tag = std::str::from_utf8(&sent_frames(&eff)[0].1[1..3]).unwrap().to_string();
+    ack_writes(&mut session, &eff, now + 1_000);
+    let mut r1 = ByteWriter::new();
+    r1.u8(RESP_CLI_REPLY).string(&format!("{ssid_tag}|> OK"));
+    let eff = session.on_frame(&r1.into_bytes(), now + 1_050);
+    let pwd_tag = std::str::from_utf8(&sent_frames(&eff)[0].1[1..3]).unwrap().to_string();
+    ack_writes(&mut session, &eff, now + 1_050);
+    let mut r2 = ByteWriter::new();
+    r2.u8(RESP_CLI_REPLY).string(&format!("{pwd_tag}|> OK"));
+    let eff = session.on_frame(&r2.into_bytes(), now + 1_100);
+    ack_writes(&mut session, &eff, now + 1_100);
+    assert!(session.meta_snapshot().wifi_state.as_ref().unwrap().pending);
+    assert!(
+        sent_frames(&eff).iter().any(|(_, f)| f == &[CMD_GET_STATS, STATS_TYPE_CORE]),
+        "saving Wi-Fi captures pre-reboot uptime baseline"
+    );
+    // Radio reports pre-reboot uptime = 500s.
+    session.on_frame(&build_stats_core(500), now + 1_150);
+    assert!(session.meta_snapshot().wifi_state.as_ref().unwrap().pending);
+
+    // Sending reboot_radio alone must NOT clear pending (#194).
+    let eff = session.reboot_radio(now + 2_000);
+    ack_writes(&mut session, &eff, now + 2_000);
+    assert!(session.meta_snapshot().wifi_state.as_ref().unwrap().pending);
+
+    // Ordinary BLE disconnect + reconnect WITHOUT reboot (uptime grew from 500s to 510s)
+    // must keep pending = true so user can retry (#194).
+    session.disconnect(Some("ble drop".into()), now + 3_000);
+    let ready_eff = connect_v14_radio(&mut session, now + 11_000);
+    assert!(
+        sent_frames(&ready_eff).iter().any(|(_, f)| f == &[CMD_GET_STATS, STATS_TYPE_CORE]),
+        "reconnect with pending Wi-Fi probes StatsCore"
+    );
+    ack_writes(&mut session, &ready_eff, now + 11_000);
+    let eff = session.on_frame(&build_stats_core(510), now + 11_200);
+    assert!(
+        session.meta_snapshot().wifi_state.as_ref().unwrap().pending,
+        "BLE drop without reboot must NOT clear wifi.pending"
+    );
+    assert!(
+        !sent_frames(&eff).iter().any(|(_, f)| f[0] == CMD_RUN_CLI_COMMAND),
+        "no post-reboot Wi-Fi re-read when reboot is not confirmed"
+    );
+
+    // Now the radio actually reboots: disconnect + reconnect with uptime = 4s (< 500s).
+    session.disconnect(Some("rebooting".into()), now + 12_000);
+    let ready_eff = connect_v14_radio(&mut session, now + 20_000);
+    assert!(sent_frames(&ready_eff).iter().any(|(_, f)| f == &[CMD_GET_STATS, STATS_TYPE_CORE]));
+    let eff = session.on_frame(&build_stats_core(4), now + 20_200);
+    ack_writes(&mut session, &eff, now + 20_200);
+    assert!(
+        !session.meta_snapshot().wifi_state.as_ref().unwrap().pending,
+        "confirmed reboot must clear wifi.pending"
+    );
+    let mut all_after = sent_frames(&eff);
+    if all_after.iter().any(|(_, f)| f[0] == CMD_SET_FLOOD_SCOPE_KEY) {
+        let eff2 = session.on_frame(&[RESP_OK], now + 20_250);
+        all_after.extend(sent_frames(&eff2));
+    }
+    assert!(
+        all_after.iter().any(|(_, f)| f[0] == CMD_RUN_CLI_COMMAND),
+        "confirmed reboot immediately triggers Wi-Fi state re-read; got: {all_after:?}"
+    );
+}
+
+// Keep these wire fixtures independent of client constants (ommesh-fw #62).
+fn queue_info(role: u8, version: u8) -> Vec<u8> {
+    let mut w = ByteWriter::new();
+    w.u8(RESP_MCRS).u8(MCRS_SUB_INFO).u8(4).u8(9).u8(role)
+        .u32(336).u8(4).bytes(b"D336").u8(2).u8(0x01).u8(1).u8(0x17).u8(version);
+    w.into_bytes()
+}
+
+fn queue_handshake(session: &mut MeshSession, now: i64) -> Vec<SessionEffect> {
+    handshake_with_info(session, now, &[0x8b; 16], Some(&queue_info(2, 1)))
+}
 
 fn fire_queue_timer(session: &mut MeshSession, effects: &[SessionEffect], delay: u64, now: i64, token: &[u8]) {
     let id = effects.iter().find_map(|e| match e {
@@ -4960,10 +5949,9 @@ fn fire_queue_timer(session: &mut MeshSession, effects: &[SessionEffect], delay:
 
 #[test]
 fn tracked_radio_text_waits_past_four_seconds_before_ack_clock() {
-    use meshcore_protocol::mcrs::CAP_TX_QUEUE;
     let now = 1_730_000_500_000;
     let mut session = MeshSession::new("Ommesh");
-    complete_handshake_caps(&mut session, now, CAP_TX_QUEUE);
+    queue_handshake(&mut session, now);
     let peer = "aa".repeat(32);
     let conv = contact_conversation(&peer);
     let eff = session.send_direct(&peer, "x".repeat(160).as_str(), now + 100);
@@ -5000,10 +5988,9 @@ fn tracked_radio_text_waits_past_four_seconds_before_ack_clock() {
 
 #[test]
 fn tracked_channel_reports_expiry_and_queue_full() {
-    use meshcore_protocol::mcrs::CAP_TX_QUEUE;
     let now = 1_730_000_600_000;
     let mut session = MeshSession::new("Ommesh");
-    complete_handshake_caps(&mut session, now, CAP_TX_QUEUE);
+    queue_handshake(&mut session, now);
     let conv = channel_conversation(0);
     let eff = session.send_channel(0, "still in queue", now + 100);
     let bytes = &sent_frames(&eff)[0].1;
@@ -5027,4 +6014,70 @@ fn tracked_channel_reports_expiry_and_queue_full() {
     let msg = &session.messages_map()[&conv][1];
     assert_eq!(msg.status, MessageStatus::Failed);
     assert_eq!(msg.error.as_deref(), Some("Очередь радио заполнена"));
+}
+
+#[test]
+fn tracked_text_requires_companion_queue_v1_not_legacy_capability_bits() {
+    let now = 1_730_000_500_000;
+    let mut legacy = ByteWriter::new();
+    legacy.u8(RESP_MCRS).u8(MCRS_SUB_INFO).u8(3).u8(9).u8(2)
+        .u32(320).u32(1 << 25).u8(4).bytes(b"D320");
+    let mut no_queue = queue_info(2, 1);
+    let id = no_queue.len() - 2;
+    no_queue[id] = 0x05;
+    for info in [legacy.into_bytes(), no_queue, queue_info(1, 1), queue_info(2, 0), queue_info(2, 2)] {
+        let mut s = MeshSession::new("Ommesh");
+        handshake_with_info(&mut s, now, &[0x8b; 16], Some(&info));
+        let send = s.send_channel(0, "legacy", now + 1);
+        assert_eq!(sent_frames(&send)[0].1[0], CMD_SEND_CHANNEL_TXT_MSG);
+        ack_writes(&mut s, &send, now + 2);
+        s.on_frame(&[RESP_OK], now + 3);
+        assert_eq!(s.messages_map()[&channel_conversation(0)][0].status, MessageStatus::Sent);
+    }
+}
+
+#[test]
+fn tracked_channel_disconnect_only_requeues_text_still_in_local_fifo() {
+    let now = 1_730_000_500_000;
+    let mut s = MeshSession::new("Ommesh");
+    queue_handshake(&mut s, now);
+    let first = s.send_channel(0, "accepted", now + 1);
+    assert_eq!(&sent_frames(&first)[0].1[..2], &[CMD_MCRS, 10]);
+    ack_writes(&mut s, &first, now + 2);
+    s.on_frame(&[RESP_OK], now + 3);
+    let second = s.send_channel(0, "uncertain", now + 4);
+    assert_eq!(sent_frames(&second).len(), 1);
+    assert!(sent_frames(&s.send_channel(0, "still local", now + 5)).is_empty());
+    s.disconnect(None, now + 6);
+    let rows = &s.messages_map()[&channel_conversation(0)];
+    assert_eq!(rows[0].status, MessageStatus::Failed);
+    assert_eq!(rows[1].status, MessageStatus::Failed);
+    assert_eq!(rows[2].status, MessageStatus::Queued);
+    let resumed = queue_handshake(&mut s, now + 7);
+    let sends = sent_frames(&resumed);
+    assert_eq!(sends.len(), 1);
+    assert_eq!(&sends[0].1[..2], &[CMD_MCRS, 10]);
+    assert!(sends[0].1[13..].starts_with(b"still local"));
+}
+
+#[test]
+fn tracked_direct_confirmation_before_poll_survives_disconnect() {
+    let now = 1_730_000_500_000;
+    let mut s = MeshSession::new("Ommesh");
+    queue_handshake(&mut s, now);
+    let peer = "aa".repeat(32);
+    let send = s.send_direct(&peer, "hello", now + 1);
+    assert_eq!(&sent_frames(&send)[0].1[..2], &[CMD_MCRS, 10]);
+    ack_writes(&mut s, &send, now + 2);
+    let mut sent = ByteWriter::new();
+    sent.u8(RESP_SENT).u8(0).u32(0x1234_5678).u32(6000);
+    let poll = s.on_frame(&sent.into_bytes(), now + 3);
+    fire_queue_timer(&mut s, &poll, 600, now + 603, &sent_frames(&send)[0].1[2..6]);
+    let mut ack = ByteWriter::new();
+    ack.u8(PUSH_SEND_CONFIRMED).u32(0x1234_5678).u32(605);
+    s.on_frame(&ack.into_bytes(), now + 608);
+    s.disconnect(None, now + 609);
+    let msg = &s.messages_map()[&contact_conversation(&peer)][0];
+    assert_eq!(msg.status, MessageStatus::Delivered);
+    assert_eq!(msg.round_trip_ms, Some(605));
 }

@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { AdvertLocPolicy, AdvType, canControl, isTrusted, regionSupport, TelemMode, type ContactRecord, type SessionState } from "@meshnet/meshcore";
+import { AdvertLocPolicy, AdvType, canControl, hasMcepFeature, isTrusted, McepFeatureId, regionSupport, TelemMode, type ContactRecord, type SessionState } from "@meshnet/meshcore";
 import { autostartEnabled, autostartLabel, hasAutostart, setAutostart } from "../lib/autostart.js";
 import { agoPhrase, dayLabel, timeOfDay } from "../lib/format.js";
 import { saveBackup, useBackupSaved } from "../lib/backup/run.js";
 import { HASH_MODES, hashHops, repeatAllowed, repeatFreqsText } from "../lib/radioNetwork.js";
-import { setFollowPhone, useFollowStatus } from "../lib/followPhone.js";
+import { setFollowPhone, setRadioGps, useFollowStatus } from "../lib/followPhone.js";
 import { parseLatLon, pointDecimal } from "../lib/geo.js";
 import { canOpenAnother, openAnother } from "../lib/instance.js";
 import { disconnect, useLink } from "../lib/link.js";
@@ -56,6 +56,7 @@ import { KeyPage } from "./KeyPage.js";
 import { PinPage } from "./PinPage.js";
 import { useSettingFlash } from "./SettingsFind.js";
 import { WifiPage } from "./WifiPage.js";
+import { CompanionAlertsPage } from "./CompanionAlertsPage.js";
 import { regionLabel, RegionSheet } from "./RegionSheet.js";
 import { ScreenHead, type Chrome } from "./ScreenHead.js";
 import { UpdateButton } from "./Updates.js";
@@ -105,6 +106,7 @@ export const RADIO_INNER: ReadonlySet<RadioPage> = new Set(["soundDirect", "soun
 export const RADIO_TITLES: Record<RadioPage, Key> = {
   name: "radio.titles.name",
   frequency: "radio.titles.frequency",
+  companionAlerts: "radio.titles.companionAlerts",
   readings: "radio.titles.readings",
   privacy: "radio.titles.privacy",
   trusted: "radio.titles.trusted",
@@ -288,6 +290,8 @@ function PageBody({ page }: { page: RadioPage }) {
       return self ? <NamePage self={self} online={online} /> : <Offline />;
     case "frequency":
       return self ? <FrequencyPage self={self} online={online} /> : <Offline />;
+    case "companionAlerts":
+      return self ? <CompanionAlertsPage online={online} /> : <Offline />;
     case "readings":
       return self ? <OwnReadings /> : <Offline />;
     case "privacy":
@@ -383,7 +387,7 @@ function NamePage({ self, online }: { self: Self; online: boolean }) {
  */
 function PrivacyPage({ self, online }: { self: Self; online: boolean }) {
   const follow = useFollowStatus(self.key);
-  const { contacts, device } = useSession();
+  const { contacts, device, mcrs } = useSession();
   const [locating, setLocating] = useState(false);
   // The radio's own GPS writes its position itself, so the phone does not follow it there. A position typed or taken
   // from this device still stands until the GPS has a fix: that is the way out when the GPS is slow to find one.
@@ -428,9 +432,23 @@ function PrivacyPage({ self, online }: { self: Self; online: boolean }) {
             : t("radio.position.followWaiting");
   // The map's spot menu also puts the radio where a finger holds, or a mouse right-clicks.
   const mapHint = following ? undefined : t(canHover() ? "radio.position.mapHintMouse" : "radio.position.mapHint");
+  const showRadioGpsToggle =
+    follow.gps === true ||
+    follow.gpsVar === true ||
+    (mcrs !== null && hasMcepFeature(mcrs, McepFeatureId.Gps, 1)) ||
+    (mcrs === null && follow.gpsVar !== null);
   return (
     <>
       <Group title={t("radio.privacy.location")} note={t("radio.privacy.nameNote")}>
+        {showRadioGpsToggle ? (
+          <SwitchRow
+            label={t("radio.position.radioGps")}
+            hint={t("radio.position.radioGpsHint")}
+            checked={follow.gpsVar === true || follow.gps === true}
+            disabled={!online}
+            onChange={(v) => void act(() => setRadioGps(self.key, v))}
+          />
+        ) : null}
         {phoneLocates() ? <SwitchRow label={t("radio.position.follow")} hint={followHint} checked={following} disabled={!online || locating || follow.gps === true} onChange={(v) => void setFollow(v)} /> : null}
         <CommitField
           label={t("radio.position.latitude")}
@@ -780,9 +798,13 @@ function AdvancedPage({ self, online }: { self: Self; online: boolean }) {
             <InfoRow label={t("radio.advanced.firmware")}>{t("radio.advanced.firmwareValue", { version: device.firmwareVersion, date: device.buildDate, protocol: device.firmwareVerCode })}</InfoRow>
             {mcrs ? (
               <InfoRow label={t("radio.advanced.mcrs")}>
-                {mcrs.counter > 0
-                  ? t("radio.advanced.mcrsBuild", { product: mcrs.productVersion, counter: mcrs.counter, version: mcrs.version })
-                  : t("radio.advanced.mcrsLocal", { product: mcrs.productVersion, version: mcrs.version })}
+                {mcrs.version >= 4
+                  ? mcrs.counter > 0
+                    ? t("radio.advanced.mcepBuild", { product: mcrs.productVersion, counter: mcrs.counter, version: mcrs.version, features: mcrs.features?.length ?? 0 })
+                    : t("radio.advanced.mcepLocal", { product: mcrs.productVersion, version: mcrs.version, features: mcrs.features?.length ?? 0 })
+                  : mcrs.counter > 0
+                    ? t("radio.advanced.mcrsBuild", { product: mcrs.productVersion, counter: mcrs.counter, version: mcrs.version })
+                    : t("radio.advanced.mcrsLocal", { product: mcrs.productVersion, version: mcrs.version })}
               </InfoRow>
             ) : null}
             <InfoRow label={t("radio.advanced.board")}>{device.manufacturer}</InfoRow>

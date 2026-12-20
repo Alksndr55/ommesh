@@ -25,6 +25,14 @@ const ORDERS: { order: number; label: Key }[] = [
 const SNR_LOW = -20;
 const SNR_HIGH = 15;
 
+/** Exact seconds under a minute so fresh `discover.neighbors` answers stand out from older entries. */
+function heardAgo(ms: number, now = Date.now()): string {
+  const delta = Math.max(0, now - ms);
+  if (delta < 1000) return t("common.justNow");
+  if (delta < 60_000) return t("common.seconds", { count: Math.floor(delta / 1000) });
+  return ago(ms, now);
+}
+
 export function Neighbours({ contact }: { contact: ContactRecord }) {
   const state = useSession();
   const key = contact.key;
@@ -69,6 +77,7 @@ export function Neighbours({ contact }: { contact: ContactRecord }) {
   const rows = list?.neighbours ?? [];
   const more = list ? list.total - rows.length : 0;
   const fresh = new Set(outcome?.fresh ?? []);
+  const answered = new Set(outcome && !outcome.reset ? outcome.answered : []);
   const self = state.self;
   const waitMs = self && self.bandwidthHz > 0 ? neighbourSearchMs(self) : 12_000;
 
@@ -120,17 +129,22 @@ export function Neighbours({ contact }: { contact: ContactRecord }) {
               {rows.map((r) => {
                 const known = session.contactByPrefix(r.prefix);
                 const isNew = fresh.has(r.prefix);
-                const className = ["nb-page-row", isNew ? "fresh" : "", known && known.key === beside ? "selected" : ""].join(" ");
+                const isReplied = !isNew && answered.has(r.prefix);
+                const className = ["nb-page-row", isNew ? "fresh" : isReplied ? "replied" : "", known && known.key === beside ? "selected" : ""].join(" ");
                 const cells = (
                   <>
                     <Avatar name={known?.name || r.prefix} type={known?.type ?? 2} size={32} />
                     <span className="row-main">
                       <span className="row-title">
                         {known?.name || <code>{r.prefix}</code>}
-                        {isNew ? <span className="nb-new">{t("node.search.new")}</span> : null}
+                        {isNew ? (
+                          <span className="nb-new">{t("node.search.new")}</span>
+                        ) : isReplied ? (
+                          <span className="nb-replied">{t("node.search.replied")}</span>
+                        ) : null}
                       </span>
                       <span className="row-sub muted">
-                        {known ? <code>{r.prefix}</code> : t("node.notInContacts")} · {ago(Date.now() - r.heardSecsAgo * 1000)}
+                        {known ? <code>{r.prefix}</code> : t("node.notInContacts")} · {heardAgo(list.at - r.heardSecsAgo * 1000)}
                       </span>
                     </span>
                     <span className="snr">

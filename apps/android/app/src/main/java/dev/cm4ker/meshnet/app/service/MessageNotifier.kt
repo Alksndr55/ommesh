@@ -169,6 +169,67 @@ object MessageNotifier {
         return NoticeDelivery.LOUD
     }
 
+    data class BatchNoticeCandidate(
+        val body: String,
+        val senderName: String? = null,
+        val senderPrefix: String? = null,
+        val isSignedRoomPost: Boolean = false,
+        val isDirect: Boolean = false,
+        val isFavouriteContact: Boolean = false
+    )
+
+    data class SelectedNotice<T>(
+        val item: T,
+        val delivery: NoticeDelivery
+    )
+
+    /**
+     * Selects the single notification-worthy message from a coalesced burst for one conversation (#159).
+     * Evaluates every message against [evaluateMessageNotice], discards suppressed ones, and picks
+     * the latest message in the highest delivery tier (`LOUD` > `QUIET_DND`) so a trailing ordinary
+     * or blocked message never hides an earlier mention or loud message in the same batch.
+     */
+    fun <T> selectBatchCandidate(
+        items: List<T>,
+        prefs: OmmeshAppPrefs,
+        conversationId: String,
+        selfName: String? = null,
+        nowMs: Long = System.currentTimeMillis(),
+        timeZone: TimeZone = TimeZone.getDefault(),
+        decodeLookalikes: (String) -> String = ::safeDecodeLookalikes,
+        radioKey: String? = null,
+        describe: (T) -> BatchNoticeCandidate
+    ): SelectedNotice<T>? {
+        var best: SelectedNotice<T>? = null
+        for (item in items) {
+            val d = describe(item)
+            val delivery = evaluateMessageNotice(
+                prefs = prefs,
+                conversationId = conversationId,
+                body = d.body,
+                selfName = selfName,
+                senderName = d.senderName,
+                senderPrefix = d.senderPrefix,
+                isSignedRoomPost = d.isSignedRoomPost,
+                isDirect = d.isDirect,
+                isFavouriteContact = d.isFavouriteContact,
+                nowMs = nowMs,
+                timeZone = timeZone,
+                decodeLookalikes = decodeLookalikes,
+                radioKey = radioKey
+            )
+            if (delivery == NoticeDelivery.SUPPRESS) continue
+            val currentBest = best
+            if (currentBest == null ||
+                (delivery == NoticeDelivery.LOUD && currentBest.delivery != NoticeDelivery.LOUD) ||
+                delivery == currentBest.delivery
+            ) {
+                best = SelectedNotice(item, delivery)
+            }
+        }
+        return best
+    }
+
     /** Pure policy evaluation for first-time heard nodes (`noticePrefs.ts#nodeWanted` + `quiet.ts`). */
     fun evaluateNodeNotice(
         prefs: OmmeshAppPrefs,

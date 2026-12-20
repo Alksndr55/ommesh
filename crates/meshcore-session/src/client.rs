@@ -15,6 +15,7 @@ use meshcore_protocol::{
     },
     commands,
     frames::{decode_frame, Frame},
+    mcrs::{MCEP_OPCODE, SUB_TX_QUEUE_SEND},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -374,6 +375,12 @@ impl MeshCoreClient {
         self.queue.len()
     }
 
+    /// Only these requests have never produced SendFrame. The in-flight
+    /// request may already be on the wire even before on_write_done.
+    pub(crate) fn unsent_ids(&self) -> impl Iterator<Item = RequestId> + '_ {
+        self.queue.iter().map(|request| request.id)
+    }
+
     /// Whether another app's stray answer was heard within `SHARED_MS`.
     pub fn is_shared(&self, now_ms: i64) -> bool {
         self.stray_at
@@ -703,7 +710,13 @@ impl MeshCoreClient {
         cmd_bytes: Vec<u8>,
         now_ms: i64,
     ) -> (RequestId, Vec<ClientEffect>) {
-        let tag = text_tag(&cmd_bytes, self.self_key.as_deref());
+        // A tracked send prefixes the original command with the opcode,
+        // subcommand and four-byte token. Shared links still match the inner DM.
+        let text_cmd = match cmd_bytes.as_slice() {
+            [MCEP_OPCODE, SUB_TX_QUEUE_SEND, _, _, _, _, inner @ ..] => inner,
+            bytes => bytes,
+        };
+        let tag = text_tag(text_cmd, self.self_key.as_deref());
         self.enqueue_sent("sendTextMessage", cmd_bytes, tag, now_ms)
     }
 

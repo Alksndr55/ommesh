@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { AdvType, DEFAULT_PEER_DATA_POLICY, isFavourite, MAX_PEER_DATA_LEN, McrsCap } from "@meshnet/meshcore";
+import { AdvType, DEFAULT_PEER_DATA_POLICY, hasMcepFeature, hasMcrsCap, isFavourite, MAX_PEER_DATA_LEN, McepFeatureId, McrsCap } from "@meshnet/meshcore";
 import {
   pickText,
   type MiniAppPeer,
@@ -183,7 +183,9 @@ export function MiniAppHostView({
       getContext: () => {
         const s = session.getState();
         const self = s.self;
-        const supportsPeerData = s.status === "ready" && ((s.mcrs?.caps ?? 0) & McrsCap.PeerData) !== 0;
+        const supportsPeerData =
+          s.status === "ready" &&
+          (hasMcepFeature(s.mcrs, McepFeatureId.PeerData) || hasMcrsCap(s.mcrs, McrsCap.PeerData));
         return {
           appId: manifest.appId,
           self: self ? { keyPrefix: self.prefix, name: self.name } : null,
