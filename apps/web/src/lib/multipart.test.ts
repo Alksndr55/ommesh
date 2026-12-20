@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { MessageRecord } from "@meshnet/meshcore";
 import { nextSplitGroupId, splitPartsGrouped } from "./composer.js";
-import { foldMultipartMessages, parseMultipartPart } from "./multipart.js";
+import { foldMultipartMessages, parseMultipartPart, unreadBubbleIds } from "./multipart.js";
 
 function incoming(id: string, sender: string, text: string, receivedAt: number): MessageRecord {
   return {
@@ -83,4 +83,28 @@ test("out-of-order incoming parts show A2 gap while assembling and settle after 
   const timedOut = foldMultipartMessages(list, 60_000, 45_000);
   assert.equal(timedOut.hasAssembling, false);
   assert.equal(timedOut.byAnchor.get("m1")?.status, "incomplete");
+});
+
+test("the unread divider counts the raw tail before folding four packets into one bubble", () => {
+  const prior = incoming("old", "Ann", "already read", 100);
+  const parts = [2, 1, 4, 3].map((n, i) => incoming("m" + n, "Bob", "word (" + n + "/4)", 1000 + i));
+  const raw = [prior, ...parts];
+  const folded = foldMultipartMessages(raw, 2000);
+  assert.deepEqual(folded.messages.map((m) => m.id), ["old", "m2"]);
+  assert.deepEqual(unreadBubbleIds(raw, folded, 4), ["m2"]);
+  assert.deepEqual(unreadBubbleIds(raw, folded, 1), ["m2"]);
+  assert.deepEqual(unreadBubbleIds(raw, folded, 0), []);
+});
+
+test("interleaved and late parts keep divider order and skip outgoing rows", () => {
+  const raw = [
+    incoming("a", "Ann", "begin (1/2)", 1000),
+    incoming("b", "Bob", "another message", 2000),
+    { ...incoming("own", "Me", "out", 2500), direction: "out" as const },
+    incoming("c", "Ann", "end (2/2)", 3000),
+  ];
+  const folded = foldMultipartMessages(raw, 5000);
+  assert.deepEqual(unreadBubbleIds(raw, folded, 2), ["a", "b"]);
+  assert.deepEqual(unreadBubbleIds(raw, folded, 1), ["a"]);
+  assert.deepEqual(unreadBubbleIds(raw, folded, 99), ["a", "b"]);
 });

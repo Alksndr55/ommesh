@@ -168,6 +168,7 @@ object MultipartAssembler {
             byAnchor = byAnchor,
             anchorOf = anchorOf,
             partRecords = partRecords,
+            readThrough = multipartReadThrough(messages.asSequence().map { it.id }, anchorOf),
             hasAssembling = hasAssembling
         )
     }
@@ -220,5 +221,6 @@ data class FoldedMultipart(
     val byAnchor: Map<String, AssembledGroup>,
     val anchorOf: Map<String, String>,
     val partRecords: Map<String, List<MessageRecord>>,
-    val hasAssembling: Boolean
+    val hasAssembling: Boolean,
+    val readThrough: Map<String, String> = emptyMap()
 )
