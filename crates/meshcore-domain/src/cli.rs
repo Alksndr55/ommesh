@@ -430,6 +430,7 @@ const MCRS_NODE_EXTRA_SETTINGS: &[SettingDef] = &[
     s("flood.ttl", CliGroup::Repeat, Some("cli.about.flood.ttl"), Some("cli.about.flood.ttl.set"), Some("node.cli.floodTtl"), Some(OFF_ONLY), Some(1), None),
     s("room", CliGroup::Node, Some("cli.about.room"), Some("cli.about.room.set"), None, Some(ONOFF), Some(1), None),
     s("buzzer", CliGroup::Power, Some("cli.about.buzzer"), Some("cli.about.buzzer.set"), None, Some(ONOFF), Some(1), Some(CAP_BUZZER)),
+    s("mqtt.status", CliGroup::Net, Some("cli.about.mqtt.status"), None, None, None, Some(1), Some(CAP_MQTT)),
     s("mqtt.ommesh", CliGroup::Net, Some("cli.about.mqtt.ommesh"), Some("cli.about.mqtt.ommesh.set"), None, Some(ONOFF), Some(1), Some(CAP_MQTT)),
 ];
 
@@ -1071,5 +1072,40 @@ mod tests {
             .chips
             .iter()
             .any(|c| c.label == "fw tcp"));
+    }
+
+    #[test]
+    fn ommesh_fw_exposes_get_mqtt_status_when_mqtt_cap_present() {
+        let with_mqtt = CliContext {
+            mcrs: Some(McrsInfo {
+                version: 4,
+                board: 1,
+                role: 1,
+                counter: 329,
+                caps: CAP_WIFI | CAP_MQTT,
+                product_version: "ommesh-fw D329".into(),
+                features: vec![],
+            }),
+            is_rs: true,
+        };
+        let cmds = commands_for(CliTarget::Node, Some(&with_mqtt));
+        assert!(cmds.iter().any(|c| c.text == "get mqtt.status"));
+        assert!(!cmds.iter().any(|c| c.text.contains("wifi.powersaving")));
+
+        let without_mqtt = CliContext {
+            mcrs: Some(McrsInfo {
+                version: 4,
+                board: 1,
+                role: 1,
+                counter: 329,
+                caps: CAP_WIFI,
+                product_version: "ommesh-fw D329".into(),
+                features: vec![],
+            }),
+            is_rs: true,
+        };
+        assert!(!commands_for(CliTarget::Node, Some(&without_mqtt))
+            .iter()
+            .any(|c| c.text == "get mqtt.status"));
     }
 }
