@@ -31,3 +31,34 @@ test("the badge reads the count up to two digits", () => {
 test("no badge while nothing is unread", () => {
   assert.equal(badgePng({ direct: 0, chats: 0 }), null);
 });
+
+test("tray unread split counts a four-part message once", () => {
+  const parts = [1, 2, 3, 4].map((n) => ({
+    id: `p${n}`,
+    conversation: `c:${BOB}`,
+    direction: "in" as const,
+    text: `chunk (${n}/4)`,
+    sender: "Bob",
+    senderPrefix: null,
+    timestamp: n,
+    receivedAt: n * 1000,
+    snr: null,
+    hops: null,
+    txtType: 0,
+    status: null,
+    ackTag: null,
+    roundTripMs: null,
+    flood: null,
+    attempt: 0,
+    error: null,
+    echoes: [],
+    route: null,
+    retryPlan: null,
+  }));
+  const s = {
+    unread: { [`c:${BOB}`]: 4, "ch:0": 1 },
+    contacts: { [ROOM]: { key: ROOM, type: AdvType.Room } },
+    messages: parts,
+  } as unknown as SessionState;
+  assert.deepEqual(unreadSplit(s), { direct: 1, chats: 1 });
+});

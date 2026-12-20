@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { MessageRecord } from "@meshnet/meshcore";
 import { nextSplitGroupId, splitPartsGrouped } from "./composer.js";
-import { foldMultipartMessages, parseMultipartPart, unreadBubbleIds } from "./multipart.js";
+import { countUnreadBubbles, foldMultipartMessages, parseMultipartPart, unreadBubbleIds } from "./multipart.js";
 
 function incoming(id: string, sender: string, text: string, receivedAt: number): MessageRecord {
   return {
@@ -107,4 +107,14 @@ test("interleaved and late parts keep divider order and skip outgoing rows", () 
   assert.deepEqual(unreadBubbleIds(raw, folded, 2), ["a", "b"]);
   assert.deepEqual(unreadBubbleIds(raw, folded, 1), ["a"]);
   assert.deepEqual(unreadBubbleIds(raw, folded, 99), ["a", "b"]);
+});
+
+test("countUnreadBubbles collapses split packets into one unread bubble without folding history", () => {
+  const parts = [1, 2, 3, 4].map((n) => incoming("p" + n, "Bob", "part (" + n + "/4)", 1000 * n));
+  assert.equal(countUnreadBubbles(parts, 4), 1);
+  assert.equal(countUnreadBubbles(parts, 3), 1);
+  assert.equal(countUnreadBubbles(parts, 1), 1);
+  assert.equal(countUnreadBubbles(parts, 0), 0);
+  assert.equal(countUnreadBubbles([], 4), 4);
+  assert.equal(countUnreadBubbles([...parts, incoming("m5", "Bob", "next", 5000)], 5), 2);
 });

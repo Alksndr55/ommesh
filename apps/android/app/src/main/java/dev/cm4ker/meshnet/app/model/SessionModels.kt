@@ -3,6 +3,7 @@ package dev.cm4ker.meshnet.app.model
 import androidx.compose.runtime.Immutable
 import dev.cm4ker.meshnet.core.FfiMessage
 import dev.cm4ker.meshnet.core.domainBatteryPercent
+import dev.cm4ker.meshnet.app.text.countUnreadBubbles
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -1114,7 +1115,19 @@ data class SessionSnapshot(
     val radioSelfReads: Long = 0,
     val radioDeviceReads: Long = 0
 ) {
-    val totalUnread: Int get() = unread.values.sum()
+    private val unreadBubblesByConv: Map<String, Int> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        if (unread.isEmpty()) emptyMap()
+        else buildMap(unread.size) {
+            for ((convId, rawCount) in unread) {
+                if (rawCount <= 0) continue
+                put(convId, countUnreadBubbles(messages[convId].orEmpty(), rawCount))
+            }
+        }
+    }
+
+    fun unreadBubbleCount(conversationId: String): Int = unreadBubblesByConv[conversationId] ?: 0
+
+    val totalUnread: Int get() = unreadBubblesByConv.values.sum()
     val supportsMiniApps: Boolean get() = mcrs != null && mcrs.version >= 2 && mcrs.supportsPeerData
 
     companion object {

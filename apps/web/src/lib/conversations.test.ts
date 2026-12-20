@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { MessageRecord, SessionState } from "@meshnet/meshcore";
-import { daysIn, messagesIn, shownIn, summarize } from "./conversations.js";
+import { daysIn, messagesIn, shownIn, summarize, totalUnread } from "./conversations.js";
 
 function message(conversation: string, text: string, receivedAt: number, direction: "in" | "out" = "in", sender: string | null = null): MessageRecord {
   return {
@@ -266,4 +266,17 @@ test("a chat's days start where its date lines go, each with how many messages i
     ],
   );
   assert.deepEqual(daysIn([], new Map()), []);
+});
+
+test("chat list and totalUnread count a four-part message as one unread bubble", () => {
+  const parts = [1, 2, 3, 4].map((n) => message(`c:${BOB}`, `chunk (${n}/4)`, 1000 * n, "in", "Bob"));
+  const s: SessionState = {
+    ...state([...parts, message("ch:0", "hello", 5000, "in", "Alice")]),
+    unread: { [`c:${BOB}`]: 4, "ch:0": 1 },
+  };
+  const rows = summarize(s);
+  const byId = new Map(rows.map((r) => [r.id, r]));
+  assert.equal(byId.get(`c:${BOB}`)?.unread, 1);
+  assert.equal(byId.get("ch:0")?.unread, 1);
+  assert.equal(totalUnread(s), 2);
 });
