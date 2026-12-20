@@ -47,7 +47,8 @@ class WebBluetoothTransport extends BaseTransport {
       await this.rx.writeValueWithoutResponse(bytes);
     } catch (error) {
       // Some stacks reject the unacknowledged write; the acknowledged one is slower and always there.
-      if (error instanceof DOMException && error.name === "NotSupportedError") {
+      // A late rejection can arrive after this link dropped and the radio reconnected.
+      if (!this.isClosed && !this.closing && error instanceof DOMException && error.name === "NotSupportedError") {
         this.writeWithResponse = true;
         await this.rx.writeValueWithResponse(bytes);
         return;

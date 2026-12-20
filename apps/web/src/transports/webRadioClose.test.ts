@@ -21,7 +21,7 @@ function serial(ctx: TestContext) {
     open: async () => {},
     close: async () => { port.closes++; },
   };
-  browser(ctx, "serial", { requestPort: async () => port });
+  browser(ctx, "serial", { requestPort: async () => port, getPorts: async () => [port] });
   return { port, input };
 }
 
@@ -86,16 +86,21 @@ function bluetooth(ctx: TestContext) {
     startNotifications: async () => {},
     stopNotifications: async () => {},
   });
+  const rx = {
+    ackWrites: 0,
+    writeValueWithoutResponse: async () => {},
+    writeValueWithResponse: async () => { rx.ackWrites++; },
+  };
   const gatt = {
     connected: false,
     drops: 0,
     connect: async () => { gatt.connected = true; return gatt; },
     disconnect: () => { gatt.drops++; gatt.connected = false; },
-    getPrimaryService: async () => ({ getCharacteristic: async (id: string) => id === BLE.tx ? tx : {} }),
+    getPrimaryService: async () => ({ getCharacteristic: async (id: string) => id === BLE.tx ? tx : rx }),
   };
   const device = Object.assign(new EventTarget(), { gatt, name: "test" });
   browser(ctx, "bluetooth", { requestDevice: async () => device });
-  return { device, gatt, tx };
+  return { device, gatt, tx, rx };
 }
 
 test("a failed subscription releases only a GATT connection opened for this attempt", async (ctx) => {
@@ -145,4 +150,89 @@ test("a drop during notification setup never exposes a dead Bluetooth link", asy
   await assert.rejects(webBluetoothConnector.connect(null), /disconnected/);
   assert.equal(getEventListeners(device, "gattserverdisconnected").length, 0);
   assert.equal(getEventListeners(tx, "characteristicvaluechanged").length, 0);
+});
+
+test("a console write failure frees both locks and reports the original error once", async (ctx) => {
+  const { port } = serial(ctx);
+  const failure = new Error("USB disconnected");
+  port.writable = new WritableStream({ write() { throw failure; } });
+  const [device] = await webSerialConnector.remembered();
+  assert.ok(device);
+  const raw = await webSerialConnector.port!.openRaw(device, 115200);
+  const reasons: (Error | null)[] = [];
+  raw.onClose((reason) => reasons.push(reason));
+  await assert.rejects(raw.write(Uint8Array.of(10)), (error) => error === failure);
+  assert.deepEqual(reasons, [failure]);
+  assert.deepEqual([port.readable.locked, port.writable.locked], [false, false]);
+  await raw.close();
+  assert.equal(port.closes, 1);
+});
+
+test("all concurrent console close callers wait for the port to be released", async (ctx) => {
+  const { port } = serial(ctx);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  port.close = async () => { port.closes++; await gate; };
+  const [device] = await webSerialConnector.remembered();
+  assert.ok(device);
+  const raw = await webSerialConnector.port!.openRaw(device, 115200);
+  let finished = 0;
+  const close = () => raw.close().then(() => { finished++; });
+  const both = Promise.all([close(), close()]);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const early = finished;
+  release();
+  await both;
+  assert.equal(early, 0);
+  assert.equal(finished, 2);
+  assert.equal(port.closes, 1);
+});
+
+test("a late Bluetooth write-mode fallback cannot send an old command after reconnect", async (ctx) => {
+  const { device, gatt, rx } = bluetooth(ctx);
+  const first = await webBluetoothConnector.connect(null);
+  let reject!: (error: Error) => void;
+  rx.writeValueWithoutResponse = () => new Promise<void>((_, fail) => { reject = fail; });
+  const pending = first.send(Uint8Array.of(22));
+  gatt.connected = false;
+  device.dispatchEvent(new Event("gattserverdisconnected"));
+  const next = await webBluetoothConnector.connect(null);
+  reject(new DOMException("old write", "NotSupportedError"));
+  await assert.rejects(pending, /old write/);
+  assert.equal(rx.ackWrites, 0);
+  await next.close();
+});
+
+test("a live Bluetooth link switches once to acknowledged writes when required", async (ctx) => {
+  const { rx } = bluetooth(ctx);
+  let attempts = 0;
+  rx.writeValueWithoutResponse = async () => {
+    attempts++;
+    throw new DOMException("unsupported write mode", "NotSupportedError");
+  };
+  const session = await webBluetoothConnector.connect(null);
+  await session.send(Uint8Array.of(22));
+  await session.send(Uint8Array.of(5));
+  assert.equal(attempts, 1);
+  assert.equal(rx.ackWrites, 2);
+  await session.close();
+});
+
+test("the console lowers RTS first on failure and a stale handle cannot change the lines", async (ctx) => {
+  const { port } = serial(ctx);
+  const signals: object[] = [];
+  Object.assign(port, { setSignals: async (value: object) => { signals.push(value); } });
+  port.writable = new WritableStream({ write() { throw new Error("write failed"); } });
+  const [device] = await webSerialConnector.remembered();
+  assert.ok(device);
+  const raw = await webSerialConnector.port!.openRaw(device, 115200);
+  await raw.setLines({ dtr: true, rts: true });
+  signals.length = 0;
+  await assert.rejects(raw.write(Uint8Array.of(10)), /write failed/);
+  assert.deepEqual(signals, [
+    { requestToSend: false }, { dataTerminalReady: true }, { dataTerminalReady: false },
+  ]);
+  assert.equal(port.closes, 1);
+  await assert.rejects(raw.setLines({ dtr: true, rts: true }));
+  assert.equal(signals.length, 3);
 });
