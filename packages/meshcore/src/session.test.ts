@@ -4715,6 +4715,48 @@ test("Queue60 does not guess which message a zero or ambiguous ACK confirms", as
   assert.deepEqual(rows().map((m) => m.status), ["sending", "sending", "sending"]);
 });
 
+test("Queue60 undo after deleting a send cannot leave it pending forever or send another copy", async (t) => {
+  const { session, radio, wait, rows } = await queueSession(t);
+  const msg = await session.sendText("ch:0", "removed");
+  const deleted = session.deleteMessages([msg.id]);
+  session.restoreMessages(deleted);
+  await wait(80_000);
+  assert.equal(rows()[0]!.status, "failed");
+  assert.ok(rows()[0]!.error);
+  assert.equal(rows()[0]!.retryPlan, null);
+  assert.equal(radio.submissions.length, 1);
+  assert.equal(radio.polls.length, 0);
+});
+
+test("Queue60 a channel echo proves TX even if the status query is lost", async (t) => {
+  const { session, radio, wait, rows } = await queueSession(t);
+  const msg = await session.sendText("ch:0", "echo");
+  radio.push(await echoOf(session, msg.text, msg.timestamp, ["7932"]));
+  await settle();
+  assert.equal(rows()[0]!.echoes.length, 1);
+  assert.equal(rows()[0]!.status, "sent");
+  await wait(600);
+  // A phone relay can still use the status reply to mirror the text.
+  assert.equal(radio.polls.length, 1);
+  await session.disconnect();
+  assert.equal(rows()[0]!.status, "sent");
+  assert.equal(rows()[0]!.error, null);
+});
+
+test("Queue60 a delayed phone mirror adopts matching repeater echoes already heard", async (t) => {
+  const { session, radio, wait, rows } = await queueSession(t);
+  const stamp = 1_730_000_500;
+  const text = "from the phone";
+  const send = new ByteWriter().u8(Cmd.SendChannelTxtMsg).u8(TxtType.Plain).u8(0).u32(stamp).string(text).toBytes();
+  radio.push(await echoOf(session, text, stamp, ["7932"]));
+  await wait(600);
+  radio.push(mirrorFrame(send, Uint8Array.of(Resp.Ok)));
+  await settle();
+  await wait(21_000);
+  assert.equal(rows()[0]!.status, "sent");
+  assert.deepEqual(rows()[0]!.echoes.map((e) => e.path), [["7932"]]);
+});
+
 test("Queue60 starts the direct ACK timeout only after TX and does not retry while waiting", async (t) => {
   const { session, radio, wait, rows } = await queueSession(t);
   session.setSendTries(3);

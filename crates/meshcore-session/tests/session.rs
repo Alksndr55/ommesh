@@ -5987,6 +5987,70 @@ fn tracked_radio_text_waits_past_four_seconds_before_ack_clock() {
 }
 
 #[test]
+fn tracked_channel_echo_proves_tx_before_status_and_survives_disconnect() {
+    use meshcore_protocol::group::group_text_payload;
+    use meshcore_protocol::packet::{PAYLOAD_TYPE_GROUP_TEXT, ROUTE_TYPE_FLOOD};
+
+    let now = 1_730_000_600_000;
+    let mut session = MeshSession::new("Ommesh");
+    queue_handshake(&mut session, now);
+    let conv = channel_conversation(0);
+    let send = session.send_channel(0, "echo", now + 100);
+    let wire = &sent_frames(&send)[0].1;
+    ack_writes(&mut session, &send, now + 100);
+    let admitted = session.on_frame(&[RESP_OK], now + 110);
+    let stamp = session.snapshot().messages[&conv][0].timestamp;
+    let payload = group_text_payload(&[0x8b; 16], stamp, "MyRadio", "echo");
+    let mut echo = ByteWriter::new();
+    echo.u8(PUSH_LOG_RX_DATA).i8(32).i8(-82)
+        .u8((PAYLOAD_TYPE_GROUP_TEXT << 2) | ROUTE_TYPE_FLOOD)
+        .u8(1).u8(0x42).bytes(&payload);
+    session.on_frame(&echo.into_bytes(), now + 200);
+    let msg = &session.snapshot().messages[&conv][0];
+    assert_eq!(msg.echoes.len(), 1);
+    assert_eq!(msg.status, MessageStatus::Sent);
+    fire_queue_timer(&mut session, &admitted, 600, now + 710, &wire[2..6]);
+    session.disconnect(None, now + 800);
+    let msg = &session.snapshot().messages[&conv][0];
+    assert_eq!(msg.status, MessageStatus::Sent);
+    assert_eq!(msg.error, None);
+}
+
+#[test]
+fn queue60_channel_mirror_adopts_only_recent_relayed_echoes_heard_before_tx_status() {
+    use meshcore_protocol::group::group_text_payload;
+    use meshcore_protocol::packet::{PAYLOAD_TYPE_GROUP_TEXT, ROUTE_TYPE_FLOOD};
+
+    let now = 1_730_000_600_000;
+    let stamp = (now / 1000) as u32;
+    let payload = group_text_payload(&[0x8b; 16], stamp, "MyRadio", "mirror");
+    let mut cmd = ByteWriter::new();
+    cmd.u8(CMD_SEND_CHANNEL_TXT_MSG).u8(TXT_TYPE_PLAIN).u8(0).u32(stamp).string("mirror");
+    let cmd = cmd.into_bytes();
+    let mut mirror = vec![PUSH_MIRROR, cmd.len() as u8];
+    mirror.extend_from_slice(&cmd);
+    mirror.push(RESP_OK);
+    for (hops, delay, expected) in [(1, 600, 1), (0, 600, 0), (1, 31_000, 0)] {
+        let mut session = MeshSession::new("Ommesh");
+        queue_handshake(&mut session, now);
+        let mut echo = ByteWriter::new();
+        echo.u8(PUSH_LOG_RX_DATA).i8(32).i8(-82)
+            .u8((PAYLOAD_TYPE_GROUP_TEXT << 2) | ROUTE_TYPE_FLOOD)
+            .u8(hops);
+        if hops != 0 { echo.u8(0x42); }
+        echo.bytes(&payload);
+        let heard = echo.into_bytes();
+        session.on_frame(&heard, now + 100);
+        session.on_frame(&heard, now + 101);
+        let effects = session.on_frame(&mirror, now + 100 + delay);
+        let msg = &session.messages_map()["ch:0"][0];
+        assert_eq!(msg.echoes.len(), expected, "hops={hops}, delay={delay}");
+        assert_eq!(msg.status, MessageStatus::Sent);
+        assert_eq!(effects.iter().any(|e| matches!(e, SessionEffect::SetTimer { millis: 20_000, .. })), expected == 0);
+    }
+}
+
+#[test]
 fn tracked_channel_reports_expiry_and_queue_full() {
     let now = 1_730_000_600_000;
     let mut session = MeshSession::new("Ommesh");

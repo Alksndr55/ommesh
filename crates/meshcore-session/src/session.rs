@@ -3307,6 +3307,13 @@ impl MeshSession {
         Some(relays.join(" "))
     }
 
+    fn channel_echo_key(&self, channel_index: u8, timestamp: u32, text: &str) -> Option<String> {
+        let channel = self.channels.get(&channel_index)?;
+        let sender = &self.self_info.as_ref()?.name;
+        let secret: [u8; 16] = from_hex(&channel.secret).ok()?.try_into().ok()?;
+        Some(to_hex(&group_text_payload(&secret, timestamp, sender, text)))
+    }
+
     fn register_channel_echo_watch(
         &mut self,
         channel_index: u8,
@@ -3316,23 +3323,11 @@ impl MeshSession {
         text: &str,
         now_ms: i64,
     ) {
-        let Some(ch) = self.channels.get(&channel_index) else {
+        let Some(key) = self.channel_echo_key(channel_index, timestamp, text) else {
             return;
         };
-        let Some(sender_name) = self.self_info.as_ref().map(|s| s.name.as_str()) else {
-            return;
-        };
-        let Ok(secret_bytes) = from_hex(&ch.secret) else {
-            return;
-        };
-        if secret_bytes.len() != 16 {
-            return;
-        }
-        let mut secret = [0u8; 16];
-        secret.copy_from_slice(&secret_bytes);
-        let payload = group_text_payload(&secret, timestamp, sender_name, text);
         self.insert_echo_watch(
-            to_hex(&payload),
+            key,
             EchoWatchEntry {
                 conversation: conversation.to_string(),
                 message_id: msg_id.to_string(),
@@ -12618,7 +12613,12 @@ impl MeshSession {
                 });
                 if msg.direction == MessageDirection::Out {
                     cancel_silence = true;
-                    if msg.status == MessageStatus::Unheard {
+                    // A relay may repeat the text before the first queue status.
+                    // Still poll for the phone mux, which needs TX to mirror it.
+                    if msg.status == MessageStatus::Unheard
+                        || (msg.status == MessageStatus::Sending && !path.is_empty()
+                            && self.radio_queued_text.contains_key(message_id))
+                    {
                         msg.status = MessageStatus::Sent;
                     }
                 }
@@ -12640,6 +12640,7 @@ impl MeshSession {
         conversation: &str,
         message_id: &str,
         payload_hex: &str,
+        incoming: bool,
         now_ms: i64,
         out: &mut Vec<SessionEffect>,
     ) {
@@ -12649,7 +12650,7 @@ impl MeshSession {
                 conversation: conversation.to_string(),
                 message_id: message_id.to_string(),
                 at_ms: now_ms,
-                incoming: true,
+                incoming,
             },
             now_ms,
         );
@@ -12659,7 +12660,9 @@ impl MeshSession {
         let hits: Vec<(Vec<String>, f64)> = self
             .heard_packets
             .iter()
-            .filter(|h| h.payload_hex == payload_hex)
+            .filter(|h| h.payload_hex == payload_hex && (incoming
+                || (h.payload_type == PAYLOAD_TYPE_GROUP_TEXT && !h.path.is_empty()
+                    && (0..=HEARD_WINDOW_MS).contains(&now_ms.saturating_sub(h.at_ms)))))
             .map(|h| (h.path.clone(), h.snr))
             .collect();
         for (path, snr) in hits {
@@ -12833,7 +12836,7 @@ impl MeshSession {
                     .map(|h| h.payload_hex.clone());
                 if let Some(phex) = found_hex {
                     self.claimed_heard.insert(phex.clone());
-                    self.adopt_heard_echoes(&conversation, &id, &phex, now_ms, out);
+                    self.adopt_heard_echoes(&conversation, &id, &phex, true, now_ms, out);
                 }
             }
         }
@@ -12947,7 +12950,7 @@ impl MeshSession {
                         TXT_TYPE_PLAIN,
                         &raw_for_echo,
                     );
-                    self.adopt_heard_echoes(&conversation, &id, &to_hex(&payload), now_ms, out);
+                    self.adopt_heard_echoes(&conversation, &id, &to_hex(&payload), true, now_ms, out);
                 }
             }
         }
@@ -13309,7 +13312,9 @@ impl MeshSession {
             if let Some(msg) = self.messages.get_mut(&wait.conversation)
                 .and_then(|list| list.iter_mut().rev().find(|msg| msg.id == id))
             {
-                if msg.status != MessageStatus::Delivered {
+                if msg.status != MessageStatus::Delivered
+                    && !(msg.status == MessageStatus::Sent && !msg.echoes.is_empty())
+                {
                     msg.status = MessageStatus::Failed;
                     msg.error = Some(reason.into());
                     out.push(SessionEffect::MessageUpdated { message: msg.clone() });
@@ -14397,6 +14402,13 @@ impl MeshSession {
                 return false;
             };
             if !late {
+                // Queue60 mirrors only after TX is confirmed. A relay echo can
+                // already be in this peer's short packet history by that time.
+                if fresh {
+                    if let Some(key) = self.channel_echo_key(index, timestamp, &text) {
+                        self.adopt_heard_echoes(&conv, &msg_id, &key, false, now_ms, out);
+                    }
+                }
                 let mut arm_silence = false;
                 let sender_name = self
                     .self_info
@@ -14416,9 +14428,6 @@ impl MeshSession {
                             message: msg.clone(),
                         });
                     }
-                }
-                if fresh {
-                    self.register_channel_echo_watch(index, &conv, &msg_id, timestamp, &text, now_ms);
                 }
                 if arm_silence {
                     if let Some(prev) = self.msg_silence_timers.remove(&msg_id) {

@@ -87,6 +87,12 @@ interface RadioText extends TrackedText {
   timer?: ReturnType<typeof setTimeout>;
 }
 
+// Records restored from storage or after deletion no longer have a live
+// request. Retrying them without confirmation could put two copies on air.
+function interruptedSend(m: MessageRecord): MessageRecord {
+  return m.status === "sending" ? { ...m, status: "failed", error: TxQueueError.Unknown, retryPlan: null } : m;
+}
+
 export interface ContactRecord {
   /** Hex of the 32-byte key; the identity everywhere in this app. */
   key: string;
@@ -2203,12 +2209,7 @@ export class MeshSession {
       // Only a stored write is interrupted. Live sends may still be in progress
       // when a late history read succeeds and is merged with the current session.
       if (history?.messages?.some((m) => m.status === "sending")) {
-        return {
-          ...history,
-          messages: history.messages.map((m) => m.status === "sending"
-            ? { ...m, status: "failed", error: TxQueueError.Unknown, retryPlan: null }
-            : m),
-        };
+        return { ...history, messages: history.messages.map(interruptedSend) };
       }
       return history;
     } catch (error) {
@@ -4713,7 +4714,10 @@ export class MeshSession {
       const timer = this.silenceTimers.get(id);
       if (timer) clearTimeout(timer);
       this.silenceTimers.delete(id);
-      if (message.status === "unheard") patch.status = "sent";
+      // The relay can be faster than our first TX status poll. Keep polling so
+      // the phone can still mirror this send to the other app.
+      if (message.status === "unheard" || (message.status === "sending" && this.radioTexts.get(id)?.started
+          && parseConversation(message.conversation).kind === "channel")) patch.status = "sent";
       if (message.retryPlan) patch.retryPlan = null;
     }
     this.patchMessage(id, patch);
@@ -4847,7 +4851,7 @@ export class MeshSession {
   /** Puts back what `deleteMessages` took out, as it was; one that is here again already stays as it is. */
   restoreMessages(messages: readonly MessageRecord[]): void {
     const here = new Set(this.state.messages.map((m) => m.id));
-    const back = messages.filter((m) => !here.has(m.id));
+    const back = messages.filter((m) => !here.has(m.id)).map(interruptedSend);
     if (back.length) this.set({ messages: [...this.state.messages, ...back] });
   }
 
@@ -4946,7 +4950,9 @@ export class MeshSession {
     if (this.radioTexts.get(id) !== wait) return;
     const fail = (error: string) => {
       this.forgetRadioText(id);
-      this.patchMessage(id, { status: "failed", error, retryPlan: null });
+      if (this.state.messages.find((m) => m.id === id)?.status === "sending") {
+        this.patchMessage(id, { status: "failed", error, retryPlan: null });
+      }
     };
     const poll = async () => {
       if (this.radioTexts.get(id) !== wait) return;
@@ -5043,14 +5049,23 @@ export class MeshSession {
    * the copies repeaters send back can be told from everyone else's packets.
    * Done before the send: the first echo can be back within a second.
    */
-  private async watchEchoes(message: MessageRecord, channelIndex: number): Promise<void> {
+  private async watchEchoes(message: MessageRecord, channelIndex: number, mirrored = false): Promise<void> {
     const channel = this.state.channels.find((c) => c.index === channelIndex);
     if (!channel || !this.state.self) return;
     try {
       const payload = await groupTextPayload(fromHex(channel.secret), message.timestamp, this.state.self.name, message.text);
       const now = this.now();
       this.pruneWatch(now);
-      this.echoWatch.set(toHex(payload), { id: message.id, at: now, incoming: false });
+      const hex = toHex(payload);
+      this.echoWatch.set(hex, { id: message.id, at: now, incoming: false });
+      if (mirrored) {
+        for (const h of this.heard) {
+          if (h.hex === hex && h.packet.payloadType === PayloadType.GroupText &&
+              h.packet.path.length > 0 && now - h.at <= HEARD_WINDOW_MS) {
+            this.addEcho(message.id, h.packet.path, h.snr);
+          }
+        }
+      }
     } catch (error) {
       this.log("echo", `cannot work out the payload: ${(error as Error).message}`);
     }
@@ -5343,7 +5358,7 @@ export class MeshSession {
           this.patchMessage(id, { status: "sent" });
           if (fresh) {
             const message = this.state.messages.find((m) => m.id === id);
-            if (message) void this.watchEchoes(message, index);
+            if (message) void this.watchEchoes(message, index, true);
           }
           this.armSilence(id);
         });
