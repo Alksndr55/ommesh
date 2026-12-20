@@ -11,6 +11,7 @@ class WebBluetoothTransport extends BaseTransport {
   readonly kind = "ble" as const;
   readonly label: string;
   private writeWithResponse = false;
+  private closing: Promise<void> | null = null;
 
   constructor(
     private readonly device: BluetoothDevice,
@@ -30,11 +31,13 @@ class WebBluetoothTransport extends BaseTransport {
   };
 
   private onDisconnected = (): void => {
+    this.detach();
     this.emitClose(new Error("Bluetooth device disconnected"));
   };
 
   async send(frame: Uint8Array): Promise<void> {
     // A copy on a plain ArrayBuffer: the API refuses a view that might sit on a shared one.
+    if (this.isClosed || this.closing) throw new Error("Bluetooth device disconnected");
     const bytes = new Uint8Array(frame);
     if (this.writeWithResponse) {
       await this.rx.writeValueWithResponse(bytes);
@@ -53,9 +56,17 @@ class WebBluetoothTransport extends BaseTransport {
     }
   }
 
-  protected async shutdown(): Promise<void> {
+  private detach(): void {
     this.tx.removeEventListener("characteristicvaluechanged", this.onValue);
     this.device.removeEventListener("gattserverdisconnected", this.onDisconnected);
+  }
+
+  protected shutdown(): Promise<void> {
+    return this.closing ??= this.release();
+  }
+
+  private async release(): Promise<void> {
+    this.detach();
     try {
       await this.tx.stopNotifications();
     } catch {
@@ -68,12 +79,19 @@ class WebBluetoothTransport extends BaseTransport {
 async function attach(device: BluetoothDevice): Promise<WebBluetoothTransport> {
   const gatt = device.gatt;
   if (!gatt) throw new Error(t("connect.error.noGatt"));
+  const shared = gatt.connected;
   const server = await gatt.connect();
-  const service = await server.getPrimaryService(BLE.service);
-  const rx = await service.getCharacteristic(BLE.rx);
-  const tx = await service.getCharacteristic(BLE.tx);
-  await tx.startNotifications();
-  return new WebBluetoothTransport(device, rx, tx);
+  try {
+    const service = await server.getPrimaryService(BLE.service);
+    const rx = await service.getCharacteristic(BLE.rx);
+    const tx = await service.getCharacteristic(BLE.tx);
+    await tx.startNotifications();
+    if (!server.connected) throw new Error("Bluetooth device disconnected");
+    return new WebBluetoothTransport(device, rx, tx);
+  } catch (error) {
+    if (!shared && server.connected) server.disconnect();
+    throw error;
+  }
 }
 
 function found(device: BluetoothDevice): FoundDevice {
