@@ -119,6 +119,8 @@ if (!peer) return;
 
 Sends an encrypted, ACK-confirmed binary datagram (`TXT_TYPE_PEER_DATA`) tagged with your manifest's `appId` through the host's airtime-guarded queue (with turnaround pacing, flood cooldown, and payload size guard).
 
+Chess, checkers and battleship share the same rolling airtime and packet limits as other mini-apps. For new direct sends without a `replaceKey`, the host also spaces game packets when airtime is the limiting factor. For example, four 191 ms packets fit in 900 ms over 60 seconds, so the host aims for 15 seconds between sends. An idle radio can send immediately. Other traffic, retries or a busy channel can extend the wait. Use `onDelivery` and `retryAfterMs` for the current estimate instead of resending a queued move.
+
 - **Permission:** `peerData` (and `manifest.appId !== 0`)
 - **Parameters:**
   - `peerPrefix: string` — 12-char hex public key prefix of a **granted** peer.

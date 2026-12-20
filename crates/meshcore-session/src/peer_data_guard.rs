@@ -362,6 +362,44 @@ impl PeerDataGuard {
         ((expire_at - now_ms).max(1)) as u64
     }
 
+    /// Spread new direct game sends over the existing window. The hard guard is
+    /// still authoritative for all apps, including sync packets and retries.
+    pub fn check_initial_delay(
+        &mut self,
+        contact_key: &str,
+        next_airtime_ms: f64,
+        will_flood: bool,
+        now_ms: i64,
+        interactive_app: Option<u16>,
+    ) -> PeerDataDelayCheck {
+        let mut delay = self.check_transmit_delay(contact_key, next_airtime_ms, will_flood, now_ms);
+        // Catalog ids for chess, checkers and battleship. Keep other mini-apps'
+        // burst behavior, and don't add pacing to route discovery.
+        if will_flood || !matches!(interactive_app, Some(0x0100..=0x0102)) {
+            return delay;
+        }
+        let Some(last) = self.tx_log.back() else {
+            return delay;
+        };
+        let window = self.policy.budget_window_ms;
+        let capacity = window as f64 * self.policy.max_airtime_fraction;
+        // Count whole packets, not fractional slots. At 190.976 ms / packet
+        // four fit in 900 ms: space them by 15 s, not 12.73 s. Use the
+        // upcoming size so a short shot after a larger READY is not charged
+        // the READY interval. The rolling check above counts the actual mix.
+        let slots = (capacity / next_airtime_ms.max(1.0)).floor() as usize;
+        if slots >= 2 && slots < self.policy.max_packets_per_window {
+            let spacing = (window as u64).div_ceil(slots as u64);
+            let elapsed = now_ms.saturating_sub(last.at_ms).max(0) as u64;
+            let wait = spacing.saturating_sub(elapsed);
+            if wait > delay.delay_ms {
+                delay.delay_ms = wait;
+                delay.reason = Some(PeerDataDeferReason::AirtimeBudget);
+            }
+        }
+        delay
+    }
+
     /// Computes whether a peerData transmission can go out right now or must wait
     /// (checking flood cooldown, RX→TX turnaround, channel busyness, and airtime budget).
     pub fn check_transmit_delay(

@@ -51,6 +51,31 @@ test("PeerDataGuard enforces rolling airtime and packet-rate budget without star
   assert.equal(fastGuard.airtimeWaitMs(10, 61_001), 0);
 });
 
+test("pace direct game sends without bypassing the shared rolling limit", () => {
+  const guard = new PeerDataGuard();
+  const short = peerDataAirtimeMs(8, 0, 1);
+  const long = peerDataAirtimeMs(11, 0, 1);
+  guard.recordTx("alice", short, false, 1_000);
+  for (const appId of [0x0100, 0x0101, 0x0102]) {
+    assert.deepEqual(guard.checkTransmitDelay("bob", short, false, 11_000, appId), {
+      delayMs: 5_000, reason: "airtime_budget",
+    });
+    assert.equal(guard.checkTransmitDelay("bob", short, false, 16_000, appId).delayMs, 0);
+  }
+  // Other apps, retries and flood retain their own scheduling.
+  assert.equal(guard.checkTransmitDelay("bob", short, false, 11_000, 0x1234).delayMs, 0);
+  assert.equal(guard.checkTransmitDelay("bob", short, false, 11_000).delayMs, 0);
+  assert.equal(guard.checkTransmitDelay("bob", short, true, 11_000, 0x0100).delayMs, 0);
+  guard.recordTx("bob", long, false, 16_000);
+  guard.resetChannelState();
+  assert.equal(guard.checkTransmitDelay("alice", long, false, 26_000, 0x0102).delayMs, 10_000);
+  guard.recordTx("alice", short, false, 27_000);
+  guard.recordTx("bob", short, false, 28_000);
+  // A retry or another app consumed the remaining budget. Pacing alone would allow t=43s.
+  assert.equal(guard.checkTransmitDelay("alice", short, false, 43_000, 0x0101).delayMs, 18_000);
+  assert.equal(guard.checkTransmitDelay("alice", short, false, 61_000, 0x0101).delayMs, 0);
+});
+
 test("PeerDataGuard enforces RX->TX turnaround, flood cooldown and logRxData channel busyness", () => {
   const guard = new PeerDataGuard({
     rxTurnaroundMs: 1_000,

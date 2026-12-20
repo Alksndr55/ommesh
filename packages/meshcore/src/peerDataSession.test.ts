@@ -9,6 +9,7 @@ import { BaseTransport } from "./transport.js";
 const SELF = fromHex("a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf");
 const BOB = fromHex("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20");
 const BOB_KEY = toHex(BOB);
+const CAROL = new Uint8Array(32).fill(0xcc);
 const APP_ID = 0x0103;
 
 function contactFrame(key: Uint8Array, name: string, outPathLen: number, outPathHex = ""): Uint8Array {
@@ -186,8 +187,9 @@ class PeerDataRadio extends BaseTransport {
         return [new Uint8Array([Resp.Ok])];
       case Cmd.GetContacts:
         return [
-          new ByteWriter().u8(Resp.ContactsStart).u32(1).toBytes(),
+          new ByteWriter().u8(Resp.ContactsStart).u32(2).toBytes(),
           contactFrame(BOB, "Bob", this.outPathLen, this.outPathHex),
+          contactFrame(CAROL, "Carol", this.outPathLen, this.outPathHex),
           new ByteWriter().u8(Resp.EndOfContacts).u32(10).toBytes(),
         ];
       case Cmd.GetContactByKey:
@@ -217,6 +219,24 @@ class PeerDataRadio extends BaseTransport {
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+test("two contacts cannot spend the same TX slot before the first local reply", async () => {
+  const radio = new PeerDataRadio(0, "");
+  const session = new MeshSession({ peerData: { maxPacketsPerWindow: 1 } });
+  await session.connect(radio);
+  try {
+    const first = session.sendPeerData(BOB_KEY, 0x0100, Uint8Array.of(1));
+    const second = session.sendPeerData(toHex(CAROL), 0x0101, Uint8Array.of(2));
+    const [a, b] = await Promise.all([first, second]);
+    assert.equal(a.queued, false);
+    assert.equal(b.queued, true);
+    radio.pushAck(a.ackTag);
+    await sleep(350);
+    assert.equal(radio.peerTx.length, 1);
+  } finally {
+    await session.disconnect();
+  }
+});
 
 test("sendPeerData serializes packets FIFO (in-flight = 1), deduplicates identical payloads, and coalesces replaceKey", async () => {
   const radio = new PeerDataRadio(0x41, "9185");

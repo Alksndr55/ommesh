@@ -1264,15 +1264,9 @@ fn routing_policies_manual_flood_pin_stale_sweep_and_trace_rtt() {
     assert_eq!(tr.snrs, vec![6.0, 5.0]);
 }
 
-#[test]
-fn peer_data_guard_enforces_queue_turnaround_cooldown_and_limits() {
-    use meshcore_protocol::codes::{
-        CMD_MCRS, CMD_RESET_PATH, MCRS_SUB_INFO, MCRS_SUB_PEER_DATA_WAITING,
-        MCRS_SUB_SEND_PEER_DATA, MCRS_SUB_SYNC_PEER_DATA, PUSH_LOG_RX_DATA, PUSH_MCRS,
-        PUSH_SEND_CONFIRMED, RESP_MCRS,
-    };
+fn direct_peer_session() -> (MeshSession, [u8; 32], i64) {
     use meshcore_protocol::mcrs::{BOARD_HELTEC_V3, CAP_PEER_DATA, ROLE_COMPANION};
-    use meshcore_session::{PeerDataPolicy, PeerDataSendOptions};
+    use meshcore_session::PeerDataPolicy;
 
     let mut session = MeshSession::new("Ommesh");
     let mut policy = PeerDataPolicy::default();
@@ -1281,12 +1275,10 @@ fn peer_data_guard_enforces_queue_turnaround_cooldown_and_limits() {
 
     let now = 1_750_000_000_000i64;
     let peer_key = [0xAAu8; 32];
-    let peer_hex = peer_key.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    let peer_prefix = &peer_hex[..12];
 
     let eff = session.connect(now);
     ack_writes(&mut session, &eff, now);
-    // Use Omsk LoRa preset: BW 62.5 kHz, SF 7, CR 4/7 (~160ms per 22-byte packet)
+    // Use Omsk LoRa preset: BW 62.5 kHz, SF 7, CR 4/7 (~191ms per 22-byte packet)
     let mut si = ByteWriter::new();
     si.u8(RESP_SELF_INFO)
         .u8(ADV_TYPE_CHAT)
@@ -1370,6 +1362,105 @@ fn peer_data_guard_enforces_queue_turnaround_cooldown_and_limits() {
     let eff = session.on_frame(&[RESP_OK], now + 66);
     ack_writes(&mut session, &eff, now + 66);
     assert_eq!(session.status(), SessionStatus::Ready);
+
+    (session, peer_key, now)
+}
+
+#[test]
+fn direct_game_turns_are_evenly_spaced_and_keep_the_shared_window() {
+    // At BW62.5/SF7/CR4/7 all three games fit four short packets per minute.
+    for (app_id, len) in [(0x0100, 8), (0x0101, 8), (0x0102, 6)] {
+        let (mut session, key, start) = direct_peer_session();
+        let peer = key[..6].iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let mut now = start + 1_000;
+        for turn in 0..12u8 {
+            let (handle, mut effects) = session
+                .send_peer_data_with_options(&peer, app_id, &[turn; 8][..len], Default::default(), now)
+                .unwrap();
+            assert_eq!(handle.queued, turn != 0);
+            if turn != 0 {
+                assert!(sent_frames(&effects).is_empty());
+                assert!(effects.iter().any(|e| matches!(e,
+                    SessionEffect::PeerDataDelivery { update }
+                        if update.packet_id == handle.packet_id
+                        && update.reason.as_deref() == Some("airtime_budget")
+                        && update.retry_after_ms == Some(5_000)
+                )));
+                let timer = effects.iter().find_map(|e| match e {
+                    SessionEffect::SetTimer { timer_id, millis: 5_000 } => Some(*timer_id),
+                    _ => None,
+                }).expect("paced send timer");
+                now += 5_000;
+                effects = session.on_timeout(timer, now);
+            }
+            let frames = sent_frames(&effects);
+            assert_eq!(frames.len(), 1);
+            assert_eq!(&frames[0].1[..2], &[CMD_MCRS, MCRS_SUB_SEND_PEER_DATA]);
+            ack_writes(&mut session, &effects, now);
+            let tag = 0x1234_0000 + u32::from(turn);
+            let mut sent = ByteWriter::new();
+            sent.u8(RESP_MCRS).u8(MCRS_SUB_SEND_PEER_DATA).u8(0).u32(tag).u32(1_890);
+            session.on_frame(&sent.into_bytes(), now);
+            let mut ack = ByteWriter::new();
+            ack.u8(PUSH_SEND_CONFIRMED).u32(tag).u32(550);
+            let effects = session.on_frame(&ack.into_bytes(), now + 550);
+            assert!(effects.iter().any(|e| matches!(e,
+                SessionEffect::PeerDataDelivery { update } if update.status == "delivered"
+            )));
+            // Player takes 10 seconds from the actual send, not from the tap.
+            now += 10_000;
+        }
+    }
+}
+
+#[test]
+fn different_peers_cannot_spend_the_same_last_airtime_slot() {
+    let (mut session, _, start) = direct_peer_session();
+    // Use an unrelated app to spend three slots, then race two senders for
+    // slot four. The local radio has not acknowledged the first command yet.
+    for i in 0..4u32 {
+        let now = start + 1_000 + i64::from(i) * 10_000;
+        let (_, effects) = session
+            .send_peer_data_with_options("aaaaaaaaaaaa", 0x0103, &[i as u8], Default::default(), now)
+            .unwrap();
+        assert_eq!(sent_frames(&effects).len(), 1);
+        ack_writes(&mut session, &effects, now);
+        let mut sent = ByteWriter::new();
+        sent.u8(RESP_MCRS).u8(MCRS_SUB_SEND_PEER_DATA).u8(0).u32(i + 1).u32(1_890);
+        if i == 3 {
+            let (second, effects) = session
+                .send_peer_data_with_options("bbbbbbbbbbbb", 0x0101, &[1; 8], Default::default(), now)
+                .unwrap();
+            assert!(second.queued);
+            let timer = effects.iter().find_map(|e| match e {
+                SessionEffect::SetTimer { timer_id, .. } => Some(*timer_id),
+                _ => None,
+            }).unwrap();
+            let reply = session.on_frame(&sent.into_bytes(), now + 10);
+            assert!(sent_frames(&reply).is_empty());
+            let check = session.on_timeout(timer, now + 250);
+            assert!(sent_frames(&check).is_empty());
+            assert!(check.iter().any(|e| matches!(e,
+                SessionEffect::PeerDataDelivery { update }
+                    if update.packet_id == second.packet_id
+                    && update.reason.as_deref() == Some("airtime_budget")
+                    && update.retry_after_ms == Some(29_750)
+            )));
+            return;
+        }
+        session.on_frame(&sent.into_bytes(), now);
+        let mut ack = ByteWriter::new();
+        ack.u8(PUSH_SEND_CONFIRMED).u32(i + 1).u32(550);
+        session.on_frame(&ack.into_bytes(), now + 550);
+    }
+}
+
+#[test]
+fn peer_data_guard_enforces_queue_turnaround_cooldown_and_limits() {
+    use meshcore_session::PeerDataSendOptions;
+    let (mut session, peer_key, now) = direct_peer_session();
+    let peer_hex = peer_key.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let peer_prefix = &peer_hex[..12];
 
     // 1. Incoming peerData enforces 1000ms RX->TX turnaround on immediate auto-reply
     let eff = session.on_frame(&[PUSH_MCRS, MCRS_SUB_PEER_DATA_WAITING], now + 1_000);

@@ -270,12 +270,14 @@ impl WasmPeerDataGuard {
         next_airtime_ms: f64,
         will_flood: bool,
         now_ms: f64,
+        interactive_app: Option<u16>,
     ) -> Result<JsValue, JsError> {
-        to_js(&self.inner.check_transmit_delay(
+        to_js(&self.inner.check_initial_delay(
             contact_key,
             next_airtime_ms,
             will_flood,
             now_ms as i64,
+            interactive_app,
         ))
     }
 
