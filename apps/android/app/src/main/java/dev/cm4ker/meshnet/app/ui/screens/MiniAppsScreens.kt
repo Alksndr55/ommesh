@@ -1780,8 +1780,27 @@ fun MiniAppHostScreen(
               var nextReqId = 1;
               var pendingPicks = {};
               var pendingSends = {};
+              var earlyDeliveries = new Map();
               var onPkt = new Set(), onDel = new Set(), onTheme = new Set(), onVp = new Set(), onAct = new Set(), onPeers = new Set();
               var pktQueue = [], delQueue = [], actQueue = null;
+
+              function emitDelivery(upd) {
+                if (onDel.size === 0) {
+                  delQueue.push(upd);
+                  if (delQueue.length > 64) delQueue.shift();
+                } else {
+                  onDel.forEach(function(fn){ try { fn(upd); } catch(e){} });
+                }
+              }
+
+              function releaseSend(id, result) {
+                var p = pendingSends[id];
+                delete pendingSends[id];
+                earlyDeliveries.forEach(function(batch, packetId) {
+                  if (!batch.sends.delete(p)) return;
+                  if (!batch.sends.size || (result && result.packetId === packetId)) batch.flush();
+                });
+              }
 
               var NON_TEXT_INPUTS = { button: 1, submit: 1, reset: 1, checkbox: 1, radio: 1, range: 1, file: 1, hidden: 1, image: 1, color: 1 };
               function isEditable(el) {
@@ -1902,10 +1921,15 @@ fun MiniAppHostScreen(
                 },
                 resolveSend: function(reqId, result, errMsg) {
                   var p = pendingSends[reqId];
-                  if (p) {
-                    delete pendingSends[reqId];
-                    if (errMsg) p.reject(new Error(errMsg));
-                    else p.resolve(result);
+                  if (!p || p.done) return;
+                  p.done = true;
+                  if (errMsg) {
+                    p.reject(new Error(errMsg));
+                    releaseSend(reqId);
+                  } else {
+                    p.resolve(result);
+                    // Let the caller of await send() register its packetId before dispatch.
+                    setTimeout(function(){ releaseSend(reqId, result); }, 0);
                   }
                 },
                 onPacket: function(raw) {
@@ -1927,12 +1951,23 @@ fun MiniAppHostScreen(
                 },
                 onDelivery: function(upd) {
                   if (!upd) return;
-                  if (onDel.size === 0) {
-                    delQueue.push(upd);
-                    if (delQueue.length > 64) delQueue.shift();
-                  } else {
-                    onDel.forEach(function(fn){ try { fn(upd); } catch(e){} });
+                  var batch = earlyDeliveries.get(upd.packetId);
+                  if (!batch && upd.status === "deferred" && !upd.attempt) {
+                    // The native session can publish the first deferral before resolveSend.
+                    var sends = Object.values(pendingSends).filter(function(p){ return p.peer === upd.peerPrefix; });
+                    if (sends.length) {
+                      batch = { sends: new Set(sends), events: [] };
+                      earlyDeliveries.set(upd.packetId, batch);
+                      batch.flush = function(){
+                        clearTimeout(batch.timer);
+                        earlyDeliveries.delete(upd.packetId);
+                        batch.events.forEach(emitDelivery);
+                      };
+                      // Bound only the status buffer if the native callback never arrives.
+                      batch.timer = setTimeout(batch.flush, 1000);
+                    }
                   }
+                  if (batch) batch.events.push(upd); else emitDelivery(upd);
                 }
               };
 
@@ -1970,9 +2005,11 @@ fun MiniAppHostScreen(
                       pendingSends[id] = { resolve: resolve, reject: reject };
                       try {
                         var b64 = bytesToB64(payload);
-                        window.OmmeshNative.sendPeerData(id, String(peerPrefix || ""), b64, JSON.stringify(options || {}));
+                        var peer = String(peerPrefix || "");
+                        pendingSends[id].peer = peer.trim().toLowerCase().slice(0, 12);
+                        window.OmmeshNative.sendPeerData(id, peer, b64, JSON.stringify(options || {}));
                       } catch(e) {
-                        delete pendingSends[id];
+                        releaseSend(id);
                         reject(e);
                       }
                     });
