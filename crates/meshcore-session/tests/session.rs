@@ -6261,3 +6261,35 @@ fn tracked_direct_confirmation_before_poll_survives_disconnect() {
     assert_eq!(msg.status, MessageStatus::Delivered);
     assert_eq!(msg.round_trip_ms, Some(605));
 }
+
+#[test]
+fn tracked_direct_blocks_manual_retry_while_waiting_and_stops_retry_plan_on_expiry() {
+    let now = 1_730_000_500_000;
+    let mut s = MeshSession::new("Ommesh");
+    s.set_send_tries(3);
+    queue_handshake(&mut s, now);
+    let peer = "aa".repeat(32);
+    let conv = contact_conversation(&peer);
+    let send = s.send_direct(&peer, "queued dm", now + 1);
+    let wire = sent_frames(&send)[0].1.clone();
+    ack_writes(&mut s, &send, now + 2);
+    let mut sent = ByteWriter::new();
+    sent.u8(RESP_SENT).u8(0).u32(0x1122_3344).u32(6000);
+    let admitted = s.on_frame(&sent.into_bytes(), now + 3);
+    let msg_id = s.messages_map()[&conv][0].id.clone();
+
+    // Manual retry while waiting for radio TX must be ignored (no duplicate copy).
+    let dup = s.retry_message(&conv, &msg_id, false, now + 100);
+    assert!(sent_frames(&dup).is_empty());
+
+    // Queue expiry fails the message and terminates its multi-try plan cleanly.
+    fire_queue_timer(&mut s, &admitted, 600, now + 60_003, &wire[2..6]);
+    let mut status = vec![RESP_MCRS, 9, 1, 0];
+    status.extend_from_slice(&wire[2..6]);
+    status.push(3);
+    s.on_frame(&status, now + 60_010);
+    let msg = &s.messages_map()[&conv][0];
+    assert_eq!(msg.status, MessageStatus::Failed);
+    assert_eq!(msg.next_retry_at, None);
+    assert_eq!(msg.max_attempts, 1);
+}

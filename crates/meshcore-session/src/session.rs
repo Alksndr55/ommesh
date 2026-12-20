@@ -2236,7 +2236,7 @@ impl MeshSession {
         let mut out = Vec::new();
         self.drop_peer_data_queues("reconnecting", &mut out);
         self.cancel_all_timers(&mut out);
-        self.resolve_disconnected_radio_queue(&mut out);
+        self.resolve_disconnected_radio_queue(now_ms, &mut out);
         self.pending.clear();
         self.pending_binary.clear();
         self.remote_active = None;
@@ -2359,7 +2359,7 @@ impl MeshSession {
             .unwrap_or_else(|| "disconnected".into());
         self.drop_peer_data_queues(&drop_msg, &mut out);
         self.cancel_all_timers(&mut out);
-        self.resolve_disconnected_radio_queue(&mut out);
+        self.resolve_disconnected_radio_queue(now_ms, &mut out);
         self.pending.clear();
         self.pending_binary.clear();
         self.remote_active = None;
@@ -2746,7 +2746,7 @@ impl MeshSession {
                 if let Some(wait) = self.radio_queued_text.get(&message_id) {
                     if wait.token == token {
                         if now_ms >= wait.deadline || self.client.is_none() {
-                            self.fail_radio_queue(&message_id, "Статус передачи неизвестен", &mut out);
+                            self.fail_radio_queue(&message_id, "Статус передачи неизвестен", now_ms, &mut out);
                         } else if let Some(client) = self.client.as_mut() {
                             let mut body = vec![1, 0];
                             body.extend_from_slice(&token.to_le_bytes());
@@ -4724,6 +4724,9 @@ impl MeshSession {
         now_ms: i64,
     ) -> Vec<SessionEffect> {
         let mut out = Vec::new();
+        if self.radio_queued_text.contains_key(message_id) {
+            return out;
+        }
         if self.hold_channel_message(conversation, message_id, &mut out) {
             return out;
         }
@@ -7921,9 +7924,9 @@ impl MeshSession {
                             }
                         }
                     }
-                    TX_QUEUE_EXPIRED => self.fail_radio_queue(&message_id, "Не передано: эфир не освободился за 60 секунд", out),
-                    TX_QUEUE_FAILED => self.fail_radio_queue(&message_id, "Радио не смогло передать сообщение", out),
-                    _ => self.fail_radio_queue(&message_id, "Статус передачи неизвестен", out),
+                    TX_QUEUE_EXPIRED => self.fail_radio_queue(&message_id, "Не передано: эфир не освободился за 60 секунд", now_ms, out),
+                    TX_QUEUE_FAILED => self.fail_radio_queue(&message_id, "Радио не смогло передать сообщение", now_ms, out),
+                    _ => self.fail_radio_queue(&message_id, "Статус передачи неизвестен", now_ms, out),
                 }
                 (false, false)
             }
@@ -13327,8 +13330,9 @@ impl MeshSession {
         wrapped
     }
 
-    fn fail_radio_queue(&mut self, id: &str, reason: &str, out: &mut Vec<SessionEffect>) {
+    fn fail_radio_queue(&mut self, id: &str, reason: &str, now_ms: i64, out: &mut Vec<SessionEffect>) {
         if let Some(wait) = self.radio_queued_text.remove(id) {
+            let mut failed = false;
             if let Some(msg) = self.messages.get_mut(&wait.conversation)
                 .and_then(|list| list.iter_mut().rev().find(|msg| msg.id == id))
             {
@@ -13337,17 +13341,35 @@ impl MeshSession {
                 {
                     msg.status = MessageStatus::Failed;
                     msg.error = Some(reason.into());
+                    msg.next_retry_at = None;
+                    msg.max_attempts = u32::from(msg.attempt) + 1;
                     out.push(SessionEffect::MessageUpdated { message: msg.clone() });
                     out.push(SessionEffect::StateChanged);
+                    failed = true;
                 }
+            }
+            if failed {
+                if let Some(tid) = self.msg_retry_timers.remove(id) {
+                    self.cancel_timer_id(tid, out);
+                }
+                let mut rcmds = Vec::new();
+                self.routing_engine.on_message_status(
+                    &wait.conversation,
+                    id,
+                    MessageStatus::Failed,
+                    false,
+                    now_ms,
+                    &mut rcmds,
+                );
+                self.apply_routing_cmds(rcmds, now_ms, out);
             }
         }
     }
 
-    fn resolve_disconnected_radio_queue(&mut self, out: &mut Vec<SessionEffect>) {
+    fn resolve_disconnected_radio_queue(&mut self, now_ms: i64, out: &mut Vec<SessionEffect>) {
         let ids: Vec<_> = self.radio_queued_text.keys().cloned().collect();
         for id in ids {
-            self.fail_radio_queue(&id, "Радио отключилось: статус передачи неизвестен", out);
+            self.fail_radio_queue(&id, "Радио отключилось: статус передачи неизвестен", now_ms, out);
         }
     }
 
