@@ -145,3 +145,16 @@ export function foldMultipartMessages(
 
   return { messages: out, byAnchor, anchorOf, partRecords, hasAssembling };
 }
+
+/** The session counts incoming packets. Take that tail before projecting it onto chat rows. */
+export function unreadBubbleIds(raw: readonly MessageRecord[], folded: FoldedMultipart, count: number): string[] {
+  if (count <= 0) return [];
+  const pending = new Set<string>();
+  for (let i = raw.length - 1; i >= 0 && count > 0; i--) {
+    const m = raw[i]!;
+    if (m.direction !== "in") continue;
+    pending.add(folded.anchorOf.get(m.id) ?? m.id);
+    count--;
+  }
+  return folded.messages.filter((m) => pending.has(m.id)).map((m) => m.id);
+}

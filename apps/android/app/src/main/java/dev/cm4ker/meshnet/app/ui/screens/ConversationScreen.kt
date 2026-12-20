@@ -193,6 +193,7 @@ import dev.cm4ker.meshnet.app.text.ComposerCost
 import dev.cm4ker.meshnet.app.text.ComposerEngine
 import dev.cm4ker.meshnet.app.text.ComposerFormatChoice
 import dev.cm4ker.meshnet.app.text.FoldedMultipart
+import dev.cm4ker.meshnet.app.text.unreadBubbles
 import dev.cm4ker.meshnet.app.text.LocalOmmeshLang
 import dev.cm4ker.meshnet.app.text.MentionQuery
 import dev.cm4ker.meshnet.app.text.MultipartAssembler
@@ -261,7 +262,6 @@ import dev.cm4ker.meshnet.app.ui.components.channelAccessOf
 import dev.cm4ker.meshnet.app.ui.components.computeChatDays
 import dev.cm4ker.meshnet.app.ui.components.copyToClipboard
 import dev.cm4ker.meshnet.app.ui.components.findDayIndexForMessage
-import dev.cm4ker.meshnet.app.ui.components.firstUnreadIncomingIndex
 import dev.cm4ker.meshnet.app.ui.components.formatPickedMessagesCopy
 import dev.cm4ker.meshnet.app.ui.components.formatPlaceWords
 import dev.cm4ker.meshnet.app.ui.components.formatTechLabel
@@ -609,6 +609,7 @@ private class ConversationDerivedState(
     val selfName: String?,
     val displayItems: List<ChatDisplayItem>,
     val initialUnread: Int,
+    val unreadBubbleCount: Int,
     val firstUnreadMsgId: String?,
     val listState: LazyListState,
     val scope: CoroutineScope,
@@ -1432,18 +1433,23 @@ private fun rememberConversationDerived(
         )
     }
 
+    val unreadPackets = snapshot.unread[conversationId] ?: 0
+    val unreadRows = remember(rawMessages, unreadPackets, foldedMultipart.anchorOf) {
+        if (unreadPackets == 0) emptyList() else unreadBubbles(
+            rawMessages.asSequence().filter { it.direction == MessageDirection.IN }.map { it.id }.toList(),
+            unreadPackets,
+            foldedMultipart.anchorOf
+        )
+    }
+
     // Lock the initial unread divider once messages are available so arriving messages never
     // shift the "N new messages" banner downward while the reader scrolls through the backlog.
     var initialUnread by remember(conversationId) { mutableIntStateOf(0) }
     var firstUnreadMsgId by remember(conversationId) { mutableStateOf<String?>(null) }
     var unreadDividerLocked by remember(conversationId) { mutableStateOf(false) }
     if (!unreadDividerLocked && messages.isNotEmpty()) {
-        val countNow = snapshot.unread[conversationId] ?: 0
-        initialUnread = countNow
-        firstUnreadMsgId = if (countNow > 0) {
-            val idx = firstUnreadIncomingIndex(messages, countNow)
-            messages.getOrNull(idx)?.id
-        } else null
+        initialUnread = unreadRows.size
+        firstUnreadMsgId = unreadRows.firstOrNull()
         if (config.initialJumpMessageId == null && appPrefs.openAtUnread && firstUnreadMsgId != null) {
             ui.pinnedToBottom = false
         }
@@ -1672,6 +1678,7 @@ private fun rememberConversationDerived(
         selfName = selfName,
         displayItems = displayItems,
         initialUnread = initialUnread,
+        unreadBubbleCount = unreadRows.size,
         firstUnreadMsgId = firstUnreadMsgId,
         listState = listState,
         scope = scope,
@@ -1913,6 +1920,7 @@ private fun ConversationPreEffects(
     // that have actually appeared inside the foreground viewport.
     val latestDisplayItems by rememberUpdatedState(derived.displayItems)
     val latestOnMarkReadUpTo by rememberUpdatedState(callbacks.onMarkReadUpTo)
+    val latestReadThrough by rememberUpdatedState(derived.foldedMultipart.readThrough)
     LaunchedEffect(
         conversationId,
         derived.listState,
@@ -1935,7 +1943,7 @@ private fun ConversationPreEffects(
                 viewportStartOffset = info.viewportStartOffset,
                 viewportEndOffset = info.viewportEndOffset,
                 canScrollForward = derived.listState.canScrollForward
-            )
+            )?.let { latestReadThrough[it] ?: it }
         }.collect { seenId ->
             if (seenId != null && seenId != lastReportedId) {
                 lastReportedId = seenId
@@ -3117,7 +3125,7 @@ private fun ConversationMessageFeed(
         ChatFloatingJumpColumn(
             listState = listState,
             totalCount = displayItems.size,
-            unreadCount = if (!ui.searching && !ui.selecting) (config.snapshot.unread[config.conversationId] ?: 0) else 0,
+            unreadCount = if (!ui.searching && !ui.selecting) derived.unreadBubbleCount else 0,
             hasReturnTarget = ui.returnStack.isNotEmpty(),
             unreadReactionCount = if (!ui.searching && !ui.selecting) derived.unreadReactionTotalCount else 0,
             onJumpUnreadReaction = {

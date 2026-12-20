@@ -26,7 +26,7 @@ import { parseFormat, plainText, type FormatNode } from "../lib/textFormat.js";
 import { useWide } from "../lib/layout.js";
 import { shownText, useShownText } from "../lib/lookalikes.js";
 import { copiedText, toggled } from "../lib/messagePick.js";
-import { foldMultipartMessages, type AssembledGroup } from "../lib/multipart.js";
+import { foldMultipartMessages, unreadBubbleIds, type AssembledGroup } from "../lib/multipart.js";
 import { canShareText, shareText } from "../lib/saveFile.js";
 import { replyHead, sourceOf, type ReplyHead } from "../lib/replySource.js";
 import { EMPTY_MATCHES, searchInChat, searchTerm, type Sender } from "../lib/messageSearch.js";
@@ -188,9 +188,9 @@ export function ChatView({ conversation, chrome, infoOpen, onInfo }: { conversat
   // What was unread when the chat opened: a line goes above the first of them until the chat is left.
   // Not on screen yet (a notice tapped on a locked phone), the chat is still unread in the session.
   const [unread] = useState(() => {
-    const heard = messages.filter((m) => m.direction === "in");
-    const count = Math.min(heard.length, takeUnread(conversation) || (state.unread[conversation] ?? 0));
-    return count > 0 ? { first: heard[heard.length - count]!.id, count, ids: heard.slice(-count).map((m) => m.id) } : null;
+    const count = takeUnread(conversation) || (state.unread[conversation] ?? 0);
+    const ids = unreadBubbleIds(sight.messages, folded, count);
+    return ids.length ? { first: ids[0]!, count: ids.length, ids } : null;
   });
 
   // Opened from a result of the search over all chats (#42): the message flashes, and the words it
@@ -343,7 +343,10 @@ export function ChatView({ conversation, chrome, infoOpen, onInfo }: { conversat
     const added = all.filter((m) => !known.current!.has(m.id));
     for (const m of added) {
       known.current!.add(m.id);
-      if (m.direction === "in" && !isHidden(m)) unseen.current.push(m.id);
+      if (m.direction === "in" && !isHidden(m)) {
+        const id = folded.anchorOf.get(m.id) ?? m.id;
+        if (!unseen.current.includes(id)) unseen.current.push(id);
+      }
     }
     measure();
   }, [all.length, messages.length, conversation]);
