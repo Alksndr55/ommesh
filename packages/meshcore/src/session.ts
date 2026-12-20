@@ -470,6 +470,8 @@ export interface PeerDataSendHandle {
   coalesced?: boolean;
 }
 
+const PEER_DATA_REPLY_RECHECK_MS = 250;
+
 interface OutboundPeerData {
   packetId: string;
   appId: number;
@@ -1697,6 +1699,8 @@ export class MeshSession {
   private readonly peerDataGuard: PeerDataGuard;
   /** At most one active in-flight MCRS v2 peer datagram per contact (`in-flight = 1`). */
   private peerDataInFlight = new Map<string, OutboundPeerData>();
+  // The global airtime log only charges TX on the local radio reply.
+  private peerDataSubmitting: OutboundPeerData | undefined;
   /** Per-contact FIFO queue of pending peer datagrams waiting their turn. */
   private peerDataQueues = new Map<string, OutboundPeerData[]>();
   /** Deferred wake-up timers for contacts waiting on turnaround, budget, busyness or flood cooldown. */
@@ -3401,10 +3405,12 @@ export class MeshSession {
 
     const now = this.now();
     const airtimeMs = this.estimatePeerDataAirtime(contact, payloadCopy.length);
-    const delay = this.peerDataGuard.checkTransmitDelay(contactKey, airtimeMs, isFloodRoute, now);
+    const delay = this.peerDataGuard.checkTransmitDelay(
+      contactKey, airtimeMs, isFloodRoute, now, entry.replaceKey ? undefined : appId,
+    );
 
     // Fast path: nothing in flight, nothing queued, and guard permits immediate TX.
-    if (!this.peerDataInFlight.has(contactKey) && queue.length === 0 && delay.delayMs === 0) {
+    if (!this.peerDataSubmitting && !this.peerDataInFlight.has(contactKey) && queue.length === 0 && delay.delayMs === 0) {
       this.peerDataInFlight.set(contactKey, entry);
       try {
         const sent = await this.transmitPeerDataInitial(entry);
@@ -3453,7 +3459,7 @@ export class MeshSession {
         flood: isFloodRoute,
       });
       if (!this.peerDataInFlight.has(contactKey)) {
-        this.schedulePeerDataPump(contactKey, Math.max(1, delay.delayMs));
+        this.schedulePeerDataPump(contactKey, delay.delayMs || PEER_DATA_REPLY_RECHECK_MS);
       }
     }
     return {
@@ -3469,10 +3475,16 @@ export class MeshSession {
     entry: OutboundPeerData,
   ): Promise<{ flood: boolean; ackTag: number; estTimeoutMs: number }> {
     const client = this.need();
-    const sent = await client.sendPeerData(entry.recipientPrefix, entry.appId, entry.payload, {
-      attempt: 0,
-      timestamp: entry.timestamp,
-    });
+    this.peerDataSubmitting = entry;
+    let sent;
+    try {
+      sent = await client.sendPeerData(entry.recipientPrefix, entry.appId, entry.payload, {
+        attempt: 0,
+        timestamp: entry.timestamp,
+      });
+    } finally {
+      if (this.peerDataSubmitting === entry) this.peerDataSubmitting = undefined;
+    }
     const now = this.now();
     const contact = this.state.contacts[entry.contactKey];
     const airtimeMs = this.estimatePeerDataAirtime(sent.flood ? undefined : contact, entry.payload.length);
@@ -3578,7 +3590,9 @@ export class MeshSession {
 
       const now = this.now();
       const airtimeMs = this.estimatePeerDataAirtime(contact, next.payload.length);
-      const delay = this.peerDataGuard.checkTransmitDelay(contactKey, airtimeMs, isFloodRoute, now);
+      const delay = this.peerDataGuard.checkTransmitDelay(
+        contactKey, airtimeMs, isFloodRoute, now, next.replaceKey ? undefined : next.appId,
+      );
       if (delay.delayMs > 0) {
         if (delay.reason && next.lastDeferReason !== delay.reason) {
           next.lastDeferReason = delay.reason;
@@ -3597,6 +3611,10 @@ export class MeshSession {
         break;
       }
 
+      if (this.peerDataSubmitting) {
+        this.schedulePeerDataPump(contactKey, PEER_DATA_REPLY_RECHECK_MS);
+        return;
+      }
       queue.shift();
       if (queue.length === 0) this.peerDataQueues.delete(contactKey);
       next.timestamp = unixNow();
@@ -3639,6 +3657,7 @@ export class MeshSession {
   }
 
   private dropPeerDataQueues(reason: string): void {
+    this.peerDataSubmitting = undefined;
     for (const timer of this.peerDataPumpTimers.values()) clearTimeout(timer);
     this.peerDataPumpTimers.clear();
     for (const entry of this.peerDataInFlight.values()) {
@@ -3813,16 +3832,25 @@ export class MeshSession {
       return;
     }
 
-    entry.attempt = nextAttempt;
-    this.emitPeerDataDelivery({
-      packetId: entry.packetId,
-      appId: entry.appId,
-      contactKey: entry.contactKey,
-      status: "retrying",
-      attempt: entry.attempt,
-      flood: willFlood,
-    });
+    if (this.peerDataSubmitting) {
+      entry.timer = setTimeout(() => {
+        entry.timer = null;
+        if (!entry.done) void this.retryPeerData(entry, lastFlood);
+      }, PEER_DATA_REPLY_RECHECK_MS);
+      (entry.timer as { unref?: () => void }).unref?.();
+      return;
+    }
+    this.peerDataSubmitting = entry;
     try {
+      entry.attempt = nextAttempt;
+      this.emitPeerDataDelivery({
+        packetId: entry.packetId,
+        appId: entry.appId,
+        contactKey: entry.contactKey,
+        status: "retrying",
+        attempt: entry.attempt,
+        flood: willFlood,
+      });
       if (wantPathDiscovery) {
         await this.dropRoute(client, entry.contactKey, "peer data path discovery").catch(() => undefined);
       }
@@ -3852,6 +3880,8 @@ export class MeshSession {
         attempt: entry.attempt,
         error: (error as Error).message,
       });
+    } finally {
+      if (this.peerDataSubmitting === entry) this.peerDataSubmitting = undefined;
     }
   }
 

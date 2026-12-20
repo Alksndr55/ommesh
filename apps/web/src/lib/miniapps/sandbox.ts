@@ -196,6 +196,11 @@ export function createHostBridge(deps: HostBridgeDeps): HostBridge {
   const preReadyPackets: IncomingPacket[] = [];
   const preReadyDeliveries: DeliveryUpdate[] = [];
   let preReadyOpenActivity: string | null = null;
+  // MeshSession can emit the first deferral synchronously inside sendPeerData.
+  // The app can only associate the packet id with a move after the RPC result.
+  type StartingSend = { prefix: string; packetId?: string };
+  let startingSend: StartingSend | undefined;
+  const earlyDeferrals = new Map<string, DeliveryUpdate>();
 
   function post(msg: HostRpcMessage): void {
     if (destroyed || !port) return;
@@ -299,14 +304,31 @@ export function createHostBridge(deps: HostBridgeDeps): HostBridge {
         port?.close();
         const channel = new MessageChannel();
         port = channel.port1;
-        port.onmessage = (rpcEv: MessageEvent<AppRpcRequest>) => {
+        port.onmessage = async (rpcEv: MessageEvent<AppRpcRequest>) => {
           const req = rpcEv.data;
           if (!req || typeof req.id !== "number") return;
-          void handleRpc(req)
-            .then((result) => post({ type: "rpc:result", id: req.id, result }))
-            .catch((error: unknown) =>
-              post({ type: "rpc:error", id: req.id, message: error instanceof Error ? error.message : String(error) }),
-            );
+          const send: StartingSend | undefined =
+            req.method === "transport.send" && typeof req.peerPrefix === "string"
+              ? { prefix: req.peerPrefix.toLowerCase() }
+              : undefined;
+          startingSend = send;
+          const reply = handleRpc(req);
+          startingSend = undefined; // Only capture this call, never other traffic while awaiting the radio.
+          try {
+            const result = await reply;
+            if (port !== channel.port1) return;
+            post({ type: "rpc:result", id: req.id, result });
+            const update = send?.packetId && earlyDeferrals.get(send.packetId);
+            if (update && update.packetId === (result as SendResult).packetId) {
+              post({ type: "event:delivery", update });
+            }
+          } catch (error) {
+            if (port === channel.port1) {
+              post({ type: "rpc:error", id: req.id, message: error instanceof Error ? error.message : String(error) });
+            }
+          } finally {
+            if (send?.packetId) earlyDeferrals.delete(send.packetId);
+          }
         };
         port.start();
         iframe.contentWindow?.postMessage(
@@ -347,6 +369,16 @@ export function createHostBridge(deps: HostBridgeDeps): HostBridge {
     },
     sendDelivery(update) {
       if (destroyed) return;
+      if (
+        startingSend && update.status === "deferred" && update.attempt === 0 &&
+        update.peerPrefix.toLowerCase() === startingSend.prefix &&
+        (!startingSend.packetId || startingSend.packetId === update.packetId)
+      ) {
+        startingSend.packetId = update.packetId;
+        earlyDeferrals.set(update.packetId, update);
+        return;
+      }
+      earlyDeferrals.delete(update.packetId); // Never replay an obsolete wait after a newer status.
       if (!port) {
         preReadyDeliveries.push(update);
         if (preReadyDeliveries.length > MAX_PRE_READY_QUEUE) preReadyDeliveries.shift();
@@ -369,6 +401,7 @@ export function createHostBridge(deps: HostBridgeDeps): HostBridge {
       destroyed = true;
       preReadyPackets.length = 0;
       preReadyDeliveries.length = 0;
+      earlyDeferrals.clear();
       preReadyOpenActivity = null;
       deps.onTypingChange?.(false);
       port?.close();

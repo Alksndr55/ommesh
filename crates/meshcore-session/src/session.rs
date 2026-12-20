@@ -1367,6 +1367,7 @@ const MAX_PENDING_REACTIONS: usize = 64;
 const REACTION_REACH: usize = 2000;
 const MAX_SEEN_PEER_DATA: usize = 256;
 const MAX_PEER_DATA_DEFERS: u8 = 6;
+const PEER_DATA_REPLY_RECHECK_MS: u64 = 250;
 const REGION_ANSWER_BYTES: usize = 48;
 const REGION_ANSWER_HOLD_MS: f64 = 300.0;
 const REGION_LISTEN_MS: u64 = 10_000;
@@ -11010,17 +11011,19 @@ impl MeshSession {
         }
 
         let airtime_ms = self.estimate_peer_data_airtime(contact.as_ref(), payload.len());
-        let delay = self.peer_data_guard.check_transmit_delay(
+        let delay = self.peer_data_guard.check_initial_delay(
             &short_prefix,
             airtime_ms,
             is_flood_route,
             now_ms,
+            options.replace_key.is_none().then_some(app_id),
         );
 
         // Fast path: nothing in flight, nothing queued, and guard permits immediate TX.
         if !self.peer_data_in_flight.contains_key(&short_prefix)
             && current_q_len == 0
             && delay.delay_ms == 0
+            && !self.peer_data_send_pending()
         {
             self.start_peer_data_in_flight(new_entry, now_ms, &mut out);
             return Ok((
@@ -11085,7 +11088,7 @@ impl MeshSession {
             if !self.peer_data_in_flight.contains_key(&short_prefix)
                 && !self.peer_data_pump_timers.contains_key(&short_prefix)
             {
-                self.schedule_peer_data_pump(&short_prefix, delay.delay_ms.max(1), &mut out);
+                self.schedule_peer_data_pump(&short_prefix, PEER_DATA_REPLY_RECHECK_MS, &mut out);
             }
         }
 
@@ -11100,6 +11103,12 @@ impl MeshSession {
             },
             out,
         ))
+    }
+
+    // Airtime is charged on the companion's local reply. Don't let another
+    // contact spend the same remaining slot while that reply is outstanding.
+    fn peer_data_send_pending(&self) -> bool {
+        self.pending.values().any(|op| matches!(op, PendingOp::SendPeerData { .. }))
     }
 
     fn start_peer_data_in_flight(
@@ -11226,13 +11235,16 @@ impl MeshSession {
                 .peer_data_queues
                 .get(peer_prefix)
                 .and_then(|q| q.front())
-                .map(|e| (e.direct_only, e.payload.len(), e.last_defer_reason))
+                .map(|e| {
+                    let interactive_app = e.replace_key.is_none().then_some(e.app_id);
+                    (e.direct_only, e.payload.len(), e.last_defer_reason, interactive_app)
+                })
             else {
                 self.peer_data_queues.remove(peer_prefix);
                 break;
             };
 
-            let (direct_only, payload_len, last_defer_reason) = front_info;
+            let (direct_only, payload_len, last_defer_reason, interactive_app) = front_info;
             let contact = self.contact_by_prefix(peer_prefix).cloned();
             let is_flood_route = contact
                 .as_ref()
@@ -11295,11 +11307,12 @@ impl MeshSession {
             }
 
             let airtime_ms = self.estimate_peer_data_airtime(contact.as_ref(), payload_len);
-            let delay = self.peer_data_guard.check_transmit_delay(
+            let delay = self.peer_data_guard.check_initial_delay(
                 peer_prefix,
                 airtime_ms,
                 is_flood_route,
                 now_ms,
+                interactive_app,
             );
             if delay.delay_ms > 0 {
                 if delay.reason.is_some() && last_defer_reason != delay.reason {
@@ -11330,6 +11343,10 @@ impl MeshSession {
                 break;
             }
 
+            if self.peer_data_send_pending() {
+                self.schedule_peer_data_pump(peer_prefix, PEER_DATA_REPLY_RECHECK_MS, out);
+                break;
+            }
             let Some(next) = self
                 .peer_data_queues
                 .get_mut(peer_prefix)
@@ -11690,8 +11707,9 @@ impl MeshSession {
             will_flood,
             now_ms,
         );
-        if delay.delay_ms > 0 {
-            let next_defer = defer_count.saturating_add(1);
+        let pending = self.peer_data_send_pending() && delay.delay_ms == 0;
+        if delay.delay_ms > 0 || pending {
+            let next_defer = defer_count.saturating_add(u8::from(!pending));
             if next_defer > MAX_PEER_DATA_DEFERS {
                 self.finish_peer_data_in_flight(peer_prefix, now_ms, out);
                 out.push(SessionEffect::PeerDataDelivery {
@@ -11714,27 +11732,29 @@ impl MeshSession {
             if let Some(entry) = self.peer_data_in_flight.get_mut(peer_prefix) {
                 entry.defer_count = next_defer;
             }
-            out.push(SessionEffect::PeerDataDelivery {
-                update: PeerDataDeliveryRecord {
-                    packet_id: packet_id.to_string(),
-                    app_id,
-                    peer_prefix: peer_prefix.to_string(),
-                    status: "deferred".into(),
-                    attempt,
-                    flood: Some(will_flood),
-                    est_timeout_ms: None,
-                    rtt_ms: None,
-                    retry_after_ms: Some(delay.delay_ms.min(u32::MAX as u64) as u32),
-                    reason: delay.reason.map(|r| r.as_str().to_string()),
-                    error: None,
-                },
-            });
+            if !pending {
+                out.push(SessionEffect::PeerDataDelivery {
+                    update: PeerDataDeliveryRecord {
+                        packet_id: packet_id.to_string(),
+                        app_id,
+                        peer_prefix: peer_prefix.to_string(),
+                        status: "deferred".into(),
+                        attempt,
+                        flood: Some(will_flood),
+                        est_timeout_ms: None,
+                        rtt_ms: None,
+                        retry_after_ms: Some(delay.delay_ms.min(u32::MAX as u64) as u32),
+                        reason: delay.reason.map(|r| r.as_str().to_string()),
+                        error: None,
+                    },
+                });
+            }
             let next_tid = self.alloc_timer(
                 TimerTarget::PeerDataRetry {
                     peer_prefix: peer_prefix.to_string(),
                     packet_id: packet_id.to_string(),
                 },
-                delay.delay_ms,
+                if pending { PEER_DATA_REPLY_RECHECK_MS } else { delay.delay_ms },
                 out,
             );
             if let Some(entry) = self.peer_data_in_flight.get_mut(peer_prefix) {

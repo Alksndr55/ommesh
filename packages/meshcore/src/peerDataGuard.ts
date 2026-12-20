@@ -143,8 +143,10 @@ export class PeerDataGuard {
     return this.inner.airtimeWaitMs(nextAirtimeMs, now);
   }
 
-  checkTransmitDelay(contactKey: string, nextAirtimeMs: number, willFlood: boolean, now: number): PeerDataDelayCheck {
-    const res = this.inner.checkTransmitDelay(contactKey, nextAirtimeMs, willFlood, now) as PeerDataDelayCheck;
+  checkTransmitDelay(
+    contactKey: string, nextAirtimeMs: number, willFlood: boolean, now: number, interactiveApp?: number,
+  ): PeerDataDelayCheck {
+    const res = this.inner.checkTransmitDelay(contactKey, nextAirtimeMs, willFlood, now, interactiveApp) as PeerDataDelayCheck;
     return res.reason ? { delayMs: res.delayMs, reason: res.reason } : { delayMs: 0 };
   }
 
