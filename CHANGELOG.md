@@ -44,6 +44,7 @@
 - On Android, a Wi-Fi/TCP link now closes its socket and stops its reader and writer worker threads on every disconnect, read error, or failed connection attempt, so repeated reconnects no longer accumulate leaked sockets or threads.
 - On Android, the Noise tile under Settings › Readings now shows its own measurement timestamp updated only when the radio actually answers `StatsRadio`, instead of sharing the group's newest battery or telemetry timestamp. If a refresh gets no `StatsRadio` reply, the previous noise floor stays visible while the tile explicitly notes that there is no new reading.
 - On Android, Bluetooth scanning now finds radios more reliably — including radios paired in Android's Bluetooth settings, already held by the system, or whose name Android has not cached yet. Scanning uses low-latency mode, reads the radio's live name straight from its broadcast so it no longer hides under "Phones sharing a radio", and lets you know if Location is off when a scan comes up empty.
+- On iOS, the relay retries an unsuccessful Bluetooth connection while the radio is still selected. Disconnecting cancels the retry.
 
 ## 0.13.0 — 2026-11-23
 
