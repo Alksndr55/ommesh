@@ -131,21 +131,23 @@ export const tauriBleConnector: Connector = {
 
   async connect(device, options) {
     if (!device) throw new Error(t("connect.error.pickRadio"));
+    options?.signal?.throwIfAborted();
     return openPluginRadio(await blec(), device, options?.signal);
   },
 };
 
-/** The blec plugin takes no link id on writes. Reserve it before the scan
+/** The blec plugin takes no link id on writes. Reserve it before discovery
  * and keep it through unsubscribe/disconnect, including a failed open. */
 export async function openPluginRadio(api: Blec, device: FoundDevice, signal?: AbortSignal): Promise<BaseTransport> {
+  signal?.throwIfAborted();
   if (owner) throw new Error(t("connect.error.onePluginRadio"));
   const transport = new TauriBleTransport(api, device.name);
   owner = transport;
   let opening = true;
   let dropped = false;
   try {
-    await ensureSeen(api, device.id);
-    signal?.throwIfAborted();
+    // blec resolves remembered addresses and scans for unknown ones itself.
+    // A separate startScan clears its device cache and can race that lookup.
     await api.connect(device.id, () => {
       if (opening) dropped = true;
       else transport.onDropped();
@@ -161,21 +163,4 @@ export async function openPluginRadio(api: Blec, device: FoundDevice, signal?: A
     await transport.close();
     throw error;
   }
-}
-
-async function ensureSeen(api: Blec, address: string): Promise<void> {
-  await new Promise<void>((resolve) => {
-    let done = false;
-    const finish = () => {
-      if (done) return;
-      done = true;
-      api.stopScan().catch(() => undefined);
-      resolve();
-    };
-    api
-      .startScan((devices) => {
-        if (devices.some((d) => d.address === address)) finish();
-      }, 6000)
-      .then(finish, finish);
-  });
 }

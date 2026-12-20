@@ -40,3 +40,23 @@ test("the single-link plugin cannot switch owners during open, use or shutdown",
   await b.close();
   assert.deepEqual(calls, ["A", "send", "close", "B", "close", "B", "send", "close"]);
 });
+
+test("opening a remembered radio leaves discovery to the native connect operation", async () => {
+  const calls: string[] = [];
+  const api = {
+    startScan: async () => { calls.push("start scan"); },
+    stopScan: async () => { calls.push("stop scan"); },
+    connect: async (id: string) => { calls.push("resolve " + id); },
+    subscribe: async () => { calls.push("subscribe"); },
+    unsubscribe: async () => { calls.push("unsubscribe"); },
+    disconnect: async () => { calls.push("disconnect"); },
+  } as unknown as Parameters<typeof openPluginRadio>[0];
+  const abort = new AbortController();
+  abort.abort();
+  await assert.rejects(openPluginRadio(api, device("cancelled"), abort.signal), { name: "AbortError" });
+  assert.deepEqual(calls, []);
+
+  const transport = await openPluginRadio(api, device("A"));
+  await transport.close();
+  assert.deepEqual(calls, ["resolve A", "subscribe", "unsubscribe", "disconnect"]);
+});
