@@ -87,7 +87,7 @@ import {
 import { ChatBackdrop } from "./ChatBackdrop.js";
 import { marked } from "./Marked.js";
 import { ScreenHead, type Chrome } from "./ScreenHead.js";
-import { errorText } from "../i18n/errors.js";
+import { errorText, transmissionNotice } from "../i18n/errors.js";
 import { t } from "../i18n/index.js";
 
 /** Asks the open chat for its own search, from Ctrl+F on the desktop. */
@@ -1377,18 +1377,19 @@ const Message = memo(function Message({ message, at, lead, showSender, avatar, m
   const previews = usePreviewMode() !== "off";
   const linkMark = useCallback((href: string) => <LinkMark href={href} message={message.id} />, [message.id]);
   const onReply = replyTo ? () => replyTo(message) : undefined;
-  const relays = out && contacts ? relaysOf(message.echoes, contacts) : [];
-  const tech = techOf(message);
+  const notice = transmissionNotice(message);
+  const relays = out && contacts && !notice ? relaysOf(message.echoes, contacts) : [];
+  const tech = notice ? "" : techOf(message);
   const plan = out ? message.retryPlan : null;
   const looping = plan !== null && plan.made < plan.total;
   const direct = isDirect(message);
   // A direct message going again on its own: counted beside the time, the bubble left as it is.
-  const trying = direct && plan !== null && (looping || message.status === "sending" || message.status === "sent" || message.status === "queued");
+  const trying = !notice && direct && plan !== null && (looping || message.status === "sent");
   // Its tries are spent or were stopped, and none was acknowledged.
   const gaveUp = direct && plan !== null && !trying && message.status === "unconfirmed";
   // Nobody has been heard sending it on, a loop on a channel is still trying, or no try
   // was acknowledged: the whole bubble says so.
-  const bad = out && (message.status === "unheard" || (looping && !direct) || gaveUp);
+  const bad = out && !notice && (message.status === "unheard" || (looping && !direct) || gaveUp);
   const retryable = out && (message.status === "unheard" || message.status === "unconfirmed" || message.status === "failed");
   const flood = retryable && session.retryFloods(message);
   const assembling = assembly !== undefined && assembly.status !== "complete";
@@ -1595,9 +1596,10 @@ const Message = memo(function Message({ message, at, lead, showSender, avatar, m
           )}
           {bad ? <Unrelayed message={message} busy={busy} onRetry={() => void retry()} onKeepTrying={() => void keepTrying()} /> : null}
         </div>
-        {retryable && !bad && !trying ? (
-          <button type="button" className={["msg-retry", message.status === "failed" ? "danger" : "warn"].join(" ")} disabled={busy} onClick={() => void retry()} title={message.error ?? undefined}>
-            <AlertIcon size={12} /> {message.status === "failed" ? t("chats.message.failedRetry") : flood ? t("chats.message.retryFlood") : t("chats.message.retry")}
+        {notice && message.status === "failed" ? <span className="msg-failure danger">{notice}</span> : null}
+        {retryable && !bad && !trying && !looping ? (
+          <button type="button" className={["msg-retry", message.status === "failed" ? "danger" : "warn"].join(" ")} disabled={busy} onClick={() => void retry()}>
+            <AlertIcon size={12} /> {flood ? t("chats.message.retryFlood") : t("chats.message.retry")}
           </button>
         ) : null}
       </div>

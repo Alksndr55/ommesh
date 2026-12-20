@@ -1,4 +1,4 @@
-import { ErrCode, MeshCoreError, NoReplyError, TimeoutError, TransportClosedError } from "@meshnet/meshcore";
+import { ErrCode, MeshCoreError, NoReplyError, TimeoutError, TransportClosedError, TxQueueError, type MessageRecord } from "@meshnet/meshcore";
 import { t, type Key } from "./index.js";
 
 /**
@@ -11,7 +11,21 @@ const KNOWN: Record<string, Key> = {
   "unknown contact": "common.error.unknownContact",
   "this sender is not in the contacts yet": "common.error.senderNotContact",
   "this channel is not on the radio": "common.error.channelGone",
+  [TxQueueError.Full]: "common.error.queueFull",
+  [TxQueueError.Expired]: "common.error.queueExpired",
+  [TxQueueError.Failed]: "common.error.queueFailed",
+  [TxQueueError.Unknown]: "common.error.queueUnknown",
+  [TxQueueError.Disconnected]: "common.error.queueDisconnected",
 };
+
+/** Until TX is known, a route, retry countdown or lack of echoes would be misleading. */
+export function transmissionNotice({ direction, status, error }: Pick<MessageRecord, "direction" | "status" | "error">): string | null {
+  if (direction !== "out") return null;
+  if (status === "queued") return t("chats.status.queuedTitle");
+  if (status === "sending") return t("chats.details.waitingTx");
+  if (status === "failed") return error && Object.prototype.hasOwnProperty.call(KNOWN, error) ? t(KNOWN[error]!) : t("chats.status.failed");
+  return null;
+}
 
 /** An error as the reader should read it. */
 export function errorText(error: unknown): string {

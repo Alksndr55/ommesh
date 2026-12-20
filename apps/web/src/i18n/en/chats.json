@@ -216,7 +216,6 @@
   "preview.busy": "The preview server is busy, try again in a minute",
   "preview.kb": "{size} KB",
   "preview.mb": "{size} MB",
-  "message.failedRetry": "Failed · retry",
   "message.retryFlood": "Retry by flood",
   "message.retry": "Retry",
   "strip.waiting": "Waiting for the radio · {made}/{total}",
@@ -234,6 +233,7 @@
   "status.queuedTitle": "Waiting for the radio; it goes as soon as the radio is back",
   "status.queued": "queued",
   "status.sending": "Sending",
+  "status.failed": "Send failed.",
   "status.heardSentOn": {
     "one": "Heard sent on {count} time",
     "other": "Heard sent on {count} times"
@@ -424,6 +424,7 @@
   "details.openContact": "Open the contact",
   "details.tryingAgain": "Trying again: {made} of {total} sent.",
   "details.waitingRadio": "Waiting for the radio; no try is spent while it is away.",
+  "details.waitingTx": "Waiting for the radio to confirm transmission.",
   "details.stopsAtFirst": "It stops at the first repeater heard sending it on.",
   "details.triesNone": {
     "other": "{count} tries, none relayed."

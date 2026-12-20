@@ -16,6 +16,7 @@
  */
 
 import * as wasm from "@meshnet/meshcore-wasm";
+import { ByteReader, ByteWriter } from "./protocol/bytes.js";
 import { ErrCode, errorName } from "./protocol/codes.js";
 import * as cmd from "./protocol/commands.js";
 import {
@@ -167,7 +168,15 @@ interface WasmEnqueueOut {
   effects: WasmClientEffect[];
 }
 
+/** Distinguish the local FIFO from a write that may already have reached the radio. */
+export interface TrackedText {
+  token: number;
+  started: boolean;
+  ackTag?: number;
+}
+
 interface PendingPromise {
+  tracked?: TrackedText;
   resolve: (frames: ResponseFrame[]) => void;
   reject: (error: Error) => void;
   writeError?: Error;
@@ -408,6 +417,8 @@ export class MeshCoreClient {
           if (this.closedWith !== undefined || !this.wasm) break;
           const frameBytes = u8(effect.bytes);
           const id = effect.id;
+          const tracked = this.pending.get(id)?.tracked;
+          if (tracked) tracked.started = true;
           this.trace?.("out", frameBytes);
           this.transport.send(frameBytes).then(
             () => {
@@ -487,7 +498,10 @@ export class MeshCoreClient {
           const pending = this.pending.get(effect.id);
           if (!pending) break;
           this.pending.delete(effect.id);
-          pending.resolve(effect.frames.map((frame) => normalizeFrame(frame)));
+          const frames = effect.frames.map((frame) => normalizeFrame(frame));
+          // A push can follow SENT in the same read, before the promise resumes.
+          if (pending.tracked && frames[0]?.kind === "sent") pending.tracked.ackTag = frames[0].ackTag;
+          pending.resolve(frames);
           break;
         }
         case "failed": {
@@ -512,13 +526,17 @@ export class MeshCoreClient {
     }
   }
 
-  private enqueueSpec(spec: WasmRequestSpec): Promise<ResponseFrame[]> {
+  private enqueueSpec(spec: WasmRequestSpec, tracked?: TrackedText): Promise<ResponseFrame[]> {
     if (this.closedWith !== undefined || !this.wasm) {
       return Promise.reject(new TransportClosedError(this.closedWith ?? null));
     }
     return new Promise((resolve, reject) => {
+      if (tracked) {
+        const body = new ByteWriter().u32(tracked.token).bytes(spec.bytes).toBytes();
+        spec = { ...spec, bytes: cmd.mcrsCommand(McrsSub.TxQueueSend, body) };
+      }
       const { id, effects } = this.wasm!.enqueue(spec, this.now()) as WasmEnqueueOut;
-      this.pending.set(id, { resolve, reject });
+      this.pending.set(id, { resolve, reject, ...(tracked ? { tracked } : {}) });
       this.applyEffects(effects);
     });
   }
@@ -652,10 +670,11 @@ export class MeshCoreClient {
     recipientPrefix: Uint8Array,
     text: string,
     options: Parameters<typeof cmd.sendTextMessage>[2] = {},
+    tracked?: TrackedText,
   ): Promise<TextSendResult> {
     const bytes = cmd.sendTextMessage(recipientPrefix, text, options);
     const tag = this.wasm ? (this.wasm.textTag(bytes) ?? null) : null;
-    return this.sent("sendTextMessage", bytes, tag);
+    return this.sent("sendTextMessage", bytes, tag, tracked);
   }
 
   /** Its `ackTag` is always zero: the answer is a `CliData` message, not an ack. */
@@ -669,13 +688,13 @@ export class MeshCoreClient {
    * `WasmClient` applies the tag check only while another app's answers are
    * heard and not behind a phone relay.
    */
-  private async sent(name: string, bytes: Uint8Array, tag: number | null): Promise<TextSendResult> {
+  private async sent(name: string, bytes: Uint8Array, tag: number | null, tracked?: TrackedText): Promise<TextSendResult> {
     const [f] = await this.enqueueSpec({
       name,
       bytes,
       expect: ["sent"],
       ...(tag !== null ? { accepts: { kind: "sentAckTag", value: tag >>> 0 } } : {}),
-    });
+    }, tracked);
     if (f?.kind !== "sent") throw new Error(`${name}: expected sent, got ${f?.kind ?? "nothing"}`);
     return { flood: f.flood, ackTag: f.ackTag, estTimeoutMs: f.estTimeoutMs };
   }
@@ -684,8 +703,20 @@ export class MeshCoreClient {
     channelIndex: number,
     text: string,
     options: Parameters<typeof cmd.sendChannelTextMessage>[2] = {},
+    tracked?: TrackedText,
   ): Promise<void> {
-    return this.ok("sendChannelTextMessage", cmd.sendChannelTextMessage(channelIndex, text, options));
+    const bytes = cmd.sendChannelTextMessage(channelIndex, text, options);
+    return this.enqueueSpec({ name: "sendChannelTextMessage", bytes, expect: ["ok"] }, tracked).then(() => undefined);
+  }
+
+  /** Queue60 v1 shares the subcommand with older queries. Never trust another sender's reply. */
+  async txQueueStatus(token: number): Promise<number | null> {
+    const body = new ByteWriter().u8(1).u8(0).u32(token).toBytes();
+    const payload = await this.mcrs(McrsSub.TxQueue, body);
+    if (payload.length !== 8) return null;
+    const r = new ByteReader(payload);
+    if (r.u8() !== McrsSub.TxQueue || r.u8() !== 1 || r.u8() !== 0 || r.u32() !== token) return null;
+    return r.u8();
   }
 
   /** The next queued message, or null when the radio's queue is empty. */

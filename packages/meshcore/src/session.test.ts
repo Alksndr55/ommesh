@@ -4616,6 +4616,303 @@ test("ommesh-fw companion without -rs suffix probes MCEP v4 and enables peerData
   await session.disconnect();
 });
 
+// Wire fixtures from ommesh-fw #62, independent of the client's feature and subcommand constants.
+function queueInfo(role = 2, version = 1, feature = 0x17): Uint8Array {
+  return new ByteWriter().u8(0).u8(4).u8(7).u8(role).u32(336).u8(4).string("D336").u8(1).u8(feature).u8(version).toBytes();
+}
+
+class Queue60Radio extends ScriptedRadio {
+  constructor(info = queueInfo()) {
+    super();
+    this.protocol = 14;
+    this.firmwareVersionOverride = "ommesh-fw D336";
+    this.mcrsInfoPayload = info;
+  }
+
+  accept: "ok" | "full" | "silent" = "ok";
+  submissions: Uint8Array[] = [];
+  polls: Uint8Array[] = [];
+
+  override async send(frame: Uint8Array): Promise<void> {
+    if (frame[0] !== 0x70 || (frame[1] !== 10 && frame[1] !== 9)) return super.send(frame);
+    this.sent.push(frame);
+    if (frame[1] === 9) {
+      this.polls.push(frame);
+      return; // the test supplies status, independently of acceptance and of any ACK
+    }
+    this.submissions.push(frame);
+    if (this.accept === "silent") return;
+    const reply = this.accept === "full" ? new Uint8Array([Resp.Err, ErrCode.TableFull])
+      : frame[6] === 2 ? new ByteWriter().u8(Resp.Sent).u8(0).u32(this.nextAck).u32(2000).toBytes()
+      : new Uint8Array([Resp.Ok]);
+    queueMicrotask(() => this.push(reply));
+  }
+
+  async report(submission: Uint8Array, state: number): Promise<void> {
+    const query = new Uint8Array([0x70, 9, 1, 0, ...submission.slice(2, 6)]);
+    assert.deepEqual(this.polls.at(-1), query);
+    this.push(new Uint8Array([...query, state]));
+    await settle();
+  }
+}
+
+async function queueSession(t: TestContext) {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  let now = 1_730_000_500_000;
+  const radio = new Queue60Radio();
+  const session = new MeshSession({ now: () => now });
+  t.after(() => session.disconnect());
+  await session.connect(radio);
+  const wait = async (ms: number) => {
+    now += ms;
+    t.mock.timers.tick(ms);
+    await settle();
+  };
+  return { radio, session, wait, rows: () => session.getState().messages };
+}
+
+test("Queue60 requires a companion advertising v1, not a legacy bit or a different feature version", async () => {
+  const legacy = mcrsPayload(3, 7, 2, 320, 1 << 25, "D320");
+  for (const info of [legacy, queueInfo(2, 1, 5), queueInfo(1), queueInfo(2, 0), queueInfo(2, 2)]) {
+    const radio = new Queue60Radio(info);
+    const session = new MeshSession({ now: () => 1_730_000_500_000 });
+    await session.connect(radio);
+    const start = radio.sent.length;
+    assert.equal((await session.sendText(contactConversation(bobKey()), "direct")).status, "sent");
+    assert.equal((await session.sendText("ch:0", "channel")).status, "sent");
+    assert.deepEqual(radio.sent.slice(start).map((frame) => frame[0]), [2, 3]);
+    await session.disconnect();
+  }
+});
+
+test("Queue60 uses legacy sends over older phone relays and negotiates again after reconnect", async (t) => {
+  const session = new MeshSession();
+  t.after(() => session.disconnect());
+  for (const version of [2, 3, 1, null]) {
+    const radio = new Queue60Radio();
+    if (version !== null) {
+      radio.shared = "computer";
+      radio.relayVersion = version;
+    }
+    await session.connect(radio);
+    const tracked = version === null || version >= 3;
+    const row = await session.sendText("ch:0", "through phone");
+    assert.equal(row.status, tracked ? "sending" : "sent");
+    assert.equal(radio.submissions.length, tracked ? 1 : 0);
+    assert.equal(radio.sent.filter((f) => f[0] === Cmd.SendChannelTxtMsg).length, tracked ? 0 : 1);
+    await session.disconnect();
+  }
+});
+
+test("Queue60 does not guess which message a zero or ambiguous ACK confirms", async (t) => {
+  const { session, radio, rows } = await queueSession(t);
+  for (const tag of [0, 22, 22]) {
+    radio.nextAck = tag;
+    await session.sendText(contactConversation(bobKey()), "direct " + rows().length);
+  }
+  for (const tag of [0, 22]) radio.push(new ByteWriter().u8(Push.SendConfirmed).u32(tag).u32(500).toBytes());
+  await settle();
+  assert.deepEqual(rows().map((m) => m.status), ["sending", "sending", "sending"]);
+});
+
+test("Queue60 starts the direct ACK timeout only after TX and does not retry while waiting", async (t) => {
+  const { session, radio, wait, rows } = await queueSession(t);
+  session.setSendTries(3);
+  const message = await session.sendText(contactConversation(bobKey()), "x".repeat(160));
+  assert.equal(message.status, "sending");
+  const frame = radio.submissions[0]!;
+  assert.equal(frame[6], 2);
+  assert.equal(frame.length, 179);
+  await wait(600);
+  await radio.report(frame, 1);
+  await wait(6_500); // past the original ACK deadline
+  assert.equal(rows()[0]!.status, "sending");
+  assert.equal(radio.polls.length, 2);
+  await radio.report(frame, 2);
+  assert.equal(rows()[0]!.status, "sent");
+  await wait(5_999);
+  assert.equal(rows()[0]!.status, "sent");
+  radio.push(new ByteWriter().u8(Push.SendConfirmed).u32(radio.nextAck).u32(900).toBytes());
+  await wait(60_000);
+  assert.equal(rows()[0]!.status, "delivered");
+  assert.equal(radio.submissions.length, 1);
+  assert.equal(radio.polls.length, 2);
+});
+
+test("Queue60 preserves an ACK before a status reply, even across disconnect", async (t) => {
+  const { session, radio, wait, rows } = await queueSession(t);
+  await session.sendText(contactConversation(bobKey()), "early");
+  await wait(600);
+  assert.equal(radio.polls.length, 1);
+  radio.push(new ByteWriter().u8(Push.SendConfirmed).u32(radio.nextAck).u32(605).toBytes());
+  await settle();
+  await radio.report(radio.submissions[0]!, 4);
+  await session.disconnect();
+  assert.equal(rows()[0]!.status, "delivered");
+  assert.equal(rows()[0]!.roundTripMs, 605);
+});
+
+test("Queue60 associates concurrent sends by token, ignoring a stale response and starting channel silence at TX", async (t) => {
+  const { session, radio, wait, rows } = await queueSession(t);
+  const dm = await session.sendText(contactConversation(bobKey()), "early");
+  const channel = await session.sendText("ch:0", "public");
+  assert.equal(dm.status, "sending");
+  assert.equal(channel.status, "sending");
+  const [direct, group] = radio.submissions;
+  assert.equal(group![6], 3);
+  assert.notDeepEqual(group!.slice(2, 6), direct!.slice(2, 6));
+  radio.push(new ByteWriter().u8(Push.SendConfirmed).u32(radio.nextAck).u32(558).toBytes());
+  await wait(600);
+  assert.equal(rows()[0]!.status, "delivered");
+  assert.equal(radio.polls.length, 1);
+  radio.push(new Uint8Array([0x70, 9, 1, 0, ...direct!.slice(2, 6), 2]));
+  await settle();
+  assert.equal(rows()[1]!.status, "sending");
+  await wait(21_000);
+  assert.equal(rows()[1]!.status, "sending");
+  await radio.report(group!, 2);
+  assert.equal(rows()[1]!.status, "sent");
+  await wait(20_000);
+  assert.equal(rows()[1]!.status, "unheard");
+  assert.equal(radio.submissions.length, 2);
+});
+
+test("Queue60 reports expiry, failed TX and a full radio without falling back to untracked sends", async (t) => {
+  const { session, radio, wait, rows } = await queueSession(t);
+  for (const state of [3, 4]) {
+    const message = await session.sendText("ch:0", "still waiting");
+    assert.equal(message.status, "sending");
+    await wait(state === 3 ? 60_000 : 600);
+    await radio.report(radio.submissions.at(-1)!, state);
+    assert.equal(rows().at(-1)!.status, "failed");
+    assert.ok(rows().at(-1)!.error);
+    if (state === 3) assert.match(rows().at(-1)!.error!, /60/);
+  }
+  radio.accept = "full";
+  await assert.rejects(session.sendText("ch:0", "no room"));
+  assert.equal(rows().at(-1)!.status, "failed");
+  assert.match(rows().at(-1)!.error!, /очередь радио заполнена|radio queue.*full/i);
+  assert.equal(radio.submissions.length, 3);
+  assert.ok(!radio.sent.some((frame) => frame[0] === 3));
+});
+
+test("Queue60 stops polling at the deadline without sending another copy", async (t) => {
+  const { session, radio, wait, rows } = await queueSession(t);
+  await session.sendText("ch:0", "still waiting");
+  await wait(600);
+  await radio.report(radio.submissions[0]!, 1);
+  await wait(70_000);
+  assert.equal(rows()[0]!.status, "failed");
+  assert.equal(radio.polls.length, 1);
+  assert.equal(radio.submissions.length, 1);
+});
+
+test("Queue60 reconnect sends only the channel text that never left the local FIFO", async (t) => {
+  const { session, radio, wait, rows } = await queueSession(t);
+  await session.sendText("ch:0", "accepted");
+  radio.accept = "silent";
+  const uncertain = session.sendText("ch:0", "uncertain");
+  await until(() => radio.submissions.length === 2);
+  assert.equal(radio.submissions.length, 2);
+  const pending = Promise.allSettled([uncertain, session.sendText("ch:0", "still local")]);
+  await settle();
+  radio.drop();
+  await pending;
+  assert.deepEqual(rows().map((m) => m.status), ["failed", "failed", "queued"]);
+  const back = new Queue60Radio();
+  await session.connect(back);
+  await until(() => back.submissions.length > 0);
+  await wait(600);
+  assert.equal(back.submissions.length, 1);
+  assert.equal(fromUtf8(back.submissions[0]!.slice(13)), "still local");
+  assert.equal(back.polls.length, 1);
+  assert.equal(radio.polls.length, 0);
+});
+
+test("Queue60 never releases old text to a new channel in the same slot", async (t) => {
+  const session = new MeshSession({ now: () => 1_730_000_500_000 });
+  t.after(() => session.disconnect());
+  const first = new Queue60Radio();
+  first.slots[1] = { name: "Group", secret: new Uint8Array(16).fill(2) };
+  await session.connect(first);
+  first.drop();
+  await session.sendText("ch:1", "offline");
+  const back = new Queue60Radio();
+  back.slots[1] = { name: "Group", secret: new Uint8Array(16).fill(3) };
+  let duringSync: Promise<MessageRecord> | undefined;
+  await session.connect(back, () => { duringSync = session.sendText("ch:1", "during sync"); });
+  assert.equal((await duringSync)?.status, "queued");
+  await settle();
+  assert.equal(back.submissions.length, 0);
+  assert.ok(!back.sent.some((frame) => frame[0] === 3));
+  assert.equal(session.getState().messages.length, 0);
+});
+
+/** The last saved history of a process stopped before the radio replied to a poll. */
+async function interruptedHistory(...conversations: string[]): Promise<MemoryStorage> {
+  const storage = new MemoryStorage();
+  const first = new MeshSession({ storage, now: () => 1_730_000_500_000 });
+  await first.connect(new Queue60Radio());
+  for (const conversation of conversations) await first.sendText(conversation, "previous process");
+  await first.flush();
+  const snapshot = new MemoryStorage();
+  snapshot.saved = structuredClone(storage.saved);
+  await first.disconnect();
+  return snapshot;
+}
+
+test("Queue60 restart directly into connect resolves interrupted sends without replaying them", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  const snapshot = await interruptedHistory(contactConversation(bobKey()), "ch:0");
+  const session = new MeshSession({ storage: snapshot, now: () => 1_730_000_600_000 });
+  t.after(() => session.disconnect());
+  const back = new Queue60Radio();
+  await session.connect(back);
+  await settle();
+  assert.deepEqual(session.getState().messages.map((m) => m.status), ["failed", "failed"]);
+  assert.ok(session.getState().messages.every((m) => m.error && !m.retryPlan));
+  assert.equal(back.submissions.length, 0);
+  assert.ok(!back.sent.some((frame) => frame[0] === 2 || frame[0] === 3));
+});
+
+test("Queue60 restores delayed history without mistaking an interrupted TX for the current one", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  const snapshot = await interruptedHistory("ch:0");
+  const load = snapshot.load.bind(snapshot);
+  snapshot.load = async () => { throw new Error("storage not ready"); };
+  const session = new MeshSession({ storage: snapshot, now: () => 1_730_000_600_000 });
+  t.after(() => session.disconnect());
+  const radio = new Queue60Radio();
+  await session.connect(radio);
+  await session.sendText("ch:0", "current process");
+  snapshot.load = load;
+  await session.readHistoryAgain();
+  const statuses = () => session.getState().messages.map((m) => m.status);
+  assert.deepEqual(statuses(), ["failed", "sending"]);
+  t.mock.timers.tick(600);
+  await settle();
+  assert.equal(radio.submissions.length, 1);
+  await radio.report(radio.submissions[0]!, 2);
+  assert.deepEqual(statuses(), ["failed", "sent"]);
+});
+
+test("Queue60 keeps an ACK in the same transport read as SENT", async (t) => {
+  const { session, radio, wait, rows } = await queueSession(t);
+  radio.accept = "silent";
+  const sending = session.sendText(contactConversation(bobKey()), "same read");
+  await until(() => radio.submissions.length === 1);
+  // A serial read can contain both frames. Do not yield to the send promise between them.
+  radio.push(new ByteWriter().u8(Resp.Sent).u8(0).u32(radio.nextAck).u32(2000).toBytes());
+  radio.push(new ByteWriter().u8(Push.SendConfirmed).u32(radio.nextAck).u32(561).toBytes());
+  await sending;
+  await wait(6_500);
+  assert.equal(rows()[0]!.status, "delivered");
+  assert.equal(rows()[0]!.ackTag, radio.nextAck);
+  assert.equal(rows()[0]!.roundTripMs, 561);
+  assert.equal(radio.polls.length, 0);
+  assert.equal(radio.submissions.length, 1);
+});
+
 test("older meshcore-rs build without Cmd.Mcrs still connects with mcrs null", async () => {
   const radio = new ScriptedRadio();
   radio.protocol = 14;

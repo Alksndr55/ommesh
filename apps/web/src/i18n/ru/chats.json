@@ -246,7 +246,6 @@
   "preview.busy": "Сервер превью занят, попробуйте через минуту",
   "preview.kb": "{size} КБ",
   "preview.mb": "{size} МБ",
-  "message.failedRetry": "Ошибка · повторить",
   "message.retryFlood": "Повторить по сети",
   "message.retry": "Повторить",
   "strip.waiting": "Ждём радио · {made}/{total}",
@@ -266,6 +265,7 @@
   "status.queuedTitle": "Ждёт радио; уйдёт, как только радио вернётся",
   "status.queued": "в очереди",
   "status.sending": "Отправляется",
+  "status.failed": "Ошибка отправки.",
   "status.heardSentOn": {
     "one": "Слышно, как его передали дальше {count} раз",
     "few": "Слышно, как его передали дальше {count} раза",
@@ -487,6 +487,7 @@
   "details.openContact": "Открыть контакт",
   "details.tryingAgain": "Пробуем снова: отправлено {made} из {total}.",
   "details.waitingRadio": "Ждём радио; пока его нет, попытки не тратятся.",
+  "details.waitingTx": "Ждём, когда радио подтвердит передачу в эфир.",
   "details.stopsAtFirst": "Остановится, как только услышим, что репитер передал его дальше.",
   "details.triesNone": {
     "one": "{count} попытка, ни одна не ретранслирована.",
