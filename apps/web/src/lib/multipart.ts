@@ -146,6 +146,9 @@ export function foldMultipartMessages(
   return { messages: out, byAnchor, anchorOf, partRecords, hasAssembling };
 }
 
+const UNREAD_MULTIPART_MERGE_WINDOW_MS = 10 * 60 * 1000;
+const UNREAD_MULTIPART_MAX_LOOKBACK = 256;
+
 /** The session counts incoming packets. Take that tail before projecting it onto chat rows. */
 export function unreadBubbleIds(raw: readonly MessageRecord[], folded: FoldedMultipart, count: number): string[] {
   if (count <= 0) return [];
@@ -157,4 +160,51 @@ export function unreadBubbleIds(raw: readonly MessageRecord[], folded: FoldedMul
     count--;
   }
   return folded.messages.filter((m) => pending.has(m.id)).map((m) => m.id);
+}
+
+/**
+ * Projects a conversation's raw unread packet count onto distinct visible bubbles without
+ * folding the entire history. Unloaded packets (when `rawUnreadCount` exceeds loaded incoming
+ * messages) stay counted 1:1.
+ */
+export function countUnreadBubbles(messages: readonly MessageRecord[], rawUnreadCount: number): number {
+  if (rawUnreadCount <= 1 || messages.length === 0) return Math.max(0, rawUnreadCount);
+
+  let inCount = 0;
+  let firstUnreadIdx = -1;
+  let minUnreadReceivedAt = Number.POSITIVE_INFINITY;
+  let mayHaveMultipart = false;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]!;
+    if (m.direction !== "in") continue;
+    inCount++;
+    firstUnreadIdx = i;
+    if (m.receivedAt < minUnreadReceivedAt) minUnreadReceivedAt = m.receivedAt;
+    if (!mayHaveMultipart && m.text.includes("/")) mayHaveMultipart = true;
+    if (inCount === rawUnreadCount) break;
+  }
+  if (inCount <= 1 || !mayHaveMultipart) return rawUnreadCount;
+
+  const cutoffMs = minUnreadReceivedAt - UNREAD_MULTIPART_MERGE_WINDOW_MS;
+  let windowStart = firstUnreadIdx;
+  let lookedBack = 0;
+  while (windowStart > 0 && lookedBack < UNREAD_MULTIPART_MAX_LOOKBACK) {
+    const prev = messages[windowStart - 1]!;
+    if (prev.receivedAt > 0 && prev.receivedAt < cutoffMs) break;
+    windowStart--;
+    lookedBack++;
+  }
+
+  const folded = foldMultipartMessages(messages.slice(windowStart), 0);
+  if (folded.anchorOf.size === 0) return rawUnreadCount;
+
+  const pending = new Set<string>();
+  for (let i = firstUnreadIdx; i < messages.length; i++) {
+    const m = messages[i]!;
+    if (m.direction === "in") {
+      pending.add(folded.anchorOf.get(m.id) ?? m.id);
+    }
+  }
+  const reduced = Math.max(0, inCount - pending.size);
+  return Math.max(1, rawUnreadCount - reduced);
 }

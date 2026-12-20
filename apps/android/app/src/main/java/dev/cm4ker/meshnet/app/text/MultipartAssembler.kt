@@ -168,7 +168,7 @@ object MultipartAssembler {
             byAnchor = byAnchor,
             anchorOf = anchorOf,
             partRecords = partRecords,
-            readThrough = multipartReadThrough(messages.asSequence().map { it.id }, anchorOf),
+            readThrough = multipartReadThrough(messages, anchorOf),
             hasAssembling = hasAssembling
         )
     }

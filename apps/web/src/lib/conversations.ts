@@ -19,6 +19,7 @@ import { t } from "../i18n/index.js";
 import { isHidden, reactionHidden } from "./blocked.js";
 import { MENTION } from "./composer.js";
 import { shownText } from "./lookalikes.js";
+import { countUnreadBubbles } from "./multipart.js";
 import { textWithPlaces } from "./place.js";
 import { unreadReactionCount } from "./reactions.js";
 import { replyHead } from "./replySource.js";
@@ -54,6 +55,52 @@ function preview(message: MessageRecord, kind: ConversationSummary["kind"]): str
   return text;
 }
 
+function resolveMultiUnread(
+  counts: Map<string, number>,
+  buckets: Map<string, MessageRecord[]>,
+  needsSort: Set<string>,
+): void {
+  for (const [id, list] of buckets) {
+    if (list.length <= 1) continue;
+    if (needsSort.has(id)) list.sort((a, b) => placedAt(a) - placedAt(b));
+    counts.set(id, countUnreadBubbles(list, counts.get(id)!));
+  }
+}
+
+/**
+ * Effective unread bubble counts per conversation, folding multipart incoming packets
+ * into one bubble per assembled message.
+ */
+export function unreadByConversation(state: SessionState): Map<string, number> {
+  const counts = new Map<string, number>();
+  const multi = new Set<string>();
+  for (const [id, raw] of Object.entries(state.unread)) {
+    if (raw <= 0) continue;
+    counts.set(id, raw);
+    if (raw > 1) multi.add(id);
+  }
+  if (multi.size === 0 || !state.messages?.length) return counts;
+
+  const buckets = new Map<string, MessageRecord[]>();
+  const needsSort = new Set<string>();
+  const lastAt = new Map<string, number>();
+  for (const m of state.messages) {
+    if (m.direction !== "in" || !multi.has(m.conversation)) continue;
+    let list = buckets.get(m.conversation);
+    if (!list) {
+      list = [];
+      buckets.set(m.conversation, list);
+    }
+    const at = placedAt(m);
+    const prev = lastAt.get(m.conversation);
+    if (prev !== undefined && at < prev) needsSort.add(m.conversation);
+    lastAt.set(m.conversation, at);
+    list.push(m);
+  }
+  resolveMultiUnread(counts, buckets, needsSort);
+  return counts;
+}
+
 export function summarize(
   state: SessionState,
   hidden: (m: MessageRecord) => boolean = isHidden,
@@ -62,16 +109,40 @@ export function summarize(
   // The one at the bottom of the chat, so the row says what the chat ends with. A blocked sender's
   // are left out, so their posts neither show on the row nor bring the chat up the list; a chat of
   // theirs alone stays, with nothing on its row.
+  const unreadCounts = new Map<string, number>();
+  const multiUnread = new Set<string>();
+  for (const [id, raw] of Object.entries(state.unread)) {
+    if (raw <= 0) continue;
+    unreadCounts.set(id, raw);
+    if (raw > 1) multiUnread.add(id);
+  }
+  const unreadBuckets = new Map<string, MessageRecord[]>();
+  const unreadNeedsSort = new Set<string>();
+  const unreadLastAt = new Map<string, number>();
+
   const last = new Map<string, MessageRecord | null>();
   const reactions = new Map<string, number>();
   for (const m of state.messages) {
+    const at = placedAt(m);
     const prior = last.get(m.conversation);
     if (hidden(m)) {
       if (prior === undefined) last.set(m.conversation, null);
-    } else if (!prior || placedAt(m) >= placedAt(prior)) last.set(m.conversation, m);
+    } else if (!prior || at >= placedAt(prior)) last.set(m.conversation, m);
     const n = unreadReactionCount(m, hiddenReaction);
     if (n > 0) reactions.set(m.conversation, (reactions.get(m.conversation) ?? 0) + n);
+    if (m.direction === "in" && multiUnread.has(m.conversation)) {
+      let list = unreadBuckets.get(m.conversation);
+      if (!list) {
+        list = [];
+        unreadBuckets.set(m.conversation, list);
+      }
+      const prev = unreadLastAt.get(m.conversation);
+      if (prev !== undefined && at < prev) unreadNeedsSort.add(m.conversation);
+      unreadLastAt.set(m.conversation, at);
+      list.push(m);
+    }
   }
+  if (unreadBuckets.size > 0) resolveMultiUnread(unreadCounts, unreadBuckets, unreadNeedsSort);
 
   const rows: ConversationSummary[] = [];
   const seen = new Set<string>();
@@ -86,7 +157,7 @@ export function summarize(
       title: channel.name || t("chats.conversation.channel", { index: channel.index }),
       preview: m ? preview(m, "channel") : null,
       lastAt: m ? placedAt(m) : 0,
-      unread: state.unread[id] ?? 0,
+      unread: unreadCounts.get(id) ?? 0,
       unreadReactions: reactions.get(id) ?? 0,
       contact: null,
       channel,
@@ -104,7 +175,7 @@ export function summarize(
         title: channelTitle(target.index),
         preview: m ? preview(m, "channel") : null,
         lastAt: m ? placedAt(m) : 0,
-        unread: state.unread[id] ?? 0,
+        unread: unreadCounts.get(id) ?? 0,
         unreadReactions: reactions.get(id) ?? 0,
         contact: null,
         channel: null,
@@ -117,7 +188,7 @@ export function summarize(
         title: contact?.name || target.key.slice(0, 12),
         preview: m ? preview(m, "contact") : null,
         lastAt: m ? placedAt(m) : 0,
-        unread: state.unread[id] ?? 0,
+        unread: unreadCounts.get(id) ?? 0,
         unreadReactions: reactions.get(id) ?? 0,
         contact,
         channel: null,
@@ -129,7 +200,7 @@ export function summarize(
         title: t("chats.conversation.unknown", { prefix: target.prefix }),
         preview: m ? preview(m, "prefix") : null,
         lastAt: m ? placedAt(m) : 0,
-        unread: state.unread[id] ?? 0,
+        unread: unreadCounts.get(id) ?? 0,
         unreadReactions: reactions.get(id) ?? 0,
         contact: null,
         channel: null,
@@ -262,7 +333,7 @@ export function titleOf(state: SessionState, conversation: string): string {
 
 export function totalUnread(state: SessionState): number {
   let n = 0;
-  for (const v of Object.values(state.unread)) n += v;
+  for (const v of unreadByConversation(state).values()) n += v;
   return n;
 }
 

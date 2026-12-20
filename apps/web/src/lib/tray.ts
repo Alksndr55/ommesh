@@ -11,6 +11,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { SessionState } from "@meshnet/meshcore";
 import { language, subscribeLanguage, t } from "../i18n/index.js";
+import { unreadByConversation } from "./conversations.js";
 import { clockAhead } from "./format.js";
 import { openRadioPage } from "./nav.js";
 import { getNoticePrefs, isDirect, subscribeNoticePrefs } from "./noticePrefs.js";
@@ -26,7 +27,7 @@ export interface UnreadSplit {
 
 export function unreadSplit(state: SessionState): UnreadSplit {
   const split = { direct: 0, chats: 0 };
-  for (const [conversation, count] of Object.entries(state.unread)) {
+  for (const [conversation, count] of unreadByConversation(state)) {
     if (count <= 0) continue;
     if (isDirect(state, conversation)) split.direct += count;
     else split.chats += count;

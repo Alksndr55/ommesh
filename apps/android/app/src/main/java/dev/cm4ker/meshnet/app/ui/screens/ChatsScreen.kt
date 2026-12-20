@@ -276,7 +276,7 @@ internal fun buildChatListItems(
                 isFavourite = false,
                 preview = preview,
                 lastTimestamp = last?.timestamp ?: 0L,
-                unread = snapshot.unread[convId] ?: 0,
+                unread = snapshot.unreadBubbleCount(convId),
                 hasUnreadReaction = reactCount > 0,
                 unreadReactions = reactCount,
                 staysListed = true
@@ -309,7 +309,7 @@ internal fun buildChatListItems(
                         preview = last?.let { formatPreviewLine(it, isChannel = true, contactType = 0) }
                             ?: OmmeshI18n.t("chats.row.quiet", lang = lang),
                         lastTimestamp = last?.timestamp ?: 0L,
-                        unread = snapshot.unread[convId] ?: 0,
+                        unread = snapshot.unreadBubbleCount(convId),
                         hasUnreadReaction = reactCount > 0,
                         unreadReactions = reactCount,
                         staysListed = false
@@ -332,7 +332,7 @@ internal fun buildChatListItems(
                         isFavourite = contact != null && (contact.flags and 1) != 0,
                         preview = last?.let { formatPreviewLine(it, isChannel = false, contactType = nodeType) } ?: "",
                         lastTimestamp = last?.timestamp ?: 0L,
-                        unread = snapshot.unread[convId] ?: 0,
+                        unread = snapshot.unreadBubbleCount(convId),
                         hasUnreadReaction = reactCount > 0,
                         unreadReactions = reactCount,
                         staysListed = false
@@ -354,7 +354,7 @@ internal fun buildChatListItems(
                         isFavourite = false,
                         preview = last?.let { formatPreviewLine(it, isChannel = false, contactType = 1) } ?: "",
                         lastTimestamp = last?.timestamp ?: 0L,
-                        unread = snapshot.unread[convId] ?: 0,
+                        unread = snapshot.unreadBubbleCount(convId),
                         hasUnreadReaction = reactCount > 0,
                         unreadReactions = reactCount,
                         staysListed = false

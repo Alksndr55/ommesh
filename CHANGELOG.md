@@ -14,7 +14,7 @@
 
 ### Chats
 - Incoming split messages (`(1/N)…(N/N)`) are now reassembled into one bubble in the right order across web, desktop, and Android Native (#128): while parts are still arriving, the bubble shows a segmented progress bar and inline placeholders for missing chunks, then collapses into one clean message with per-part routes and SNR in **How it travelled**. Outgoing split messages carry a short invisible group marker so back-to-back interleaved messages from the same sender stay separate while remaining readable on other MeshCore clients.
-- Reading a long message now clears its folded parts on Android. The unread divider counts each assembled message once across clients (#208).
+- Reading a long message now clears its folded parts on Android. Unread badges and the unread divider count each assembled message once across clients (#208).
 - Removed the swipe-left clear/delete action on rows in the Chats list so system edge-swipe back gestures no longer trigger it by accident. Clearing a channel's messages or deleting a chat stays available from the chat's long-press context menu.
 - Channels (other than the first slot, which stays on the radio) can now be removed straight from their context menu in the Chats list, without opening the channel page first. The confirmation dialog — both in the chat list and on the channel page — now includes a checked-by-default option to also delete the channel's messages from this device so the chat leaves the list in one step, or keep them locally when unchecked.
 - Desktop replies, read actions and notification sounds now follow the original chat after switching radios. The tray includes unread messages on background radios.
