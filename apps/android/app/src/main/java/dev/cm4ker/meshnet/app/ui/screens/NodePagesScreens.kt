@@ -550,12 +550,13 @@ fun NodeNeighboursScreen(
     }
 
     fun startSearch(reset: Boolean) {
-        if (!online || searchRunning) return
+        if (!online || searchRunning || pageBusy || moreBusy) return
         order = 0
         searchWasReset = reset
-        val priorMeta = latestSnapshot.nodeNeighboursMeta[key]
-        val priorRows = if (priorMeta != null) latestSnapshot.nodeNeighbours[key].orEmpty() else null
-        val priorTotal = priorMeta?.total ?: 0
+        fun currentPage(): NeighbourPageSnapshot = latestSnapshot.let {
+            NeighbourPageSnapshot(it.nodeNeighbours[key].orEmpty(), it.nodeNeighboursMeta[key])
+        }
+        val prior = currentPage()
         searchDoneHeard = null
         searchAnsweredPrefixes = emptySet()
         searchFreshPrefixes = null
@@ -568,6 +569,19 @@ fun NodeNeighboursScreen(
         searchEndsAtMs = 0L
         scope.launch {
             try {
+                suspend fun readPage(offset: Int): NeighbourPageSnapshot? {
+                    val beforeMetaAt = currentPage().meta?.atMs ?: 0L
+                    onRequestNeighbours(10, offset, 0)
+                    val readDeadline = System.currentTimeMillis() + 12_000L
+                    while (System.currentTimeMillis() < readDeadline) {
+                        val page = currentPage()
+                        if (page.meta != null && page.meta.atMs > beforeMetaAt && page.meta.order == 0) {
+                            return page
+                        }
+                        delay(150)
+                    }
+                    return null
+                }
                 if (reset) {
                     val resetOutcome = awaitCliReply(
                         getSnapshot = { latestSnapshot },
@@ -615,32 +629,21 @@ fun NodeNeighboursScreen(
                 val calledAtMs = System.currentTimeMillis()
                 searchEndsAtMs = calledAtMs + waitMs
                 delay(waitMs)
-                val beforeMetaAt = latestSnapshot.nodeNeighboursMeta[key]?.atMs ?: 0L
-                onRequestNeighbours(10, 0, 0)
-                val readDeadline = System.currentTimeMillis() + 12_000L
-                while (System.currentTimeMillis() < readDeadline) {
-                    if ((latestSnapshot.nodeNeighboursMeta[key]?.atMs ?: 0L) > beforeMetaAt) break
-                    delay(150)
-                }
-                val afterMeta = latestSnapshot.nodeNeighboursMeta[key]
-                if (afterMeta == null || afterMeta.atMs <= beforeMetaAt) {
+                val result = fetchNeighbourSearchOutcome(
+                    prior = prior,
+                    calledAtMs = calledAtMs,
+                    reset = reset,
+                    request = ::readPage
+                )
+                if (result == null) {
                     searchError = OmmeshI18n.t("node.neighbours.noReply", "seconds" to 12L, lang = lang)
                     return@launch
                 }
-                val afterRows = latestSnapshot.nodeNeighbours[key].orEmpty()
-                val evaluated = NodeAdminHelpers.evaluateNeighbourSearch(
-                    reset = reset,
-                    priorRows = priorRows,
-                    priorTotal = priorTotal,
-                    afterRows = afterRows,
-                    afterTotal = afterMeta.total,
-                    elapsedSinceCallMs = afterMeta.atMs - calledAtMs
-                )
-                searchDoneHeard = evaluated.heard
-                searchAnsweredPrefixes = evaluated.answered
-                searchFreshPrefixes = evaluated.fresh
-                searchGoneCount = evaluated.gone
-                searchOutcomeAtMs = afterMeta.atMs
+                searchDoneHeard = result.outcome.heard
+                searchAnsweredPrefixes = result.outcome.answered
+                searchFreshPrefixes = result.outcome.fresh
+                searchGoneCount = result.outcome.gone
+                searchOutcomeAtMs = result.atMs
             } finally {
                 searchRunning = false
             }
@@ -731,7 +734,7 @@ fun NodeNeighboursScreen(
                         },
                         size = OmmeshButtonSize.SM,
                         busy = pageBusy,
-                        enabled = online && !searchRunning
+                        enabled = online && !pageBusy && !moreBusy && !searchRunning
                     ) {
                         OmmeshIcon(OmmeshIcons.Refresh, tint = c.text, size = 13.dp)
                         Text(if (meta != null) i18n("node.refresh") else i18n("node.neighbours.ask"), color = c.text, fontSize = 12.sp)
@@ -835,7 +838,7 @@ fun NodeNeighboursScreen(
                         OmmeshButton(
                             onClick = { startSearch(false) },
                             size = OmmeshButtonSize.SM,
-                            enabled = online
+                            enabled = online && !pageBusy && !moreBusy
                         ) {
                             Text(i18n("node.search.again"), color = c.text, fontSize = 12.sp)
                         }
@@ -888,7 +891,7 @@ fun NodeNeighboursScreen(
                                 OmmeshButton(
                                     onClick = { startSearch(false) },
                                     size = OmmeshButtonSize.SM,
-                                    enabled = online
+                                    enabled = online && !pageBusy && !moreBusy
                                 ) {
                                     Text(i18n("node.search.again"), color = c.text, fontSize = 12.sp)
                                 }
@@ -1082,7 +1085,7 @@ fun NodeNeighboursScreen(
                             },
                             size = OmmeshButtonSize.SM,
                             busy = moreBusy,
-                            enabled = online && !searchRunning
+                            enabled = online && !pageBusy && !moreBusy && !searchRunning
                         ) {
                             OmmeshIcon(OmmeshIcons.Down, tint = c.text, size = 13.dp)
                             Text(i18n("node.neighbours.loadMore", "count" to minOf(more, 10)), color = c.text, fontSize = 12.sp)
