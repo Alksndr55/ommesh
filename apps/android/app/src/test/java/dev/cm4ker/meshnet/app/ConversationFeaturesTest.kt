@@ -36,6 +36,7 @@ import dev.cm4ker.meshnet.app.ui.components.isDirectMessageGaveUp
 import dev.cm4ker.meshnet.app.ui.components.isDirectMessageTrying
 import dev.cm4ker.meshnet.app.ui.components.isMessageRetryLooping
 import dev.cm4ker.meshnet.app.ui.components.parseRouteHashes
+import dev.cm4ker.meshnet.app.ui.components.transmissionNoticeKey
 import dev.cm4ker.meshnet.app.ui.components.placeBearingDeg
 import dev.cm4ker.meshnet.app.ui.components.placeDistanceKm
 import dev.cm4ker.meshnet.app.ui.components.resolveRadioGpsPosition
@@ -48,6 +49,20 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ConversationFeaturesTest {
+
+    @Test
+    fun queuedTextWaitsForTxAndUsesTheSharedFailureLabels() {
+        assertEquals("chats.status.queuedTitle", transmissionNoticeKey(MessageStatus.QUEUED, null))
+        assertEquals("chats.details.waitingTx", transmissionNoticeKey(MessageStatus.SENDING, null))
+        assertNull(transmissionNoticeKey(MessageStatus.SENT, null))
+        assertNull(transmissionNoticeKey(MessageStatus.DELIVERED, "Статус передачи неизвестен"))
+        assertNull(transmissionNoticeKey(MessageStatus.FAILED, "some other error"))
+        assertEquals("common.error.queueFull", transmissionNoticeKey(MessageStatus.FAILED, "Очередь радио заполнена"))
+        assertEquals("common.error.queueExpired", transmissionNoticeKey(MessageStatus.FAILED, "Не передано: эфир не освободился за 60 секунд"))
+        assertEquals("common.error.queueFailed", transmissionNoticeKey(MessageStatus.FAILED, "Радио не смогло передать сообщение"))
+        assertEquals("common.error.queueUnknown", transmissionNoticeKey(MessageStatus.FAILED, "Статус передачи неизвестен"))
+        assertEquals("common.error.queueDisconnected", transmissionNoticeKey(MessageStatus.FAILED, "Радио отключилось: статус передачи неизвестен"))
+    }
 
     private fun sampleMsg(
         id: String,

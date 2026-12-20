@@ -260,6 +260,21 @@ fun formatPickedMessagesCopy(
     }
 }
 
+/** Also covers queue errors persisted by earlier Rust clients. */
+internal fun transmissionNoticeKey(status: MessageStatus, error: String?): String? = when (status) {
+    MessageStatus.QUEUED -> "chats.status.queuedTitle"
+    MessageStatus.SENDING -> "chats.details.waitingTx"
+    MessageStatus.FAILED -> when (error) {
+        "Очередь радио заполнена" -> "common.error.queueFull"
+        "Не передано: эфир не освободился за 60 секунд" -> "common.error.queueExpired"
+        "Радио не смогло передать сообщение" -> "common.error.queueFailed"
+        "Статус передачи неизвестен", "Interrupted before send completed" -> "common.error.queueUnknown"
+        "Радио отключилось: статус передачи неизвестен" -> "common.error.queueDisconnected"
+        else -> null
+    }
+    else -> null
+}
+
 /** True when an outgoing message is actively running an automatic retry loop. */
 fun isMessageRetryLooping(msg: MessageRecord): Boolean =
     msg.direction == MessageDirection.OUT &&
@@ -720,9 +735,11 @@ fun UnrelayedBubbleStrip(
     }
 
     // Gave up UNCONFIRMED or FAILED
+    val failure = transmissionNoticeKey(msg.status, msg.error)
     val label = when {
+        msg.status == MessageStatus.FAILED && failure != null -> i18n(failure)
         msg.status == MessageStatus.FAILED && !msg.error.isNullOrBlank() -> msg.error
-        msg.status == MessageStatus.FAILED -> i18n("chats.message.failedRetry")
+        msg.status == MessageStatus.FAILED -> i18n("chats.status.failed") + " " + i18n("chats.message.retry")
         else -> i18n("chats.strip.noAnswer", count = (msg.attempt + 1).coerceAtLeast(1))
     }
     Row(
@@ -941,9 +958,17 @@ fun MessageDetailsSheet(
                 fontWeight = FontWeight.SemiBold
             )
 
-            // A held outbox item hasn't travelled. Explain the hold instead of showing an empty route.
+            // An accepted send may still be waiting for airtime. Show a route only after TX.
+            val notice = if (isOut) transmissionNoticeKey(msg.status, msg.error) else null
+            val pendingOrFailed = notice != null || (isOut && msg.status == MessageStatus.FAILED)
             val channelHold = msg.error?.takeIf { isOut && isChannel && msg.status == MessageStatus.QUEUED }
             when {
+                channelHold != null -> Text(channelHold, color = c.textMuted, fontSize = 13.5.sp)
+                pendingOrFailed -> Text(
+                    text = if (notice != null) i18n(notice) else msg.error ?: i18n("chats.status.failed"),
+                    color = if (msg.status == MessageStatus.FAILED) c.danger else c.textMuted,
+                    fontSize = 13.5.sp
+                )
                 assembly != null && partRecords.isNotEmpty() -> {
                     val recById = remember(partRecords) { partRecords.associateBy { it.id } }
                     val timeFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.US) }
@@ -1036,7 +1061,6 @@ fun MessageDetailsSheet(
                         }
                     }
                 }
-                channelHold != null -> Text(channelHold, color = c.textMuted, fontSize = 13.5.sp)
                 isOut && isChannel -> {
                     if (spread.first.isNotEmpty()) {
                         Row(
@@ -1302,7 +1326,7 @@ fun MessageDetailsSheet(
             }
 
             // Ambiguous hash candidates expansion (`chats.details.couldBe`)
-            if (pickedHash != null && ambiguousCandidates.size > 1) {
+            if (!pendingOrFailed && pickedHash != null && ambiguousCandidates.size > 1) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1369,6 +1393,7 @@ fun MessageDetailsSheet(
             val facts = if (isOut) {
                 buildList {
                     add(bytesWithOrig)
+                    if (pendingOrFailed) return@buildList
                     val sentMs = if (msg.sentAt > 0L) msg.sentAt else if (msg.timestamp > 0L) msg.timestamp * 1000L else 0L
                     if (sentMs > 0L) {
                         add(i18n("chats.details.sentAt", "time" to DETAIL_CLOCK_FMT.get()!!.format(Date(sentMs))))
