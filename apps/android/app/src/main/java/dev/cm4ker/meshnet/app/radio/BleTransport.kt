@@ -576,8 +576,8 @@ class BleTransport(
         boostIfIdle: Boolean = true,
         forceReassert: Boolean = false
     ) {
-        if (g == null || closed) {
-            main.removeCallbacks(easePriorityRunnable)
+        if (g == null || closed || g !== gatt) {
+            if (g == null || closed) main.removeCallbacks(easePriorityRunnable)
             return
         }
         val shouldRequestHigh = priorityTracker.onActivity(
